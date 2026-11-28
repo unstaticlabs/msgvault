@@ -95,18 +95,21 @@ func (s *Store) InitSchemaUnlessCurrentContext(ctx context.Context) error {
 
 func (s *Store) validateArchiveUIDContext(ctx context.Context) error {
 	uid, err := s.ArchiveUIDContext(ctx)
-	if err != nil {
-		return err
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && uid == "") {
+		return fmt.Errorf("%w: archive UID is missing", ErrArchiveIdentityCorrupt)
 	}
-	if uid == "" {
-		return ErrArchiveIdentityCorrupt
-	}
-	return nil
+	return err
 }
 
-// validateCompletedForkSchema is also used by startup before any repair writes.
-// An upstream version number says nothing about this fork's source authority.
 func (s *Store) validateCompletedForkSchema(ctx context.Context) error {
+	if err := s.validateCompletedForkLayout(ctx); err != nil {
+		return err
+	}
+	return s.validateArchiveUIDContext(ctx)
+}
+
+// An upstream version number says nothing about this fork's source authority.
+func (s *Store) validateCompletedForkLayout(ctx context.Context) error {
 	var actual string
 	if err := s.db.QueryRowContext(ctx, `SELECT value FROM archive_metadata WHERE key=?`, forkArchiveLayoutKey).Scan(&actual); err != nil {
 		return fmt.Errorf("read fork archive layout: %w", err)
@@ -142,7 +145,7 @@ func (s *Store) validateCompletedForkSchema(ctx context.Context) error {
 	if !cleanupAvailable {
 		return errors.New("archived OCR cleanup trigger is missing or disabled")
 	}
-	return s.validateArchiveUIDContext(ctx)
+	return nil
 }
 
 func (s *Store) validateForkAuthorityTables(ctx context.Context) error {

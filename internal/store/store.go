@@ -1581,7 +1581,12 @@ func (s *Store) InitSchemaContext(ctx context.Context) error {
 	}
 	switch {
 	case version == SchemaVersion:
-		if err := s.validateCompletedForkSchema(ctx); err != nil {
+		if err := s.validateCompletedForkLayout(ctx); err != nil {
+			return err
+		}
+		// Setup may initialize a missing UID only before the identity
+		// migration has been recorded. Runtime readiness is read-only.
+		if err := s.ensureArchiveUIDContext(ctx); err != nil {
 			return err
 		}
 	case version > previousForkSchemaVersion:
@@ -2585,8 +2590,10 @@ func (s *Store) initSchemaContext(ctx context.Context, incomingVersion int) erro
 		func(context.Context) error { return nil }); err != nil {
 		return err
 	}
-	if err := s.ensureArchiveUIDContext(ctx); err != nil {
-		return err
+	if incomingVersion != SchemaVersion {
+		if err := s.ensureArchiveUIDContext(ctx); err != nil {
+			return err
+		}
 	}
 	if err := s.runOnceMigration(ctx, migrationMeetingProjectionV1, meetingProjectionVersion, false, s.backfillMeetingProjectionsContext); err != nil {
 		return fmt.Errorf("initialize meeting projections: %w", err)
