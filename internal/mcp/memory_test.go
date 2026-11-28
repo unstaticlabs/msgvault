@@ -81,6 +81,7 @@ func daemonProxyMemoryOptions() ServeOptions {
 		HybridSearcher:       struct{ HybridSearcher }{},
 		SimilarSearcher:      struct{ SimilarSearcher }{},
 		MediaSearcher:        struct{ MediaSearcher }{},
+		DocumentSearcher:     struct{ DocumentSearcher }{},
 		PersonFileSearcher:   struct{ PersonFileSearcher }{},
 		PeopleBackend:        struct{ peoplebrowser.Backend }{},
 		DirectoryBackend:     struct{ peoplebrowser.DirectoryLister }{},

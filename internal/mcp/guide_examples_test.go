@@ -20,7 +20,7 @@ var updateGuideExamples = flag.Bool("update-guide-examples", false, "Update synt
 func TestQuickstartMessageExample(t *testing.T) {
 	assertions, requirements := assert.New(t), require.New(t)
 	message := &query.MessageDetail{
-		ID: 9001, SourceMessageID: "example-message-9001", ConversationID: 41,
+		ID: 9001, SourceID: 7, SourceMessageID: "example-message-9001", ConversationID: 41,
 		SourceConversationID: "example-thread-41", Subject: "Project update", MessageType: "email",
 		SentAt:   time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC),
 		From:     []query.Address{{Name: "Alice Example", Email: "alice@example.com"}},

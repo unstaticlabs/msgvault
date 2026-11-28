@@ -119,13 +119,16 @@ Continue with the same `id` and advance `offset` by `body_returned` while
     "has_more": true,
     "hidden_text_present": false,
     "id": 9001,
+    "inbox_state": "unknown",
     "labels": [],
     "message_type": "email",
     "offset": 0,
+    "read_state": "unknown",
     "sent_at": "2026-01-01T12:00:00Z",
     "size_estimate": 0,
     "snippet": "",
     "source_conversation_id": "example-thread-41",
+    "source_id": 7,
     "source_message_id": "example-message-9001",
     "subject": "Project update",
     "to": [
@@ -222,10 +225,10 @@ backend checks for action permissions, source scope, and sender identity;
 | `score_identity_matches` | identity_scoring | `--allow-identity-scoring` | owner-only |
 | `create_kata_issue` | kata_write | `--allow-kata-writes` | owner-only |
 | `link_kata_evidence` | kata_write | `--allow-kata-writes` | owner-only |
-| `archive_from_inbox` | mailbox_write | `--allow-mailbox-writes` | owner-only |
 | `close_open_loop` | loop_write | `--allow-loop-writes` | owner-only |
 | `reopen_open_loop` | loop_write | `--allow-loop-writes` | owner-only |
 | `snooze_open_loop` | loop_write | `--allow-loop-writes` | owner-only |
+| `archive_from_inbox` | mailbox_write | `--allow-mailbox-writes` | owner-only |
 | `merge_person` | person_merge | `--allow-person-merges` | owner-only |
 | `promote_person` | profile_write | `--allow-profile-writes` | owner-only |
 | `set_person_display_name` | profile_write | `--allow-profile-writes` | owner-only |
@@ -283,6 +286,7 @@ backend checks for action permissions, source scope, and sender identity;
 | `query_sql` | read | — | owner-only |
 | `run_saved_view` | read | — | owner-only |
 | `search_by_domains` | read | — | search.read |
+| `search_document_attachments` | read | — | owner-only |
 | `search_in_message` | read | — | message.read |
 | `search_media` | read | — | owner-only |
 | `search_message_bodies` | read | — | search.read |

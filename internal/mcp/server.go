@@ -579,10 +579,7 @@ func newMCPHTTPServerWithPolicy(
 	}
 	handler, closeHandler := newHTTPHandlerWithPolicy(opts, httpOpts, policy, false)
 	stdlibServer.RegisterOnShutdown(closeHandler)
-	mux := http.NewServeMux()
-	registerIconRoutes(mux)
-	mux.Handle("/", handler)
-	stdlibServer.Handler = mux
+	stdlibServer.Handler = handler
 	return stdlibServer
 }
 
@@ -640,6 +637,7 @@ func newHTTPHandlerWithPolicy(opts ServeOptions, httpOpts HTTPOptions, policy *i
 		return noStoreHandler(protected), closeHandler
 	}
 	mux := http.NewServeMux()
+	registerIconRoutes(mux)
 	mux.Handle("/mcp", noStoreHandler(protected))
 	if httpOpts.OIDC != nil && httpOpts.OIDC.Config().BearerEnabled() {
 		metadata := protectedResourceMetadataHandler(httpOpts.OIDC)
