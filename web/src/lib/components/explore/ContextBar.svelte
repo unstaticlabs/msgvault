@@ -121,8 +121,18 @@
   }
 </script>
 
+{#snippet emailGroupingControls()}
+    <Checkbox checked={isEmailWork(filters)} label="Group related email"
+      onchange={(enabled) => onFiltersChange(withEmailWork(filters, enabled))} />
+    {#if isEmailWork(filters)}
+      <SelectDropdown title="Handling" value={handlingValue} options={handlingOptions}
+        onchange={(value) => onFiltersChange(value === 'needs_attention' ? [...withHandlingState(filters, ''), {dimension: 'handling_state', values: ['actionable', 'unknown']}] : withHandlingState(filters, value))} />
+    {/if}
+{/snippet}
+
 {#snippet mailboxFilters()}
       <div class="mailbox-filters">
+        {#if compact.current}{@render emailGroupingControls()}{/if}
         <SelectDropdown title="Inbox" value={mailboxFilterValue(filters, 'inbox_state')}
           options={mailboxFilterOptions(filters, 'inbox_state')}
           onchange={(value) => onFiltersChange(withMailboxFilter(filters, 'inbox_state', value))} />
@@ -151,12 +161,7 @@
   <div class="context-controls">
     <div class="context-group" class:mailbox-controls={messages}>
     {#if messages}
-    <Checkbox checked={isEmailWork(filters)} label="Group related email"
-      onchange={(enabled) => onFiltersChange(withEmailWork(filters, enabled))} />
-    {#if isEmailWork(filters)}
-      <SelectDropdown title="Handling" value={handlingValue} options={handlingOptions}
-        onchange={(value) => onFiltersChange(value === 'needs_attention' ? [...withHandlingState(filters, ''), {dimension: 'handling_state', values: ['actionable', 'unknown']}] : withHandlingState(filters, value))} />
-    {/if}
+      {#if !compact.current}{@render emailGroupingControls()}{/if}
       <FilterMenu {client} {filters} {lockedFilter} extraActive={extraInPopover && extraActive} onChange={onFiltersChange} onClear={() => { onClearFilters(); if (extraInPopover) onClearExtra?.(); }} extra={extraInPopover ? popoverExtra : messageFilterExtra} />
     {:else}
     <Button

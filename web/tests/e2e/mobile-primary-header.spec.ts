@@ -107,6 +107,11 @@ for (const width of [320, 390]) {
     }
     await chips.filter({ hasText: 'Related email' }).getByRole('button').click();
     await expect(chips).toHaveCount(2);
-    await expect(page.getByRole('checkbox', { name: 'Group related email' })).not.toBeChecked();
+    await filtersButton.click();
+    const filterDialog = page.getByRole('dialog', { name: 'Filter', exact: true });
+    const groupMail = filterDialog.getByRole('checkbox', { name: 'Group related email' });
+    await expect(groupMail).not.toBeChecked();
+    await groupMail.check();
+    await expect(chips.filter({ hasText: 'Related email' })).toHaveCount(1);
   });
 }
