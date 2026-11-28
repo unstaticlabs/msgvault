@@ -218,11 +218,11 @@ func (c *cancelAtStatement) install(db *loggedDB) {
 // that was cut off, and the next open skips it forever.
 func TestInitSchemaContext_MigrationLedgerStopsWhenTheContextIsCancelled(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		prepare func(t *testing.T, st *Store)
-		trigger cancelAtStatement
-		wantMsg string
-		because string
+		name             string
+		pendingMigration string
+		trigger          cancelAtStatement
+		wantMsg          string
+		because          string
 	}{
 		{
 			name: "the ledger read",
@@ -238,18 +238,12 @@ func TestInitSchemaContext_MigrationLedgerStopsWhenTheContextIsCancelled(t *test
 				"daemon to stop",
 		},
 		{
-			name: "the ledger write",
-			prepare: func(t *testing.T, st *Store) {
-				t.Helper()
-				// The content_changed_at backfill is the last gated step, so
-				// clearing only its sentinel makes its mark the first ledger
-				// write of the re-run.
-				_, err := st.db.ExecContext(t.Context(), st.Rebind(
-					`DELETE FROM applied_migrations WHERE name = ?`),
-					migrationMessagesContentChangedAtBackfill)
-				require.NoError(t, err, "clear the content_changed_at sentinel")
+			name:             "the ledger write",
+			pendingMigration: migrationMessagesContentChangedAtBackfill,
+			trigger: cancelAtStatement{
+				after: "WHERE content_changed_at IS NULL ORDER BY id LIMIT",
+				stop:  "INTO applied_migrations (name, version)",
 			},
-			trigger: cancelAtStatement{stop: "INTO applied_migrations"},
 			wantMsg: "mark migration",
 			because: "a mark that lands on a cancelled context records a cut-off " +
 				"migration as done, and the next open skips it forever",
@@ -264,8 +258,10 @@ func TestInitSchemaContext_MigrationLedgerStopsWhenTheContextIsCancelled(t *test
 			t.Cleanup(func() { _ = st.Close() })
 			require.NoError(st.InitSchema(),
 				"the archive has to be fully migrated before the step under test is isolated")
-			if tc.prepare != nil {
-				tc.prepare(t, st)
+			if tc.pendingMigration != "" {
+				_, err := st.db.ExecContext(t.Context(), st.Rebind(
+					`DELETE FROM applied_migrations WHERE name = ?`), tc.pendingMigration)
+				require.NoError(err, "mark the migration pending before testing cancellation")
 			}
 
 			ctx, cancel := context.WithCancel(t.Context())
@@ -284,6 +280,15 @@ func TestInitSchemaContext_MigrationLedgerStopsWhenTheContextIsCancelled(t *test
 				"the cancellation has to stop this statement itself: %s. An error raised "+
 					"by a LATER step means it ran with the context already cancelled",
 				tc.because)
+			if tc.pendingMigration != "" {
+				applied, err := st.IsMigrationAppliedContext(t.Context(), tc.pendingMigration, 1)
+				require.NoError(err)
+				require.False(applied, "the cancelled ledger write must leave the backfill pending")
+				require.NoError(st.InitSchemaContext(t.Context()))
+				applied, err = st.IsMigrationAppliedContext(t.Context(), tc.pendingMigration, 1)
+				require.NoError(err)
+				require.True(applied, "the next initialization must finish the pending backfill")
+			}
 		})
 	}
 }
