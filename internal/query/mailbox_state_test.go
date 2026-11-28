@@ -57,7 +57,7 @@ func TestProviderMailboxStateIgnoresLocalReadAndPreservesUnknown(t *testing.T) {
 				requirements.NoError(st.ApplyIMAPMailboxDeltas(source.ID, []store.IMAPMailboxDelta{{Mailbox: "INBOX", Reset: true, State: store.IMAPFolderState{Mailbox: "INBOX", UIDValidity: 1, UIDNext: 2}, Memberships: []store.IMAPMembershipObservation{{UID: 1, SourceMessageID: "state-id", Flags: []string{}}}}}))
 			}
 			assertions.Equal([]string{"inbox", "unread"}, state())
-			_, err = st.DB().Exec(st.Rebind("UPDATE messages SET is_read = TRUE WHERE id = ?"), id)
+			_, err = st.DB().ExecContext(t.Context(), st.Rebind("UPDATE messages SET is_read = TRUE WHERE id = ?"), id)
 			requirements.NoError(err)
 			assertions.Equal([]string{"inbox", "unread"}, state(), "local application read is not provider read")
 			if provider == "gmail" {
@@ -74,11 +74,11 @@ func TestProviderMailboxStateIgnoresLocalReadAndPreservesUnknown(t *testing.T) {
 			if provider == "imap" {
 				// Shape-valid JSON can still be incomplete provider metadata.
 				flags := `{"seen":true}`
-				_, err = st.DB().Exec(st.Rebind("UPDATE imap_message_memberships SET flags = ? WHERE source_id = ?"), flags, source.ID)
+				_, err = st.DB().ExecContext(t.Context(), st.Rebind("UPDATE imap_message_memberships SET flags = ? WHERE source_id = ?"), flags, source.ID)
 				requirements.NoError(err)
 				assertions.Equal([]string{"outside", "unknown"}, state())
 			}
-			_, err = st.DB().Exec(st.Rebind("UPDATE messages SET deleted_from_source_at = CURRENT_TIMESTAMP WHERE id = ?"), id)
+			_, err = st.DB().ExecContext(t.Context(), st.Rebind("UPDATE messages SET deleted_from_source_at = CURRENT_TIMESTAMP WHERE id = ?"), id)
 			requirements.NoError(err)
 			assertions.Equal([]string{"unknown", "unknown"}, state())
 		})

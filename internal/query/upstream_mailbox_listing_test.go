@@ -15,9 +15,9 @@ func TestExploreFastListingPreservesProviderMailboxState(t *testing.T) {
 	// Supply provider observations on the synthetic cache. The native fast page
 	// now enriches from messages after pagination; both states must survive that
 	// join just as they do through the complete analytical population.
-	_, err := engine.db.Exec(`CREATE TEMP TABLE provider_mailbox_fixture AS SELECT * FROM messages`)
+	_, err := engine.db.ExecContext(t.Context(), `CREATE TEMP TABLE provider_mailbox_fixture AS SELECT * FROM messages`)
 	requirements.NoError(err)
-	_, err = engine.db.Exec(fmt.Sprintf(`CREATE OR REPLACE VIEW messages AS SELECT * REPLACE (
+	_, err = engine.db.ExecContext(t.Context(), fmt.Sprintf(`CREATE OR REPLACE VIEW messages AS SELECT * REPLACE (
   CASE WHEN id = %d THEN 'inbox' ELSE 'outside' END AS inbox_state,
   CASE WHEN id = %d THEN 'unread' ELSE 'read' END AS read_state
  ) FROM provider_mailbox_fixture`, ids.email1, ids.email1))

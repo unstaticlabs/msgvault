@@ -349,7 +349,7 @@ func TestRunSavedViewUsesCanonicalExploreDefinition(t *testing.T) {
 	t.Cleanup(server.Close)
 	client := newSavedViewTestClient(t, server)
 
-	page, err := client.RunSavedView(t.Context(), 7, 25, "")
+	page, err := client.RunSavedView(t.Context(), 7, 25, "", "")
 	requirements.NoError(err)
 	assertions.Equal(savedview.ResultEntries, page.ResultKind)
 	requirements.Len(page.Rows, 1)
@@ -405,7 +405,7 @@ func TestRunSavedViewPreservesGrouping(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	page, err := newSavedViewTestClient(t, server).RunSavedView(t.Context(), 8, 20, "")
+	page, err := newSavedViewTestClient(t, server).RunSavedView(t.Context(), 8, 20, "", "")
 	requirements.NoError(err)
 	assertions.Equal(savedview.ResultGroups, page.ResultKind)
 	requirements.Len(page.Groups, 1)
@@ -458,7 +458,7 @@ func TestRunSavedViewPreservesFilesPresentationAndCursor(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	page, err := newSavedViewTestClient(t, server).RunSavedView(t.Context(), 10, 20, "files-current")
+	page, err := newSavedViewTestClient(t, server).RunSavedView(t.Context(), 10, 20, "files-current", "")
 	requirements.NoError(err)
 	assertions.Equal(savedview.ResultFiles, page.ResultKind)
 	requirements.Len(page.Files, 1)
@@ -500,7 +500,7 @@ func TestRunSavedViewRejectsInvalidDefinitionBeforeExplore(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	_, err := newSavedViewTestClient(t, server).RunSavedView(t.Context(), 9, 20, "")
+	_, err := newSavedViewTestClient(t, server).RunSavedView(t.Context(), 9, 20, "", "")
 	requirements.ErrorIs(err, store.ErrSavedViewInvalidState)
 	assert.Zero(t, exploreCalls)
 	var stored store.SavedView
@@ -525,7 +525,7 @@ func TestRunSavedViewSurfacesVectorCapabilityError(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	_, err := newSavedViewTestClient(t, server).RunSavedView(t.Context(), 7, 20, "")
+	_, err := newSavedViewTestClient(t, server).RunSavedView(t.Context(), 7, 20, "", "")
 	require.Error(t, err)
 	assert.ErrorIs(t, err, vector.ErrNotEnabled)
 }

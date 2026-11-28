@@ -1,7 +1,6 @@
 package testutil
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,7 +18,7 @@ func NewLegacyNullableEmailStore(t *testing.T) (*store.Store, string) {
 	r := require.New(t)
 	if os.Getenv("MSGVAULT_TEST_DB") != "" {
 		st := NewTestStore(t)
-		_, err := st.DB().Exec(`ALTER TABLE messages ALTER COLUMN message_type DROP NOT NULL`)
+		_, err := st.DB().ExecContext(t.Context(), `ALTER TABLE messages ALTER COLUMN message_type DROP NOT NULL`)
 		r.NoError(err)
 		return st, ""
 	}
@@ -34,7 +33,7 @@ func NewLegacyNullableSQLiteEmailStore(t *testing.T) (*store.Store, string) {
 	st, err := store.OpenForTest(t.Context(), path)
 	r.NoError(err)
 	r.NoError(st.InitSchema())
-	conn, err := st.DB().Conn(context.Background())
+	conn, err := st.DB().Conn(t.Context())
 	r.NoError(err)
 	var schema string
 	r.NoError(conn.QueryRowContext(t.Context(), `SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'`).Scan(&schema))

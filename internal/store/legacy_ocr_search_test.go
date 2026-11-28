@@ -71,8 +71,8 @@ func prepareLegacyOCRSearchFixture(t *testing.T, f *storetest.Fixture) (int64, i
 		Role: store.AttachmentRoleStandalone, RoleSource: store.AttachmentRoleSourceMIMEDisposition,
 	}))
 	var attachmentID, viewerID int64
-	require.NoError(t, st.DB().QueryRow(st.Rebind(`SELECT id FROM attachments WHERE message_id=?`), messageID).Scan(&attachmentID))
-	require.NoError(t, st.DB().QueryRow(`INSERT INTO users(email,role) VALUES ('ocr-viewer@example.test','viewer') RETURNING id`).Scan(&viewerID))
+	require.NoError(t, st.DB().QueryRowContext(t.Context(), st.Rebind(`SELECT id FROM attachments WHERE message_id=?`), messageID).Scan(&attachmentID))
+	require.NoError(t, st.DB().QueryRowContext(t.Context(), `INSERT INTO users(email,role) VALUES ('ocr-viewer@example.test','viewer') RETURNING id`).Scan(&viewerID))
 	exec := func(query string, args ...any) {
 		t.Helper()
 		_, err := st.DB().ExecContext(ctx, st.Rebind(query), args...)

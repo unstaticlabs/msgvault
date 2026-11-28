@@ -43,7 +43,9 @@ func newProvider(t *testing.T, idp *oidctest.Server, mutate func(*oidc.Config)) 
 func followAuthorize(t *testing.T, authURL string) url.Values {
 	t.Helper()
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.Get(authURL)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, authURL, nil)
+	require.NoError(t, err)
+	resp, err := client.Do(req)
 	require.NoError(t, err)
 	defer func() { _ = resp.Body.Close() }()
 	require.Equal(t, http.StatusFound, resp.StatusCode)
