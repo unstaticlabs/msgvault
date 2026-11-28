@@ -15,6 +15,8 @@
     kind,
     existingNames,
     configETag,
+    configSaving,
+    runProviderSave,
     onSaved,
     onConflict,
   }: {
@@ -22,6 +24,8 @@
     kind: ProviderKind;
     existingNames: string[];
     configETag: string;
+    configSaving: boolean;
+    runProviderSave: (save: () => Promise<void>) => Promise<void>;
     onSaved: (document: SettingsDocument, etag: string) => void;
     onConflict: () => void | Promise<void>;
   } = $props();
@@ -132,7 +136,7 @@
     aria-label={`Add ${providerLabel}`}
     onsubmit={(event) => {
       event.preventDefault();
-      void createProvider();
+      void runProviderSave(createProvider);
     }}
   >
     <small class="creator-disclosure">The provider starts disabled. Review its disclosure policy and add a credential before enabling it.</small>
@@ -148,7 +152,7 @@
         type="submit"
         tone="info"
         surface="solid"
-        disabled={saving}
+        disabled={configSaving}
         label={saving ? 'Adding…' : `Add ${providerLabel}`}
       />
     </div>

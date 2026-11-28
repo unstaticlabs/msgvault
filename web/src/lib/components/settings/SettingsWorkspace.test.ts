@@ -638,7 +638,12 @@ it('holds leave for a self-saving form while an ordinary save waits', async () =
 
 it('keeps credential and provider saves immediate while workspace drafts remain pending', async () => {
   const provider = { ...providerDefaults, name: 'primary', kind: 'exa', enabled: false, endpoint: 'https://provider.example.test', credential_id: 'people.enrichment/primary', credential: { configured: false, source: 'none' } };
-  const { client, operationsController, onStatusChange, seen } = fixture(settingsDoc({ person_enrichment_providers: [provider] }));
+  let finishProviderSave!: () => void;
+  const pendingProviderSave = new Promise<void>(resolve => { finishProviderSave = resolve; });
+  const { client, operationsController, onStatusChange, seen } = fixture(settingsDoc({ person_enrichment_providers: [provider] }), async request => {
+    if (request.method === 'PUT' && request.url.endsWith('/providers/primary')) await pendingProviderSave;
+    return undefined;
+  });
   const writes = () => seen.filter(request => request.method !== 'GET').map(({ method, path, ifMatch }) => [method, path, ifMatch]);
   render(SettingsWorkspace, { client, operationsController, onStatusChange, category: 'search' });
   await fireEvent.input(await screen.findByLabelText('Endpoint'), { target: { value: 'https://new.example.test' } });
@@ -657,11 +662,19 @@ it('keeps credential and provider saves immediate while workspace drafts remain 
   expect(screen.getByText('Save provider settings first before changing this credential.')).toBeDefined();
   await fireEvent.click(screen.getByRole('switch', { name: 'Look people up' }));
   await fireEvent.click(screen.getByRole('button', { name: 'Save primary provider' }));
-  await waitFor(() => expect(seen.some(request => request.path.endsWith('/providers/primary'))).toBe(true));
-  expect(screen.getByText('1 unsaved change.')).toBeDefined();
-  await fireEvent.click(screen.getByRole('button', { name: 'Contacts' }));
-  expect(screen.getByText('1 unsaved change.')).toBeDefined();
-  const saveChanges = screen.getByRole<HTMLButtonElement>('button', { name: 'Save changes' });
+  let saveChanges!: HTMLButtonElement;
+  try {
+    await waitFor(() => expect(seen.some(request => request.path.endsWith('/providers/primary'))).toBe(true));
+    expect(screen.getByText('1 unsaved change.')).toBeDefined();
+    await fireEvent.click(screen.getByRole('button', { name: 'Contacts' }));
+    expect(screen.getByText('1 unsaved change.')).toBeDefined();
+    saveChanges = screen.getByRole<HTMLButtonElement>('button', { name: 'Save changes' });
+    expect(saveChanges.disabled).toBe(true);
+    await fireEvent.click(saveChanges);
+    expect(seen.some(request => request.method === 'PATCH')).toBe(false);
+  } finally {
+    finishProviderSave();
+  }
   await waitFor(() => expect(saveChanges.disabled).toBe(false));
   expect(writes()).toEqual([
     ['PUT', '/api/v1/settings/provider-credentials/vector.embeddings', '"credential-a"'],

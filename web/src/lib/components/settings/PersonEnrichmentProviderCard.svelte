@@ -15,6 +15,8 @@
     client,
     provider,
     configETag,
+    configSaving,
+    runProviderSave,
     credentialETag,
     onSaved,
     onConfigConflict,
@@ -24,6 +26,8 @@
     client: APIClient;
     provider: ProviderSetting;
     configETag: string;
+    configSaving: boolean;
+    runProviderSave: (save: () => Promise<void>) => Promise<void>;
     credentialETag: string;
     onSaved: (document: SettingsDocument, etag: string) => void;
     onConfigConflict: () => void | Promise<void>;
@@ -290,9 +294,9 @@
   {#if error}<p class="provider-error" role="alert">{error}</p>{/if}
   <footer>
     <Button
-      disabled={saving}
+      disabled={configSaving}
       label={saving ? 'Saving…' : `Save ${provider.name} provider`}
-      onclick={() => void saveProvider()}
+      onclick={() => void runProviderSave(saveProvider)}
     />
   </footer>
 </article>
