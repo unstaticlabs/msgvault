@@ -1002,6 +1002,9 @@ it('refreshes duplicates after Details unlink and deletion of only loaded saved 
     await fireEvent.click(within(screen.getByRole('grid', { name: 'People results' })).getByText('Synthetic Two'));
     await fireEvent.click(await screen.findByRole('radio', { name: 'Details' }));
     await fireEvent.click(await screen.findByRole('checkbox', { name: 'Select Synthetic Two' }));
+    // Resolving the detail pane can replace its URL state without changing the People list.
+    await view.rerender({ urlState: { ...state.current } });
+    expect(screen.getByRole('checkbox', { name: 'Unselect Synthetic Two' })).toBeDefined();
     expect(screen.getByRole('button', { name: 'Delete' })).toBeDefined();
     await fireEvent.click(await screen.findByRole('button', { name: 'Unlink other@example.com' }));
     await fireEvent.click(within(screen.getByRole('group', { name: 'Confirm unlinking other@example.com' })).getByRole('button', { name: 'Unlink' }));

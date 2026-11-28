@@ -661,12 +661,20 @@ it('keeps credential and provider saves immediate while workspace drafts remain 
   expect(screen.getByText('1 unsaved change.')).toBeDefined();
   await fireEvent.click(screen.getByRole('button', { name: 'Contacts' }));
   expect(screen.getByText('1 unsaved change.')).toBeDefined();
-  expect((screen.getByRole('button', { name: 'Save changes' }) as HTMLButtonElement).disabled).toBe(false);
+  const saveChanges = screen.getByRole<HTMLButtonElement>('button', { name: 'Save changes' });
+  await waitFor(() => expect(saveChanges.disabled).toBe(false));
   expect(writes()).toEqual([
     ['PUT', '/api/v1/settings/provider-credentials/vector.embeddings', '"credential-a"'],
     ['PUT', '/api/v1/settings/person-enrichment/providers/primary', '"s1"']
   ]);
   expect(seen.find(request => request.path.endsWith('/providers/primary'))?.body).toMatchObject({ endpoint: 'https://changed.example.test' });
+
+  await fireEvent.click(saveChanges);
+  await waitFor(() => expect(writes().at(-1)).toEqual(['PATCH', '/api/v1/settings', '"s2"']));
+  await waitFor(() => expect(screen.queryByText('1 unsaved change.')).toBeNull());
+  expect(seen.find(request => request.method === 'PATCH')?.body).toEqual({
+    updates: [{ key: 'people.enrichment.enabled', value: { boolean: true } }]
+  });
 });
 
 it('starts the visual index from Overview and refreshes its row', async () => {
