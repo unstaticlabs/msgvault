@@ -228,6 +228,13 @@
     margin-inline-start: auto;
   }
 
+  @media (760px < width <= 1100px) {
+    .selection-bar {
+      --toolbar-pad-x: var(--space-3);
+      column-gap: var(--space-tight);
+    }
+  }
+
   .meeting-panel {
     position: fixed;
     z-index: var(--z-popover);
