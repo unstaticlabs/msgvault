@@ -4,9 +4,13 @@
 
 export type SearchDocumentsParams = {
   /**
-   * Extracted document content or filename query
+   * Words to find in retained attachment text or its filename
    */
   q: string;
+  /**
+   * Keyword search (lexical; auto also selects lexical)
+   */
+  mode?: string;
   /**
    * Source IDs to include; repeat or comma-separate values
    */
@@ -28,7 +32,7 @@ export type SearchDocumentsParams = {
    */
   person_id?: number;
   /**
-   * Observed participant ID; translated through its durable person when bound
+   * Observed participant ID; mutually exclusive with person_id
    */
   participant_id?: number;
   /**
@@ -48,15 +52,7 @@ export type SearchDocumentsParams = {
    */
   limit?: number;
   /**
-   * Opaque cursor from the previous document search page
+   * Opaque cursor from the previous page for the same filters
    */
   cursor?: string;
-  /**
-   * Search mode: lexical (default and auto); semantic/hybrid send the query to the embedding provider
-   */
-  mode?: string;
-  /**
-   * Maximum candidates (default/max: lexical 10000; semantic/hybrid 100/1000)
-   */
-  candidate_limit?: number;
 };

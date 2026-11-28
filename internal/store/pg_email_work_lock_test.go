@@ -19,7 +19,7 @@ func pgEmailWorkFixture(t *testing.T) (*Store, int64, int64, *Message) {
 	st := newPGStoreInternal(t)
 	source, err := st.GetOrCreateSource("gmail", "qa-lock@example.test")
 	require.NoError(t, err)
-	conversation, err := st.EnsureConversation(source.ID, "synthetic-lock-thread", "[QA]")
+	conversation, err := st.EnsureConversation(t.Context(), source.ID, "synthetic-lock-thread", "[QA]")
 	require.NoError(t, err)
 	message := &Message{SourceID: source.ID, ConversationID: conversation, SourceMessageID: "synthetic-original", MessageType: "email"}
 	id, err := st.PersistMessage(&MessagePersistData{Message: message, RawMIME: []byte("Message-ID: <original@example.test>\r\n\r\n[QA] original")})

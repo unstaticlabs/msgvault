@@ -82,19 +82,19 @@ func TestArchiveExactIDsThroughMCPAndDaemon(t *testing.T) {
 	st := testutil.NewTestStore(t)
 	source, err := st.GetOrCreateSource("gmail", "qa-inbox@example.com")
 	require.NoError(err)
-	conversation, err := st.EnsureConversation(source.ID, "qa-thread", "[QA] Handled messages")
+	conversation, err := st.EnsureConversation(t.Context(), source.ID, "qa-thread", "[QA] Handled messages")
 	require.NoError(err)
-	inbox, err := st.EnsureLabel(source.ID, "INBOX", "INBOX", "system")
+	inbox, err := st.EnsureLabel(t.Context(), source.ID, "INBOX", "INBOX", "system")
 	require.NoError(err)
-	keep, err := st.EnsureLabel(source.ID, "keep", "Keep", "user")
+	keep, err := st.EnsureLabel(t.Context(), source.ID, "keep", "Keep", "user")
 	require.NoError(err)
 	ids := make([]int64, 3)
 	for i, name := range []string{"handled-a", "handled-b", "leave-alone"} {
 		ids[i], err = st.UpsertMessage(&store.Message{SourceID: source.ID, ConversationID: conversation, SourceMessageID: name, MessageType: "email", SizeEstimate: 100})
 		require.NoError(err)
-		require.NoError(st.AddMessageLabels(ids[i], []int64{inbox, keep}))
+		require.NoError(st.AddMessageLabels(t.Context(), ids[i], []int64{inbox, keep}))
 		require.NoError(st.UpsertMessageBody(ids[i], sql.NullString{String: "[QA] Retained message body", Valid: true}, sql.NullString{}))
-		require.NoError(st.UpsertAttachment(ids[i], "qa-retained.txt", "text/plain", "qa-retained", "qa-hash", 10))
+		require.NoError(st.UpsertAttachment(t.Context(), ids[i], "qa-retained.txt", "text/plain", "qa-retained", "qa-hash", 10))
 	}
 	provider := &exactArchiveProvider{inbox: map[string]bool{"handled-a": true, "handled-b": true, "leave-alone": true}, fail: "handled-b"}
 	engine := query.NewEngine(st.DB(), st.IsPostgreSQL())
@@ -151,7 +151,7 @@ func TestArchiveExactIDsThroughMCPAndDaemon(t *testing.T) {
 	require.NoError(st.DB().QueryRow("SELECT COUNT(*) FROM attachments").Scan(&attachments))
 	assert.Equal(3, attachments)
 	for _, id := range ids {
-		body, err := st.GetMessageBodyText(id)
+		body, err := st.GetMessageBodyText(t.Context(), id)
 		require.NoError(err)
 		assert.Equal("[QA] Retained message body", body)
 	}
@@ -176,7 +176,7 @@ func TestArchiveExactIDsThroughMCPAndDaemon(t *testing.T) {
 	cfg.InboxArchive.RemoteEnabled = true
 	hiddenSource, err := st.GetOrCreateSource("gmail", "qa-hidden@example.com")
 	require.NoError(err)
-	hiddenConversation, err := st.EnsureConversation(hiddenSource.ID, "hidden", "[QA] Another source")
+	hiddenConversation, err := st.EnsureConversation(t.Context(), hiddenSource.ID, "hidden", "[QA] Another source")
 	require.NoError(err)
 	hiddenID, err := st.UpsertMessage(&store.Message{SourceID: hiddenSource.ID, ConversationID: hiddenConversation, SourceMessageID: "hidden-message", MessageType: "email"})
 	require.NoError(err)

@@ -113,7 +113,7 @@ func TestSourceMergeCLIReportsAccessChangesThroughNativeDaemon(t *testing.T) {
 	requirements.NoError(err)
 	into, err := st.GetOrCreateSource("beeper", "destination-fixture")
 	requirements.NoError(err)
-	conversation, err := st.EnsureConversation(from.ID, "fixture-thread", "Fixture history")
+	conversation, err := st.EnsureConversation(t.Context(), from.ID, "fixture-thread", "Fixture history")
 	requirements.NoError(err)
 	messageID, err := st.UpsertMessage(&store.Message{SourceID: from.ID, ConversationID: conversation, SourceMessageID: "fixture-message", MessageType: "beeper"})
 	requirements.NoError(err)

@@ -13,7 +13,13 @@ import (
 // Runtime-only consumers require an exact match and never run migrations.
 // TestSchemaVersionContract catches most missed bumps. API, cache and optional
 // vector backend versions are independent.
-const SchemaVersion = 32
+const SchemaVersion = 43
+
+const (
+	previousForkSchemaVersion = 32
+	forkArchiveLayoutKey      = "usl_archive_layout"
+	forkArchiveLayout         = "msgvault-v0.24-1"
+)
 
 // SchemaVersionContext reads the stored completion marker without migrating.
 // A missing marker identifies a legacy archive and returns zero.
@@ -54,12 +60,104 @@ func (s *Store) ValidateSchemaContext(ctx context.Context) error {
 	if version != SchemaVersion {
 		return fmt.Errorf("archive schema version %d does not match %d; run setup with the matching release", version, SchemaVersion)
 	}
+	return s.validateCompletedForkSchema(ctx)
+}
+
+// InitSchemaUnlessCurrentContext prepares an archive for writes. Current
+// PostgreSQL archives validate identity, repair account identity keys, and
+// reconcile system seeds and the default collection without schema DDL.
+// Concurrent index retries wait for the full initializer on upgrade,
+// msgvault migrate, or setup. Other archives run the full initializer.
+func (s *Store) InitSchemaUnlessCurrentContext(ctx context.Context) error {
+	if s.IsPostgreSQL() {
+		version, err := s.SchemaVersionContext(ctx)
+		if err != nil {
+			return err
+		}
+		if version == SchemaVersion {
+			if err := s.validateCompletedForkSchema(ctx); err != nil {
+				return err
+			}
+			if err := s.ensureAccountIdentityAddressKeys(ctx); err != nil {
+				return err
+			}
+			if err := s.EnsureSeededAttributeDefinitionsContext(ctx); err != nil {
+				return fmt.Errorf("ensure seeded attribute definitions: %w", err)
+			}
+			if err := s.EnsureSeededRelationshipTypesContext(ctx); err != nil {
+				return err
+			}
+			return s.EnsureDefaultCollectionContext(ctx)
+		}
+	}
+	return s.InitSchemaContext(ctx)
+}
+
+func (s *Store) validateArchiveUIDContext(ctx context.Context) error {
 	uid, err := s.ArchiveUIDContext(ctx)
 	if err != nil {
 		return err
 	}
 	if uid == "" {
 		return ErrArchiveIdentityCorrupt
+	}
+	return nil
+}
+
+// validateCompletedForkSchema is also used by startup before any repair writes.
+// An upstream version number says nothing about this fork's source authority.
+func (s *Store) validateCompletedForkSchema(ctx context.Context) error {
+	var actual string
+	if err := s.db.QueryRowContext(ctx, `SELECT value FROM archive_metadata WHERE key=?`, forkArchiveLayoutKey).Scan(&actual); err != nil {
+		return fmt.Errorf("read fork archive layout: %w", err)
+	}
+	if actual != forkArchiveLayout {
+		return fmt.Errorf("incompatible fork archive layout %q", actual)
+	}
+	if err := s.validateForkAuthorityTables(ctx); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, `SELECT attachment_id, source_id, message_id, canonical_blob_hash
+		FROM usl_legacy_ocr_occurrences WHERE FALSE`); err != nil {
+		return fmt.Errorf("validate archived OCR occurrence layout: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `SELECT extraction_id, chunk_key, text FROM usl_legacy_ocr_chunks WHERE FALSE`); err != nil {
+		return fmt.Errorf("validate archived OCR chunk layout: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `SELECT profile_id, profile_fingerprint, consented_at, revoked_at
+		FROM usl_legacy_ocr_consents WHERE FALSE`); err != nil {
+		return fmt.Errorf("validate archived OCR consent layout: %w", err)
+	}
+	cleanupTrigger := `SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='trigger'
+		AND tbl_name='usl_legacy_ocr_occurrences' AND name='trg_usl_prune_unowned_ocr')`
+	if s.IsPostgreSQL() {
+		cleanupTrigger = `SELECT EXISTS (SELECT 1 FROM pg_trigger
+			WHERE tgrelid='usl_legacy_ocr_occurrences'::regclass AND tgname='trg_usl_prune_unowned_ocr'
+			AND tgenabled IN ('O','A'))`
+	}
+	var cleanupAvailable bool
+	if err := s.db.QueryRowContext(ctx, cleanupTrigger).Scan(&cleanupAvailable); err != nil {
+		return fmt.Errorf("validate archived OCR cleanup: %w", err)
+	}
+	if !cleanupAvailable {
+		return errors.New("archived OCR cleanup trigger is missing or disabled")
+	}
+	return s.validateArchiveUIDContext(ctx)
+}
+
+func (s *Store) validateForkAuthorityTables(ctx context.Context) error {
+	// These queries resolve the authority-bearing columns without scanning rows.
+	for _, query := range []string{
+		`SELECT id, email, role, disabled FROM users WHERE FALSE`,
+		`SELECT user_id, issuer, subject FROM user_identities WHERE FALSE`,
+		`SELECT user_id, source_id FROM user_sources WHERE FALSE`,
+		`SELECT uid, anchor_message_id, live_message_id FROM email_work_seeds WHERE FALSE`,
+		`SELECT uid, revision, active, actor_user_id FROM email_work_actions WHERE FALSE`,
+		`SELECT action_uid, seed_uid FROM email_work_action_targets WHERE FALSE`,
+	} {
+		if _, err := s.db.ExecContext(ctx, query); err != nil {
+			return fmt.Errorf("validate fork source grants and Inbox authority layout: %w", err)
+		}
 	}
 	return nil
 }

@@ -44,11 +44,11 @@ func TestInboxSavedViewMCPThroughNativeDaemon(t *testing.T) {
 		source, err := st.GetOrCreateSource("gmail", fmt.Sprintf("account-%d@example.com", account))
 		requirements.NoError(err)
 		sources = append(sources, strconv.FormatInt(source.ID, 10))
-		conv, err := st.EnsureConversation(source.ID, "same-thread", "[QA] Independent copies")
+		conv, err := st.EnsureConversation(t.Context(), source.ID, "same-thread", "[QA] Independent copies")
 		requirements.NoError(err)
-		inbox, err := st.EnsureLabel(source.ID, "INBOX", "INBOX", "system")
+		inbox, err := st.EnsureLabel(t.Context(), source.ID, "INBOX", "INBOX", "system")
 		requirements.NoError(err)
-		unread, err := st.EnsureLabel(source.ID, "UNREAD", "UNREAD", "system")
+		unread, err := st.EnsureLabel(t.Context(), source.ID, "UNREAD", "UNREAD", "system")
 		requirements.NoError(err)
 		for item := range 2 {
 			id, err := st.UpsertMessage(&store.Message{SourceID: source.ID, ConversationID: conv, SourceMessageID: fmt.Sprintf("same-id-%d", item), MessageType: "email", SentAt: sql.NullTime{Time: time.Date(2026, 1, 1, 12, item, 0, 0, time.UTC), Valid: true}})
@@ -58,12 +58,12 @@ func TestInboxSavedViewMCPThroughNativeDaemon(t *testing.T) {
 				labels = append(labels, unread)
 				wantIDs = append(wantIDs, id)
 			}
-			requirements.NoError(st.AddMessageLabels(id, labels))
+			requirements.NoError(st.AddMessageLabels(t.Context(), id, labels))
 		}
 	}
-	_, err = buildCache(dbPath, cache, false)
+	_, err = buildCache(t.Context(), dbPath, cache, false)
 	requirements.NoError(err)
-	engine, err := query.NewDuckDBEngine(cache, dbPath, nil)
+	engine, err := query.NewDuckDBEngine(t.Context(), cache, dbPath, nil)
 	requirements.NoError(err)
 	defer func() { requirements.NoError(engine.Close()) }()
 	daemon := api.NewServerWithOptions(api.ServerOptions{Config: &config.Config{Server: config.ServerConfig{APIKey: "synthetic-inbox-key"}}, Store: st, SavedViewStore: st, Engine: engine, Logger: slog.New(slog.DiscardHandler)})

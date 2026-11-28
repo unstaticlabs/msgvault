@@ -41,7 +41,7 @@ func TestPrepareEmailWorkCLIUsesNativeResumableDaemonAndSourceAuthority(t *testi
 	excluded, err := st.GetOrCreateSource("gmail", "qa-excluded@example.test")
 	requirements.NoError(err)
 	for i := range 3 {
-		conversation, err := st.EnsureConversation(source.ID, fmt.Sprintf("legacy-%d", i), "[QA]")
+		conversation, err := st.EnsureConversation(t.Context(), source.ID, fmt.Sprintf("legacy-%d", i), "[QA]")
 		requirements.NoError(err)
 		raw := []byte(fmt.Sprintf("Message-ID: <legacy-%d@example.test>\r\n\r\n[QA]", i))
 		if i == 1 {
@@ -119,7 +119,7 @@ func TestPrepareEmailWorkCLIUsesNativeResumableDaemonAndSourceAuthority(t *testi
 	unchanged, err := st.DerivedDataRevision()
 	requirements.NoError(err)
 	assertions.Equal(revision, unchanged)
-	engine, err := query.NewDuckDBEngine(cache, dbPath, st.DB())
+	engine, err := query.NewDuckDBEngine(t.Context(), cache, dbPath, st.DB())
 	requirements.NoError(err)
 	t.Cleanup(func() { requirements.NoError(engine.Close()) })
 	rows, err := engine.Explore(ctx, query.ExploreRequest{Context: query.Context{RowUnit: query.RowUnitEmailWork, WorkAuthorityKey: "synthetic-preparation-read", SourceIDs: []int64{source.ID}}})

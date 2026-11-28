@@ -20,7 +20,7 @@ func (s *Syncer) Incremental(ctx context.Context) (Result, error) {
 	if err := ValidateMinAccessRole(s.opts.MinAccessRole); err != nil {
 		return Result{}, err
 	}
-	sources, err := s.store.GetSourcesByTypeAndAccount(gcal.SourceType, s.opts.AccountEmail)
+	sources, err := s.store.GetSourcesByTypeAndAccountContext(ctx, gcal.SourceType, s.opts.AccountEmail)
 	if err != nil {
 		return Result{}, fmt.Errorf("enumerate calendar sources: %w", err)
 	}
@@ -53,7 +53,7 @@ func (s *Syncer) Incremental(ctx context.Context) (Result, error) {
 	if s.shouldPersistOAuthApp() {
 		for _, src := range sources {
 			cfg := parseSourceConfig(src.SyncConfig)
-			if err := s.updateCalendarSourceOAuthApp(src.ID, cfg.CalendarID); err != nil {
+			if err := s.updateCalendarSourceOAuthApp(ctx, src.ID, cfg.CalendarID); err != nil {
 				recordErr(err)
 			}
 		}
@@ -128,7 +128,7 @@ func (s *Syncer) incrementalCalendar(ctx context.Context, src *store.Source, cal
 	scoped.store = s.store.ScopedToSync(src.ID, syncID)
 	s = &scoped
 	fail := func(e error) error {
-		if coverageErr := s.markCalendarIncomplete(src.ID); coverageErr != nil {
+		if coverageErr := s.markCalendarIncomplete(context.WithoutCancel(ctx), src.ID); coverageErr != nil {
 			e = errors.Join(e, coverageErr)
 		}
 		_ = s.store.FailSync(syncID, e.Error())
@@ -141,7 +141,7 @@ func (s *Syncer) incrementalCalendar(ctx context.Context, src *store.Source, cal
 	cp := store.Checkpoint{}
 	var deferredInstances []gcal.Event
 
-	if err := s.markCalendarIncomplete(src.ID); err != nil {
+	if err := s.markCalendarIncomplete(ctx, src.ID); err != nil {
 		return fail(err)
 	}
 
@@ -174,7 +174,7 @@ func (s *Syncer) incrementalCalendar(ctx context.Context, src *store.Source, cal
 				deferredInstances = append(deferredInstances, ev)
 				continue
 			}
-			added, cancelled, perr := s.persistOne(src.ID, cal, ev, result)
+			added, cancelled, perr := s.persistOne(ctx, src.ID, cal, ev, result)
 			if perr != nil {
 				cp.ErrorsCount++
 				s.recordItemError(syncID, ev.ID, perr)
@@ -194,7 +194,7 @@ func (s *Syncer) incrementalCalendar(ctx context.Context, src *store.Source, cal
 		}
 		pageToken = page.NextPageToken
 		cp.PageToken = pageToken
-		if err := s.store.UpdateSyncCheckpoint(syncID, &cp); err != nil {
+		if err := s.store.UpdateSyncCheckpointContext(ctx, syncID, &cp); err != nil {
 			return fail(fmt.Errorf("checkpoint: %w", err))
 		}
 		if pageToken == "" {
@@ -217,7 +217,7 @@ func (s *Syncer) incrementalCalendar(ctx context.Context, src *store.Source, cal
 	if err := s.refreshOccurrences(ctx, src, cal, result, deferredInstances); err != nil {
 		return fail(err)
 	}
-	if err := s.store.RecomputeConversationStats(src.ID); err != nil {
+	if err := s.store.RecomputeConversationStatsContext(ctx, src.ID); err != nil {
 		s.logger.Warn("recompute conversation stats failed", "calendar", cal.ID, "error", err)
 	}
 	var completeErr error

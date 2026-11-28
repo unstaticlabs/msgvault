@@ -87,10 +87,10 @@ func firstLocalWallTime(anchor time.Time, loc *time.Location) (time.Time, bool) 
 	for cursor := searchStart; cursor < searchEnd; {
 		instant := time.Unix(cursor, 0).In(loc)
 		_, offset := instant.Zone()
-		_, zoneEnd := forwardZoneBounds(instant)
+		_, end := forwardZoneBounds(instant)
 		intervalEnd := searchEnd
-		if !zoneEnd.IsZero() && zoneEnd.Unix() < intervalEnd {
-			intervalEnd = zoneEnd.Unix()
+		if !end.IsZero() && end.Unix() < intervalEnd {
+			intervalEnd = end.Unix()
 		}
 		if intervalEnd <= cursor {
 			return time.Time{}, false

@@ -28,7 +28,7 @@ func TestSourceMergeAccessPreviewMatchesNativeVisibilityAfterTransfer(t *testing
 	requirements.NoError(err)
 	messages := map[int64]int64{}
 	for _, source := range []*store.Source{from, into} {
-		conversation, err := st.EnsureConversation(source.ID, "fixture-thread", "Fixture history")
+		conversation, err := st.EnsureConversation(t.Context(), source.ID, "fixture-thread", "Fixture history")
 		requirements.NoError(err)
 		id, err := st.UpsertMessage(&store.Message{SourceID: source.ID, ConversationID: conversation, SourceMessageID: "fixture-message", MessageType: "beeper"})
 		requirements.NoError(err)

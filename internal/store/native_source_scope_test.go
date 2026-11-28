@@ -74,7 +74,7 @@ func TestPersonTierCountsOnlyAuthorizedSourceEvents(t *testing.T) {
 	requirements.NoError(f.Store.AddAccountIdentity(hidden.ID, "owner@example.com", "manual"))
 	at := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
 	for _, source := range []int64{f.Source.ID, hidden.ID} {
-		conversation, err := f.Store.EnsureConversation(source, "tier-scope-thread", "Fixture")
+		conversation, err := f.Store.EnsureConversation(t.Context(), source, "tier-scope-thread", "Fixture")
 		requirements.NoError(err)
 		message := &store.Message{SourceID: source, SourceMessageID: "tier-scope-message", ConversationID: conversation, MessageType: "email", SenderID: sql.NullInt64{Int64: peer, Valid: true}, SentAt: sql.NullTime{Time: at, Valid: true}}
 		id, err := f.Store.UpsertMessage(message)

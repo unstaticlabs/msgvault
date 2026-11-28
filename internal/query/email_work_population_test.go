@@ -158,7 +158,7 @@ func emailWorkPopulationFixture(t *testing.T, unavailable ...bool) *DuckDBEngine
 	}
 	root, cleanup := pb.build()
 	t.Cleanup(cleanup)
-	engine, err := NewDuckDBEngine(root, "", nil)
+	engine, err := NewDuckDBEngine(t.Context(), root, "", nil)
 	requirements.NoError(err)
 	t.Cleanup(func() { requirements.NoError(engine.Close()) })
 	return engine
