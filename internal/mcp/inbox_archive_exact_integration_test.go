@@ -101,7 +101,7 @@ func TestArchiveExactIDsThroughMCPAndDaemon(t *testing.T) {
 	cfg := &config.Config{InboxArchive: config.InboxArchiveConfig{RemoteEnabled: true}}
 	daemon := api.NewServerWithOptions(api.ServerOptions{Config: cfg, Store: st, Engine: engine, OperationGate: api.NewSerialOperationGate(), InboxArchive: exactArchiveRunner{st, provider}, Logger: slog.New(slog.DiscardHandler)})
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 10*time.Second)
 		defer cancel()
 		assert.NoError(daemon.Shutdown(ctx))
 	})
@@ -145,10 +145,10 @@ func TestArchiveExactIDsThroughMCPAndDaemon(t *testing.T) {
 	assert.True(provider.inbox["leave-alone"])
 	assert.ElementsMatch([]string{"Keep"}, exactArchiveLabels(t, st, ids[1]))
 	var messages int
-	require.NoError(st.DB().QueryRow("SELECT COUNT(*) FROM messages").Scan(&messages))
+	require.NoError(st.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM messages").Scan(&messages))
 	assert.Equal(3, messages)
 	var attachments int
-	require.NoError(st.DB().QueryRow("SELECT COUNT(*) FROM attachments").Scan(&attachments))
+	require.NoError(st.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM attachments").Scan(&attachments))
 	assert.Equal(3, attachments)
 	for _, id := range ids {
 		body, err := st.GetMessageBodyText(t.Context(), id)
@@ -192,7 +192,7 @@ func TestArchiveExactIDsThroughMCPAndDaemon(t *testing.T) {
 
 func exactArchiveLabels(t *testing.T, st *store.Store, id int64) []string {
 	t.Helper()
-	rows, err := st.DB().Query(st.Rebind("SELECT l.name FROM labels l JOIN message_labels ml ON ml.label_id=l.id WHERE ml.message_id=?"), id)
+	rows, err := st.DB().QueryContext(t.Context(), st.Rebind("SELECT l.name FROM labels l JOIN message_labels ml ON ml.label_id=l.id WHERE ml.message_id=?"), id)
 	require.NoError(t, err)
 	defer func() { assert.NoError(t, rows.Close()) }()
 	var labels []string

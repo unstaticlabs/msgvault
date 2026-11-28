@@ -17,14 +17,14 @@ import (
 func countMessages(t *testing.T, st *store.Store) int {
 	t.Helper()
 	var count int
-	require.NoError(t, st.DB().QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&count))
+	require.NoError(t, st.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM messages`).Scan(&count))
 	return count
 }
 
 func imapSourceMessageID(t *testing.T, st *store.Store) string {
 	t.Helper()
 	var id string
-	require.NoError(t, st.DB().QueryRow(
+	require.NoError(t, st.DB().QueryRowContext(t.Context(),
 		`SELECT source_message_id FROM messages LIMIT 1`).Scan(&id))
 	return id
 }

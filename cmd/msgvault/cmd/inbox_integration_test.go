@@ -67,13 +67,13 @@ func TestInboxSavedViewMCPThroughNativeDaemon(t *testing.T) {
 	requirements.NoError(err)
 	defer func() { requirements.NoError(engine.Close()) }()
 	daemon := api.NewServerWithOptions(api.ServerOptions{Config: &config.Config{Server: config.ServerConfig{APIKey: "synthetic-inbox-key"}}, Store: st, SavedViewStore: st, Engine: engine, Logger: slog.New(slog.DiscardHandler)})
-	defer func() { requirements.NoError(daemon.Shutdown(context.Background())) }()
+	defer func() { requirements.NoError(daemon.Shutdown(t.Context())) }()
 	endpoint := httptest.NewTLSServer(daemon.Router())
 	defer endpoint.Close()
 	client, err := daemonclient.New(daemonclient.Config{URL: endpoint.URL, APIKey: "synthetic-inbox-key", HTTPClient: endpoint.Client()})
 	requirements.NoError(err)
 	ctx, cancel := context.WithCancel(t.Context())
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
 	requirements.NoError(err)
 	addr := listener.Addr().String()
 	requirements.NoError(listener.Close())
@@ -83,7 +83,7 @@ func TestInboxSavedViewMCPThroughNativeDaemon(t *testing.T) {
 	}()
 	defer func() { cancel(); requirements.ErrorIs(<-done, context.Canceled) }()
 	requirements.Eventually(func() bool {
-		conn, err := net.Dial("tcp", addr)
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
 		if err != nil {
 			return false
 		}

@@ -59,7 +59,7 @@ func TestChatwootRelatedLinksRespectSourceAuthority(t *testing.T) {
 	}
 	cfg.Auth.APIKeys = append(cfg.Auth.APIKeys, config.APIKeyConfig{Name: "unbound", Key: "synthetic-unbound", Role: "viewer"})
 	srv := NewServerWithOptions(ServerOptions{Config: cfg, Store: st, UserStore: st, Engine: query.NewEngine(st.DB(), st.IsPostgreSQL()), Logger: testLogger()})
-	t.Cleanup(func() { requirements.NoError(srv.Shutdown(context.Background())) })
+	t.Cleanup(func() { requirements.NoError(srv.Shutdown(context.WithoutCancel(t.Context()))) })
 	_, token, _, err := srv.agentGrants.Issue("synthetic-reader", []agentgrant.Permission{agentgrant.PermissionMessageRead}, []agentgrant.SourceRef{{ID: allowed.ID, Type: allowed.SourceType, Identifier: allowed.Identifier}}, time.Time{})
 	requirements.NoError(err)
 	callers := map[string]http.Header{

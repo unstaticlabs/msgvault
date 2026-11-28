@@ -485,7 +485,7 @@ func TestLoginWithNamedKeyCreatesRoleBoundSession(t *testing.T) {
 	}
 	srv := NewServer(cfg, nil, nil, testLogger())
 	t.Cleanup(func() {
-		require.NoError(srv.Shutdown(context.Background()))
+		require.NoError(srv.Shutdown(context.WithoutCancel(t.Context())))
 	})
 
 	resp := performSessionRequest(t, srv, http.MethodPost, sessionLoginPath,
@@ -528,7 +528,7 @@ func TestAPIKeyLoginCanBeDisabled(t *testing.T) {
 	}
 	srv := NewServer(cfg, nil, nil, testLogger())
 	t.Cleanup(func() {
-		require.NoError(srv.Shutdown(context.Background()))
+		require.NoError(srv.Shutdown(context.WithoutCancel(t.Context())))
 	})
 
 	resp := performSessionRequest(t, srv, http.MethodPost, sessionLoginPath,

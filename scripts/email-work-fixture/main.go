@@ -132,7 +132,7 @@ func seed(destination string) error {
 		}
 		records[scenario.key] = seed.UID
 		if scenario.key == "request" {
-			if _, err = st.DB().Exec("UPDATE messages SET is_read=FALSE WHERE id=?", id); err != nil {
+			if _, err = st.DB().ExecContext(ctx, "UPDATE messages SET is_read=FALSE WHERE id=?", id); err != nil {
 				return err
 			}
 		}

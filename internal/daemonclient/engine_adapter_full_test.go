@@ -2826,7 +2826,7 @@ func TestEngineGetMessageRawUsesGeneratedCLIEndpoint(t *testing.T) {
 
 	engine := NewEngineAdapter(store)
 
-	got, err := engine.GetMessageRaw(context.Background(), 42)
+	got, err := engine.GetMessageRaw(t.Context(), 42)
 	require.NoError(err, "GetMessageRaw")
 	assert.Equal(raw, got, "raw")
 }

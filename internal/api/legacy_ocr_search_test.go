@@ -18,6 +18,7 @@ import (
 
 type legacyOCRHTTPFixture struct {
 	*store.Store
+
 	search func(authz.Principal, store.LegacyOCRSearchRequest) (store.LegacyOCRSearchResponse, error)
 }
 
@@ -40,7 +41,7 @@ func TestLegacyOCRSearchRouteKeepsAuthenticatedPrincipal(t *testing.T) {
 		return store.LegacyOCRSearchResponse{Results: []store.LegacyOCRSearchResult{}, EffectiveMode: "lexical"}, nil
 	}}
 	server := NewServerWithOptions(ServerOptions{Config: cfg, Store: backend, Logger: slog.New(slog.DiscardHandler)})
-	t.Cleanup(func() { require.NoError(t, server.Shutdown(context.Background())) })
+	t.Cleanup(func() { require.NoError(t, server.Shutdown(context.WithoutCancel(t.Context()))) })
 	ctx := authz.WithPrincipal(t.Context(), authz.Principal{
 		Kind: authz.PrincipalUser, Role: authz.RoleViewer, UserID: 49,
 		VisibleSourceIDs: []int64{f.Source.ID},

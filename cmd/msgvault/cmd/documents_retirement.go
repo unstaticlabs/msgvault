@@ -36,8 +36,10 @@ func newLegacyDocumentsCmd(open func(context.Context) (*store.Store, func(), err
 			if !changed {
 				return errors.New("document extraction profile was not found or is already retired")
 			}
-			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Retired document extraction profile %s.\n", textutil.SanitizeTerminal(args[0]))
-			return err
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Retired document extraction profile %s.\n", textutil.SanitizeTerminal(args[0])); err != nil {
+				return fmt.Errorf("write document retirement result: %w", err)
+			}
+			return nil
 		},
 	}
 	retire.Flags().BoolVar(&retireYes, "yes", false, "Confirm the profile retirement")
@@ -64,8 +66,10 @@ func newLegacyDocumentsCmd(open func(context.Context) (*store.Store, func(), err
 			if err != nil {
 				return err
 			}
-			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Purged %d extraction(s) and %d current head(s) for document %s.\n", removed, removed, hash)
-			return err
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Purged %d extraction(s) and %d current head(s) for document %s.\n", removed, removed, hash); err != nil {
+				return fmt.Errorf("write document purge result: %w", err)
+			}
+			return nil
 		},
 	}
 	purge.Flags().StringVar(&hash, "hash", "", "Exact lowercase attachment SHA-256")

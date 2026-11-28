@@ -26,7 +26,7 @@ func TestEmailWorkHTTPRowsMembersAndSavedVocabulary(t *testing.T) {
 	defer func() { requirements.NoError(db.Close()) }()
 	writeDataset := func(name, selection string) {
 		path := strings.ReplaceAll(filepath.ToSlash(filepath.Join(root, name, name+".parquet")), "'", "''")
-		_, err := db.Exec(fmt.Sprintf("COPY (%s) TO '%s' (FORMAT PARQUET)", selection, path))
+		_, err := db.ExecContext(t.Context(), fmt.Sprintf("COPY (%s) TO '%s' (FORMAT PARQUET)", selection, path))
 		requirements.NoError(err)
 	}
 	headers := []string{"Message-ID: <original@example.test>\r\n\r\n[QA]", "Message-ID: <reply@example.test>\r\nIn-Reply-To: <original@example.test>\r\n\r\n[QA]"}

@@ -915,12 +915,12 @@ func TestGeneralRateLimitAllowsTwentyPerSecondWithBurstOfForty(t *testing.T) {
 			Logger: testLogger(),
 		})
 		defer func() {
-			require.NoError(srv.Shutdown(context.Background()), "shutdown")
+			require.NoError(srv.Shutdown(t.Context()), "shutdown")
 			synctest.Wait()
 		}()
 		handler := srv.Router()
 		get := func(remoteAddr string) *httptest.ResponseRecorder {
-			req := httptest.NewRequest(http.MethodGet, daemon.DefaultPingPath, nil)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, daemon.DefaultPingPath, nil)
 			req.RemoteAddr = remoteAddr
 			req.Header.Set("X-Api-Key", "secret-key")
 			w := httptest.NewRecorder()

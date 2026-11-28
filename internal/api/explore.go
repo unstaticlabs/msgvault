@@ -1065,7 +1065,7 @@ func exploreContext(filters []ExploreFilter) (query.Context, error) {
 		switch filter.Dimension {
 		case exploreFilterHandlingState:
 			for _, value := range filter.Values {
-				if !slices.Contains([]string{"handled", "actionable", "unknown"}, value) {
+				if !slices.Contains([]string{"handled", "actionable", store.EmailWorkUnknown}, value) {
 					return result, errors.New("handling_state accepts handled, actionable or unknown")
 				}
 			}
@@ -1076,9 +1076,9 @@ func exploreContext(filters []ExploreFilter) (query.Context, error) {
 			}
 			result.RowUnit = query.RowUnitEmailWork
 		case exploreFilterInboxState, exploreFilterReadState:
-			allowed := []string{"inbox", "outside", "unknown"}
+			allowed := []string{"inbox", "outside", providerStateUnknown}
 			if filter.Dimension == exploreFilterReadState {
-				allowed = []string{"read", "unread", "unknown"}
+				allowed = []string{"read", "unread", providerStateUnknown}
 			}
 			for _, value := range filter.Values {
 				if !slices.Contains(allowed, value) {

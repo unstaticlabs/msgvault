@@ -78,7 +78,7 @@ func (f *labelFixture) add(sourceMessageID string, sourceID, convID int64, label
 // labels reads the label names still linked to one of alice's messages.
 func (f *labelFixture) labels(sourceMessageID string) []string {
 	f.t.Helper()
-	rows, err := f.store.DB().Query(f.store.Rebind(`
+	rows, err := f.store.DB().QueryContext(f.t.Context(), f.store.Rebind(`
 		SELECT l.name FROM message_labels ml
 		JOIN labels l ON l.id = ml.label_id
 		WHERE ml.message_id = ?

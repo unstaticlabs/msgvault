@@ -70,7 +70,7 @@ func ensureEmailWorkCacheFixtureDatasets(tb testing.TB, db *sql.DB, analyticsDir
 			continue
 		}
 		require.NoError(tb, os.MkdirAll(filepath.Dir(path), 0o755))
-		_, err := db.Exec(fmt.Sprintf("COPY (%s) TO '%s' (FORMAT PARQUET)", spec.selectSQL, strings.ReplaceAll(filepath.ToSlash(path), "'", "''")))
+		_, err := db.ExecContext(tb.Context(), fmt.Sprintf("COPY (%s) TO '%s' (FORMAT PARQUET)", spec.selectSQL, strings.ReplaceAll(filepath.ToSlash(path), "'", "''")))
 		require.NoError(tb, err, "write typed empty work dataset")
 	}
 }

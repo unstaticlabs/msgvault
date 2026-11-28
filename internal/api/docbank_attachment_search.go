@@ -38,7 +38,7 @@ type MediaAttachmentSearch struct {
 // SearchAttachments searches delivered attachment versions in bounded batches.
 // Batch ranks are interleaved and mapped only to currently visible messages.
 func (reader *DocbankAttachmentReader) SearchAttachments(ctx, remoteCtx context.Context, query, mode string, limit int, scope *personscope.Scope, resolve func() (*personscope.Scope, error)) (MediaAttachmentSearch, error) {
-	response := MediaAttachmentSearch{Results: []MediaAttachmentResult{}, RequestedMode: mode, ActualMode: "unavailable", Coverage: docbankmedia.SearchCoverage{State: "unknown"}, Degradations: []string{}}
+	response := MediaAttachmentSearch{Results: []MediaAttachmentResult{}, RequestedMode: mode, ActualMode: "unavailable", Coverage: docbankmedia.SearchCoverage{State: mediaCoverageUnknown}, Degradations: []string{}}
 	fail := func(err error) (MediaAttachmentSearch, error) {
 		response.Error = attachmentSearchError(err)
 		return response, err
@@ -108,7 +108,7 @@ func (reader *DocbankAttachmentReader) SearchAttachments(ctx, remoteCtx context.
 		response.Coverage.CompleteDocuments += report.Coverage.CompleteDocuments
 		response.Degradations = append(response.Degradations, report.Degradations...)
 		response.Partial = response.Partial || mode != report.ActualMode || len(response.Degradations) > 0 ||
-			(report.ActualMode != mediaSearchModeLexical && report.Coverage.State != "complete")
+			(report.ActualMode != mediaSearchModeLexical && report.Coverage.State != mediaCoverageComplete)
 		batchSucceeded = true
 		hits = append(hits, report.Results...)
 		response.Truncated = response.Truncated || report.Truncated

@@ -23,9 +23,9 @@ func TestSchemaVersion31TimelineIndexUpgradePreservesArchive(t *testing.T) {
 	id := f.NewMessage().WithSubject("Synthetic preserved history").Create(t, f.Store)
 	uid, err := f.Store.ArchiveUIDContext(t.Context())
 	requirements.NoError(err)
-	_, err = f.Store.DB().Exec("DROP INDEX idx_messages_source_sent_at")
+	_, err = f.Store.DB().ExecContext(t.Context(), "DROP INDEX idx_messages_source_sent_at")
 	requirements.NoError(err)
-	_, err = f.Store.DB().Exec("UPDATE archive_metadata SET value='31' WHERE key='schema_version'")
+	_, err = f.Store.DB().ExecContext(t.Context(), "UPDATE archive_metadata SET value='31' WHERE key='schema_version'")
 	requirements.NoError(err)
 	requirements.ErrorContains(f.Store.ValidateSchemaContext(t.Context()), "run setup")
 	for range 2 {
@@ -38,14 +38,14 @@ func TestSchemaVersion31TimelineIndexUpgradePreservesArchive(t *testing.T) {
 		requirements.NoError(err)
 		assertions.Equal(uid, currentUID)
 		var subject string
-		requirements.NoError(f.Store.DB().QueryRow(f.Store.Rebind("SELECT subject FROM messages WHERE id=?"), id).Scan(&subject))
+		requirements.NoError(f.Store.DB().QueryRowContext(t.Context(), f.Store.Rebind("SELECT subject FROM messages WHERE id=?"), id).Scan(&subject))
 		assertions.Equal("Synthetic preserved history", subject)
 		var count int
 		indexSQL := "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='idx_messages_source_sent_at'"
 		if f.Store.IsPostgreSQL() {
 			indexSQL = "SELECT count(*) FROM pg_indexes WHERE schemaname=current_schema() AND indexname='idx_messages_source_sent_at'"
 		}
-		requirements.NoError(f.Store.DB().QueryRow(indexSQL).Scan(&count))
+		requirements.NoError(f.Store.DB().QueryRowContext(t.Context(), indexSQL).Scan(&count))
 		assertions.Equal(1, count)
 	}
 }

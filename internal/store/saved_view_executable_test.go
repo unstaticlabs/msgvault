@@ -1,7 +1,6 @@
 package store_test
 
 import (
-	"context"
 	"encoding/json"
 	"testing"
 
@@ -14,7 +13,7 @@ import (
 func TestSavedViewRejectsUnexecutableFiltersBeforeWrite(t *testing.T) {
 	assertions := assert.New(t)
 	requirements := require.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	good := store.SavedViewInput{Name: "[QA] Inbox", SchemaVersion: 1, CanonicalState: json.RawMessage(`{"filters":[{"field":"participant_id","operator":"eq","values":["1"]}]}`)}
 	for _, state := range []string{
 		`{"filters":[{"field":"identity","operator":"eq","values":["1","user@example.com","recipient"]}]}`,
@@ -57,7 +56,7 @@ func TestSavedViewsKeepNativeIdentityAndMailingListFiltersExecutable(t *testing.
 		`{"filters":[{"field":"source","operator":"eq","values":["1"]},{"field":"identity","operator":"eq","values":["1","user@example.com","recipient"]},{"field":"inbox_state","operator":"eq","values":["inbox"]}]}`,
 		`{"filters":[{"field":"mailing_list","operator":"eq","values":["news.example.com"]},{"field":"mailing_list","operator":"eq","values":["updates.example.com"]}]}`,
 	} {
-		_, err := st.CreateSavedView(context.Background(), store.SavedViewInput{Name: state, SchemaVersion: 1, CanonicalState: json.RawMessage(state)})
+		_, err := st.CreateSavedView(t.Context(), store.SavedViewInput{Name: state, SchemaVersion: 1, CanonicalState: json.RawMessage(state)})
 		require.NoError(t, err)
 	}
 }

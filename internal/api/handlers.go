@@ -4611,9 +4611,11 @@ func (s *Server) handleMessageInline(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(part.content)
 }
 
+const providerStateUnknown = "unknown"
+
 func providerStateValue(value string) string {
 	if value == "" {
-		return "unknown"
+		return providerStateUnknown
 	}
 	return value
 }

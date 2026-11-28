@@ -77,9 +77,9 @@ func legacyCalendarArchive(t *testing.T, dbPath string) ([]legacyCalendarTime, m
 	ids := make(map[int64]string)
 	for _, fixture := range fixtures {
 		var id int64
-		require.NoError(t, st.DB().QueryRow(`SELECT id FROM messages WHERE source_message_id = ?`, fixture.id).Scan(&id))
+		require.NoError(t, st.DB().QueryRowContext(t.Context(), `SELECT id FROM messages WHERE source_message_id = ?`, fixture.id).Scan(&id))
 		// Reproduce archives written before UTC persistence was introduced.
-		_, err := st.DB().Exec(`UPDATE messages SET sent_at = ? WHERE id = ?`, fixture.stored, id)
+		_, err := st.DB().ExecContext(t.Context(), `UPDATE messages SET sent_at = ? WHERE id = ?`, fixture.stored, id)
 		require.NoError(t, err)
 		ids[id] = fixture.id
 		detail, err := query.NewSQLiteEngine(st.DB()).GetMessage(t.Context(), id)
@@ -90,7 +90,7 @@ func legacyCalendarArchive(t *testing.T, dbPath string) ([]legacyCalendarTime, m
 	// must fail. Cache journals remain writable for their normal acknowledgments.
 	for _, table := range []string{"messages", "sources", "sync_runs", "message_raw", "message_bodies", "calendar_events", "calendar_event_attendees"} {
 		for _, operation := range []string{"INSERT", "UPDATE", "DELETE"} {
-			_, err := st.DB().Exec(fmt.Sprintf(`CREATE TRIGGER reject_cache_repair_%s_%s BEFORE %s ON %s BEGIN SELECT RAISE(ABORT, 'canonical archive writes forbidden'); END`, table, operation, operation, table))
+			_, err := st.DB().ExecContext(t.Context(), fmt.Sprintf(`CREATE TRIGGER reject_cache_repair_%s_%s BEFORE %s ON %s BEGIN SELECT RAISE(ABORT, 'canonical archive writes forbidden'); END`, table, operation, operation, table))
 			require.NoError(t, err)
 		}
 	}
@@ -105,12 +105,12 @@ func assertLegacyCalendarCache(t *testing.T, dbPath, analyticsDir string, fixtur
 	defer func() { require.NoError(t, duck.Close()) }()
 	path := filepath.Join(analyticsDir, "messages", "**", "*.parquet")
 	var timestampType string
-	require.NoError(t, duck.QueryRow(`SELECT typeof(sent_at) FROM read_parquet(?) LIMIT 1`, path).Scan(&timestampType))
+	require.NoError(t, duck.QueryRowContext(t.Context(), `SELECT typeof(sent_at) FROM read_parquet(?) LIMIT 1`, path).Scan(&timestampType))
 	assert.Equal(t, "TIMESTAMP", timestampType, "existing Parquet type contract")
 	for _, fixture := range fixtures {
 		var got time.Time
 		var year, month int
-		require.NoError(t, duck.QueryRow(`SELECT sent_at, year, month FROM read_parquet(?, hive_partitioning=true) WHERE source_message_id = ?`, path, fixture.id).Scan(&got, &year, &month))
+		require.NoError(t, duck.QueryRowContext(t.Context(), `SELECT sent_at, year, month FROM read_parquet(?, hive_partitioning=true) WHERE source_message_id = ?`, path, fixture.id).Scan(&got, &year, &month))
 		assert.Equal(t, fixture.want, got.UTC().Format(time.RFC3339Nano), fixture.id)
 		expected, err := time.Parse(time.RFC3339Nano, fixture.want)
 		require.NoError(t, err)
@@ -122,7 +122,7 @@ func assertLegacyCalendarCache(t *testing.T, dbPath, analyticsDir string, fixtur
 	defer func() { require.NoError(t, st.Close()) }()
 	for id, key := range ids {
 		var stored string
-		require.NoError(t, st.DB().QueryRow(`SELECT CAST(sent_at AS TEXT) FROM messages WHERE id = ?`, id).Scan(&stored))
+		require.NoError(t, st.DB().QueryRowContext(t.Context(), `SELECT CAST(sent_at AS TEXT) FROM messages WHERE id = ?`, id).Scan(&stored))
 		for _, fixture := range fixtures {
 			if fixture.id == key {
 				assert.Equal(t, fixture.stored, stored, "canonical timestamp bytes are unchanged")
@@ -191,10 +191,10 @@ func TestBuildCache_RepairsPreviousCalendarTimePublication(t *testing.T) {
 	duck, err := sql.Open("duckdb", "")
 	require.NoError(err)
 	var shard string
-	require.NoError(duck.QueryRow(`SELECT filename FROM read_parquet(?, filename=true) WHERE source_message_id = 'summer'`,
+	require.NoError(duck.QueryRowContext(t.Context(), `SELECT filename FROM read_parquet(?, filename=true) WHERE source_message_id = 'summer'`,
 		filepath.Join(analyticsDir, "messages", "**", "*.parquet")).Scan(&shard))
 	staged := filepath.Join(root, "old-time.parquet")
-	_, err = duck.Exec(fmt.Sprintf(`COPY (SELECT * REPLACE (
+	_, err = duck.ExecContext(t.Context(), fmt.Sprintf(`COPY (SELECT * REPLACE (
 		CASE WHEN source_message_id = 'summer' THEN TIMESTAMP '2026-06-02 09:00:00'
 		ELSE sent_at END AS sent_at) FROM read_parquet(?, hive_partitioning=false)) TO '%s' (FORMAT PARQUET)`, staged), shard)
 	require.NoError(err)
@@ -246,7 +246,7 @@ func TestBuildCache_LegacyOffsetDomain(t *testing.T) {
 	defer func() { require.NoError(duck.Close()) }()
 	var minimum, maximum time.Time
 	var count int
-	require.NoError(duck.QueryRow(`SELECT min(sent_at), max(sent_at), count(*) FROM read_parquet(?)`, filepath.Join(analyticsDir, "messages", "**", "*.parquet")).Scan(&minimum, &maximum, &count))
+	require.NoError(duck.QueryRowContext(t.Context(), `SELECT min(sent_at), max(sent_at), count(*) FROM read_parquet(?)`, filepath.Join(analyticsDir, "messages", "**", "*.parquet")).Scan(&minimum, &maximum, &count))
 	assert.Equal(105, count)
 	assert.Equal(want, minimum.UTC())
 	assert.Equal(want, maximum.UTC())
@@ -273,13 +273,13 @@ func BenchmarkBuildCacheLegacyOffsets(b *testing.B) {
 	require.NoError(b, err)
 	guest, err := st.EnsureParticipant("guest@example.com", "Guest", "example.com")
 	require.NoError(b, err)
-	_, err = st.DB().Exec(`WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i < 100000)
+	_, err = st.DB().ExecContext(b.Context(), `WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i < 100000)
         INSERT INTO messages (source_id, source_message_id, conversation_id, message_type, sent_at, sender_id, subject)
         SELECT ?, CAST(i AS TEXT), ?, 'calendar_event',
                strftime('%Y-%m-%dT%H:%M:%S', '2023-01-01', printf('+%d minutes', i*17)) || '+02:00', ?, 'Synthetic event'
         FROM seq`, source.ID, conversation, organizer)
 	require.NoError(b, err)
-	_, err = st.DB().Exec(`INSERT INTO message_recipients (message_id, participant_id, recipient_type)
+	_, err = st.DB().ExecContext(b.Context(), `INSERT INTO message_recipients (message_id, participant_id, recipient_type)
         SELECT id, ?, 'from' FROM messages UNION ALL SELECT id, ?, 'to' FROM messages`, organizer, guest)
 	require.NoError(b, err)
 	require.NoError(b, st.Close())

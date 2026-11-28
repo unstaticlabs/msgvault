@@ -2566,7 +2566,7 @@ func TestVectorSearchAvailable(t *testing.T) {
 			defer srv.Close()
 
 			s := newTestStore(srv, "key")
-			got, err := s.VectorSearchAvailableForMessageType(context.Background(), "email")
+			got, err := s.VectorSearchAvailableForMessageType(t.Context(), "email")
 			require.NoError(t, err, "VectorSearchAvailable")
 			assert.Equal(t, tt.want, got, "capable")
 		})

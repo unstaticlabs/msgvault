@@ -14,7 +14,7 @@ import (
 )
 
 type legacyOCRSearchStore interface {
-	SearchLegacyOCR(context.Context, authz.Principal, store.LegacyOCRSearchRequest) (store.LegacyOCRSearchResponse, error)
+	SearchLegacyOCR(ctx context.Context, principal authz.Principal, request store.LegacyOCRSearchRequest) (store.LegacyOCRSearchResponse, error)
 }
 
 func (s *Server) registerDocumentSearchRoute(api huma.API) {

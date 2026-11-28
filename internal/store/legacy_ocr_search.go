@@ -241,8 +241,8 @@ func legacyOCRExcerpt(value, term string) (string, int, int, int) {
 	lower, search := strings.ToLower(value), strings.ToLower(term)
 	start, matchStart, matchEnd := 0, 0, 0
 	const excerptSize = 320
-	if pos := strings.Index(lower, search); pos >= 0 {
-		matchStart = utf8.RuneCountInString(lower[:pos])
+	if before, _, found := strings.Cut(lower, search); found {
+		matchStart = utf8.RuneCountInString(before)
 		start = max(0, matchStart-excerptSize/3)
 		matchEnd = matchStart + utf8.RuneCountInString(search)
 	}

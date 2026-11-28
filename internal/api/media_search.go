@@ -203,7 +203,7 @@ func (s *Server) handleMediaSearch(w http.ResponseWriter, r *http.Request) {
 			Attachments:     response.Attachments,
 			RecordingsError: &failure,
 			Results:         []MediaSearchResult{},
-			Coverage:        docbankmedia.SearchCoverage{State: "unknown"},
+			Coverage:        docbankmedia.SearchCoverage{State: mediaCoverageUnknown},
 			Partial:         true,
 		}
 		if !errors.Is(err, errMediaSearchMode) {
@@ -228,7 +228,11 @@ func mediaSearchFailure(err error) (int, ErrorResponse) {
 	}
 }
 
-const mediaSearchModeLexical = "lexical"
+const (
+	mediaSearchModeLexical = "lexical"
+	mediaCoverageUnknown   = "unknown"
+	mediaCoverageComplete  = "complete"
+)
 
 var errMediaSearchMode = errors.New("media search mode unavailable")
 
@@ -261,7 +265,7 @@ func mediaSearchSource(o store.MessageMediaOccurrence) docbankmedia.SearchMediaS
 }
 
 func (reader *MessageRecordingReader) search(ctx, remoteCtx context.Context, query string, limit int, scope *personscope.Scope, resolve func() (*personscope.Scope, error)) (MediaSearchResponse, error) {
-	response := MediaSearchResponse{Results: []MediaSearchResult{}, Coverage: docbankmedia.SearchCoverage{State: "unknown"}}
+	response := MediaSearchResponse{Results: []MediaSearchResult{}, Coverage: docbankmedia.SearchCoverage{State: mediaCoverageUnknown}}
 	occurrences, err := reader.Store.ListMediaSearchOccurrences(ctx, reader.Destination, scope, reader.VisibleSourceIDs)
 	if err != nil {
 		return response, err
@@ -322,7 +326,7 @@ func (reader *MessageRecordingReader) search(ctx, remoteCtx context.Context, que
 		if err := reader.Client.ValidateSearch(remoteCtx, request); err != nil {
 			return response, err
 		}
-		response.Coverage.State = "complete"
+		response.Coverage.State = mediaCoverageComplete
 	} else {
 		request.Fence, request.MediaSources = &fence, selectors
 		report, err = reader.Client.Search(remoteCtx, request)
@@ -330,7 +334,7 @@ func (reader *MessageRecordingReader) search(ctx, remoteCtx context.Context, que
 			return response, err
 		}
 		response.Coverage, response.Truncated = report.Coverage, report.Truncated
-		response.Partial = response.Partial || report.Coverage.State != "complete"
+		response.Partial = response.Partial || report.Coverage.State != mediaCoverageComplete
 	}
 	// Resolve again so an identity change during remote work cannot broaden presentation.
 	scope, err = resolve()

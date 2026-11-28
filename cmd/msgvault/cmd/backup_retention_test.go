@@ -47,9 +47,9 @@ func TestBackupRetentionRestoresBeforeAndAfterCleanup(t *testing.T) {
 	// obsolete incremental ancestors to be removed without breaking the latest.
 	var first, latest string
 	for i := range 31 {
-		_, err := st.DB().Exec("CREATE TABLE IF NOT EXISTS retention_fixture (n INTEGER)")
+		_, err := st.DB().ExecContext(t.Context(), "CREATE TABLE IF NOT EXISTS retention_fixture (n INTEGER)")
 		require.NoError(err)
-		_, err = st.DB().Exec("INSERT INTO retention_fixture VALUES (?)", i)
+		_, err = st.DB().ExecContext(t.Context(), "INSERT INTO retention_fixture VALUES (?)", i)
 		require.NoError(err)
 		m, err := backup.Create(t.Context(), repo, app, backup.CreateOptions{DBPath: db, DataDir: data, ContentDir: attachments})
 		require.NoError(err)
@@ -66,7 +66,7 @@ func TestBackupRetentionRestoresBeforeAndAfterCleanup(t *testing.T) {
 		require.NoError(err)
 		defer func() { require.NoError(restored.Close()) }()
 		var rows int
-		require.NoError(restored.QueryRow("SELECT COUNT(*) FROM retention_fixture").Scan(&rows))
+		require.NoError(restored.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM retention_fixture").Scan(&rows))
 		want := 31
 		if id == first {
 			want = 1
@@ -80,7 +80,7 @@ func TestBackupRetentionRestoresBeforeAndAfterCleanup(t *testing.T) {
 	restore(latest)
 	run := func(args ...string) error {
 		c := newBackupRetainCommand()
-		c.SetContext(testInvocationContext(context.Background(), &config.Config{Data: config.DataConfig{DataDir: data}}, invocationOptions{}))
+		c.SetContext(testInvocationContext(t.Context(), &config.Config{Data: config.DataConfig{DataDir: data}}, invocationOptions{}))
 		c.SetOut(&bytes.Buffer{})
 		c.SetErr(&bytes.Buffer{})
 		c.SetArgs(append([]string{"--repo", repo.Path("."), "--keep-last", "1"}, args...))
@@ -159,7 +159,7 @@ func TestBackupRetentionRefusesLastAndRequiredSnapshots(t *testing.T) {
 		return c.Execute()
 	}
 	require.ErrorIs(execute(first.SnapshotID), backup.ErrLastSnapshot)
-	_, err = st.DB().Exec("CREATE TABLE retention_dependency (n INTEGER)")
+	_, err = st.DB().ExecContext(t.Context(), "CREATE TABLE retention_dependency (n INTEGER)")
 	require.NoError(err)
 	second, err := backup.Create(t.Context(), repo, backupapp.New("test"), opts)
 	require.NoError(err)

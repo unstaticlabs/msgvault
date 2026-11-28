@@ -1,13 +1,13 @@
 package query_test
 
 import (
-	"context"
+	"testing"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/testutil"
-	"testing"
 )
 
 func TestProviderMailboxStateIgnoresLocalReadAndPreservesUnknown(t *testing.T) {
@@ -24,10 +24,10 @@ func TestProviderMailboxStateIgnoresLocalReadAndPreservesUnknown(t *testing.T) {
 			requirements.NoError(err)
 			engine := query.NewEngine(st.DB(), st.IsPostgreSQL())
 			state := func() []string {
-				message, err := engine.GetMessage(context.Background(), id)
+				message, err := engine.GetMessage(t.Context(), id)
 				requirements.NoError(err)
 				requirements.NotNil(message)
-				rows, err := engine.GetMessageSummariesByIDs(context.Background(), []int64{id})
+				rows, err := engine.GetMessageSummariesByIDs(t.Context(), []int64{id})
 				requirements.NoError(err)
 				if message.DeletedAt == nil {
 					requirements.Len(rows, 1)

@@ -22,7 +22,7 @@ func archiveTargetFor(
 	addr, _ := testutil.StartIMAPMemServerWithSpecialUse(t, mailboxes, specialUse)
 	client := newTestClient(t, addr)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	return client.InboxArchiveTarget(ctx)
 }
@@ -105,7 +105,7 @@ func TestIsGmailAllMailLayoutAfterDiscovery(t *testing.T) {
 		})
 	client := newTestClient(t, addr)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	_, _, err := client.InboxArchiveTarget(ctx)
 	require.NoError(err)
@@ -118,7 +118,7 @@ func TestIsGmailAllMailLayoutAfterDiscovery(t *testing.T) {
 func mailboxUIDs(t *testing.T, addr, mailbox string) []imapv2.UID {
 	t.Helper()
 	client := newTestClient(t, addr)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
 	var uids []imapv2.UID
@@ -149,7 +149,7 @@ func TestArchiveFromInboxMovesMessageOutOfTheInbox(t *testing.T) {
 	before := mailboxUIDs(t, addr, "INBOX")
 	require.Len(before, 2)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	failures, err := client.ArchiveFromInbox(ctx,
 		[]string{compositeID("INBOX", before[0])})
@@ -177,7 +177,7 @@ func TestArchiveFromInboxIsIdempotent(t *testing.T) {
 	archived := mailboxUIDs(t, addr, "Archive")
 	require.Len(archived, 1)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	failures, err := client.ArchiveFromInbox(ctx,
 		[]string{compositeID("Archive", archived[0])})
@@ -201,7 +201,7 @@ func TestArchiveFromInboxReportsPerMessageFailures(t *testing.T) {
 	inbox := mailboxUIDs(t, addr, "INBOX")
 	require.Len(inbox, 1)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	failures, err := client.ArchiveFromInbox(ctx, []string{
 		"not-a-composite-id",
@@ -222,7 +222,7 @@ func TestArchiveFromInboxRefusesWithoutAnArchiveMailbox(t *testing.T) {
 		map[string]int{"INBOX": 1}, nil)
 	client := newTestClient(t, addr)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	_, err := client.ArchiveFromInbox(ctx, []string{"INBOX|1"})
 
@@ -244,7 +244,7 @@ func TestArchiveFromInboxRefusesGmailLayoutBeforeMoving(t *testing.T) {
 	allMail := mailboxUIDs(t, addr, "[Gmail]/All Mail")
 	require.Len(allMail, 1)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	_, err := client.ArchiveFromInbox(ctx,
 		[]string{compositeID("[Gmail]/All Mail", allMail[0])})
@@ -269,7 +269,7 @@ func TestArchiveFromInboxRefusesDestinationOutsideFolderFilter(t *testing.T) {
 	inbox := mailboxUIDs(t, addr, "INBOX")
 	require.Len(inbox, 1)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	_, err := client.ArchiveFromInbox(ctx, []string{compositeID("INBOX", inbox[0])})
 

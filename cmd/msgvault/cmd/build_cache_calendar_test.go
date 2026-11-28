@@ -404,7 +404,7 @@ func TestBuildCache_CalendarSentAtKeepsTheInstantForNonUTCEvents(t *testing.T) {
 	require.NoError(err)
 	defer func() { _ = duckdb.Close() }()
 	var sentAt time.Time
-	require.NoError(duckdb.QueryRow(
+	require.NoError(duckdb.QueryRowContext(t.Context(),
 		`SELECT sent_at FROM read_parquet(?, hive_partitioning=true) WHERE message_type = 'calendar_event'`,
 		filepath.Join(analyticsDir, "messages", "**", "*.parquet")).Scan(&sentAt))
 	require.Equal("2026-06-02T07:00:00Z", sentAt.UTC().Format(time.RFC3339))

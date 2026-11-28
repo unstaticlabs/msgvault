@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -45,7 +44,7 @@ func TestBuildCacheMailboxMutationRefreshesAtSameMessageID(t *testing.T) {
 		engine, err := query.NewDuckDBEngine(t.Context(), cache, dbPath, nil)
 		requirements.NoError(err)
 		defer func() { requirements.NoError(engine.Close()) }()
-		rows, err := engine.Aggregate(context.Background(), query.ViewLabels, query.DefaultAggregateOptions())
+		rows, err := engine.Aggregate(t.Context(), query.ViewLabels, query.DefaultAggregateOptions())
 		requirements.NoError(err)
 		for _, row := range rows {
 			if row.Key == "INBOX" {
@@ -58,7 +57,7 @@ func TestBuildCacheMailboxMutationRefreshesAtSameMessageID(t *testing.T) {
 		engine, err := query.NewDuckDBEngine(t.Context(), cache, dbPath, nil)
 		requirements.NoError(err)
 		defer func() { requirements.NoError(engine.Close()) }()
-		result, err := engine.Explore(context.Background(), query.ExploreRequest{})
+		result, err := engine.Explore(t.Context(), query.ExploreRequest{})
 		requirements.NoError(err)
 		requirements.Len(result.Rows, 1)
 		assertions.Equal(source.ID, result.Rows[0].SourceID)
@@ -136,7 +135,7 @@ func TestBuildCacheThreeAccountInboxStateFilters(t *testing.T) {
 		{"Inbox and Unread", query.Context{SourceIDs: sources, InboxStates: []string{"inbox"}, ReadStates: []string{"unread"}}, combinedIDs},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			result, err := engine.Explore(context.Background(), query.ExploreRequest{Context: test.context})
+			result, err := engine.Explore(t.Context(), query.ExploreRequest{Context: test.context})
 			requirements.NoError(err)
 			var ids []int64
 			for _, row := range result.Rows {
@@ -187,7 +186,7 @@ func TestBuildCacheIMAPFlagsRefreshAndCSVFallback(t *testing.T) {
 				engine, err := query.NewDuckDBEngine(t.Context(), cache, dbPath, nil)
 				requirements.NoError(err)
 				defer func() { requirements.NoError(engine.Close()) }()
-				result, err := engine.Explore(context.Background(), query.ExploreRequest{})
+				result, err := engine.Explore(t.Context(), query.ExploreRequest{})
 				requirements.NoError(err)
 				requirements.Len(result.Rows, 1)
 				requirements.NotNil(result.Rows[0].AnchorMessageID)
@@ -228,7 +227,7 @@ func TestBuildCacheIMAPFlagsRefreshAndCSVFallback(t *testing.T) {
 			} {
 				t.Run(flagsCase.name, func(t *testing.T) {
 					assertions, requirements := assert.New(t), require.New(t)
-					_, err := st.DB().Exec("UPDATE imap_message_memberships SET flags = ? WHERE source_id = ?", flagsCase.flags, source.ID)
+					_, err := st.DB().ExecContext(t.Context(), "UPDATE imap_message_memberships SET flags = ? WHERE source_id = ?", flagsCase.flags, source.ID)
 					requirements.NoError(err)
 					// Raw historical rows intentionally bypass provider mutation APIs
 					// and their invalidation journal, so publish a full snapshot.
@@ -238,7 +237,7 @@ func TestBuildCacheIMAPFlagsRefreshAndCSVFallback(t *testing.T) {
 					assertions.Equal([]string{"inbox", flagsCase.read}, state())
 					var draft, complete bool
 					deliveryPath := strings.ReplaceAll(filepath.ToSlash(filepath.Join(cache, query.DatasetEmailWorkDelivery, "*.parquet")), "'", "''")
-					err = deliveryDB.QueryRow(fmt.Sprintf("SELECT native_draft, provider_complete FROM read_parquet('%s') WHERE message_id = ?", deliveryPath), id).Scan(&draft, &complete)
+					err = deliveryDB.QueryRowContext(t.Context(), fmt.Sprintf("SELECT native_draft, provider_complete FROM read_parquet('%s') WHERE message_id = ?", deliveryPath), id).Scan(&draft, &complete)
 					requirements.NoError(err)
 					assertions.Equal(flagsCase.draft, draft)
 					assertions.Equal(flagsCase.complete, complete)
@@ -280,7 +279,7 @@ func TestBuildCacheSchema27MailboxStateUpgrade(t *testing.T) {
 	for _, path := range files {
 		old := path + ".previous"
 		escape := func(s string) string { return strings.ReplaceAll(filepath.ToSlash(s), "'", "''") }
-		_, err = db.Exec(fmt.Sprintf("COPY (SELECT * EXCLUDE(inbox_state,read_state) FROM read_parquet('%s')) TO '%s' (FORMAT PARQUET)", escape(path), escape(old)))
+		_, err = db.ExecContext(t.Context(), fmt.Sprintf("COPY (SELECT * EXCLUDE(inbox_state,read_state) FROM read_parquet('%s')) TO '%s' (FORMAT PARQUET)", escape(path), escape(old)))
 		requirements.NoError(err)
 		requirements.NoError(os.Rename(old, path))
 	}

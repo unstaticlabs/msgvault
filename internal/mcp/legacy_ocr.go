@@ -13,7 +13,7 @@ import (
 const ToolSearchDocuments = "search_document_attachments"
 
 type DocumentSearcher interface {
-	SearchRetainedDocumentText(context.Context, generated.SearchDocumentsQuery) (generated.LegacyOCRSearchResponse, error)
+	SearchRetainedDocumentText(ctx context.Context, query generated.SearchDocumentsQuery) (generated.LegacyOCRSearchResponse, error)
 }
 
 func searchDocumentsDefinition() toolDefinition {
@@ -90,8 +90,8 @@ func (h *handlers) searchDocuments(ctx context.Context, req toolRequest) (*toolR
 			continue
 		}
 		value, err := positiveInt64Arg(args, filter.name)
-		if err != nil || value == 0 {
-			return toolErrorResult(filter.name + " must be a positive integer"), nil
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
 		}
 		*filter.target = &value
 	}

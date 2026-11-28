@@ -1217,23 +1217,22 @@ func TestStore_GetStats_ClosedDB(t *testing.T) {
 }
 
 func TestStore_GetStats_MissingTable(t *testing.T) {
-	require := require.New(t)
-	st := testutil.NewTestStore(t)
+	f := storetest.New(t)
+	ids := f.CreateMessages(2)
+	ctx := t.Context()
+	require.NoError(t, f.Store.UpsertAttachment(ctx, ids[0], "sample.pdf", "application/pdf", "sample.pdf", "", 123))
+	before, err := f.Store.GetStatsContext(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), before.AttachmentCount)
 
-	// Drop a table to simulate missing table scenario
-	_, err := st.DB().ExecContext(t.Context(), "DROP TABLE IF EXISTS source_merge_attachments")
-	require.NoError(err, "DROP TABLE source_merge_attachments")
-	_, err = st.DB().ExecContext(t.Context(), "DROP TABLE IF EXISTS source_merge_preserved_attachments")
-	require.NoError(err, "DROP TABLE source_merge_preserved_attachments")
-	_, err = st.DB().ExecContext(t.Context(), "DROP TABLE IF EXISTS attachments")
-	require.NoError(err, "DROP TABLE attachments")
+	// Hide the table from the stats query while keeping the fixture's foreign keys.
+	_, err = f.Store.DB().ExecContext(ctx, "ALTER TABLE attachments RENAME TO hidden_attachments")
+	require.NoError(t, err)
 
-	// GetStats should ignore missing tables and return partial stats
-	stats, err := st.GetStats()
-	require.NoError(err, "GetStats() with missing table")
-
-	// AttachmentCount should be 0 (table missing, ignored)
-	assert.Equal(t, int64(0), stats.AttachmentCount, "AttachmentCount (missing table)")
+	stats, err := f.Store.GetStatsContext(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), stats.MessageCount)
+	assert.Zero(t, stats.AttachmentCount)
 }
 
 func TestStore_CountMessagesForSource(t *testing.T) {

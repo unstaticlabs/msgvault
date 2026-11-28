@@ -178,7 +178,7 @@ func seedChangedMessageAtID(t *testing.T, st *store.Store, id int64) int64 {
 		if table == "email_work_seeds" {
 			column = "live_message_id"
 		}
-		_, err := st.DB().Exec("DELETE FROM "+table+" WHERE "+column+" = ?", got)
+		_, err := st.DB().ExecContext(t.Context(), "DELETE FROM "+table+" WHERE "+column+" = ?", got)
 		require.NoError(t, err)
 	}
 	_, err := st.DB().ExecContext(

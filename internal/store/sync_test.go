@@ -775,7 +775,7 @@ func TestScopedStoreRejectsFTSWriteOnArchiveWithoutFTSIndex(t *testing.T) {
 	seed, err := store.OpenForTest(t.Context(), dbPath)
 	requirements.NoError(err, "open seed archive")
 	requirements.NoError(seed.InitSchema(), "seed InitSchema")
-	_, err = seed.DB().Exec(`DROP TABLE IF EXISTS messages_fts`)
+	_, err = seed.DB().ExecContext(t.Context(), `DROP TABLE IF EXISTS messages_fts`)
 	requirements.NoError(err, "drop the FTS index")
 	requirements.NoError(seed.Close(), "close seed archive")
 

@@ -119,7 +119,7 @@ func (s *Syncer) refreshOccurrences(ctx context.Context, src *store.Source, cal 
 			return fail(fmt.Errorf("persist expanded occurrence: %w", err))
 		}
 	}
-	if err := s.supersedeMissingOccurrences(src.ID, start, end, observed, now, cal.TimeZone); err != nil {
+	if err := s.supersedeMissingOccurrences(ctx, src.ID, start, end, observed, now, cal.TimeZone); err != nil {
 		return fail(err)
 	}
 	coverage.Start = start.UTC().Format(time.RFC3339)
@@ -148,11 +148,11 @@ func (s *Syncer) markCalendarIncomplete(ctx context.Context, sourceID int64) err
 // supersedeMissingOccurrences records disappearance as archive history, not a
 // provider cancellation. Only previously active occurrences overlapping this
 // fully traversed window are candidates; one-off events and masters are kept.
-func (s *Syncer) supersedeMissingOccurrences(sourceID int64, start, end time.Time, observed map[string]bool, now time.Time, calendarTimeZone string) (result error) {
+func (s *Syncer) supersedeMissingOccurrences(ctx context.Context, sourceID int64, start, end time.Time, observed map[string]bool, now time.Time, calendarTimeZone string) (result error) {
 	// SQLite retains timestamp offsets as text. Compare parsed event intervals,
 	// not lexical sent_at values, or an occurrence near a UTC boundary can be
 	// missed. The source/type predicate confines this read to one calendar.
-	rows, err := s.store.DB().Query(s.store.Rebind(`SELECT id,source_message_id,metadata FROM messages WHERE source_id=? AND message_type=?`), sourceID, gcal.MessageTypeCalendarEvent)
+	rows, err := s.store.DB().QueryContext(ctx, s.store.Rebind(`SELECT id,source_message_id,metadata FROM messages WHERE source_id=? AND message_type=?`), sourceID, gcal.MessageTypeCalendarEvent)
 	if err != nil {
 		return fmt.Errorf("read occurrence window: %w", err)
 	}
@@ -222,7 +222,7 @@ func (s *Syncer) supersedeMissingOccurrences(sourceID int64, start, end time.Tim
 		return fmt.Errorf("iterate archived occurrences: %w", scanErr)
 	}
 	for _, update := range updates {
-		if err := s.store.SetMessageMetadata(update.id, update.metadata); err != nil {
+		if err := s.store.SetMessageMetadataContext(ctx, update.id, update.metadata); err != nil {
 			return fmt.Errorf("supersede removed occurrence: %w", err)
 		}
 	}

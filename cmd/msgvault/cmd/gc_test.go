@@ -290,6 +290,6 @@ func gcArchivePageCount(t *testing.T, databasePath string) int64 {
 	requirements.NoError(err, "open GC archive without changing planner statistics")
 	defer func() { requirements.NoError(st.Close()) }()
 	var pages int64
-	requirements.NoError(st.DB().QueryRow(`PRAGMA page_count`).Scan(&pages))
+	requirements.NoError(st.DB().QueryRowContext(t.Context(), `PRAGMA page_count`).Scan(&pages))
 	return pages
 }
