@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/msgvault/internal/authz"
 	"go.kenn.io/msgvault/internal/store"
@@ -37,6 +38,9 @@ func TestLegacyOCRSearchKeepsLiveAuthority(t *testing.T) {
 			require.NoError(t, err)
 			if tc.mutate != "" {
 				require.Empty(t, response.Results)
+				byFilename, err := st.SearchLegacyOCR(ctx, principal, store.LegacyOCRSearchRequest{Query: "synthetic.pdf"})
+				require.NoError(t, err)
+				assert.Empty(t, byFilename.Results)
 				return
 			}
 			require.Len(t, response.Results, 1)
@@ -104,6 +108,54 @@ func TestLegacyOCRSearchDateBoundsCompareInstants(t *testing.T) {
 			}
 			require.Len(t, response.Results, 1)
 			require.Equal(t, messageID, response.Results[0].MessageID)
+		})
+	}
+}
+
+func TestLegacyOCRSearchMatchesLiveFilenameAndReportsWhy(t *testing.T) {
+	ctx := t.Context()
+	f := storetest.New(t)
+	st := f.Store
+	_, attachmentID, viewerID, _ := prepareLegacyOCRSearchFixture(t, f)
+	principal := authz.Principal{Kind: authz.PrincipalUser, Role: authz.RoleViewer, UserID: viewerID, VisibleSourceIDs: []int64{f.Source.ID}}
+	_, err := st.DB().ExecContext(ctx, st.Rebind("UPDATE attachments SET filename=? WHERE id=?"), "RÉSUMÉ_100% second.pdf", attachmentID)
+	require.NoError(t, err)
+	_, err = st.DB().ExecContext(ctx, `INSERT INTO usl_legacy_ocr_chunks
+		(extraction_id,chunk_key,ordinal,text,checksum,heading_path,first_unit_index,last_unit_index,truncated)
+		VALUES ('extraction','later-chunk',1,'Le SECOND paragraphe','second-checksum','[]',1,1,FALSE)`)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name      string
+		query     string
+		signals   []string
+		excerpt   string
+		highlight string
+	}{
+		{"filename only", "résumé_100% SECOND", []string{"filename"}, "Un extrait ÉCOLE synthétique", ""},
+		{"content only", "école extrait", []string{"content"}, "Un extrait ÉCOLE synthétique", "ÉCOLE"},
+		{"match both signals", "second", []string{"content", "filename"}, "Le SECOND paragraphe", "SECOND"},
+		{"stale filename", "synthetic.pdf", nil, "", ""},
+		{"terms split across fields", "résumé école", nil, "", ""},
+		{"literal wildcard", "résumé%", nil, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := st.SearchLegacyOCR(t.Context(), principal, store.LegacyOCRSearchRequest{Query: tc.query})
+			require.NoError(t, err)
+			if tc.signals == nil {
+				assert.Empty(t, resp.Results)
+				return
+			}
+			require.Len(t, resp.Results, 1)
+			got := resp.Results[0]
+			assert.Equal(t, attachmentID, got.AttachmentID)
+			assert.Equal(t, "RÉSUMÉ_100% second.pdf", got.Filename)
+			assert.Equal(t, tc.signals, got.MatchedSignals)
+			assert.Equal(t, tc.excerpt, got.Excerpt)
+			require.GreaterOrEqual(t, got.HighlightStart, 0)
+			require.GreaterOrEqual(t, got.HighlightEnd, got.HighlightStart)
+			require.LessOrEqual(t, got.HighlightEnd, len([]rune(got.Excerpt)))
+			assert.Equal(t, tc.highlight, string([]rune(got.Excerpt)[got.HighlightStart:got.HighlightEnd]))
 		})
 	}
 }

@@ -1620,7 +1620,22 @@ Follow the [attachment mirror setup](https://msgvault.io/docs/configuration/#mir
 
 Search with `msgvault media search "project proposal"`, `GET /api/v1/media/search`, MCP `search_media`, or the Web Everything panel. Add `--person <id>` and `--direction from_person` to the CLI search to scope results to a person.
 
-Remove `[attachments.documents]` from old configuration files. The loader warns and ignores that section with guidance to use `document_profile`. The upgrade drops the local document text, chunk, and consent tables. Snapshots made before the upgrade keep them and still restore; `msgvault backup list` marks them in the `DOCUMENT TEXT` column. Docbank processes the mirrored files again, which incurs OCR charges when using Mistral.
+Remove `[attachments.documents]` from old configuration files. The loader
+warns and ignores that section. Use `document_profile` for new extraction.
+
+Upgrading keeps eligible local OCR text, its links to live attachments, and
+the original consent. Search it by keyword or filename with
+`GET /api/v1/documents/search` or MCP `search_document_attachments`. Search
+requires access to the source that currently owns the message, including
+the destination after a source merge. The attachment revision and active
+extraction consent must still match. You can search retained text without
+running OCR again. An archive administrator can [retire a profile or purge
+retained OCR for one file](cli-reference.md#documents).
+
+Earlier backups keep their original contents. The `DOCUMENT TEXT` column in
+`msgvault backup list` identifies backups containing local OCR. Configuring
+Docbank separately lets it extract new text from mirrored files, which can
+incur OCR charges when using Mistral.
 
 #### Send stored audio to Docbank
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -108,7 +109,14 @@ func (s *Store) SearchLegacyOCR(ctx context.Context, principal authz.Principal, 
 		return response, nil
 	}
 	conditions := []string{LiveMessagesWhere("m", true)}
-	var args []any
+	contentMatch := legacyOCRMatchAll(s.dialect.UnicodeLowerExpression("c.text"), len(terms))
+	filenameMatch := legacyOCRMatchAll(s.dialect.UnicodeLowerExpression("COALESCE(a.filename,'')"), len(terms))
+	// Bind the term patterns for the two SELECT expressions before the WHERE arguments.
+	patterns := make([]any, 0, len(terms))
+	for _, term := range terms {
+		patterns = append(patterns, "%"+escapeLike(strings.ToLower(term))+"%")
+	}
+	args := slices.Concat(patterns, patterns)
 	if len(sources) > 0 {
 		conditions = append(conditions, `m.source_id IN (`+legacyOCRPlaceholders(len(sources))+`)`)
 		for _, source := range sources {
@@ -155,12 +163,7 @@ func (s *Store) SearchLegacyOCR(ctx context.Context, principal authz.Principal, 
 		conditions = append(conditions, "("+where+")")
 		args = append(args, personArgs...)
 	}
-	for _, term := range terms {
-		conditions = append(conditions, s.dialect.UnicodeLowerExpression("c.text")+` LIKE ? ESCAPE '\'`)
-		args = append(args, "%"+escapeLike(strings.ToLower(term))+"%")
-	}
-
-	query := `WITH matching AS (
+	query := `WITH candidates AS (
 		SELECT a.id AS attachment_id,m.id AS message_id,cv.id AS conversation_id,m.source_id,
 			COALESCE(m.source_message_id,'') AS source_message_id,
 			` + occurredAt + ` AS occurred_at,
@@ -168,7 +171,7 @@ func (s *Store) SearchLegacyOCR(ctx context.Context, principal authz.Principal, 
 			COALESCE(NULLIF(m.subject,''),NULLIF(cv.title,''),'') AS containing_title,
 			COALESCE(a.mime_type,'') AS mime_type,o.canonical_blob_hash,c.chunk_key,c.ordinal,c.heading_path,
 			c.first_unit_index,c.last_unit_index,c.text,o.profile_id,o.extraction_id,o.provider,o.model,c.truncated,
-			ROW_NUMBER() OVER (PARTITION BY o.occurrence_key ORDER BY c.ordinal,o.extraction_id,c.chunk_key) AS best
+			` + contentMatch + ` AS content_match, ` + filenameMatch + ` AS filename_match
 		FROM usl_legacy_ocr_occurrences o
 		JOIN usl_legacy_ocr_consents p ON p.profile_id=o.profile_id AND p.profile_fingerprint=o.profile_fingerprint
 			AND p.revoked_at IS NULL
@@ -182,9 +185,14 @@ func (s *Store) SearchLegacyOCR(ctx context.Context, principal authz.Principal, 
 		JOIN messages m ON m.id=o.message_id AND m.source_id=o.source_id
 		JOIN conversations cv ON cv.id=m.conversation_id
 		WHERE ` + strings.Join(conditions, " AND ") + `
+	), matching AS (
+		SELECT *, ROW_NUMBER() OVER (
+			PARTITION BY occurrence_key ORDER BY content_match DESC,ordinal,extraction_id,chunk_key
+		) AS best
+		FROM candidates WHERE content_match OR filename_match
 	) SELECT attachment_id,message_id,conversation_id,source_id,source_message_id,occurred_at,occurrence_key,source_part_key,
 		filename,containing_title,mime_type,canonical_blob_hash,chunk_key,ordinal,heading_path,first_unit_index,last_unit_index,text,
-		profile_id,extraction_id,provider,model,truncated
+		profile_id,extraction_id,provider,model,truncated,content_match,filename_match
 	FROM matching WHERE best=1 ORDER BY message_id DESC,occurrence_key,attachment_id LIMIT ? OFFSET ?`
 	args = append(args, request.Limit+1, offset)
 	rows, err := s.db.QueryContext(ctx, query, args...)
@@ -204,22 +212,35 @@ func (s *Store) SearchLegacyOCR(ctx context.Context, principal authz.Principal, 
 		var result LegacyOCRSearchResult
 		var occurred nullableTimestamp
 		var heading, chunk string
+		var matchedContent, matchedFilename bool
 		if err := rows.Scan(&result.AttachmentID, &result.MessageID, &result.ConversationID, &result.SourceID, &result.SourceMessageID,
 			&occurred, &result.OccurrenceKey, &result.SourcePartKey, &result.Filename, &result.ContainingTitle, &result.MIMEType, &result.CanonicalBlobHash,
 			&result.ChunkKey, &result.ChunkOrdinal, &heading, &result.FirstUnitIndex, &result.LastUnitIndex, &chunk, &result.ProfileID, &result.ExtractionID,
-			&result.Provider, &result.Model, &result.Truncated); err != nil {
+			&result.Provider, &result.Model, &result.Truncated, &matchedContent, &matchedFilename); err != nil {
 			return response, fmt.Errorf("read archived OCR result: %w", err)
 		}
 		if err := json.Unmarshal([]byte(heading), &result.HeadingPath); err != nil {
 			return response, fmt.Errorf("read archived OCR headings: %w", err)
 		}
 		result.OccurredAt = optionalTimestamp(occurred)
-		result.Excerpt, result.ExcerptStartRune, result.HighlightStart, result.HighlightEnd = legacyOCRExcerpt(chunk, terms[0])
-		result.MatchedSignals = []string{"content"}
+		var highlightTerm string
+		if matchedContent {
+			result.MatchedSignals = append(result.MatchedSignals, "content")
+			highlightTerm = terms[0]
+		}
+		if matchedFilename {
+			result.MatchedSignals = append(result.MatchedSignals, "filename")
+		}
+		result.Excerpt, result.ExcerptStartRune, result.HighlightStart, result.HighlightEnd = legacyOCRExcerpt(chunk, highlightTerm)
 		result.Rank = offset + len(response.Results) + 1
 		response.Results = append(response.Results, result)
 	}
 	return response, rows.Err()
+}
+
+func legacyOCRMatchAll(expression string, terms int) string {
+	predicate := expression + ` LIKE ? ESCAPE '\'`
+	return "(" + predicate + strings.Repeat(" AND "+predicate, terms-1) + ")"
 }
 
 func legacyOCRPlaceholders(n int) string { return strings.Repeat("?,", n-1) + "?" }
