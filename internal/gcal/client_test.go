@@ -2,10 +2,13 @@ package gcal
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -195,57 +198,99 @@ func TestClient_GetEvent_NotFound404(t *testing.T) {
 	require.ErrorAs(t, err, &nf, "expected *NotFoundError, got %v", err)
 }
 
-func TestClient_Retry429ThenSuccess(t *testing.T) {
+type calendarTestRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f calendarTestRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestClient_WaitsForCalendarReadQuota(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		retryAfter string
+		wait       time.Duration
+	}{
+		{name: "429 delay seconds", status: http.StatusTooManyRequests, retryAfter: "45", wait: 45 * time.Second},
+		{name: "429 HTTP date", status: http.StatusTooManyRequests, retryAfter: "http-date", wait: 90 * time.Second},
+		{name: "429 no header", status: http.StatusTooManyRequests, wait: 30 * time.Second},
+		{name: "429 invalid header", status: http.StatusTooManyRequests, retryAfter: "invalid", wait: 30 * time.Second},
+		{name: "429 short header retains minimum", status: http.StatusTooManyRequests, retryAfter: "1", wait: 30 * time.Second},
+		{name: "quota 403 no header", status: http.StatusForbidden, wait: time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				retryAfter := tc.retryAfter
+				if retryAfter == "http-date" {
+					retryAfter = start.Add(tc.wait).UTC().Format(http.TimeFormat)
+				}
+
+				calls := 0
+				client := NewClient(nil, WithBaseURL("http://calendar.example.test"), WithHTTPClient(&http.Client{
+					Transport: calendarTestRoundTrip(func(*http.Request) (*http.Response, error) {
+						calls++
+						if calls == 1 {
+							header := http.Header{}
+							if retryAfter != "" {
+								header.Set("Retry-After", retryAfter)
+							}
+							return &http.Response{StatusCode: tc.status, Header: header, Body: io.NopCloser(strings.NewReader(
+								`{"error":{"errors":[{"reason":"rateLimitExceeded"}]}}`))}, nil
+						}
+						assert.GreaterOrEqual(t, time.Since(start), tc.wait)
+						return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(
+							`{"items":[],"nextSyncToken":"OK"}`))}, nil
+					}),
+				}))
+				page, err := client.ListEvents(t.Context(), "primary", EventsListParams{})
+				require.NoError(t, err)
+				assert.Equal(t, "OK", page.NextSyncToken)
+				assert.Equal(t, 2, calls)
+			})
+		})
+	}
+}
+
+func TestClient_DeadlineStopsCalendarQuotaWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		client := NewClient(nil, WithBaseURL("http://calendar.example.test"), WithHTTPClient(&http.Client{
+			Transport: calendarTestRoundTrip(func(*http.Request) (*http.Response, error) {
+				calls++
+				header := http.Header{}
+				header.Set("Retry-After", "45")
+				return &http.Response{StatusCode: http.StatusTooManyRequests, Header: header, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+			}),
+		}))
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		_, err := client.ListCalendars(ctx, "")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, 5*time.Second, time.Since(start))
+		assert.Equal(t, 1, calls, "the same logical read must not retry before the caller's deadline")
+
+		ctx, cancelFurtherRead := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancelFurtherRead()
+		_, err = client.ListCalendars(ctx, "")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, 1, calls, "the client must keep the quota pause for new logical reads")
+	})
+}
+
+func TestClient_PermissionForbiddenIsTerminal(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		if calls.Add(1) == 1 {
-			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = w.Write([]byte(`{"error":{"code":429}}`))
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"items":[],"nextSyncToken":"OK"}`))
+		calls.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":{"code":403,"errors":[{"reason":"insufficientPermissions"}]}}`))
 	}))
 	defer srv.Close()
 
-	page, err := testClient(t, srv).ListEvents(context.Background(), "primary", EventsListParams{})
-	require.NoError(t, err)
-	assert.Equal(t, "OK", page.NextSyncToken)
-	assert.GreaterOrEqual(t, calls.Load(), int32(2), "should have retried")
-}
-
-func TestClient_QuotaForbiddenRetries_PermissionForbiddenTerminal(t *testing.T) {
-	t.Run("quota 403 retries", func(t *testing.T) {
-		var calls atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			if calls.Add(1) == 1 {
-				w.WriteHeader(http.StatusForbidden)
-				_, _ = w.Write([]byte(`{"error":{"code":403,"errors":[{"reason":"rateLimitExceeded","domain":"usageLimits"}]}}`))
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"items":[],"nextSyncToken":"OK"}`))
-		}))
-		defer srv.Close()
-
-		_, err := testClient(t, srv).ListEvents(context.Background(), "primary", EventsListParams{})
-		require.NoError(t, err)
-		assert.GreaterOrEqual(t, calls.Load(), int32(2))
-	})
-
-	t.Run("permission 403 is terminal", func(t *testing.T) {
-		var calls atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			calls.Add(1)
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte(`{"error":{"code":403,"errors":[{"reason":"insufficientPermissions"}]}}`))
-		}))
-		defer srv.Close()
-
-		_, err := testClient(t, srv).ListEvents(context.Background(), "primary", EventsListParams{})
-		require.Error(t, err)
-		assert.Equal(t, int32(1), calls.Load(), "permission error must not retry")
-	})
+	_, err := testClient(t, srv).ListEvents(context.Background(), "primary", EventsListParams{})
+	require.Error(t, err)
+	assert.Equal(t, int32(1), calls.Load(), "permission error must not retry")
 }
 
 func TestClient_ContextCancelled(t *testing.T) {

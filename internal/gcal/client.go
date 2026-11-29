@@ -16,6 +16,7 @@ import (
 	"golang.org/x/oauth2"
 
 	"go.kenn.io/msgvault/internal/gmail"
+	"go.kenn.io/msgvault/internal/httpretry"
 
 	"go.kenn.io/msgvault/internal/gcal/gcalmodel"
 )
@@ -141,10 +142,6 @@ func (e *GoneError) Error() string { return "gone (410, sync token expired): " +
 // full-jitter exponential backoff; it does not retry permission-403, 401, 404,
 // 410, or other 4xx. The op selects the quota cost on the shared limiter.
 func (c *Client) request(ctx context.Context, op gmail.Operation, path string) ([]byte, error) {
-	if err := c.rateLimiter.Acquire(ctx, op); err != nil {
-		return nil, fmt.Errorf("rate limit: %w", err)
-	}
-
 	reqURL := c.baseURL + path
 
 	policy := backoff.NewExponentialBackOff()
@@ -156,6 +153,9 @@ func (c *Client) request(ctx context.Context, op gmail.Operation, path string) (
 	attempt := -1
 	body, err := backoff.Retry(ctx, func() ([]byte, error) {
 		attempt++
+		if err := c.rateLimiter.Acquire(ctx, op); err != nil {
+			return nil, backoff.Permanent(fmt.Errorf("rate limit: %w", err))
+		}
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, io.Reader(nil))
 		if err != nil {
@@ -190,15 +190,11 @@ func (c *Client) request(ctx context.Context, op gmail.Operation, path string) (
 
 		switch resp.StatusCode {
 		case http.StatusTooManyRequests:
-			c.logger.Debug("calendar rate limited, backing off 30s", "path", path, "attempt", attempt)
-			c.rateLimiter.Throttle(30 * time.Second)
-			return nil, fmt.Errorf("rate limited (429): %w", ErrRateLimited)
+			return nil, c.retryReadAfterQuota(resp.Header, 30*time.Second, "rate limited (429)")
 
 		case http.StatusForbidden:
 			if isRateLimitError(respBody) {
-				c.logger.Debug("calendar quota exceeded, backing off 60s", "path", path, "attempt", attempt)
-				c.rateLimiter.Throttle(60 * time.Second)
-				return nil, fmt.Errorf("quota exceeded (403): %w", ErrRateLimited)
+				return nil, c.retryReadAfterQuota(resp.Header, time.Minute, "quota exceeded (403)")
 			}
 			return nil, backoff.Permanent(fmt.Errorf("forbidden (403): %s", string(respBody)))
 
@@ -233,6 +229,15 @@ func (c *Client) request(ctx context.Context, op gmail.Operation, path string) (
 		return nil, ctx.Err()
 	}
 	return nil, fmt.Errorf("max retries exceeded: %w", retryErr.LastErr)
+}
+
+// Keep the quota pause on the client and let the current read wait on the
+// same provider delay under its caller's context.
+func (c *Client) retryReadAfterQuota(headers http.Header, minimum time.Duration, message string) error {
+	retryAfter, _ := httpretry.ParseRetryAfter(headers.Get("Retry-After"), 0, time.Now())
+	pause := max(minimum, retryAfter)
+	c.rateLimiter.Throttle(pause)
+	return backoff.RetryAfter(pause, fmt.Errorf("%s: %w", message, ErrRateLimited))
 }
 
 // isTransientTokenError reports whether the token endpoint failed with a
