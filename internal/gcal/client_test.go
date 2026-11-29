@@ -16,6 +16,7 @@ import (
 	"golang.org/x/oauth2"
 
 	"go.kenn.io/msgvault/internal/gmail"
+	"go.kenn.io/msgvault/internal/httpretry"
 )
 
 func testClient(t *testing.T, srv *httptest.Server) *Client {
@@ -276,6 +277,37 @@ func TestClient_DeadlineStopsCalendarQuotaWait(t *testing.T) {
 		_, err = client.ListCalendars(ctx, "")
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		assert.Equal(t, 1, calls, "the client must keep the quota pause for new logical reads")
+	})
+}
+
+func TestClient_OversizedRetryAfterBoundsReadsAndKeepsThrottle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		client := NewClient(nil, WithBaseURL("http://calendar.example.test"), WithHTTPClient(&http.Client{
+			Transport: calendarTestRoundTrip(func(*http.Request) (*http.Response, error) {
+				calls++
+				header := http.Header{}
+				header.Set("Retry-After", "86400")
+				return &http.Response{StatusCode: http.StatusTooManyRequests, Header: header, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+			}),
+		}))
+
+		ctx := t.Context()
+		_, hasDeadline := ctx.Deadline()
+		require.False(t, hasDeadline, "use the same unbounded caller path as the CLI")
+		start := time.Now()
+		_, err := client.ListCalendars(ctx, "")
+		require.ErrorIs(t, err, ErrRateLimited)
+		require.Zero(t, time.Since(start), "an oversized provider delay must fail without waiting")
+		require.Equal(t, 1, calls)
+
+		for index := 1; index <= 2; index++ {
+			_, err := client.ListCalendars(ctx, "")
+			require.ErrorIs(t, err, ErrRateLimited)
+			require.Equal(t, 1, calls, "later reads must not shorten the recorded provider throttle")
+			require.Equal(t, time.Duration(index)*httpretry.ProviderMaxRetryAfter, time.Since(start))
+			require.NoError(t, ctx.Err(), "the logical read limit must not cancel its caller")
+		}
 	})
 }
 
