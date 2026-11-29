@@ -38,6 +38,12 @@ func (s *Store) applySourceMergePlan(ctx context.Context, tx *loggedTx, from, in
 			}
 		}
 	}
+	// Rebind retained OCR before moving its messages, in the same transaction.
+	// Match the current source on both rows so a stale occurrence stays hidden.
+	if _, err := tx.ExecContext(ctx, `UPDATE usl_legacy_ocr_occurrences SET source_id = ?
+ WHERE source_id = ? AND message_id IN (SELECT id FROM messages WHERE source_id = ?)`, into, from, from); err != nil {
+		return fmt.Errorf("transfer retained OCR occurrences: %w", err)
+	}
 	// Batch the ordinary row transfer and provenance writes. The values table
 	// keeps provider IDs and hidden-survivor decisions in the same transaction.
 	for start := 0; start < len(plan.messages); start += 100 {
