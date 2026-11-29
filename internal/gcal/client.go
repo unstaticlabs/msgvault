@@ -242,7 +242,7 @@ func (c *Client) request(ctx context.Context, op gmail.Operation, path string) (
 	case errors.Is(retryErr.Cause, backoff.ErrMaxElapsedTime), errors.Is(readCtx.Err(), context.DeadlineExceeded):
 		return nil, fmt.Errorf("calendar read retry budget exhausted: %w", retryErr.LastErr)
 	default:
-		return nil, err
+		return nil, fmt.Errorf("calendar read retry: %w", err)
 	}
 }
 
@@ -252,7 +252,8 @@ func (c *Client) retryReadAfterQuota(headers http.Header, minimum time.Duration,
 	retryAfter, _ := httpretry.ParseRetryAfter(headers.Get("Retry-After"), 0, time.Now())
 	pause := max(minimum, retryAfter)
 	c.rateLimiter.Throttle(pause)
-	return backoff.RetryAfter(pause, fmt.Errorf("%s: %w", message, ErrRateLimited))
+	quotaErr := fmt.Errorf("%s: %w", message, ErrRateLimited)
+	return fmt.Errorf("calendar quota pause: %w", backoff.RetryAfter(pause, quotaErr))
 }
 
 // isTransientTokenError reports whether the token endpoint failed with a

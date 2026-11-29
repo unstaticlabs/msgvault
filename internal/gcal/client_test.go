@@ -255,6 +255,8 @@ func TestClient_WaitsForCalendarReadQuota(t *testing.T) {
 
 func TestClient_DeadlineStopsCalendarQuotaWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		require := require.New(t)
+		assert := assert.New(t)
 		calls := 0
 		client := NewClient(nil, WithBaseURL("http://calendar.example.test"), WithHTTPClient(&http.Client{
 			Transport: calendarTestRoundTrip(func(*http.Request) (*http.Response, error) {
@@ -268,20 +270,21 @@ func TestClient_DeadlineStopsCalendarQuotaWait(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		_, err := client.ListCalendars(ctx, "")
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-		assert.Equal(t, 5*time.Second, time.Since(start))
-		assert.Equal(t, 1, calls, "the same logical read must not retry before the caller's deadline")
+		require.ErrorIs(err, context.DeadlineExceeded)
+		assert.Equal(5*time.Second, time.Since(start))
+		assert.Equal(1, calls, "the same logical read must not retry before the caller's deadline")
 
 		ctx, cancelFurtherRead := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancelFurtherRead()
 		_, err = client.ListCalendars(ctx, "")
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-		assert.Equal(t, 1, calls, "the client must keep the quota pause for new logical reads")
+		require.ErrorIs(err, context.DeadlineExceeded)
+		assert.Equal(1, calls, "the client must keep the quota pause for new logical reads")
 	})
 }
 
 func TestClient_OversizedRetryAfterBoundsReadsAndKeepsThrottle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		require := require.New(t)
 		calls := 0
 		client := NewClient(nil, WithBaseURL("http://calendar.example.test"), WithHTTPClient(&http.Client{
 			Transport: calendarTestRoundTrip(func(*http.Request) (*http.Response, error) {
@@ -294,19 +297,19 @@ func TestClient_OversizedRetryAfterBoundsReadsAndKeepsThrottle(t *testing.T) {
 
 		ctx := t.Context()
 		_, hasDeadline := ctx.Deadline()
-		require.False(t, hasDeadline, "use the same unbounded caller path as the CLI")
+		require.False(hasDeadline, "use the same unbounded caller path as the CLI")
 		start := time.Now()
 		_, err := client.ListCalendars(ctx, "")
-		require.ErrorIs(t, err, ErrRateLimited)
-		require.Zero(t, time.Since(start), "an oversized provider delay must fail without waiting")
-		require.Equal(t, 1, calls)
+		require.ErrorIs(err, ErrRateLimited)
+		require.Zero(time.Since(start), "an oversized provider delay must fail without waiting")
+		require.Equal(1, calls)
 
 		for index := 1; index <= 2; index++ {
 			_, err := client.ListCalendars(ctx, "")
-			require.ErrorIs(t, err, ErrRateLimited)
-			require.Equal(t, 1, calls, "later reads must not shorten the recorded provider throttle")
-			require.Equal(t, time.Duration(index)*httpretry.ProviderMaxRetryAfter, time.Since(start))
-			require.NoError(t, ctx.Err(), "the logical read limit must not cancel its caller")
+			require.ErrorIs(err, ErrRateLimited)
+			require.Equal(1, calls, "later reads must not shorten the recorded provider throttle")
+			require.Equal(time.Duration(index)*httpretry.ProviderMaxRetryAfter, time.Since(start))
+			require.NoError(ctx.Err(), "the logical read limit must not cancel its caller")
 		}
 	})
 }
