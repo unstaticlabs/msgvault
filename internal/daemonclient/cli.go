@@ -1631,13 +1631,24 @@ func (c *Client) RunArchiveSQLQueryWithFresh(ctx context.Context, sql string, fr
 	if fresh {
 		body.Fresh = &fresh
 	}
-	resp, err := CLIResponseWithStatuses(c, []int{http.StatusOK, http.StatusAccepted}, func(client *apiclient.Client) (*generated.RunArchiveQueryResp, error) {
+	resp, err := generatedResponse(c, func(client *apiclient.Client) (*generated.RunArchiveQueryResp, error) {
 		return client.RunArchiveQueryWithResponse(ctx, &generated.RunArchiveQueryRequestOptions{Body: body})
-	})
+	}, archiveSQLResponseError)
 	if err != nil {
 		return nil, nil, err
 	}
 	return sqlQueryResponse(resp.StatusCode, resp.Body)
+}
+
+func archiveSQLResponseError(response any, requestErr error) error {
+	err := responseError(response, requestErr, []int{http.StatusOK, http.StatusAccepted}, handleErrorBody)
+	apiErr, limited := errors.AsType[*APIError](err)
+	if limited && apiErr.Status == http.StatusTooManyRequests && apiErr.Code == "rate_limit_exceeded" {
+		if resp, ok := response.(*generated.RunArchiveQueryResp); ok && resp.HTTPResponse != nil {
+			apiErr.RetryAfter, _ = httpretry.ParseRetryAfter(resp.HTTPResponse.Header.Get("Retry-After"), httpretry.DefaultMaxRetryAfter, time.Now())
+		}
+	}
+	return err
 }
 
 func sqlQueryResponse(statusCode int, body []byte) (*query.QueryResult, *CacheBuildAccepted, error) {

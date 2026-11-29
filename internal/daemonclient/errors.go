@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/cenkalti/backoff/v7"
 	"github.com/doordash-oss/oapi-codegen-dd/v3/pkg/runtime"
@@ -26,9 +27,10 @@ type apiErrorBody struct {
 // APIError preserves the daemon's non-CLI HTTP status, stable machine code,
 // and sanitized message. Error retains the historical client-facing text.
 type APIError struct {
-	Status  int
-	Code    string
-	Message string
+	Status     int
+	Code       string
+	Message    string
+	RetryAfter time.Duration
 }
 
 func (e *APIError) Error() string {

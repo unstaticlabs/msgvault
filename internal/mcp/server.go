@@ -273,6 +273,13 @@ func officialToolHandler(
 			requireConfirmationSessionKey: confirmation.requireSessionKey,
 		})
 		if err != nil {
+			// Isolate archive SQL errors before the acting-user response,
+			// which includes the identity and logs the original daemon error.
+			if toolName == ToolQuerySQL {
+				if _, local := errors.AsType[*daemonclient.LocalDaemonUnavailableError](err); !local {
+					return nil, nil, mapArchiveSQLFailure(err)
+				}
+			}
 			if message, refused := actingUserRefused(ctx, err); refused {
 				return &sdkmcp.CallToolResult{
 					IsError: true,
@@ -347,6 +354,57 @@ func officialToolHandler(
 		}
 		return wireResult, result.structuredContent, nil
 	}
+}
+
+// mapArchiveSQLFailure keeps the JSON-RPC code used by older retry clients.
+// The daemon's raw error can contain SQL or filesystem details. Share only
+// the code and a fixed message for a recognized daemon status/code pair.
+func mapArchiveSQLFailure(err error) *jsonrpc.Error {
+	result := &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "internal server error"}
+	apiErr, ok := errors.AsType[*daemonclient.APIError](err)
+	if !ok {
+		slog.Warn("MCP archive SQL failed", "category", "unclassified")
+		return result
+	}
+
+	message := archiveSQLFailureMessage(apiErr.Status, apiErr.Code)
+	if message == "" {
+		slog.Warn("MCP archive SQL failed", "category", "unclassified", "status", apiErr.Status)
+		return result
+	}
+	data, encodeErr := json.Marshal(struct {
+		Code              string  `json:"code"`
+		RetryAfterSeconds float64 `json:"retry_after_seconds,omitzero"`
+	}{Code: apiErr.Code, RetryAfterSeconds: apiErr.RetryAfter.Seconds()})
+	if encodeErr == nil {
+		result.Message = message
+		result.Data = data
+	}
+	slog.Warn("MCP archive SQL failed", "category", apiErr.Code, "status", apiErr.Status)
+	return result
+}
+
+func archiveSQLFailureMessage(status int, code string) string {
+	switch status {
+	case http.StatusTooManyRequests:
+		if code == "rate_limit_exceeded" {
+			return "Too many archive requests. Wait briefly and try again."
+		}
+	case http.StatusServiceUnavailable:
+		switch code {
+		case "engine_unavailable", "cache_build_unavailable", "analytical_cache_unavailable":
+			return "Archive analytics are temporarily unavailable. Try again later."
+		case "query_timeout":
+			return "The archive query timed out. Narrow your request and try again."
+		case "query_canceled":
+			return "The archive query was canceled."
+		}
+	case http.StatusBadRequest:
+		if code == "query_error" {
+			return "The archive could not run this query. Check the supported fields and try again."
+		}
+	}
+	return ""
 }
 
 func mapInternalError(err error) error {
