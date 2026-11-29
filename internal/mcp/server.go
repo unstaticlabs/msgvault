@@ -273,6 +273,13 @@ func officialToolHandler(
 			requireConfirmationSessionKey: confirmation.requireSessionKey,
 		})
 		if err != nil {
+			// Isolate archive SQL errors before the acting-user response,
+			// which includes the identity and logs the original daemon error.
+			if toolName == ToolQuerySQL {
+				if _, local := errors.AsType[*daemonclient.LocalDaemonUnavailableError](err); !local {
+					return nil, nil, mapArchiveSQLFailure(err)
+				}
+			}
 			if message, refused := actingUserRefused(ctx, err); refused {
 				return &sdkmcp.CallToolResult{
 					IsError: true,
@@ -292,11 +299,6 @@ func officialToolHandler(
 					InputRequests: sdkmcp.InputRequestMap{"confirm": required.params},
 					RequestState:  state,
 				}, nil, nil
-			}
-			if toolName == ToolQuerySQL {
-				if _, local := errors.AsType[*daemonclient.LocalDaemonUnavailableError](err); !local {
-					return nil, nil, mapArchiveSQLFailure(err)
-				}
 			}
 			result = translateDaemonRequestError(err)
 			if result == nil {

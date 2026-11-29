@@ -20,10 +20,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/msgvault/internal/api"
+	"go.kenn.io/msgvault/internal/authz"
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/daemonclient"
 	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/query/querytest"
+	"go.kenn.io/msgvault/internal/store"
 )
 
 type sqlToolEngine struct {
@@ -278,6 +280,54 @@ func TestQuerySQLToolReportsSafeDaemonFailure(t *testing.T) {
 			} else {
 				assertions.InDelta(tc.wantDelay, data["retry_after_seconds"], 0)
 			}
+		})
+	}
+}
+
+func TestQuerySQLToolRedactsDelegatedDaemonRefusal(t *testing.T) {
+	const email = "synthetic-reader@example.invalid"
+	const private = "synthetic private daemon detail"
+	for _, scenario := range []string{"unknown reader", "viewer without archive SQL rights", "daemon error detail"} {
+		t.Run(scenario, func(t *testing.T) {
+			assertions := assert.New(t)
+			checks := require.New(t)
+			var daemon *httptest.Server
+			if scenario == "daemon error detail" {
+				daemon = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					assertions.Equal("/api/v1/query/archive", r.URL.Path)
+					assertions.Equal(email, r.Header.Get(authz.ActingUserHeader))
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusUnauthorized)
+					assertions.NoError(json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized", "message": private}))
+				}))
+				t.Cleanup(daemon.Close)
+			} else {
+				var users *store.Store
+				daemon, users = newDaemonForSidecar(t)
+				if scenario == "viewer without archive SQL rights" {
+					_, err := users.RecordUserLogin(t.Context(), store.UserLogin{
+						Issuer: "https://idp.example.invalid", Subject: "synthetic-reader",
+						Email: email, DisplayName: "Synthetic reader", Role: string(authz.RoleViewer),
+					})
+					checks.NoError(err)
+				}
+			}
+			engine, err := daemonclient.NewEngine(daemonclient.Config{
+				URL: daemon.URL, APIKey: "sidecar-secret-value", AllowInsecure: true, HTTPClient: daemon.Client(),
+			})
+			checks.NoError(err)
+			t.Cleanup(func() { checks.NoError(engine.Close()) })
+			handler := newMCPHTTPServer(ServeOptions{Engine: engine, ArchiveSQLQuerier: engine}, HTTPOptions{
+				Keys: []NamedKey{{Name: "synthetic-reader", Key: "synthetic-reader-key", Role: authz.RoleViewer, User: email}},
+			}).Handler
+
+			result := callSQLToolHTTP(t, handler, "SELECT 1", "synthetic-reader-key")
+			assertions.Empty(result.Result)
+			assertions.InDelta(-32603, result.Error["code"], 0)
+			assertions.Equal("internal server error", result.Error["message"])
+			assertions.NotContains(result.Error, "data")
+			assertions.NotContains(fmt.Sprint(result), email)
+			assertions.NotContains(fmt.Sprint(result), private)
 		})
 	}
 }
