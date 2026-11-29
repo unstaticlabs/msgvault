@@ -357,6 +357,9 @@ func copyMergedMessageEvidence(ctx context.Context, tx *loggedTx, from, into, or
 		if _, err := tx.ExecContext(ctx, `INSERT INTO source_merge_preserved_attachments(attachment_id) VALUES (?) ON CONFLICT (attachment_id) DO NOTHING`, copied); err != nil {
 			return err
 		}
+		if err := moveCopiedLegacyOCROccurrence(ctx, tx, copied); err != nil {
+			return fmt.Errorf("transfer retained OCR to copied attachment: %w", err)
+		}
 		// Only the copied occurrence loses provider eligibility. Original live
 		// destination attachments retain their pending state and endpoint.
 		if _, err := tx.ExecContext(ctx, `UPDATE attachments SET attachment_state = 'unavailable', attachment_skip_reason = 'historical-source' WHERE id = ? AND COALESCE(content_hash, '') = ''`, copied); err != nil {
@@ -366,6 +369,35 @@ func copyMergedMessageEvidence(ctx context.Context, tx *loggedTx, from, into, or
 
 	_, err = tx.ExecContext(ctx, `UPDATE messages SET embed_gen = NULL, attachment_count = (SELECT COUNT(*) FROM attachments WHERE message_id = messages.id),
  has_attachments = EXISTS (SELECT 1 FROM attachments WHERE message_id = messages.id) WHERE id = ?`, into)
+	return err
+}
+
+// Rebind only an exact native attachment copy. Equivalent destination
+// attachments without copy provenance keep their existing OCR association.
+func moveCopiedLegacyOCROccurrence(ctx context.Context, tx *loggedTx, copied int64) error {
+	_, err := tx.ExecContext(ctx, `
+		UPDATE usl_legacy_ocr_occurrences AS o
+		SET attachment_id=preserved.id, message_id=live.id, source_part_key=preserved.source_part_key
+		FROM source_merge_attachments provenance
+		JOIN attachments historic ON historic.id=provenance.original_attachment_id
+		JOIN attachments preserved ON preserved.id=provenance.attachment_id
+		JOIN messages hidden ON hidden.id=historic.message_id
+		JOIN messages live ON live.id=preserved.message_id
+		WHERE provenance.attachment_id=?
+		  AND o.attachment_id=historic.id AND o.message_id=hidden.id
+		  AND o.source_id=hidden.source_id AND o.source_id=live.source_id
+		  AND hidden.deleted_at IS NOT NULL AND hidden.deleted_from_source_at IS NULL
+		  AND live.deleted_at IS NULL AND live.deleted_from_source_at IS NULL
+		  AND COALESCE(historic.source_part_key,'')=COALESCE(o.source_part_key,'')
+		  AND historic.attachment_role=o.attachment_role
+		  AND preserved.attachment_role=historic.attachment_role
+		  AND preserved.role_source=historic.role_source
+		  AND COALESCE(preserved.content_hash,'')=COALESCE(historic.content_hash,'')
+		  AND (historic.content_hash=o.canonical_blob_hash OR (
+		    COALESCE(historic.content_hash,'')=''
+		    AND historic.storage_path=SUBSTR(o.canonical_blob_hash,1,2)||'/'||o.canonical_blob_hash
+		    AND preserved.storage_path=historic.storage_path
+		  ))`, copied)
 	return err
 }
 
