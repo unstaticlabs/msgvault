@@ -3,6 +3,7 @@ package store_test
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/msgvault/internal/authz"
@@ -55,6 +56,54 @@ func TestLegacyOCRSearchKeepsLiveAuthority(t *testing.T) {
 			response, err = st.SearchLegacyOCR(ctx, principal, store.LegacyOCRSearchRequest{Query: "école"})
 			require.NoError(t, err)
 			require.Empty(t, response.Results)
+		})
+	}
+}
+
+func TestLegacyOCRSearchDateBoundsCompareInstants(t *testing.T) {
+	ctx := t.Context()
+	fixture := storetest.New(t)
+	st := fixture.Store
+	messageID, _, viewerID, _ := prepareLegacyOCRSearchFixture(t, fixture)
+	_, err := st.DB().ExecContext(ctx, st.Rebind(`UPDATE messages SET sent_at='2024-01-15 10:00:00-05:00' WHERE id=?`), messageID)
+	require.NoError(t, err)
+	principal := authz.Principal{Kind: authz.PrincipalUser, Role: authz.RoleViewer, UserID: viewerID, VisibleSourceIDs: []int64{fixture.Source.ID}}
+
+	bound := func(value string) *time.Time {
+		t.Helper()
+		if value == "" {
+			return nil
+		}
+		instant, err := time.Parse(time.RFC3339, value)
+		require.NoError(t, err)
+		return &instant
+	}
+	for _, test := range []struct {
+		name, after, before string
+		included            bool
+	}{
+		{"UTC window includes the stored instant", "2024-01-15T14:00:00Z", "2024-01-15T16:00:00Z", true},
+		{"equivalent offset window includes the stored instant", "2024-01-15T20:00:00+06:00", "2024-01-15T22:00:00+06:00", true},
+		{"UTC lower bound is inclusive", "2024-01-15T15:00:00Z", "", true},
+		{"offset lower bound is inclusive", "2024-01-15T21:00:00+06:00", "", true},
+		{"later lower bound excludes the stored instant", "2024-01-15T15:00:01Z", "", false},
+		{"UTC upper bound is exclusive", "", "2024-01-15T15:00:00Z", false},
+		{"offset upper bound is exclusive", "", "2024-01-15T21:00:00+06:00", false},
+	} {
+		after, before := bound(test.after), bound(test.before)
+		t.Run(test.name, func(t *testing.T) {
+			response, err := st.SearchLegacyOCR(t.Context(), principal, store.LegacyOCRSearchRequest{
+				Query:  "école",
+				After:  after,
+				Before: before,
+			})
+			require.NoError(t, err)
+			if !test.included {
+				require.Empty(t, response.Results)
+				return
+			}
+			require.Len(t, response.Results, 1)
+			require.Equal(t, messageID, response.Results[0].MessageID)
 		})
 	}
 }

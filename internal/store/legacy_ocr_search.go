@@ -136,13 +136,19 @@ func (s *Store) SearchLegacyOCR(ctx context.Context, principal authz.Principal, 
 		conditions = append(conditions, "a.id=?")
 		args = append(args, request.AttachmentID)
 	}
+	const occurredAt = "COALESCE(m.sent_at, m.received_at, m.internal_date)"
+	dateExpr, boundExpr := occurredAt, "?"
+	if !s.IsPostgreSQL() {
+		// SQLite archives can store different offsets for the same instant.
+		dateExpr, boundExpr = "julianday("+occurredAt+")", "julianday(?)"
+	}
 	if request.After != nil {
-		conditions = append(conditions, "COALESCE(m.sent_at,m.received_at,m.internal_date)>=?")
-		args = append(args, *request.After)
+		conditions = append(conditions, dateExpr+" >= "+boundExpr)
+		args = append(args, request.After.UTC())
 	}
 	if request.Before != nil {
-		conditions = append(conditions, "COALESCE(m.sent_at,m.received_at,m.internal_date)<?")
-		args = append(args, *request.Before)
+		conditions = append(conditions, dateExpr+" < "+boundExpr)
+		args = append(args, request.Before.UTC())
 	}
 	if request.Person != nil {
 		where, personArgs := personscope.MessagePredicate(*request.Person, "m", "cv")
@@ -157,7 +163,7 @@ func (s *Store) SearchLegacyOCR(ctx context.Context, principal authz.Principal, 
 	query := `WITH matching AS (
 		SELECT a.id AS attachment_id,m.id AS message_id,cv.id AS conversation_id,m.source_id,
 			COALESCE(m.source_message_id,'') AS source_message_id,
-			COALESCE(m.sent_at,m.received_at,m.internal_date) AS occurred_at,
+			` + occurredAt + ` AS occurred_at,
 			o.occurrence_key,COALESCE(o.source_part_key,'') AS source_part_key,COALESCE(a.filename,'') AS filename,
 			COALESCE(NULLIF(m.subject,''),NULLIF(cv.title,''),'') AS containing_title,
 			COALESCE(a.mime_type,'') AS mime_type,o.canonical_blob_hash,c.chunk_key,c.ordinal,c.heading_path,
