@@ -19,7 +19,7 @@ func pgEmailWorkFixture(t *testing.T) (*Store, int64, int64, *Message) {
 	st := newPGStoreInternal(t)
 	source, err := st.GetOrCreateSource("gmail", "qa-lock@example.test")
 	require.NoError(t, err)
-	conversation, err := st.EnsureConversation(source.ID, "synthetic-lock-thread", "[QA]")
+	conversation, err := st.EnsureConversation(t.Context(), source.ID, "synthetic-lock-thread", "[QA]")
 	require.NoError(t, err)
 	message := &Message{SourceID: source.ID, ConversationID: conversation, SourceMessageID: "synthetic-original", MessageType: "email"}
 	id, err := st.PersistMessage(&MessagePersistData{Message: message, RawMIME: []byte("Message-ID: <original@example.test>\r\n\r\n[QA] original")})
@@ -31,7 +31,7 @@ func pgWorkWait(t *testing.T, st *Store, query string, args ...any) {
 	t.Helper()
 	require.Eventually(t, func() bool {
 		var ready bool
-		err := st.DB().QueryRow(st.Rebind(query), args...).Scan(&ready)
+		err := st.DB().QueryRowContext(t.Context(), st.Rebind(query), args...).Scan(&ready)
 		return err == nil && ready
 	}, 20*time.Second, 10*time.Millisecond, "native PostgreSQL blocking state did not become observable")
 }
@@ -70,9 +70,9 @@ func TestPostgreSQLEmailWorkWritersSerializeSourceRemoval(t *testing.T) {
 				r.NoError(err)
 			}
 			if kind == "backfill" {
-				_, err = st.DB().Exec(`DELETE FROM email_linkage_facts`)
+				_, err = st.DB().ExecContext(t.Context(), `DELETE FROM email_linkage_facts`)
 				r.NoError(err)
-				_, err = st.DB().Exec(`DELETE FROM email_work_seeds`)
+				_, err = st.DB().ExecContext(t.Context(), `DELETE FROM email_work_seeds`)
 				r.NoError(err)
 			}
 			blocker, err := st.DB().BeginTx(ctx, nil)
@@ -86,7 +86,7 @@ func TestPostgreSQLEmailWorkWritersSerializeSourceRemoval(t *testing.T) {
 			case "raw":
 				_, err = blocker.ExecContext(ctx, `SELECT message_id FROM message_raw WHERE message_id=$1 FOR UPDATE`, id)
 			default:
-				_, err = st.DB().Exec(`INSERT INTO archive_metadata(key,value) VALUES ('email_work_curation_revision','0') ON CONFLICT DO NOTHING`)
+				_, err = st.DB().ExecContext(t.Context(), `INSERT INTO archive_metadata(key,value) VALUES ('email_work_curation_revision','0') ON CONFLICT DO NOTHING`)
 				r.NoError(err)
 				_, err = blocker.ExecContext(ctx, `SELECT value FROM archive_metadata WHERE key='email_work_curation_revision' FOR UPDATE`)
 			}
@@ -130,10 +130,10 @@ func TestPostgreSQLEmailWorkWritersSerializeSourceRemoval(t *testing.T) {
 			r.NoError(pgWorkAwait(t, maintenance))
 			var count int
 			for _, table := range []string{"messages", "email_linkage_facts", "email_linkage_checkpoints"} {
-				r.NoError(st.DB().QueryRow("SELECT COUNT(*) FROM " + table).Scan(&count))
+				r.NoError(st.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM "+table).Scan(&count))
 				a.Zero(count, table)
 			}
-			r.NoError(st.DB().QueryRow(`SELECT COUNT(*) FROM email_work_seeds WHERE anchor_message_id=$1 AND live_message_id IS NULL`, id).Scan(&count))
+			r.NoError(st.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM email_work_seeds WHERE anchor_message_id=$1 AND live_message_id IS NULL`, id).Scan(&count))
 			a.Equal(1, count)
 			if kind == "create" || kind == "undo" {
 				action, err := st.EmailWorkAction(ctx, input.UID)
@@ -155,9 +155,9 @@ func TestPostgreSQLEmailWorkScopedRawMaintenanceLiveness(t *testing.T) {
 			r := require.New(t)
 			st, source, id, _ := pgEmailWorkFixture(t)
 			if kind == "backfill" {
-				_, err := st.DB().Exec(`DELETE FROM email_linkage_facts`)
+				_, err := st.DB().ExecContext(t.Context(), `DELETE FROM email_linkage_facts`)
 				r.NoError(err)
-				_, err = st.DB().Exec(`DELETE FROM email_work_seeds`)
+				_, err = st.DB().ExecContext(t.Context(), `DELETE FROM email_work_seeds`)
 				r.NoError(err)
 			}
 			run, err := st.StartSync(source, "full")
@@ -193,7 +193,7 @@ func TestPostgreSQLEmailWorkScopedRawMaintenanceLiveness(t *testing.T) {
 				if err == nil {
 					_, err = conn.ExecContext(ctx, "COMMIT")
 				} else {
-					_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+					_, _ = conn.ExecContext(t.Context(), "ROLLBACK")
 				}
 				maintenance <- err
 			}()
@@ -227,9 +227,9 @@ func TestPostgreSQLEmailWorkScopedRawMaintenanceLiveness(t *testing.T) {
 func TestPostgreSQLEmailWorkBackfillMissingSeedPersistOrdering(t *testing.T) {
 	r := require.New(t)
 	st, source, id, message := pgEmailWorkFixture(t)
-	_, err := st.DB().Exec(`DELETE FROM email_linkage_facts`)
+	_, err := st.DB().ExecContext(t.Context(), `DELETE FROM email_linkage_facts`)
 	r.NoError(err)
-	_, err = st.DB().Exec(`DELETE FROM email_work_seeds`)
+	_, err = st.DB().ExecContext(t.Context(), `DELETE FROM email_work_seeds`)
 	r.NoError(err)
 	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 	defer cancel()
@@ -267,17 +267,17 @@ func TestPostgreSQLEmailWorkBackfillMissingSeedPersistOrdering(t *testing.T) {
 func TestPostgreSQLEmailWorkBackfillCancellationRollsBack(t *testing.T) {
 	r := require.New(t)
 	st, source, id, _ := pgEmailWorkFixture(t)
-	_, err := st.DB().Exec(`DELETE FROM email_linkage_facts`)
+	_, err := st.DB().ExecContext(t.Context(), `DELETE FROM email_linkage_facts`)
 	r.NoError(err)
-	_, err = st.DB().Exec(`DELETE FROM email_work_seeds`)
+	_, err = st.DB().ExecContext(t.Context(), `DELETE FROM email_work_seeds`)
 	r.NoError(err)
 	blocker, err := st.DB().BeginTx(t.Context(), nil)
 	r.NoError(err)
 	defer func() { _ = blocker.Rollback() }()
-	_, err = blocker.Exec(`SELECT id FROM messages WHERE id=$1 FOR UPDATE`, id)
+	_, err = blocker.ExecContext(t.Context(), `SELECT id FROM messages WHERE id=$1 FOR UPDATE`, id)
 	r.NoError(err)
 	var pid int
-	r.NoError(blocker.QueryRow(`SELECT pg_backend_pid()`).Scan(&pid))
+	r.NoError(blocker.QueryRowContext(t.Context(), `SELECT pg_backend_pid()`).Scan(&pid))
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
@@ -289,7 +289,7 @@ func TestPostgreSQLEmailWorkBackfillCancellationRollsBack(t *testing.T) {
 	r.NoError(blocker.Rollback())
 	for _, table := range []string{"email_linkage_checkpoints", "email_linkage_facts", "email_work_seeds"} {
 		var count int
-		r.NoError(st.DB().QueryRow("SELECT COUNT(*) FROM " + table).Scan(&count))
+		r.NoError(st.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM "+table).Scan(&count))
 		assert.Zero(t, count, table)
 	}
 	result, err := st.BackfillEmailLinkage(t.Context(), source, 10)
@@ -352,7 +352,7 @@ func TestPostgreSQLEmailWorkCurationPersistOrdering(t *testing.T) {
 			r.True(err == nil || errors.Is(err, ErrEmailWorkActionChanged) || isPgError(err, "40001"), "unexpected native curation result: %v", err)
 			if err != nil {
 				var count int
-				r.NoError(st.DB().QueryRow(`SELECT COUNT(*) FROM email_work_actions WHERE uid=$1`, input.UID).Scan(&count))
+				r.NoError(st.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM email_work_actions WHERE uid=$1`, input.UID).Scan(&count))
 				if kind == "create" {
 					a.Zero(count, "failed creation is atomic")
 				} else {

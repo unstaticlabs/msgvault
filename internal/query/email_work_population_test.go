@@ -20,10 +20,10 @@ func TestEmailWorkPopulationScopesBeforeLinkageAndHandling(t *testing.T) {
 	assertions := assert.New(t)
 	engine := emailWorkPopulationFixture(t)
 	read := func(sources []int64, authority string) *emailWorkPopulation {
-		release, err := engine.acquireQuerySlot(context.Background())
+		release, err := engine.acquireQuerySlot(t.Context())
 		requirements.NoError(err)
 		defer release()
-		population, err := engine.emailWorkPopulationLocked(context.Background(), EmailWorkScope{SourceIDs: sources, AuthorityKey: authority})
+		population, err := engine.emailWorkPopulationLocked(t.Context(), EmailWorkScope{SourceIDs: sources, AuthorityKey: authority})
 		requirements.NoError(err)
 		return population
 	}
@@ -71,15 +71,15 @@ func TestEmailWorkPopulationRejectsUntrustedScopeAndBoundsMemo(t *testing.T) {
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	engine := emailWorkPopulationFixture(t)
-	release, err := engine.acquireQuerySlot(context.Background())
+	release, err := engine.acquireQuerySlot(t.Context())
 	requirements.NoError(err)
 	defer release()
-	_, err = engine.emailWorkPopulationLocked(context.Background(), EmailWorkScope{})
+	_, err = engine.emailWorkPopulationLocked(t.Context(), EmailWorkScope{})
 	requirements.ErrorIs(err, ErrInvalidExploreRequest)
-	_, err = engine.emailWorkPopulationLocked(context.Background(), EmailWorkScope{AuthorityKey: "qa", SourceIDs: []int64{-1}})
+	_, err = engine.emailWorkPopulationLocked(t.Context(), EmailWorkScope{AuthorityKey: "qa", SourceIDs: []int64{-1}})
 	requirements.ErrorIs(err, ErrInvalidExploreRequest)
 	for i := range 10 {
-		_, err = engine.emailWorkPopulationLocked(context.Background(), EmailWorkScope{AuthorityKey: fmt.Sprintf("effective-authority-%d", i)})
+		_, err = engine.emailWorkPopulationLocked(t.Context(), EmailWorkScope{AuthorityKey: fmt.Sprintf("effective-authority-%d", i)})
 		requirements.NoError(err)
 	}
 	assertions.Len(engine.emailWorkMemo, emailWorkMemoEntries)
@@ -94,10 +94,10 @@ func TestEmailWorkPopulationPreservesUnavailableEvidence(t *testing.T) {
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	engine := emailWorkPopulationFixture(t, true)
-	release, err := engine.acquireQuerySlot(context.Background())
+	release, err := engine.acquireQuerySlot(t.Context())
 	requirements.NoError(err)
 	defer release()
-	population, err := engine.emailWorkPopulationLocked(context.Background(), EmailWorkScope{AuthorityKey: "qa-reader"})
+	population, err := engine.emailWorkPopulationLocked(t.Context(), EmailWorkScope{AuthorityKey: "qa-reader"})
 	requirements.NoError(err)
 	assertions.Len(population.activities, 3, "unavailable extraction or provider evidence never drops readable mail")
 	assertions.Equal("invalid_facts", population.activities[1].Linkage.Outcome)
@@ -158,7 +158,7 @@ func emailWorkPopulationFixture(t *testing.T, unavailable ...bool) *DuckDBEngine
 	}
 	root, cleanup := pb.build()
 	t.Cleanup(cleanup)
-	engine, err := NewDuckDBEngine(root, "", nil)
+	engine, err := NewDuckDBEngine(t.Context(), root, "", nil)
 	requirements.NoError(err)
 	t.Cleanup(func() { requirements.NoError(engine.Close()) })
 	return engine
@@ -168,7 +168,7 @@ func TestEmailWorkNativeProjectionLifecycle(t *testing.T) {
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	e := emailWorkPopulationFixture(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	read := func(authority string) *emailWorkPopulation {
 		release, err := e.acquireQuerySlot(ctx)
 		requirements.NoError(err)
@@ -185,11 +185,11 @@ func TestEmailWorkNativeProjectionLifecycle(t *testing.T) {
 	assertions.Len(e.emailWorkMemo, 4)
 	for _, name := range oldNames {
 		var count int
-		err := e.db.QueryRow("SELECT COUNT(*) FROM " + name).Scan(&count)
+		err := e.db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM "+name).Scan(&count)
 		requirements.Error(err, "fifth-scope eviction drops the entire native handle")
 	}
 	var tableCount int
-	requirements.NoError(e.db.QueryRow("SELECT COUNT(*) FROM duckdb_tables() WHERE table_name LIKE '_email_work_projection_%'").Scan(&tableCount))
+	requirements.NoError(e.db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM duckdb_tables() WHERE table_name LIKE '_email_work_projection_%'").Scan(&tableCount))
 	assertions.Equal(16, tableCount)
 	incumbent := e.emailWorkMemo[0]
 	release, err := e.acquireQuerySlot(ctx)
@@ -202,7 +202,7 @@ func TestEmailWorkNativeProjectionLifecycle(t *testing.T) {
 	requirements.Error(e.materializeEmailWorkPopulation(ctx, uncommitted))
 	for _, name := range uncommitted.relations.names() {
 		var count int
-		requirements.Error(e.db.QueryRow("SELECT COUNT(*) FROM " + name).Scan(&count))
+		requirements.Error(e.db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM "+name).Scan(&count))
 	}
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
@@ -218,7 +218,7 @@ func TestEmailWorkNativeProjectionLifecycle(t *testing.T) {
 	replacement := read("synthetic-authority-3")
 	assertions.NotSame(incumbent, replacement)
 	assertions.Len(e.emailWorkMemo, 1, "a new publication retires old native handles")
-	requirements.NoError(e.db.QueryRow("SELECT COUNT(*) FROM duckdb_tables() WHERE table_name LIKE '_email_work_projection_%'").Scan(&tableCount))
+	requirements.NoError(e.db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM duckdb_tables() WHERE table_name LIKE '_email_work_projection_%'").Scan(&tableCount))
 	assertions.Equal(4, tableCount)
 	ownedTemp := e.tempDirectory
 	requirements.NoError(e.Close())

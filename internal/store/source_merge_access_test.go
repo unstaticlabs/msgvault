@@ -28,7 +28,7 @@ func TestSourceMergeAccessPreviewMatchesNativeVisibilityAfterTransfer(t *testing
 	requirements.NoError(err)
 	messages := map[int64]int64{}
 	for _, source := range []*store.Source{from, into} {
-		conversation, err := st.EnsureConversation(source.ID, "fixture-thread", "Fixture history")
+		conversation, err := st.EnsureConversation(t.Context(), source.ID, "fixture-thread", "Fixture history")
 		requirements.NoError(err)
 		id, err := st.UpsertMessage(&store.Message{SourceID: source.ID, ConversationID: conversation, SourceMessageID: "fixture-message", MessageType: "beeper"})
 		requirements.NoError(err)
@@ -64,13 +64,13 @@ func TestSourceMergeAccessPreviewMatchesNativeVisibilityAfterTransfer(t *testing
 		cfg.Auth.APIKeys = append(cfg.Auth.APIKeys, config.APIKeyConfig{Name: email, Key: email, Role: c.role, User: email})
 	}
 	server := api.NewServerWithOptions(api.ServerOptions{Config: cfg, Store: st, UserStore: st, Engine: query.NewEngine(st.DB(), st.IsPostgreSQL()), Logger: slog.New(slog.DiscardHandler)})
-	t.Cleanup(func() { requirements.NoError(server.Shutdown(context.Background())) })
+	t.Cleanup(func() { requirements.NoError(server.Shutdown(context.WithoutCancel(t.Context()))) })
 	clientAddresses := map[string]string{}
 	for index, c := range cases {
 		clientAddresses[c.user.Email] = fmt.Sprintf("192.0.2.%d:40000", index+1)
 	}
 	get := func(email string, messageID int64) int {
-		request := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/messages/%d", messageID), nil)
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("/api/v1/messages/%d", messageID), nil)
 		request.Header.Set("Authorization", "Bearer "+email)
 		request.RemoteAddr = clientAddresses[email]
 		response := httptest.NewRecorder()
@@ -94,7 +94,7 @@ func TestSourceMergeAccessPreviewMatchesNativeVisibilityAfterTransfer(t *testing
 	// permission or a second approval step.
 	for _, index := range []int{0, 1, 6} {
 		c := cases[index]
-		request := httptest.NewRequest(http.MethodPost, "/api/v1/cli/account/merge", strings.NewReader(fmt.Sprintf(`{"from_source_id":%d,"into_source_id":%d,"dry_run":true}`, from.ID, into.ID)))
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/account/merge", strings.NewReader(fmt.Sprintf(`{"from_source_id":%d,"into_source_id":%d,"dry_run":true}`, from.ID, into.ID)))
 		request.Header.Set("Authorization", "Bearer "+c.user.Email)
 		request.Header.Set("Content-Type", "application/json")
 		response := httptest.NewRecorder()

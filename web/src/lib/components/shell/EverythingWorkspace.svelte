@@ -1,9 +1,13 @@
 <script lang="ts">
   import type { PrincipalInfo } from '../../api/generated/models';
+  import { groupRowName, type SourceInventory } from '../../explore/labels';
   import { tasksSettingsDestination } from './navigation';
-  import { Button, PageHeader, SegmentedControl } from '@kenn-io/kit-ui';
-  import { onDestroy, untrack } from 'svelte';
+  import { Button, MEDIA, PageHeader, SearchByMeaningHint } from '@kenn-io/kit-ui';
+  import { onDestroy, tick, untrack } from 'svelte';
+  import { MediaQuery } from 'svelte/reactivity';
 
+  import { getLocalEmbeddings } from '../../api/generated/api/api';
+  import type { LocalEmbeddingsStatus } from '../../api/generated/models';
   import type { APIClient } from '../../api/client';
   import { mediaReadiness } from '../../search/media-ready.svelte';
   import { reportError } from '../../telemetry/actions';
@@ -37,6 +41,7 @@
   import GroupTable from '../explore/GroupTable.svelte';
   import SelectionBar from '../explore/SelectionBar.svelte';
   import SplitPane from '../layout/SplitPane.svelte';
+  import { splitHandleSize } from '../layout/split-handle';
   import PersonTimeline from '../people/PersonTimeline.svelte';
   import SearchCoverage from '../search/SearchCoverage.svelte';
   import TranscriptHits from '../search/TranscriptHits.svelte';
@@ -52,8 +57,10 @@
   import type { EverythingSessionState } from './EverythingSessionState.svelte';
 
   type ExplorePreflight = GeneratedExplorePreflightResponse;
+  const stackedListMin = 120, stackedReaderMin = 160;
 
   interface Props {
+    sources?: SourceInventory;
     meetingContext?: { scope?: import('../../meetings/controller.svelte').MeetingPanelScope; error?: string };
     scope?: import('../../explore/models').ExploreFilter;
     conversationStart?: string;
@@ -73,6 +80,7 @@
     selectionPreflight: ExplorePreflight | undefined;
     meetingSelection: GeneratedExploreSelection | undefined;
     exportSelection: () => void;
+    onAddSource?: () => void;
     onReviewDeletion?: (mode: 'explicit' | 'all_matching') => void;
     commitNavigation: (patch: Partial<ExploreURLState>) => void;
     commitSearch: (query: string, mode: ExploreSearchMode) => void;
@@ -92,6 +100,7 @@
   }
 
   let {
+    sources = new Map(),
     meetingContext = undefined,
     scope = undefined,
     conversationStart = undefined,
@@ -111,6 +120,7 @@
     selectionPreflight,
     meetingSelection,
     exportSelection,
+    onAddSource,
     onReviewDeletion,
     commitNavigation,
     commitSearch,
@@ -128,6 +138,23 @@
     onSaveView,
     onStatusChange = () => undefined,
   }: Props = $props();
+
+  const compact = new MediaQuery(MEDIA.compact);
+  const solo = $derived(compact.current && Boolean(readingTargetKey) && !loader.error && !loader.unavailable);
+  let resultsSplit: HTMLDivElement | undefined = $state();
+  let previousSolo: boolean | undefined;
+  $effect(() => {
+    const currentSolo = solo;
+    const changed = previousSolo !== undefined && previousSolo !== currentSolo;
+    previousSolo = currentSolo;
+    if (!changed || !untrack(() => readingTargetKey)) return;
+    void tick().then(() => {
+      const focused = document.activeElement;
+      if (focused instanceof HTMLElement && focused !== document.body &&
+        (focused.checkVisibility?.({ visibilityProperty: true }) ?? !resultsSplit?.querySelector('[data-pane="primary"]')?.contains(focused))) return;
+      resultsSplit?.querySelector<HTMLButtonElement>('[data-reader-dismiss]')?.focus();
+    });
+  });
 
   const api = createExploreAPI(untrack(() => client));
   const recording = new ArchiveMessageLoader();
@@ -217,7 +244,7 @@
       session.readingGroupDetail?.kind === 'group' &&
       session.readingGroupDetail.dimension === group.dimension &&
       session.readingGroupDetail.key === group.key
-      ? session.readingGroupDetail
+      ? { ...session.readingGroupDetail, label: groupRowName(group.dimension, group.key, session.readingGroupDetail.label, group.dimension === 'source' ? sources : undefined).name }
       : undefined;
   });
 
@@ -341,14 +368,14 @@
       cursor: undefined,
       candidate_snapshot_id: undefined,
       grouping: undefined,
-      filters,
+      filters: predicate.filters,
       presentation: 'table' as const,
     };
     // Filtering by target.key does not make it the top-ranked group: every
     // co-participant/co-domain of the matching entries forms a group too, so
     // findGroupDetail resolves the exact key server-side via group_key.
     void findGroupDetail(api, detailPredicate, target.dimension, target.key, controller.signal)
-      .then((lookup) => {
+      .then(async (lookup) => {
         if (generation !== session.readingDetailGeneration || controller.signal.aborted) return;
         if (lookup.status === 'unavailable') {
           readingDetailUnavailable = lookup.unavailable;
@@ -358,6 +385,8 @@
           readingDetailError = 'The selected group is no longer available in this context.';
           return;
         }
+        const hasMeetings = target.dimension === 'participant' || target.dimension === 'domain';
+        const needsSnapshot = hasMeetings && lookup.authority.candidateSnapshotId && canonicalFingerprint(filters) !== canonicalFingerprint(predicate.filters ?? []);
         session.readingGroupDetail = {
           kind: 'group',
           dimension: target.dimension,
@@ -366,9 +395,18 @@
           count: lookup.row.count,
           estimatedBytes: lookup.row.estimated_bytes,
           latestAt: lookup.row.latest_at,
-          meetingScope: exploreMeetingScope(detailPredicate, lookup.authority).explore,
+          overview: lookup.overview,
+          meetingScope: hasMeetings && !needsSnapshot ? exploreMeetingScope({ ...detailPredicate, filters }, lookup.authority).explore : undefined,
         };
         session.readingDetailFingerprint = loadedKey;
+        if (!needsSnapshot) return;
+        try {
+          const narrowed = await api.explore({ ...detailPredicate, filters, limit: 1 }, controller.signal);
+          if (generation !== session.readingDetailGeneration || controller.signal.aborted || narrowed.status === 'unavailable') return;
+          session.readingGroupDetail = { ...session.readingGroupDetail, meetingScope: exploreMeetingScope({ ...detailPredicate, filters }, narrowed.result).explore };
+        } catch {
+          // The group overview is still available without meeting authority.
+        }
       })
       .catch((cause: unknown) => {
         if (generation !== session.readingDetailGeneration || controller.signal.aborted) return;
@@ -419,6 +457,25 @@
   function reloadGroupMeetings(): void {
     session.readingDetailFingerprint = '';
     readingDetailRetryRevision += 1;
+  }
+
+  let localSetup = $state<LocalEmbeddingsStatus>();
+  const localSearchOff = $derived(localSetup && localSetup.provider !== 'configured' && !localSetup.enabled && !localSetup.running && localSetup.phase === 'idle' && !loader.loading && Boolean(loader.result) && Boolean(exploreState.current.query.trim()));
+  $effect(() => {
+    localSetup = undefined;
+    if (!enabled || exploreState.current.workspace !== 'everything' || exploreState.current.searchMode !== 'full_text') return;
+    const controller = new AbortController();
+    const load = () => void getLocalEmbeddings({ ...client, signal: controller.signal }).then(({ data, response }) => {
+      if (!controller.signal.aborted && response.ok) localSetup = data;
+    }).catch(() => undefined);
+    load();
+    // Another tab may have turned search on while this one was in the background.
+    window.addEventListener('focus', load);
+    return () => { controller.abort(); window.removeEventListener('focus', load); };
+  });
+  // Settings runs and follows the setup; the hint only opens it.
+  function openSearchSettings(): void {
+    commitNavigation({ workspace: 'settings', settingsCategory: 'overview', settingsAuthority: '', selectedRow: null, conversationAnchor: null });
   }
 
   const coverageFiltersFingerprint = $derived(canonicalFingerprint(exploreState.current.filters));
@@ -725,6 +782,9 @@
     class="results-split"
     class:results-split--open={Boolean(readingTargetKey)}
     class:results-split--right={previewRight}
+    class:results-split--solo={solo}
+    style:min-height={scope && readingTargetKey && !previewRight && !solo ? `${stackedListMin + stackedReaderMin + splitHandleSize}px` : undefined}
+    bind:this={resultsSplit}
     bind:clientWidth={resultsWidth}
   >
     <SplitPane
@@ -732,8 +792,8 @@
       storageKey={previewRight ? 'msgvault.reading-pane.right-size' : 'msgvault.reading-pane.size'}
       orientation={previewRight ? 'horizontal' : 'vertical'}
       initialFraction={previewRight ? 0.45 : 0.55}
-      minPrimary={previewRight ? 360 : 120}
-      minSecondary={previewRight ? 400 : 160}
+      minPrimary={previewRight ? 360 : stackedListMin}
+      minSecondary={previewRight ? 400 : stackedReaderMin}
       collapsed={!readingTargetKey}
     >
       {#snippet primary()}
@@ -751,7 +811,7 @@
             <h2 class="results-heading">Results <span class="count" aria-live="polite">{countLabel}</span></h2>
           {/if}
           {#if exploreState.current.groupingChain.length > 0}
-            <GroupTable
+            <GroupTable {sources}
               rows={loader.groupRows}
               dimension={exploreState.current.groupingChain[0]!}
               loading={loader.loading}
@@ -804,6 +864,7 @@
               />
             {:else}
               <EverythingTable
+                {onAddSource}
                 rows={loader.rows}
                 selection={scope ? undefined : selection}
                 columns={exploreState.current.columns}
@@ -865,6 +926,7 @@
             savedViewID={exploreState.current.savedViewID}
             savedViewRevision={exploreState.current.savedViewRevision}
             onClose={closeReadingPane}
+            back={solo}
             {onOpenMeeting}
             onReloadMeetings={reloadGroupMeetings}
             onOpenSettings={() => commitNavigation(tasksSettingsDestination())}
@@ -879,9 +941,18 @@
     </SplitPane>
   </div>
 
+  {#if localSearchOff && localSetup}
+    <div class="local-search-hint">
+      <SearchByMeaningHint onturnon={openSearchSettings} />
+    </div>
+  {/if}
+
 </svelte:element>
 
 <style>
+  .local-search-hint { margin: 0; line-height: 1.45; }
+  .local-search-hint :global(.kit-search-by-meaning-hint) { font-size: var(--font-size-xs); text-wrap: balance; }
+  .local-search-hint :global(button) { text-decoration: underline; }
   .everything-workspace {
     display: flex;
     width: 100%;
@@ -930,11 +1001,29 @@
   }
 
   .results-split {
+    contain: size;
     display: flex;
     min-width: 0;
     min-height: 200px;
     flex: 1;
     overflow: hidden;
+  }
+
+  .results-split--solo :global([data-split-pane]) { position: relative; }
+  .results-split--solo :global([data-pane='primary']) {
+    position: absolute;
+    inset: 0;
+    visibility: hidden;
+  }
+  .results-split--solo :global(.handle-reset) { display: none; }
+  .results-split.results-split--solo :global([data-pane='secondary']) {
+    flex-grow: 1;
+    flex-shrink: 1;
+    border: 0;
+  }
+  .results-split--solo :global(.reading-pane) {
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-md);
   }
 
   .results-primary {

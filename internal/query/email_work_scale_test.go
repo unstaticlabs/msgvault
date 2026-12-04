@@ -1,7 +1,6 @@
 package query
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -29,12 +28,12 @@ func emailWorkScaleFixture(t *testing.T) *DuckDBEngine {
 		if spec.dataset == "messages" {
 			pattern = filepath.Join(e.analyticsDir, "messages", "*", "*.parquet")
 		}
-		err := e.db.QueryRow("SELECT file FROM glob(?) LIMIT 1", pattern).Scan(&original)
+		err := e.db.QueryRowContext(t.Context(), "SELECT file FROM glob(?) LIMIT 1", pattern).Scan(&original)
 		require.NoError(t, err)
 		matches := []string{original}
 		output := filepath.Join(filepath.Dir(matches[0]), "scale.parquet")
 		statement := fmt.Sprintf("COPY (WITH base AS (SELECT * FROM read_parquet('%s')) SELECT * FROM base UNION ALL %s) TO '%s' (FORMAT PARQUET)", matches[0], spec.selectSQL, output)
-		_, err = e.db.Exec(statement)
+		_, err = e.db.ExecContext(t.Context(), statement)
 		require.NoError(t, err)
 		require.NoError(t, os.Remove(matches[0]))
 	}
@@ -53,7 +52,7 @@ func TestEmailWorkLargeScopeReusesPublication(t *testing.T) {
 	checks := assert.New(t)
 	must := require.New(t)
 	e := emailWorkScaleFixture(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	read := func() *emailWorkPopulation {
 		release, err := e.acquireQuerySlot(ctx)
 		must.NoError(err)

@@ -42,21 +42,21 @@ func TestEmailWorkMemberBodyRejectsReusedNativeID(t *testing.T) {
 			requirements.NoError(st.InitSchema())
 			source, err := st.GetOrCreateSource("gmail", "qa-copy@example.test")
 			requirements.NoError(err)
-			conversation, err := st.EnsureConversation(source.ID, "qa-thread", "[QA]")
+			conversation, err := st.EnsureConversation(t.Context(), source.ID, "qa-thread", "[QA]")
 			requirements.NoError(err)
 			message := &store.Message{SourceID: source.ID, ConversationID: conversation, SourceMessageID: "original", MessageType: "email", Subject: sql.NullString{String: "[QA] Original", Valid: true}}
 			id, err := st.UpsertMessage(message)
 			requirements.NoError(err)
-			seed, err := st.EmailWorkSeedForMessage(context.Background(), id)
+			seed, err := st.EmailWorkSeedForMessage(t.Context(), id)
 			requirements.NoError(err)
 			var engine query.Engine
 			if withEngine {
 				engine = query.NewEngine(st.DB(), st.IsPostgreSQL())
 			}
 			daemon := api.NewServerWithOptions(api.ServerOptions{Config: &config.Config{Server: config.ServerConfig{APIKey: "synthetic-work-key"}}, Store: &storeAPIAdapter{store: st}, Engine: engine, Logger: slog.New(slog.DiscardHandler)})
-			t.Cleanup(func() { requirements.NoError(daemon.Shutdown(context.Background())) })
+			t.Cleanup(func() { requirements.NoError(daemon.Shutdown(context.WithoutCancel(t.Context()))) })
 			fetch := func(uid string) *httptest.ResponseRecorder {
-				request := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/messages/%d?expected_message_uid=%s", id, uid), nil)
+				request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("/api/v1/messages/%d?expected_message_uid=%s", id, uid), nil)
 				request.Header.Set("X-Api-Key", "synthetic-work-key")
 				response := httptest.NewRecorder()
 				daemon.Router().ServeHTTP(response, request)
@@ -65,14 +65,14 @@ func TestEmailWorkMemberBodyRejectsReusedNativeID(t *testing.T) {
 			first := fetch(seed.UID)
 			requirements.Equal(http.StatusOK, first.Code, first.Body.String())
 			assertions.Contains(first.Body.String(), "[QA] Original")
-			_, err = st.DB().Exec("DELETE FROM messages WHERE id=?", id)
+			_, err = st.DB().ExecContext(t.Context(), "DELETE FROM messages WHERE id=?", id)
 			requirements.NoError(err)
 			message.SourceMessageID = "replacement"
 			message.Subject.String = "[QA] Unrelated replacement"
 			replacement, err := st.UpsertMessage(message)
 			requirements.NoError(err)
 			requirements.Equal(id, replacement, "real SQLite maximum-ID reuse")
-			current, err := st.EmailWorkSeedForMessage(context.Background(), id)
+			current, err := st.EmailWorkSeedForMessage(t.Context(), id)
 			requirements.NoError(err)
 			requirements.NotEqual(seed.UID, current.UID)
 			old := fetch(seed.UID)
@@ -102,8 +102,8 @@ func (s *emailWorkHTTPNativeStore) GetArchivedMessageRaw(ctx context.Context, id
 	return s.storeAPIAdapter.GetArchivedMessageRaw(ctx, id)
 }
 
-func (s *emailWorkHTTPNativeStore) RefreshIdentityDatasets(context.Context) (int64, error) {
-	if _, err := buildCache(s.dbPath, s.cache, false); err != nil {
+func (s *emailWorkHTTPNativeStore) RefreshIdentityDatasets(ctx context.Context) (int64, error) {
+	if _, err := buildCache(ctx, s.dbPath, s.cache, false); err != nil {
 		return 0, err
 	}
 	state, err := query.ReadCacheSyncState(s.cache)
@@ -116,7 +116,7 @@ func (s *emailWorkHTTPNativeStore) RefreshIdentityDatasets(context.Context) (int
 func TestEmailWorkRecoveryThroughAuthenticatedNativeHTTP(t *testing.T) {
 	requirements := require.New(t)
 	assertions := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	root := t.TempDir()
 	dbPath, cache := filepath.Join(root, "synthetic.db"), filepath.Join(root, "cache")
 	st, err := store.Open(dbPath)
@@ -129,7 +129,7 @@ func TestEmailWorkRecoveryThroughAuthenticatedNativeHTTP(t *testing.T) {
 		source, err := st.GetOrCreateSource("gmail", fmt.Sprintf("qa-%d@example.test", i))
 		requirements.NoError(err)
 		sourceIDs = append(sourceIDs, source.ID)
-		conversation, err := st.EnsureConversation(source.ID, "qa-thread", "[QA]")
+		conversation, err := st.EnsureConversation(t.Context(), source.ID, "qa-thread", "[QA]")
 		requirements.NoError(err)
 		id, err := st.PersistMessage(&store.MessagePersistData{Message: &store.Message{SourceID: source.ID, ConversationID: conversation, SourceMessageID: fmt.Sprintf("original-%d", i), MessageType: "email", SentAt: sql.NullTime{Time: time.Date(2026, 1, 1, 12, i, 0, 0, time.UTC), Valid: true}}, RawMIME: []byte(fmt.Sprintf("Message-ID: <original-%d@example.test>\r\n\r\n[QA]", i))})
 		requirements.NoError(err)
@@ -137,9 +137,9 @@ func TestEmailWorkRecoveryThroughAuthenticatedNativeHTTP(t *testing.T) {
 		requirements.NoError(err)
 		targets = append(targets, store.EmailWorkActionTarget{UID: seed.UID, SourceID: source.ID})
 	}
-	_, err = buildCache(dbPath, cache, true)
+	_, err = buildCache(t.Context(), dbPath, cache, true)
 	requirements.NoError(err)
-	engine, err := query.NewDuckDBEngine(cache, dbPath, nil)
+	engine, err := query.NewDuckDBEngine(t.Context(), cache, dbPath, nil)
 	requirements.NoError(err)
 	defer func() { requirements.NoError(engine.Close()) }()
 	native := &emailWorkHTTPNativeStore{storeAPIAdapter: &storeAPIAdapter{store: st, analyticsDir: cache}, dbPath: dbPath, cache: cache}
@@ -152,7 +152,7 @@ func TestEmailWorkRecoveryThroughAuthenticatedNativeHTTP(t *testing.T) {
 	post := func(path, key string, body any) *httptest.ResponseRecorder {
 		payload, err := json.Marshal(body)
 		requirements.NoError(err)
-		request := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(payload))
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, bytes.NewReader(payload))
 		request.Header.Set("X-Api-Key", key)
 		request.Header.Set("Content-Type", "application/json")
 		response := httptest.NewRecorder()
@@ -249,7 +249,7 @@ func TestEmailWorkRecoveryThroughAuthenticatedNativeHTTP(t *testing.T) {
 	requirements.NoError(st.UpsertMessageRaw(firstCopy.Member.MessageID, originalRaw))
 	retryManifest, _ := readExport(exportRequest)
 	assertions.Equal("complete", retryManifest.State, "unchanged raw retries remain exportable")
-	_, err = st.DB().Exec("DELETE FROM message_raw WHERE message_id=?", firstCopy.Member.MessageID)
+	_, err = st.DB().ExecContext(t.Context(), "DELETE FROM message_raw WHERE message_id=?", firstCopy.Member.MessageID)
 	requirements.NoError(err)
 	partial, partialFiles := readExport(exportRequest)
 	assertions.Equal("partial", partial.State)
@@ -380,17 +380,17 @@ func TestEmailWorkRecoveryThroughAuthenticatedNativeHTTP(t *testing.T) {
 	requirements.True(ok, reopenedRow)
 	assertions.Equal("unknown", reopenedSummary["state"], "undo preserves the underlying uncertainty instead of inventing a reply")
 	var lastID int64
-	requirements.NoError(st.DB().QueryRow("SELECT MAX(id) FROM messages").Scan(&lastID))
+	requirements.NoError(st.DB().QueryRowContext(t.Context(), "SELECT MAX(id) FROM messages").Scan(&lastID))
 	oldSeed, err := st.EmailWorkSeedForMessage(ctx, lastID)
 	requirements.NoError(err)
 	var replacementConversation int64
-	requirements.NoError(st.DB().QueryRow("SELECT conversation_id FROM messages WHERE id=?", lastID).Scan(&replacementConversation))
+	requirements.NoError(st.DB().QueryRowContext(t.Context(), "SELECT conversation_id FROM messages WHERE id=?", lastID).Scan(&replacementConversation))
 	native.beforeRaw = func(id int64) {
 		if id != lastID {
 			return
 		}
 		native.beforeRaw = nil
-		_, err := st.DB().Exec("DELETE FROM messages WHERE id=?", id)
+		_, err := st.DB().ExecContext(t.Context(), "DELETE FROM messages WHERE id=?", id)
 		requirements.NoError(err)
 		replacement, err := st.PersistMessage(&store.MessagePersistData{Message: &store.Message{SourceID: sourceIDs[1], SourceMessageID: "replacement-export", ConversationID: replacementConversation, MessageType: "email"}, RawMIME: []byte("Message-ID: <unrelated-export@example.test>\r\n\r\n[QA] Replacement must not leak")})
 		requirements.NoError(err)
@@ -415,7 +415,7 @@ func nativeEmailWorkMCPCaller(t *testing.T, daemon *api.Server) func(string, str
 	client, err := daemonclient.New(daemonclient.Config{URL: endpoint.URL, APIKey: "synthetic-member", HTTPClient: endpoint.Client()})
 	requirements.NoError(err)
 	ctx, cancel := context.WithCancel(t.Context())
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
 	requirements.NoError(err)
 	addr := listener.Addr().String()
 	requirements.NoError(listener.Close())
@@ -425,7 +425,7 @@ func nativeEmailWorkMCPCaller(t *testing.T, daemon *api.Server) func(string, str
 	}()
 	t.Cleanup(func() { cancel(); requirements.ErrorIs(<-done, context.Canceled) })
 	requirements.Eventually(func() bool {
-		connection, err := net.Dial("tcp", addr)
+		connection, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
 		if err != nil {
 			return false
 		}
@@ -467,7 +467,7 @@ func TestEmailWorkLegacySignedIDsThroughNativeExport(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			r := require.New(t)
 			a := assert.New(t)
-			ctx := context.Background()
+			ctx := t.Context()
 			if mode == "csv" {
 				t.Setenv("MSGVAULT_FORCE_CSV_SNAPSHOT", "1")
 			}
@@ -476,12 +476,12 @@ func TestEmailWorkLegacySignedIDsThroughNativeExport(t *testing.T) {
 			st, dbPath := testutil.NewLegacyNullableSQLiteEmailStore(t)
 			source, err := st.GetOrCreateSource("gmail", "qa-legacy-export@example.test")
 			r.NoError(err)
-			conv, err := st.EnsureConversation(source.ID, "legacy-thread", "[QA] Legacy copies")
+			conv, err := st.EnsureConversation(t.Context(), source.ID, "legacy-thread", "[QA] Legacy copies")
 			r.NoError(err)
 			for _, id := range []int64{-7, 0, 10} {
-				_, err = st.DB().Exec(`INSERT INTO messages(id,source_id,conversation_id,source_message_id,message_type,sent_at) VALUES (?,?,?,?,NULL,?)`, id, source.ID, conv, fmt.Sprintf("legacy-%d", id), "2026-01-01T12:00:00Z")
+				_, err = st.DB().ExecContext(t.Context(), `INSERT INTO messages(id,source_id,conversation_id,source_message_id,message_type,sent_at) VALUES (?,?,?,?,NULL,?)`, id, source.ID, conv, fmt.Sprintf("legacy-%d", id), "2026-01-01T12:00:00Z")
 				r.NoError(err)
-				_, err = st.DB().Exec(`INSERT INTO message_raw(message_id,raw_data,raw_format,compression) VALUES (?,?,'mime',NULL)`, id, []byte(fmt.Sprintf("Message-ID: <legacy-%d@example.test>\r\nIn-Reply-To: <legacy-root@example.test>\r\n\r\n[QA] copy %d", id, id)))
+				_, err = st.DB().ExecContext(t.Context(), `INSERT INTO message_raw(message_id,raw_data,raw_format,compression) VALUES (?,?,'mime',NULL)`, id, []byte(fmt.Sprintf("Message-ID: <legacy-%d@example.test>\r\nIn-Reply-To: <legacy-root@example.test>\r\n\r\n[QA] copy %d", id, id)))
 				r.NoError(err)
 			}
 			prepared, err := st.BackfillEmailLinkage(ctx, source.ID, 10)
@@ -490,9 +490,9 @@ func TestEmailWorkLegacySignedIDsThroughNativeExport(t *testing.T) {
 			r.True(prepared.Done)
 			seed, err := st.EmailWorkSeedForMessage(ctx, 0)
 			r.NoError(err)
-			_, err = buildCache(dbPath, cache, true)
+			_, err = buildCache(t.Context(), dbPath, cache, true)
 			r.NoError(err)
-			engine, err := query.NewDuckDBEngine(cache, dbPath, st.DB())
+			engine, err := query.NewDuckDBEngine(t.Context(), cache, dbPath, st.DB())
 			r.NoError(err)
 			defer func() { r.NoError(engine.Close()) }()
 			work := query.ExploreRequest{Context: query.Context{RowUnit: query.RowUnitEmailWork, WorkAuthorityKey: "synthetic-legacy"}}
@@ -514,7 +514,7 @@ func TestEmailWorkLegacySignedIDsThroughNativeExport(t *testing.T) {
 			defer func() { r.NoError(daemon.Shutdown(ctx)) }()
 			payload, err := json.Marshal(api.EmailWorkExportRequest{UID: seed.UID, CacheRevision: members.CacheRevision})
 			r.NoError(err)
-			request := httptest.NewRequest(http.MethodPost, "/api/v1/explore/email-work/export", bytes.NewReader(payload))
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/explore/email-work/export", bytes.NewReader(payload))
 			request.Header.Set("X-Api-Key", "synthetic-legacy")
 			request.Header.Set("Content-Type", "application/json")
 			response := httptest.NewRecorder()
@@ -545,11 +545,11 @@ func TestEmailWorkLegacySignedIDsThroughNativeExport(t *testing.T) {
 				a.Equal(raw, files[copy.Filename])
 			}
 			a.ElementsMatch([]int64{-7, 0, 10}, exported)
-			_, err = st.DB().Exec(`DELETE FROM messages WHERE id=0`)
+			_, err = st.DB().ExecContext(t.Context(), `DELETE FROM messages WHERE id=0`)
 			r.NoError(err)
 			_, err = engine.EmailWorkMembers(ctx, query.EmailWorkMembersRequest{Explore: work, UID: seed.UID})
 			r.ErrorIs(err, store.ErrEmailWorkAliasGone)
-			_, err = st.DB().Exec(`INSERT INTO messages(id,source_id,conversation_id,source_message_id,message_type,sent_at) VALUES (0,?,?,?,'email',?)`, source.ID, conv, "replacement-zero", "2026-01-01T12:00:00Z")
+			_, err = st.DB().ExecContext(t.Context(), `INSERT INTO messages(id,source_id,conversation_id,source_message_id,message_type,sent_at) VALUES (0,?,?,?,'email',?)`, source.ID, conv, "replacement-zero", "2026-01-01T12:00:00Z")
 			r.NoError(err)
 			r.NoError(st.UpsertMessageRaw(0, []byte("Message-ID: <replacement@example.test>\r\n\r\n[QA] Replacement")))
 			fresh, err := st.EmailWorkSeedForMessage(ctx, 0)

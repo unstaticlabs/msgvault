@@ -62,9 +62,9 @@ func newFixture(t *testing.T, sourceMessageIDs ...string) *fixture {
 
 	source, err := st.GetOrCreateSource("gmail", "alice@example.com")
 	require.NoError(err)
-	conv, err := st.EnsureConversation(source.ID, "thread-a", "Thread A")
+	conv, err := st.EnsureConversation(t.Context(), source.ID, "thread-a", "Thread A")
 	require.NoError(err)
-	inbox, err := st.EnsureLabel(source.ID, "INBOX", "INBOX", "system")
+	inbox, err := st.EnsureLabel(t.Context(), source.ID, "INBOX", "INBOX", "system")
 	require.NoError(err)
 
 	f := &fixture{t: t, store: st, source: source, inbox: inbox, rows: map[string]int64{}}
@@ -77,7 +77,7 @@ func newFixture(t *testing.T, sourceMessageIDs ...string) *fixture {
 			SizeEstimate:    1024,
 		})
 		require.NoError(err)
-		require.NoError(st.AddMessageLabels(rowID, []int64{inbox}))
+		require.NoError(st.AddMessageLabels(t.Context(), rowID, []int64{inbox}))
 		f.rows[id] = rowID
 	}
 	return f
@@ -89,7 +89,7 @@ func (f *fixture) stillInInbox() []string {
 	var out []string
 	for id, rowID := range f.rows {
 		var count int
-		err := f.store.DB().QueryRow(f.store.Rebind(`
+		err := f.store.DB().QueryRowContext(f.t.Context(), f.store.Rebind(`
 			SELECT COUNT(*) FROM message_labels ml
 			JOIN labels l ON l.id = ml.label_id
 			WHERE ml.message_id = ? AND l.name = 'INBOX'
@@ -110,7 +110,7 @@ func TestArchiveDropsLocalInboxLabel(t *testing.T) {
 	provider := &fakeProvider{}
 
 	result, err := inboxarchive.New(provider, f.store).
-		Archive(context.Background(), f.source, []string{"msg-1", "msg-2"})
+		Archive(t.Context(), f.source, []string{"msg-1", "msg-2"})
 	require.NoError(err)
 
 	assert.Equal(2, result.Requested)
@@ -134,7 +134,7 @@ func TestArchiveConvergesEachChunkBeforeTheNext(t *testing.T) {
 
 	result, err := inboxarchive.New(provider, f.store).
 		WithChunkSize(2).
-		Archive(context.Background(), f.source,
+		Archive(t.Context(), f.source,
 			[]string{"msg-1", "msg-2", "msg-3", "msg-4", "msg-5"})
 
 	require.Error(err, "the third chunk was refused")
@@ -155,10 +155,10 @@ func TestArchiveIsIdempotent(t *testing.T) {
 	archiver := inboxarchive.New(provider, f.store)
 	ids := []string{"msg-1", "msg-2"}
 
-	_, err := archiver.Archive(context.Background(), f.source, ids)
+	_, err := archiver.Archive(t.Context(), f.source, ids)
 	require.NoError(err)
 
-	second, err := archiver.Archive(context.Background(), f.source, ids)
+	second, err := archiver.Archive(t.Context(), f.source, ids)
 	require.NoError(err, "re-archiving an already archived message is not an error")
 	assert.Equal(2, second.Archived)
 	assert.Empty(f.stillInInbox())
@@ -174,7 +174,7 @@ func TestArchiveReportsPerMessageFailures(t *testing.T) {
 	}
 
 	result, err := inboxarchive.New(provider, f.store).
-		Archive(context.Background(), f.source, []string{"msg-1", "msg-2", "msg-3"})
+		Archive(t.Context(), f.source, []string{"msg-1", "msg-2", "msg-3"})
 	require.NoError(err)
 
 	assert.Equal(2, result.Archived)
@@ -201,7 +201,7 @@ func TestArchiveYieldsBetweenChunks(t *testing.T) {
 			checks++
 			return true
 		}).
-		Archive(context.Background(), f.source,
+		Archive(t.Context(), f.source,
 			[]string{"msg-1", "msg-2", "msg-3", "msg-4"})
 
 	require.NoError(err, "yielding is not a failure")
@@ -218,7 +218,7 @@ func TestArchiveHonoursContextCancellation(t *testing.T) {
 	require := require.New(t)
 
 	f := newFixture(t, "msg-1", "msg-2")
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
 	provider := &fakeProvider{}

@@ -69,7 +69,7 @@ func newRoleTestServer(t *testing.T) *Server {
 	}
 	srv := NewServer(cfg, nil, nil, testLogger())
 	t.Cleanup(func() {
-		require.NoError(t, srv.Shutdown(context.Background()))
+		require.NoError(t, srv.Shutdown(context.WithoutCancel(t.Context())))
 	})
 	return srv
 }
@@ -146,7 +146,7 @@ func TestNamedKeyCollidingWithServerKeyIsIgnored(t *testing.T) {
 	}
 	srv := NewServer(cfg, nil, nil, testLogger())
 	t.Cleanup(func() {
-		require.NoError(srv.Shutdown(context.Background()))
+		require.NoError(srv.Shutdown(context.WithoutCancel(t.Context())))
 	})
 	principal, ok := srv.principalForAPIKey("shared-secret-value")
 	require.True(ok)

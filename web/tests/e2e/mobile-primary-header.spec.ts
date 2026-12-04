@@ -83,9 +83,15 @@ for (const width of [320, 390]) {
       const buttonBounds = await chip.getByRole('button').boundingBox();
       expect(buttonBounds!.x + buttonBounds!.width).toBeLessThanOrEqual(width);
     }
+    const filtersButton = page.getByRole('button', { name: 'Filter', exact: true });
+    const filtersBox = await filtersButton.boundingBox();
+    expect(filtersBox!.x + filtersBox!.width).toBeLessThanOrEqual(width);
     const row = page.locator('[data-row-key]').first();
     await expect(row.locator('.work-account')).toHaveText(account);
     await expect(row.getByTestId('identity-badge')).toHaveText(`Via: ${identity}`);
+    const rowTitle = await row.locator('.cell--title').boundingBox();
+    const accountLabel = await row.locator('.work-account').boundingBox();
+    expect(rowTitle!.y + rowTitle!.height).toBeLessThanOrEqual(accountLabel!.y);
     for (const label of [row.locator('.work-account'), row.getByTestId('identity-badge')]) {
       const geometry = await label.evaluate((element) => {
         const rect = element.getBoundingClientRect();
@@ -101,6 +107,11 @@ for (const width of [320, 390]) {
     }
     await chips.filter({ hasText: 'Related email' }).getByRole('button').click();
     await expect(chips).toHaveCount(2);
-    await expect(page.getByRole('checkbox', { name: 'Group related email' })).not.toBeChecked();
+    await filtersButton.click();
+    const filterDialog = page.getByRole('dialog', { name: 'Filter', exact: true });
+    const groupMail = filterDialog.getByRole('checkbox', { name: 'Group related email' });
+    await expect(groupMail).not.toBeChecked();
+    await groupMail.check();
+    await expect(chips.filter({ hasText: 'Related email' })).toHaveCount(1);
   });
 }

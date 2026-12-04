@@ -29,14 +29,14 @@ func newLabelFixture(t *testing.T) *labelFixture {
 	require.NoError(err)
 	other, err := st.GetOrCreateSource("gmail", "bob@example.com")
 	require.NoError(err)
-	conv, err := st.EnsureConversation(source.ID, "thread-a", "Thread A")
+	conv, err := st.EnsureConversation(t.Context(), source.ID, "thread-a", "Thread A")
 	require.NoError(err)
-	otherConv, err := st.EnsureConversation(other.ID, "thread-b", "Thread B")
+	otherConv, err := st.EnsureConversation(t.Context(), other.ID, "thread-b", "Thread B")
 	require.NoError(err)
 
-	inbox, err := st.EnsureLabel(source.ID, "INBOX", "INBOX", "system")
+	inbox, err := st.EnsureLabel(t.Context(), source.ID, "INBOX", "INBOX", "system")
 	require.NoError(err)
-	work, err := st.EnsureLabel(source.ID, "Label_1", "Work", "user")
+	work, err := st.EnsureLabel(t.Context(), source.ID, "Label_1", "Work", "user")
 	require.NoError(err)
 
 	f := &labelFixture{
@@ -52,7 +52,7 @@ func newLabelFixture(t *testing.T) *labelFixture {
 	f.add("msg-4", source.ID, conv, work)
 
 	// Bob has a message with the same source_message_id, to prove scoping.
-	bobInbox, err := st.EnsureLabel(other.ID, "INBOX", "INBOX", "system")
+	bobInbox, err := st.EnsureLabel(t.Context(), other.ID, "INBOX", "INBOX", "system")
 	require.NoError(err)
 	f.add("msg-1", other.ID, otherConv, bobInbox)
 
@@ -69,7 +69,7 @@ func (f *labelFixture) add(sourceMessageID string, sourceID, convID int64, label
 		SizeEstimate:    1024,
 	})
 	require.NoError(f.t, err)
-	require.NoError(f.t, f.store.AddMessageLabels(id, labelIDs))
+	require.NoError(f.t, f.store.AddMessageLabels(f.t.Context(), id, labelIDs))
 	if sourceID == f.source.ID {
 		f.rowByID[sourceMessageID] = id
 	}
@@ -78,7 +78,7 @@ func (f *labelFixture) add(sourceMessageID string, sourceID, convID int64, label
 // labels reads the label names still linked to one of alice's messages.
 func (f *labelFixture) labels(sourceMessageID string) []string {
 	f.t.Helper()
-	rows, err := f.store.DB().Query(f.store.Rebind(`
+	rows, err := f.store.DB().QueryContext(f.t.Context(), f.store.Rebind(`
 		SELECT l.name FROM message_labels ml
 		JOIN labels l ON l.id = ml.label_id
 		WHERE ml.message_id = ?
@@ -176,9 +176,9 @@ func TestSourceMessageIDsMissingRFC822ID(t *testing.T) {
 	require.NoError(err)
 	other, err := st.GetOrCreateSource("imap", "bob@example.com")
 	require.NoError(err)
-	conv, err := st.EnsureConversation(source.ID, "thread-a", "Thread A")
+	conv, err := st.EnsureConversation(t.Context(), source.ID, "thread-a", "Thread A")
 	require.NoError(err)
-	otherConv, err := st.EnsureConversation(other.ID, "thread-b", "Thread B")
+	otherConv, err := st.EnsureConversation(t.Context(), other.ID, "thread-b", "Thread B")
 	require.NoError(err)
 
 	add := func(sourceID, convID int64, sourceMessageID, rfc822 string) {

@@ -46,9 +46,9 @@ func TestExecutableStateRejectsWhatTheStoreWouldNotPersist(t *testing.T) {
 	}{
 		{
 			name:    "unsupported schema version",
-			view:    store.SavedView{ID: 1, SchemaVersion: 3, CanonicalState: json.RawMessage(`{}`)},
+			view:    store.SavedView{ID: 1, SchemaVersion: store.CurrentSavedViewSchemaVersion + 1, CanonicalState: json.RawMessage(`{}`)},
 			wantErr: store.ErrSavedViewUnsupportedSchemaVersion,
-			message: "schema version 3",
+			message: "schema version " + strconv.Itoa(store.CurrentSavedViewSchemaVersion+1),
 		},
 		{
 			name:    "malformed state",
@@ -134,9 +134,9 @@ func TestExecutableStateRejectsNonExecutableDefinitions(t *testing.T) {
 	}{
 		{
 			name:    "unsupported schema version",
-			view:    store.SavedView{ID: 1, SchemaVersion: 3, CanonicalState: json.RawMessage(`{}`)},
+			view:    store.SavedView{ID: 1, SchemaVersion: store.CurrentSavedViewSchemaVersion + 1, CanonicalState: json.RawMessage(`{}`)},
 			wantErr: store.ErrSavedViewUnsupportedSchemaVersion,
-			message: "schema version 3",
+			message: "schema version " + strconv.Itoa(store.CurrentSavedViewSchemaVersion+1),
 		},
 		{
 			name:    "malformed state",

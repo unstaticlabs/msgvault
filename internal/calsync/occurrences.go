@@ -51,15 +51,15 @@ func (s *Syncer) refreshOccurrences(ctx context.Context, src *store.Source, cal 
 	coverage.Complete = false
 	coverage.Status = "refreshing"
 	cfg.Coverage = coverage
-	publishStatus := func(status string) error {
+	publishStatus := func(ctx context.Context, status string) error {
 		coverage.Status = status
-		return s.store.UpdateSourceSyncConfig(src.ID, buildSourceConfigJSON(cfg))
+		return s.store.UpdateSourceSyncConfig(ctx, src.ID, buildSourceConfigJSON(cfg))
 	}
-	if err := publishStatus("refreshing"); err != nil {
+	if err := publishStatus(ctx, "refreshing"); err != nil {
 		return err
 	}
 	fail := func(err error) error {
-		if statusErr := publishStatus("incomplete"); statusErr != nil {
+		if statusErr := publishStatus(context.WithoutCancel(ctx), "incomplete"); statusErr != nil {
 			return fmt.Errorf("%w; record incomplete coverage: %w", err, statusErr)
 		}
 		return err
@@ -110,28 +110,28 @@ func (s *Syncer) refreshOccurrences(ctx context.Context, src *store.Source, cal 
 		if expanded[deriveSourceMessageID(event)] {
 			continue
 		}
-		if _, _, err := s.persistOne(src.ID, cal, event, result); err != nil {
+		if _, _, err := s.persistOne(ctx, src.ID, cal, event, result); err != nil {
 			return fail(fmt.Errorf("persist deferred exception: %w", err))
 		}
 	}
 	for _, event := range events {
-		if _, _, err := s.persistOne(src.ID, cal, event, result); err != nil {
+		if _, _, err := s.persistOne(ctx, src.ID, cal, event, result); err != nil {
 			return fail(fmt.Errorf("persist expanded occurrence: %w", err))
 		}
 	}
-	if err := s.supersedeMissingOccurrences(src.ID, start, end, observed, now, cal.TimeZone); err != nil {
+	if err := s.supersedeMissingOccurrences(ctx, src.ID, start, end, observed, now, cal.TimeZone); err != nil {
 		return fail(err)
 	}
 	coverage.Start = start.UTC().Format(time.RFC3339)
 	coverage.End = end.UTC().Format(time.RFC3339)
 	coverage.RefreshedAt = now.Format(time.RFC3339)
 	coverage.Complete = true
-	return publishStatus("complete")
+	return publishStatus(ctx, "complete")
 }
 
 // A failed or partial master traversal also invalidates availability claims.
-func (s *Syncer) markCalendarIncomplete(sourceID int64) error {
-	src, err := s.store.GetSourceByID(sourceID)
+func (s *Syncer) markCalendarIncomplete(ctx context.Context, sourceID int64) error {
+	src, err := s.store.GetSourceByIDContext(ctx, sourceID)
 	if err != nil {
 		return err
 	}
@@ -142,17 +142,17 @@ func (s *Syncer) markCalendarIncomplete(sourceID int64) error {
 	cfg.Coverage.Complete = false
 	cfg.Coverage.Status = "incomplete"
 	cfg.Coverage.AttemptedAt = time.Now().UTC().Format(time.RFC3339)
-	return s.store.UpdateSourceSyncConfig(sourceID, buildSourceConfigJSON(cfg))
+	return s.store.UpdateSourceSyncConfig(ctx, sourceID, buildSourceConfigJSON(cfg))
 }
 
 // supersedeMissingOccurrences records disappearance as archive history, not a
 // provider cancellation. Only previously active occurrences overlapping this
 // fully traversed window are candidates; one-off events and masters are kept.
-func (s *Syncer) supersedeMissingOccurrences(sourceID int64, start, end time.Time, observed map[string]bool, now time.Time, calendarTimeZone string) (result error) {
+func (s *Syncer) supersedeMissingOccurrences(ctx context.Context, sourceID int64, start, end time.Time, observed map[string]bool, now time.Time, calendarTimeZone string) (result error) {
 	// SQLite retains timestamp offsets as text. Compare parsed event intervals,
 	// not lexical sent_at values, or an occurrence near a UTC boundary can be
 	// missed. The source/type predicate confines this read to one calendar.
-	rows, err := s.store.DB().Query(s.store.Rebind(`SELECT id,source_message_id,metadata FROM messages WHERE source_id=? AND message_type=?`), sourceID, gcal.MessageTypeCalendarEvent)
+	rows, err := s.store.DB().QueryContext(ctx, s.store.Rebind(`SELECT id,source_message_id,metadata FROM messages WHERE source_id=? AND message_type=?`), sourceID, gcal.MessageTypeCalendarEvent)
 	if err != nil {
 		return fmt.Errorf("read occurrence window: %w", err)
 	}
@@ -222,7 +222,7 @@ func (s *Syncer) supersedeMissingOccurrences(sourceID int64, start, end time.Tim
 		return fmt.Errorf("iterate archived occurrences: %w", scanErr)
 	}
 	for _, update := range updates {
-		if err := s.store.SetMessageMetadata(update.id, update.metadata); err != nil {
+		if err := s.store.SetMessageMetadataContext(ctx, update.id, update.metadata); err != nil {
 			return fmt.Errorf("supersede removed occurrence: %w", err)
 		}
 	}
