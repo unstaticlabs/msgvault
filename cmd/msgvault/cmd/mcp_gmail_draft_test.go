@@ -83,3 +83,37 @@ func TestMCPReplyToSentMessage(t *testing.T) {
 		})
 	}
 }
+
+func TestMCPForwardRequiresIMAP(t *testing.T) {
+	requirements, assertions := require.New(t), assert.New(t)
+	f := newGmailDraftTestFixture(t)
+	other, err := f.store.GetOrCreateSource("gmail", "other@example.test")
+	requirements.NoError(err)
+	requirements.NoError(f.store.AddAccountIdentity(other.ID, other.Identifier, "manual"))
+	session := gmailDraftMCPSession(t, f)
+	list, err := session.ListTools(t.Context(), nil)
+	requirements.NoError(err)
+	var description string
+	for _, tool := range list.Tools {
+		if tool.Name == mcpserver.ToolDraftForward {
+			description = tool.Description
+		}
+	}
+	assertions.Contains(description, "IMAP destination")
+	assertions.Contains(description, "Gmail")
+	for _, account := range []string{f.source.Identifier, other.Identifier} {
+		result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{
+			Name:      mcpserver.ToolDraftForward,
+			Arguments: map[string]any{"message_id": f.parentID, "account": account, "to": []string{"contact@example.test"}},
+		})
+		requirements.NoError(err)
+		requirements.True(result.IsError)
+		text := mcpDraftResultText(t, result)
+		assertions.Contains(text, "draft_disabled")
+		assertions.Contains(text, "IMAP destination")
+		assertions.Contains(text, "Gmail")
+		assertions.NotContains(text, "example.test")
+	}
+	assertions.Zero(f.client.listCalls)
+	assertions.Zero(f.client.createCalls)
+}
