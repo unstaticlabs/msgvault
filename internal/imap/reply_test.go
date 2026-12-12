@@ -1,6 +1,8 @@
 package imap
 
 import (
+	"bytes"
+	"net/mail"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +30,86 @@ func TestBuildReply(t *testing.T) {
 	assertions.Contains(string(draft.Raw), "Content-Transfer-Encoding: quoted-printable")
 	assertions.Equal("Re: Café notes", draft.Parsed.Subject)
 	assertions.Equal("body-secret-731\nsecond line", strings.TrimSpace(strings.ReplaceAll(draft.Parsed.BodyText, "\r\n", "\n")))
+}
+
+func TestBuildReplyRecipients(t *testing.T) {
+	const sent = "From: Owner <owner@example.test>\r\n"
+	const received = "From: sender@example.test\r\nTo: owner@example.test, other@example.test\r\n"
+	const copies = "Cc: first@example.test, second@example.test\r\n"
+	for _, tc := range []struct {
+		name, headers  string
+		options        ReplyOptions
+		wantTo, wantCc string
+	}{
+		{
+			name: "received", headers: received + copies,
+			wantTo: "<sender@example.test>",
+		},
+		{
+			name: "received with Reply-To", headers: received + "Reply-To: desk@example.test\r\n",
+			wantTo: "<desk@example.test>",
+		},
+		{
+			name: "sent", headers: sent + "To: Contact <contact@example.test>\r\n" + copies,
+			wantTo: "\"Contact\" <contact@example.test>",
+		},
+		{
+			name: "sent from confirmed alias", headers: "From: ALIAS@example.test\r\n" +
+				"To: owner@example.test, contact@example.test\r\nTo: alias@example.test, CONTACT@example.test\r\n",
+			options: ReplyOptions{SelfAddresses: []string{"Alias <alias@example.test>"}},
+			wantTo:  "<contact@example.test>",
+		},
+		{
+			name: "sent with local Reply-To", headers: sent + "Reply-To: alias@example.test\r\nTo: contact@example.test\r\n",
+			options: ReplyOptions{SelfAddresses: []string{"alias@example.test"}},
+			wantTo:  "<contact@example.test>",
+		},
+		{
+			name: "sent with external Reply-To", headers: sent + "Reply-To: desk@example.test\r\nTo: contact@example.test\r\n",
+			wantTo: "<desk@example.test>",
+		},
+		{
+			name: "sent reply all", headers: "From: alias@example.test\r\nTo: contact@example.test, owner@example.test\r\n" + copies,
+			options: ReplyOptions{ReplyAll: true, SelfAddresses: []string{"alias@example.test"}},
+			wantTo:  "<contact@example.test>", wantCc: "<first@example.test>, <second@example.test>",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requirements, assertions := require.New(t), assert.New(t)
+			parent := tc.headers + "Bcc: hidden@example.test\r\nSubject: Question\r\n" +
+				"Message-ID: <parent@example.test>\r\nReferences: <root@example.test>\r\n\r\nbody"
+			draft, err := BuildReplyWithOptions([]byte(parent), "owner@example.test", "reply", tc.options, time.Now(), "reply@example.test")
+			requirements.NoError(err)
+			message, err := mail.ReadMessage(bytes.NewReader(draft.Raw))
+			requirements.NoError(err)
+			assertions.Equal("<owner@example.test>", message.Header.Get("From"))
+			assertions.Equal(tc.wantTo, message.Header.Get("To"))
+			assertions.Equal(tc.wantCc, message.Header.Get("Cc"))
+			assertions.NotContains(message.Header, "Bcc")
+			assertions.NotContains(string(draft.Raw), "hidden@example.test")
+			assertions.Equal("Re: Question", message.Header.Get("Subject"))
+			assertions.Equal("<parent@example.test>", message.Header.Get("In-Reply-To"))
+			assertions.Equal("<root@example.test> <parent@example.test>", message.Header.Get("References"))
+		})
+	}
+}
+
+func TestBuildReplyRequiresRecipientChoice(t *testing.T) {
+	for _, tc := range []struct{ name, headers string }{
+		{"multiple external recipients", "From: owner@example.test\r\nTo: one@example.test\r\nTo: two@example.test\r\n"},
+		{"only self", "From: owner@example.test\r\nTo: ALIAS@example.test\r\n"},
+		{"only copies", "From: owner@example.test\r\nCc: copy@example.test\r\nBcc: hidden@example.test\r\n"},
+		{"multiple reply addresses", "From: owner@example.test\r\nReply-To: one@example.test, two@example.test\r\n"},
+		{"received with local Reply-To", "From: sender@example.test\r\nReply-To: owner@example.test\r\nTo: other@example.test\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := []byte(tc.headers + "\r\nbody")
+			draft, err := BuildReplyWithOptions(parent, "owner@example.test", "reply",
+				ReplyOptions{SelfAddresses: []string{"alias@example.test"}}, time.Now(), "reply@example.test")
+			require.ErrorIs(t, err, ErrReplyRecipientRequired)
+			assert.Empty(t, draft)
+		})
+	}
 }
 
 func TestBuildReplyRejectsInvalidParentHeaders(t *testing.T) {
