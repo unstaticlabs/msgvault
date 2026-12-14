@@ -24,8 +24,8 @@ func (s *Store) DerivedDataRevisionContext(ctx context.Context) (int64, error) {
 	return readArchiveMetadataRevisionContext(ctx, s.db, derivedDataRevisionKey, "derived-data")
 }
 
-func (s *Store) bumpDerivedDataRevision(tx *loggedTx, relatedOnly ...bool) error {
-	return s.bumpDerivedDataRevisionContext(context.Background(), tx, relatedOnly...)
+func (s *Store) bumpDerivedDataRevision(tx *loggedTx) error {
+	return s.bumpDerivedDataRevisionContext(context.Background(), tx)
 }
 
 // bumpDerivedDataRevisionContext honors cancellation during bumpDerivedDataRevision.

@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -29,23 +28,23 @@ func TestBuildCacheMailboxMutationRefreshesAtSameMessageID(t *testing.T) {
 	requirements.NoError(st.InitSchema())
 	source, err := st.GetOrCreateSource("gmail", "mailbox@example.com")
 	requirements.NoError(err)
-	conv, err := st.EnsureConversation(source.ID, "mailbox-thread", "[QA] Mailbox")
+	conv, err := st.EnsureConversation(t.Context(), source.ID, "mailbox-thread", "[QA] Mailbox")
 	requirements.NoError(err)
 	id, err := st.UpsertMessage(&store.Message{SourceID: source.ID, ConversationID: conv, SourceMessageID: "mailbox-message", MessageType: "email", Subject: sql.NullString{String: "[QA] mailbox", Valid: true}, SentAt: sql.NullTime{Time: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC), Valid: true}})
 	requirements.NoError(err)
-	label, err := st.EnsureLabel(source.ID, "INBOX", "INBOX", "system")
+	label, err := st.EnsureLabel(t.Context(), source.ID, "INBOX", "INBOX", "system")
 	requirements.NoError(err)
-	unreadLabel, err := st.EnsureLabel(source.ID, "UNREAD", "UNREAD", "system")
+	unreadLabel, err := st.EnsureLabel(t.Context(), source.ID, "UNREAD", "UNREAD", "system")
 	requirements.NoError(err)
-	requirements.NoError(st.AddMessageLabels(id, []int64{label, unreadLabel}))
-	first, err := buildCache(dbPath, cache, false)
+	requirements.NoError(st.AddMessageLabels(t.Context(), id, []int64{label, unreadLabel}))
+	first, err := buildCache(t.Context(), dbPath, cache, false)
 	requirements.NoError(err)
 	requirements.False(first.Skipped)
 	countInbox := func() int64 {
-		engine, err := query.NewDuckDBEngine(cache, dbPath, nil)
+		engine, err := query.NewDuckDBEngine(t.Context(), cache, dbPath, nil)
 		requirements.NoError(err)
 		defer func() { requirements.NoError(engine.Close()) }()
-		rows, err := engine.Aggregate(context.Background(), query.ViewLabels, query.DefaultAggregateOptions())
+		rows, err := engine.Aggregate(t.Context(), query.ViewLabels, query.DefaultAggregateOptions())
 		requirements.NoError(err)
 		for _, row := range rows {
 			if row.Key == "INBOX" {
@@ -55,10 +54,10 @@ func TestBuildCacheMailboxMutationRefreshesAtSameMessageID(t *testing.T) {
 		return 0
 	}
 	state := func() []string {
-		engine, err := query.NewDuckDBEngine(cache, dbPath, nil)
+		engine, err := query.NewDuckDBEngine(t.Context(), cache, dbPath, nil)
 		requirements.NoError(err)
 		defer func() { requirements.NoError(engine.Close()) }()
-		result, err := engine.Explore(context.Background(), query.ExploreRequest{})
+		result, err := engine.Explore(t.Context(), query.ExploreRequest{})
 		requirements.NoError(err)
 		requirements.Len(result.Rows, 1)
 		assertions.Equal(source.ID, result.Rows[0].SourceID)
@@ -71,13 +70,13 @@ func TestBuildCacheMailboxMutationRefreshesAtSameMessageID(t *testing.T) {
 	removed, err := st.RemoveLabelBySourceMessageIDs(source.ID, "INBOX", []string{"mailbox-message"})
 	requirements.NoError(err)
 	requirements.Equal(int64(1), removed)
-	rebuilt, err := buildCache(dbPath, cache, false)
+	rebuilt, err := buildCache(t.Context(), dbPath, cache, false)
 	requirements.NoError(err)
 	requirements.False(rebuilt.Skipped, "the ordinary build must refresh changed existing mailbox facts without a new message ID")
 	assertions.Equal(first.MaxMessageID, rebuilt.MaxMessageID)
 	assertions.Zero(countInbox())
 	assertions.Equal([]string{"outside", "unread"}, state())
-	repeated, err := buildCache(dbPath, cache, false)
+	repeated, err := buildCache(t.Context(), dbPath, cache, false)
 	requirements.NoError(err)
 	assertions.True(repeated.Skipped, "unchanged mailbox facts keep the ordinary no-op path")
 }
@@ -97,11 +96,11 @@ func TestBuildCacheThreeAccountInboxStateFilters(t *testing.T) {
 		source, err := st.GetOrCreateSource("gmail", fmt.Sprintf("account-%d@example.com", account))
 		requirements.NoError(err)
 		sources = append(sources, source.ID)
-		conv, err := st.EnsureConversation(source.ID, "same-provider-thread", "[QA] Same subject across accounts")
+		conv, err := st.EnsureConversation(t.Context(), source.ID, "same-provider-thread", "[QA] Same subject across accounts")
 		requirements.NoError(err)
-		inbox, err := st.EnsureLabel(source.ID, "INBOX", "INBOX", "system")
+		inbox, err := st.EnsureLabel(t.Context(), source.ID, "INBOX", "INBOX", "system")
 		requirements.NoError(err)
-		unread, err := st.EnsureLabel(source.ID, "UNREAD", "UNREAD", "system")
+		unread, err := st.EnsureLabel(t.Context(), source.ID, "UNREAD", "UNREAD", "system")
 		requirements.NoError(err)
 		for item := range 3 {
 			id, err := st.UpsertMessage(&store.Message{SourceID: source.ID, ConversationID: conv, SourceMessageID: fmt.Sprintf("item-%d", item), MessageType: "email", Subject: sql.NullString{String: "[QA] Independent inbox copies", Valid: true}, SentAt: sql.NullTime{Time: time.Date(2026, 1, 1, 12, item, 0, 0, time.UTC), Valid: true}})
@@ -118,12 +117,12 @@ func TestBuildCacheThreeAccountInboxStateFilters(t *testing.T) {
 			if item == 0 {
 				combinedIDs = append(combinedIDs, id)
 			}
-			requirements.NoError(st.AddMessageLabels(id, labels))
+			requirements.NoError(st.AddMessageLabels(t.Context(), id, labels))
 		}
 	}
-	_, err = buildCache(dbPath, cache, false)
+	_, err = buildCache(t.Context(), dbPath, cache, false)
 	requirements.NoError(err)
-	engine, err := query.NewDuckDBEngine(cache, dbPath, nil)
+	engine, err := query.NewDuckDBEngine(t.Context(), cache, dbPath, nil)
 	requirements.NoError(err)
 	defer func() { requirements.NoError(engine.Close()) }()
 	for _, test := range []struct {
@@ -136,7 +135,7 @@ func TestBuildCacheThreeAccountInboxStateFilters(t *testing.T) {
 		{"Inbox and Unread", query.Context{SourceIDs: sources, InboxStates: []string{"inbox"}, ReadStates: []string{"unread"}}, combinedIDs},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			result, err := engine.Explore(context.Background(), query.ExploreRequest{Context: test.context})
+			result, err := engine.Explore(t.Context(), query.ExploreRequest{Context: test.context})
 			requirements.NoError(err)
 			var ids []int64
 			for _, row := range result.Rows {
@@ -174,20 +173,20 @@ func TestBuildCacheIMAPFlagsRefreshAndCSVFallback(t *testing.T) {
 			requirements.NoError(st.InitSchema())
 			source, err := st.GetOrCreateSource("imap", "imap@example.com")
 			requirements.NoError(err)
-			conv, err := st.EnsureConversation(source.ID, "imap-thread", "[QA] IMAP flags")
+			conv, err := st.EnsureConversation(t.Context(), source.ID, "imap-thread", "[QA] IMAP flags")
 			requirements.NoError(err)
 			id, err := st.UpsertMessage(&store.Message{SourceID: source.ID, ConversationID: conv, SourceMessageID: "INBOX|1", MessageType: "email", SentAt: sql.NullTime{Time: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC), Valid: true}})
 			requirements.NoError(err)
 			delta := store.IMAPMailboxDelta{Mailbox: "INBOX", Reset: true, State: store.IMAPFolderState{Mailbox: "INBOX", UIDValidity: 1, UIDNext: 2}, Memberships: []store.IMAPMembershipObservation{{UID: 1, SourceMessageID: "INBOX|1", Flags: []string{"\\Seen"}}}}
 			requirements.NoError(st.ApplyIMAPMailboxDeltas(source.ID, []store.IMAPMailboxDelta{delta}))
-			first, err := buildCache(dbPath, cache, false)
+			first, err := buildCache(t.Context(), dbPath, cache, false)
 			requirements.NoError(err)
 			requirements.False(first.Skipped)
 			state := func() []string {
-				engine, err := query.NewDuckDBEngine(cache, dbPath, nil)
+				engine, err := query.NewDuckDBEngine(t.Context(), cache, dbPath, nil)
 				requirements.NoError(err)
 				defer func() { requirements.NoError(engine.Close()) }()
-				result, err := engine.Explore(context.Background(), query.ExploreRequest{})
+				result, err := engine.Explore(t.Context(), query.ExploreRequest{})
 				requirements.NoError(err)
 				requirements.Len(result.Rows, 1)
 				requirements.NotNil(result.Rows[0].AnchorMessageID)
@@ -197,13 +196,13 @@ func TestBuildCacheIMAPFlagsRefreshAndCSVFallback(t *testing.T) {
 			assertions.Equal([]string{"inbox", "read"}, state())
 			delta.Memberships[0].Flags = []string{}
 			requirements.NoError(st.ApplyIMAPMailboxDeltas(source.ID, []store.IMAPMailboxDelta{delta}))
-			rebuilt, err := buildCache(dbPath, cache, false)
+			rebuilt, err := buildCache(t.Context(), dbPath, cache, false)
 			requirements.NoError(err)
 			requirements.False(rebuilt.Skipped)
 			assertions.Equal(first.MaxMessageID, rebuilt.MaxMessageID)
 			assertions.Equal([]string{"inbox", "unread"}, state())
 			requirements.NoError(st.ApplyIMAPMailboxDeltas(source.ID, []store.IMAPMailboxDelta{delta}))
-			repeated, err := buildCache(dbPath, cache, false)
+			repeated, err := buildCache(t.Context(), dbPath, cache, false)
 			requirements.NoError(err)
 			assertions.True(repeated.Skipped)
 			// Exercise the real DuckDB publisher rather than SQLite's different
@@ -228,17 +227,17 @@ func TestBuildCacheIMAPFlagsRefreshAndCSVFallback(t *testing.T) {
 			} {
 				t.Run(flagsCase.name, func(t *testing.T) {
 					assertions, requirements := assert.New(t), require.New(t)
-					_, err := st.DB().Exec("UPDATE imap_message_memberships SET flags = ? WHERE source_id = ?", flagsCase.flags, source.ID)
+					_, err := st.DB().ExecContext(t.Context(), "UPDATE imap_message_memberships SET flags = ? WHERE source_id = ?", flagsCase.flags, source.ID)
 					requirements.NoError(err)
 					// Raw historical rows intentionally bypass provider mutation APIs
 					// and their invalidation journal, so publish a full snapshot.
-					published, err := buildCache(dbPath, cache, true)
+					published, err := buildCache(t.Context(), dbPath, cache, true)
 					requirements.NoError(err)
 					assertions.False(published.Skipped)
 					assertions.Equal([]string{"inbox", flagsCase.read}, state())
 					var draft, complete bool
 					deliveryPath := strings.ReplaceAll(filepath.ToSlash(filepath.Join(cache, query.DatasetEmailWorkDelivery, "*.parquet")), "'", "''")
-					err = deliveryDB.QueryRow(fmt.Sprintf("SELECT native_draft, provider_complete FROM read_parquet('%s') WHERE message_id = ?", deliveryPath), id).Scan(&draft, &complete)
+					err = deliveryDB.QueryRowContext(t.Context(), fmt.Sprintf("SELECT native_draft, provider_complete FROM read_parquet('%s') WHERE message_id = ?", deliveryPath), id).Scan(&draft, &complete)
 					requirements.NoError(err)
 					assertions.Equal(flagsCase.draft, draft)
 					assertions.Equal(flagsCase.complete, complete)
@@ -261,16 +260,16 @@ func TestBuildCacheSchema27MailboxStateUpgrade(t *testing.T) {
 	requirements.NoError(st.InitSchema())
 	source, err := st.GetOrCreateSource("gmail", "upgrade@example.com")
 	requirements.NoError(err)
-	conv, err := st.EnsureConversation(source.ID, "upgrade-thread", "[QA] Upgrade")
+	conv, err := st.EnsureConversation(t.Context(), source.ID, "upgrade-thread", "[QA] Upgrade")
 	requirements.NoError(err)
 	id, err := st.UpsertMessage(&store.Message{SourceID: source.ID, ConversationID: conv, SourceMessageID: "upgrade-id", MessageType: "email", SentAt: sql.NullTime{Time: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), Valid: true}})
 	requirements.NoError(err)
 	for _, name := range []string{"INBOX", "UNREAD"} {
-		label, err := st.EnsureLabel(source.ID, name, name, "system")
+		label, err := st.EnsureLabel(t.Context(), source.ID, name, name, "system")
 		requirements.NoError(err)
-		requirements.NoError(st.AddMessageLabels(id, []int64{label}))
+		requirements.NoError(st.AddMessageLabels(t.Context(), id, []int64{label}))
 	}
-	first, err := buildCache(dbPath, cache, false)
+	first, err := buildCache(t.Context(), dbPath, cache, false)
 	requirements.NoError(err)
 	files, err := filepath.Glob(filepath.Join(cache, "messages", "*", "*.parquet"))
 	requirements.NoError(err)
@@ -280,7 +279,7 @@ func TestBuildCacheSchema27MailboxStateUpgrade(t *testing.T) {
 	for _, path := range files {
 		old := path + ".previous"
 		escape := func(s string) string { return strings.ReplaceAll(filepath.ToSlash(s), "'", "''") }
-		_, err = db.Exec(fmt.Sprintf("COPY (SELECT * EXCLUDE(inbox_state,read_state) FROM read_parquet('%s')) TO '%s' (FORMAT PARQUET)", escape(path), escape(old)))
+		_, err = db.ExecContext(t.Context(), fmt.Sprintf("COPY (SELECT * EXCLUDE(inbox_state,read_state) FROM read_parquet('%s')) TO '%s' (FORMAT PARQUET)", escape(path), escape(old)))
 		requirements.NoError(err)
 		requirements.NoError(os.Rename(old, path))
 	}
@@ -294,11 +293,11 @@ func TestBuildCacheSchema27MailboxStateUpgrade(t *testing.T) {
 	stale := cacheNeedsBuild(dbPath, cache)
 	requirements.True(stale.NeedsBuild)
 	requirements.True(stale.FullRebuild)
-	rebuilt, err := buildCache(dbPath, cache, false)
+	rebuilt, err := buildCache(t.Context(), dbPath, cache, false)
 	requirements.NoError(err)
 	requirements.False(rebuilt.Skipped)
 	assertions.Equal(first.MaxMessageID, rebuilt.MaxMessageID)
-	engine, err := query.NewDuckDBEngine(cache, dbPath, nil)
+	engine, err := query.NewDuckDBEngine(t.Context(), cache, dbPath, nil)
 	requirements.NoError(err)
 	defer func() { requirements.NoError(engine.Close()) }()
 	result, err := engine.Explore(t.Context(), query.ExploreRequest{Context: query.Context{InboxStates: []string{"inbox"}, ReadStates: []string{"unread"}}})

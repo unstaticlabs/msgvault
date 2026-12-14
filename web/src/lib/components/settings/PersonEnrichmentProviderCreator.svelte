@@ -2,6 +2,7 @@
   import { putSettingsPersonEnrichmentProvider as generatedPutSettingsPersonEnrichmentProvider } from '../../api/generated/api/api';
   import { Button, TextInput } from '@kenn-io/kit-ui';
   import type { APIClient } from '../../api/client';
+  import { trackUnsavedForm } from '../../settings/unsaved-forms.svelte';
   import type {
     PersonEnrichmentProviderUpdate as GeneratedPersonEnrichmentProviderUpdate,
     SettingsResponse as GeneratedSettingsResponse,
@@ -14,6 +15,8 @@
     kind,
     existingNames,
     configETag,
+    configSaving,
+    runProviderSave,
     onSaved,
     onConflict,
   }: {
@@ -21,6 +24,8 @@
     kind: ProviderKind;
     existingNames: string[];
     configETag: string;
+    configSaving: boolean;
+    runProviderSave: (save: () => Promise<void>) => Promise<void>;
     onSaved: (document: SettingsDocument, etag: string) => void;
     onConflict: () => void | Promise<void>;
   } = $props();
@@ -28,6 +33,7 @@
   let name = $state('');
   let saving = $state(false);
   let error = $state('');
+  trackUnsavedForm({ dirty: () => expanded && name.trim() !== '', discard: () => cancel() });
   const providerLabel = $derived(kind === 'exa' ? 'Exa' : 'SixtyFour');
   async function createProvider() {
     if (saving) return;
@@ -130,7 +136,7 @@
     aria-label={`Add ${providerLabel}`}
     onsubmit={(event) => {
       event.preventDefault();
-      void createProvider();
+      void runProviderSave(createProvider);
     }}
   >
     <small class="creator-disclosure">The provider starts disabled. Review its disclosure policy and add a credential before enabling it.</small>
@@ -146,7 +152,7 @@
         type="submit"
         tone="info"
         surface="solid"
-        disabled={saving}
+        disabled={configSaving}
         label={saving ? 'Adding…' : `Add ${providerLabel}`}
       />
     </div>

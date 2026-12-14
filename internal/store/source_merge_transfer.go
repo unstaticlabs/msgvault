@@ -38,6 +38,12 @@ func (s *Store) applySourceMergePlan(ctx context.Context, tx *loggedTx, from, in
 			}
 		}
 	}
+	// Rebind retained OCR before moving its messages, in the same transaction.
+	// Match the current source on both rows so a stale occurrence stays hidden.
+	if _, err := tx.ExecContext(ctx, `UPDATE usl_legacy_ocr_occurrences SET source_id = ?
+ WHERE source_id = ? AND message_id IN (SELECT id FROM messages WHERE source_id = ?)`, into, from, from); err != nil {
+		return fmt.Errorf("transfer retained OCR occurrences: %w", err)
+	}
 	// Batch the ordinary row transfer and provenance writes. The values table
 	// keeps provider IDs and hidden-survivor decisions in the same transaction.
 	for start := 0; start < len(plan.messages); start += 100 {
@@ -186,7 +192,6 @@ func (s *Store) applySourceMergePlan(ctx context.Context, tx *loggedTx, from, in
 	// and Beeper media endpoint records remain on the retired source for audit.
 	for _, statement := range []string{
 		`INSERT INTO collection_sources(collection_id, source_id) SELECT collection_id, ? FROM collection_sources WHERE source_id = ? ON CONFLICT (collection_id, source_id) DO NOTHING`,
-		`UPDATE document_occurrences SET source_id = ? WHERE source_id = ?`,
 		`UPDATE activity_events SET source_id = ? WHERE source_id = ?`,
 		`UPDATE activity_events SET owner_source_id = ? WHERE owner_source_id = ?`,
 		`UPDATE person_contact_state SET last_contact_source_id = ? WHERE last_contact_source_id = ?`,
@@ -236,16 +241,13 @@ func (s *Store) applySourceMergePlan(ctx context.Context, tx *loggedTx, from, in
 			}
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE document_index_state SET revision = revision + 1, updated_at = `+s.dialect.Now()+` WHERE singleton = 1`); err != nil {
-		return err
-	}
 	if _, err := s.bumpIdentityRevisionContext(ctx, tx); err != nil {
 		return err
 	}
 	if err := s.bumpAccountIdentityRevisionContext(ctx, tx); err != nil {
 		return err
 	}
-	return s.bumpDerivedDataRevision(tx)
+	return s.bumpDerivedDataRevisionContext(ctx, tx)
 }
 
 func preserveMergedIMAPDrafts(ctx context.Context, tx *loggedTx, from, into int64) error {
@@ -311,7 +313,7 @@ const missingMergedAttachmentPredicate = `(
 func copyMergedMessageEvidence(ctx context.Context, tx *loggedTx, from, into, originalSource int64) error {
 	for _, statement := range []string{
 		`INSERT INTO message_labels(message_id, label_id) SELECT ?, label_id FROM message_labels WHERE message_id = ? ON CONFLICT (message_id, label_id) DO NOTHING`,
-		`INSERT INTO message_recipients(message_id, participant_id, recipient_type, display_name, email_address) SELECT ?, participant_id, recipient_type, display_name, email_address FROM message_recipients WHERE message_id = ? ON CONFLICT DO NOTHING`,
+		`INSERT INTO message_recipients(message_id, participant_id, recipient_type, display_name, email_address, is_relayed) SELECT ?, participant_id, recipient_type, display_name, email_address, is_relayed FROM message_recipients WHERE message_id = ? ON CONFLICT DO NOTHING`,
 		`INSERT INTO reactions(message_id, participant_id, reaction_type, reaction_value, created_at, removed_at) SELECT ?, participant_id, reaction_type, reaction_value, created_at, removed_at FROM reactions WHERE message_id = ? ON CONFLICT (message_id, participant_id, reaction_type, reaction_value) DO NOTHING`,
 	} {
 		if _, err := tx.ExecContext(ctx, statement, into, from); err != nil {
@@ -355,6 +357,9 @@ func copyMergedMessageEvidence(ctx context.Context, tx *loggedTx, from, into, or
 		if _, err := tx.ExecContext(ctx, `INSERT INTO source_merge_preserved_attachments(attachment_id) VALUES (?) ON CONFLICT (attachment_id) DO NOTHING`, copied); err != nil {
 			return err
 		}
+		if err := moveCopiedLegacyOCROccurrence(ctx, tx, copied); err != nil {
+			return fmt.Errorf("transfer retained OCR to copied attachment: %w", err)
+		}
 		// Only the copied occurrence loses provider eligibility. Original live
 		// destination attachments retain their pending state and endpoint.
 		if _, err := tx.ExecContext(ctx, `UPDATE attachments SET attachment_state = 'unavailable', attachment_skip_reason = 'historical-source' WHERE id = ? AND COALESCE(content_hash, '') = ''`, copied); err != nil {
@@ -364,6 +369,35 @@ func copyMergedMessageEvidence(ctx context.Context, tx *loggedTx, from, into, or
 
 	_, err = tx.ExecContext(ctx, `UPDATE messages SET embed_gen = NULL, attachment_count = (SELECT COUNT(*) FROM attachments WHERE message_id = messages.id),
  has_attachments = EXISTS (SELECT 1 FROM attachments WHERE message_id = messages.id) WHERE id = ?`, into)
+	return err
+}
+
+// Rebind only an exact native attachment copy. Equivalent destination
+// attachments without copy provenance keep their existing OCR association.
+func moveCopiedLegacyOCROccurrence(ctx context.Context, tx *loggedTx, copied int64) error {
+	_, err := tx.ExecContext(ctx, `
+		UPDATE usl_legacy_ocr_occurrences AS o
+		SET attachment_id=preserved.id, message_id=live.id, source_part_key=preserved.source_part_key
+		FROM source_merge_attachments provenance
+		JOIN attachments historic ON historic.id=provenance.original_attachment_id
+		JOIN attachments preserved ON preserved.id=provenance.attachment_id
+		JOIN messages hidden ON hidden.id=historic.message_id
+		JOIN messages live ON live.id=preserved.message_id
+		WHERE provenance.attachment_id=?
+		  AND o.attachment_id=historic.id AND o.message_id=hidden.id
+		  AND o.source_id=hidden.source_id AND o.source_id=live.source_id
+		  AND hidden.deleted_at IS NOT NULL AND hidden.deleted_from_source_at IS NULL
+		  AND live.deleted_at IS NULL AND live.deleted_from_source_at IS NULL
+		  AND COALESCE(historic.source_part_key,'')=COALESCE(o.source_part_key,'')
+		  AND historic.attachment_role=o.attachment_role
+		  AND preserved.attachment_role=historic.attachment_role
+		  AND preserved.role_source=historic.role_source
+		  AND COALESCE(preserved.content_hash,'')=COALESCE(historic.content_hash,'')
+		  AND (historic.content_hash=o.canonical_blob_hash OR (
+		    COALESCE(historic.content_hash,'')=''
+		    AND historic.storage_path=SUBSTR(o.canonical_blob_hash,1,2)||'/'||o.canonical_blob_hash
+		    AND preserved.storage_path=historic.storage_path
+		  ))`, copied)
 	return err
 }
 

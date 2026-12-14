@@ -44,7 +44,7 @@ func TestMCPArchivedOccurrencesUseSelectedAndGrantedCalendars(t *testing.T) {
 	other, err := st.GetOrCreateSource("gcal", "second@example.test")
 	requirements.NoError(err)
 	coverage := fmt.Sprintf(`{"calendar_id":"studio@example.test","time_zone":"UTC","occurrence_coverage":{"start":"2027-03-01T00:00:00Z","end":"2027-04-01T00:00:00Z","complete":true,"refreshed_at":%q,"status":"complete"}}`, time.Now().UTC().Format(time.RFC3339))
-	requirements.NoError(st.UpdateSourceSyncConfig(public.ID, coverage))
+	requirements.NoError(st.UpdateSourceSyncConfig(t.Context(), public.ID, coverage))
 	add := func(src *store.Source, key, subject, raw string) int64 {
 		t.Helper()
 		id, err := st.PersistMessage(&store.MessagePersistData{Message: &store.Message{SourceID: src.ID, SourceMessageID: key, MessageType: "calendar_event", Subject: sql.NullString{String: subject, Valid: true}}, Conversation: &store.ConversationPersistData{SourceConversationID: key, ConversationType: "calendar", Title: subject}, RawFormat: "gcal_json", RawMIME: []byte(raw)})

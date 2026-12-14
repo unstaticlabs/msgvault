@@ -30,7 +30,7 @@ func rawAuthorizedCall(t *testing.T, handler http.Handler, authorization, method
 	params["_meta"] = modernRequestMeta()
 	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
 	require.NoError(t, err)
-	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/mcp", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	req.Header.Set("Mcp-Protocol-Version", modernProtocolVersion)
@@ -106,7 +106,7 @@ func TestBearerAuthHandlerForwardsTheVerifiedIdentity(t *testing.T) {
 		"Bearer bob-secret-value",
 		"Bearer admin-secret-value",
 	} {
-		req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/mcp", nil)
 		req.Header.Set("Authorization", authorization)
 		recorder := httptest.NewRecorder()
 		handler.ServeHTTP(recorder, req)
@@ -184,7 +184,7 @@ func newDaemonForSidecar(t *testing.T) (*httptest.Server, *store.Store) {
 		Config: cfg, Engine: &querytest.MockEngine{}, UserStore: st,
 		Logger: slog.New(slog.DiscardHandler),
 	})
-	t.Cleanup(func() { require.NoError(t, srv.Shutdown(context.Background())) })
+	t.Cleanup(func() { require.NoError(t, srv.Shutdown(context.WithoutCancel(t.Context()))) })
 	daemon := httptest.NewServer(srv.Router())
 	t.Cleanup(daemon.Close)
 	return daemon, st

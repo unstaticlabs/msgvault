@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Button, Checkbox, SearchInput } from '@kenn-io/kit-ui';
+  import { Button, Checkbox, Disclosure, SearchInput } from '@kenn-io/kit-ui';
   import { onDestroy, untrack } from 'svelte';
   import type { APIClient } from '../../api/client';
   import type { EmailWorkMembersResponse, EmailWorkMemberFact, EmailWorkActionPreview, EmailWorkActionResponse } from '../../api/generated/models';
@@ -196,7 +196,7 @@
         {#if onOpenIndividual}<Button size="sm" surface="outline" label="Open individual item" disabled={busy || !member.message_uid} onclick={() => void openIndividual(member)} />{/if}
         <p>{mailboxCaption(member.inbox_state, member.read_state)} · Local read: {member.local_read_state ?? 'unknown'} · {member.native_draft ? 'Draft' : member.native_sent ? 'Sent' : member.incoming ? 'Received' : 'Direction unknown'}</p>
         <p>{detail.outstanding_message_ids.includes(member.message_id) ? 'Outstanding received event' : detail.evidence_message_ids.includes(member.message_id) ? 'Completed outbound reply evidence' : 'Retained related copy'}</p>
-        <details><summary>Why these copies are linked</summary>
+        <Disclosure variant="plain" title="Why these copies are linked" class="link-evidence">
           <dl><dt>Source message ID</dt><dd>{member.source_message_id}</dd><dt>{member.provider_thread_id ? 'Source thread ID' : 'Archive conversation ID'}</dt><dd>{member.provider_thread_id || member.conversation_id}</dd><dt>Saved labels</dt><dd>{member.labels.join(', ') || 'None'}</dd><dt>Archived evidence</dt><dd>{emailWorkExtractionLabel(member.linkage_outcome)}</dd><dt>Sender matches a confirmed account identity</dt><dd>{member.confirmed_source_sender ? 'Yes' : 'No'}</dd>
             {#if member.rfc_message_id}<dt>Message-ID</dt><dd>{member.rfc_message_id}</dd>{/if}
             {#if member.reply_ids?.length}<dt>Direct reply</dt><dd>{member.reply_ids.join(', ')}</dd>{/if}
@@ -204,7 +204,7 @@
             {#if member.attached_original_ids?.length}<dt>Attached original</dt><dd>{member.attached_original_ids.join(', ')}</dd>{/if}
             {#if member.unavailable_reasons?.length}<dt>Uncertainty</dt><dd>{member.unavailable_reasons.map(emailWorkReasonLabel).join(', ')}</dd>{/if}
           </dl>
-        </details>
+        </Disclosure>
         {#if expanded.includes(member.message_uid ?? '')}
           {#if bodyLoading.includes(member.message_uid!)}<p role="status">Loading this archived copy…</p>
           {:else if bodyErrors[member.message_uid!]}<p role="alert">{bodyErrors[member.message_uid!]}</p><Button size="sm" surface="outline" label="Retry this copy" onclick={() => {expanded = expanded.filter((value) => value !== member.message_uid); void openBody(member);}} />
@@ -246,7 +246,7 @@
   .copy-heading > div { min-width: 0; flex: 1; display: flex; flex-direction: column; overflow-wrap: anywhere; }
   p, li, dd, span { font-size: var(--font-size-xs); color: var(--text-secondary); line-height: 1.5; }
   p { margin: var(--space-2) 0; } strong { color: var(--text-primary); font-size: var(--font-size-sm); }
-  details { margin: var(--space-2) 0; } summary { cursor: pointer; color: var(--text-secondary); font-size: var(--font-size-xs); }
+  :global(.link-evidence) { margin: var(--space-2) 0; }
   dl { display: grid; grid-template-columns: minmax(90px, 1fr) minmax(0, 3fr); gap: var(--space-2); }
   dt { font-size: var(--font-size-xs); color: var(--text-muted); } dd { margin: 0; overflow-wrap: anywhere; }
   .local-recovery { border-top: 1px solid var(--border-muted); padding-top: var(--space-4); }

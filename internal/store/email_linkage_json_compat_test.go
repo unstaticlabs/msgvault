@@ -1,7 +1,6 @@
 package store_test
 
 import (
-	"context"
 	jsonv1 "encoding/json"
 	"testing"
 
@@ -47,7 +46,7 @@ func TestEmailLinkageJSONV2PreservesLegacyFactBytesAndWorkIdentity(t *testing.T)
 			requirements.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`SELECT uid FROM email_work_seeds WHERE live_message_id=?`), id).Scan(&afterUID))
 			assertions.Equal(string(legacy), current)
 			assertions.Equal(beforeUID, afterUID)
-			facts, found, err := st.EmailLinkageEvidence(context.Background(), id)
+			facts, found, err := st.EmailLinkageEvidence(t.Context(), id)
 			requirements.NoError(err)
 			requirements.True(found)
 			assertions.Equal("incoming&copy@"+domain, facts.MessageID)

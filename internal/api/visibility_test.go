@@ -53,7 +53,7 @@ func newVisibilityFixture(t *testing.T) visibilityFixture {
 	}
 	srv := NewServerWithOptions(ServerOptions{Config: cfg, Engine: engine, UserStore: st, Logger: testLogger()})
 	t.Cleanup(func() {
-		require.NoError(srv.Shutdown(context.Background()))
+		require.NoError(srv.Shutdown(context.WithoutCancel(t.Context())))
 	})
 	return visibilityFixture{srv: srv, st: st, alice: alice, one: one.ID, two: two.ID}
 }

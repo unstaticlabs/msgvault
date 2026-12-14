@@ -1,7 +1,6 @@
 package query
 
 import (
-	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -43,7 +42,7 @@ func TestCacheSyncStateEncodesStatsAsNestedObject(t *testing.T) {
 
 func TestAcquireReadyCacheReadLockRejectsAbsentCache(t *testing.T) {
 	t.Parallel()
-	_, err := AcquireReadyCacheReadLock(context.Background(), t.TempDir())
+	_, err := AcquireReadyCacheReadLock(t.Context(), t.TempDir())
 	require.ErrorIs(t, err, ErrCacheUnavailable)
 	var unavailable *CacheUnavailableError
 	require.ErrorAs(t, err, &unavailable)
@@ -146,7 +145,7 @@ func TestInspectCacheReadiness(t *testing.T) {
 }
 
 func TestCacheSchemaVersionIncludesProviderMailboxStateAndEmailWorkFacts(t *testing.T) {
-	assert.Equal(t, 36, CacheSchemaVersion)
+	assert.Equal(t, 37, CacheSchemaVersion)
 }
 
 func TestInspectCacheMarkerReadinessSkipsDatasetFingerprint(t *testing.T) {
@@ -172,7 +171,7 @@ func TestInspectCacheMarkerReadinessSkipsDatasetFingerprint(t *testing.T) {
 }
 
 func TestCacheSchemaVersionIncludesRelationshipContributions(t *testing.T) {
-	assert.Equal(t, 36, CacheSchemaVersion)
+	assert.Equal(t, 37, CacheSchemaVersion)
 }
 
 func TestInspectCacheReadinessNamesStaleSchemaAndDrift(t *testing.T) {

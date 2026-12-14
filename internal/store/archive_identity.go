@@ -91,6 +91,9 @@ func (s *Store) ensureArchiveUIDContext(ctx context.Context) error {
 			}
 			return fmt.Errorf("verify archive UID: %w", err)
 		}
+		if existing == "" {
+			return fmt.Errorf("%w: archive UID is empty", ErrArchiveIdentityCorrupt)
+		}
 		migrationSQL := s.dialect.InsertOrIgnore(`INSERT OR IGNORE INTO applied_migrations (name) VALUES (?)`)
 		if _, err := tx.ExecContext(ctx, migrationSQL, migrationArchiveIdentity); err != nil {
 			return fmt.Errorf("record archive identity migration: %w", err)

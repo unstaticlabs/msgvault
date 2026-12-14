@@ -1,7 +1,6 @@
 name: CI
 
-# The PR dispatcher validates the combined checkout. Its reusable workflow
-# runs PR jobs on GitHub-hosted runners, including fork PRs.
+# The PR dispatcher validates the combined checkout on GitHub-hosted runners.
 on:
   pull_request:
   merge_group:
@@ -17,12 +16,30 @@ jobs:
   run:
     uses: ./.github/workflows/ci.yml
 
+  released-commands:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: kenn-io/actions/release-commands@0275b7bfe16ba7d0d7c086e00598fb315a7f32ca
+        with:
+          files: |
+            README.md
+            scripts/install.sh
+            scripts/install.ps1
+          binaries: msgvault
+          asset: msgvault_*[0-9]_linux_amd64.tar.gz
+
   gate:
     name: CI gate
-    needs: run
+    needs: [run, released-commands]
     if: always()
     runs-on: ubuntu-26.04
     steps:
       - name: Check CI result
-        if: needs.run.result != 'success'
+        if: needs.run.result != 'success' || needs.released-commands.result != 'success'
         run: exit 1

@@ -1,7 +1,6 @@
 package store_test
 
 import (
-	"context"
 	"database/sql"
 	"strconv"
 	"testing"
@@ -16,7 +15,7 @@ func TestEmailWorkAliasesUnionSplitAndSelectedScope(t *testing.T) {
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	st := testutil.NewTestStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	source, err := st.GetOrCreateSource("gmail", "qa-alias@example.test")
 	requirements.NoError(err)
 	var seeds []store.EmailWorkSeed
@@ -62,14 +61,14 @@ func TestEmailWorkAliasTombstoneSurvivesPhysicalIDReuse(t *testing.T) {
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	st := testutil.NewTestStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	source, err := st.GetOrCreateSource("gmail", "qa-reuse@example.test")
 	requirements.NoError(err)
 	id, err := st.UpsertMessage(linkageMessage(t, st, source.ID, "original"))
 	requirements.NoError(err)
 	old, err := st.EmailWorkSeedForMessage(ctx, id)
 	requirements.NoError(err)
-	_, err = st.DB().Exec(st.Rebind(`DELETE FROM messages WHERE id = ?`), id)
+	_, err = st.DB().ExecContext(t.Context(), st.Rebind(`DELETE FROM messages WHERE id = ?`), id)
 	requirements.NoError(err)
 	tombstone, err := st.EmailWorkSeedForAlias(ctx, old.UID)
 	requirements.NoError(err)
@@ -83,7 +82,7 @@ func TestEmailWorkAliasTombstoneSurvivesPhysicalIDReuse(t *testing.T) {
 		insertSQL += ` OVERRIDING SYSTEM VALUE`
 	}
 	insertSQL += ` VALUES (?,?,?,?,'email')`
-	_, err = st.DB().Exec(st.Rebind(insertSQL), id, source.ID, message.ConversationID, message.SourceMessageID)
+	_, err = st.DB().ExecContext(t.Context(), st.Rebind(insertSQL), id, source.ID, message.ConversationID, message.SourceMessageID)
 	requirements.NoError(err)
 	replacement, err := st.UpsertMessage(message)
 	requirements.NoError(err)
@@ -105,7 +104,7 @@ func TestEmailWorkLegacyZeroIDMigrationAndLifecycle(t *testing.T) {
 			requirements := require.New(t)
 			assertions := assert.New(t)
 			st := testutil.NewTestStore(t)
-			ctx := context.Background()
+			ctx := t.Context()
 			source, err := st.GetOrCreateSource("gmail", "qa-legacy-zero@example.test")
 			requirements.NoError(err)
 			original := linkageMessage(t, st, source.ID, "legacy-zero")
@@ -114,7 +113,7 @@ func TestEmailWorkLegacyZeroIDMigrationAndLifecycle(t *testing.T) {
 				insert += ` OVERRIDING SYSTEM VALUE`
 			}
 			insert += ` VALUES (?,?,?,?,'email')`
-			_, err = st.DB().Exec(st.Rebind(insert), physicalID, source.ID, original.ConversationID, original.SourceMessageID)
+			_, err = st.DB().ExecContext(t.Context(), st.Rebind(insert), physicalID, source.ID, original.ConversationID, original.SourceMessageID)
 			requirements.NoError(err)
 			id, err := st.UpsertMessage(original)
 			requirements.NoError(err)
@@ -128,19 +127,19 @@ func TestEmailWorkLegacyZeroIDMigrationAndLifecycle(t *testing.T) {
 			migrated, err := st.EmailWorkSeedForAlias(ctx, seed.UID)
 			requirements.NoError(err)
 			assertions.Equal(seed, migrated, "native schema migration preserves the live allocation")
-			_, err = st.DB().Exec(st.Rebind(`UPDATE messages SET id=10000 WHERE id=?`), id)
+			_, err = st.DB().ExecContext(t.Context(), st.Rebind(`UPDATE messages SET id=10000 WHERE id=?`), id)
 			requirements.Error(err, "live physical identity mutation must remain rejected")
 			unchanged, err := st.EmailWorkSeedForAlias(ctx, seed.UID)
 			requirements.NoError(err)
 			assertions.Equal(seed, unchanged)
-			_, err = st.DB().Exec(st.Rebind(`DELETE FROM messages WHERE id=?`), id)
+			_, err = st.DB().ExecContext(t.Context(), st.Rebind(`DELETE FROM messages WHERE id=?`), id)
 			requirements.NoError(err)
 			tombstone, err := st.EmailWorkSeedForAlias(ctx, seed.UID)
 			requirements.NoError(err)
 			assertions.False(tombstone.LiveMessageID.Valid)
 			assertions.Equal(seed.AnchorMessageID, tombstone.AnchorMessageID)
 			replacement := linkageMessage(t, st, source.ID, "replacement-zero")
-			_, err = st.DB().Exec(st.Rebind(insert), physicalID, source.ID, replacement.ConversationID, replacement.SourceMessageID)
+			_, err = st.DB().ExecContext(t.Context(), st.Rebind(insert), physicalID, source.ID, replacement.ConversationID, replacement.SourceMessageID)
 			requirements.NoError(err)
 			reused, err := st.UpsertMessage(replacement)
 			requirements.NoError(err)

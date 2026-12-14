@@ -43,10 +43,19 @@ func (v *frozenView) AuxiliaryArtifacts(ctx context.Context) ([]backup.Auxiliary
 	if err != nil {
 		return nil, err
 	}
-	if !tableExists {
-		return nil, nil
-	}
 	disclosure := DocumentDisclosure{SchemaVersion: documentDisclosureSchema}
+	if !tableExists {
+		retained, err := documentDisclosureTableExists(ctx, v.tx, "usl_legacy_ocr_chunks", postgres)
+		if err != nil || !retained {
+			return nil, err
+		}
+		if err := v.tx.QueryRowContext(ctx, `
+			SELECT COUNT(*), COALESCE(SUM(LENGTH(text)), 0), COUNT(DISTINCT extraction_id)
+			FROM usl_legacy_ocr_chunks`).Scan(&disclosure.Chunks, &disclosure.Characters, &disclosure.Extractions); err != nil {
+			return nil, fmt.Errorf("backupapp: count retained OCR derivatives: %w", err)
+		}
+		return documentDisclosureArtifacts(disclosure)
+	}
 	if err := v.tx.QueryRowContext(ctx, `
 		SELECT COUNT(*), COALESCE(SUM(char_count), 0)
 		FROM document_chunks`).Scan(&disclosure.Chunks, &disclosure.Characters); err != nil {
@@ -107,6 +116,13 @@ func (v *frozenView) AuxiliaryArtifacts(ctx context.Context) ([]backup.Auxiliary
 		); err != nil {
 			return nil, fmt.Errorf("backupapp: count current document extraction heads: %w", err)
 		}
+	}
+	return documentDisclosureArtifacts(disclosure)
+}
+
+func documentDisclosureArtifacts(disclosure DocumentDisclosure) ([]backup.AuxiliaryArtifact, error) {
+	if disclosure.Chunks == 0 && disclosure.StagedRanges == 0 {
+		return nil, nil
 	}
 	disclosure.ContainsNormalizedPlaintext = true
 	payload, err := json.Marshal(disclosure, json.Deterministic(true))

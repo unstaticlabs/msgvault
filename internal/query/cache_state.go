@@ -43,12 +43,13 @@ import (
 // only messages that can still be deleted from their source.
 // Version 33 flags unsent messages in the relationship activity dataset.
 // Version 34 carries hidden_text_present in message rows.
-// Version 35 combines these projections with provider mailbox state and
-// revision-pinned related-email facts and recovery journals.
-// Version 36 preserves timestamp offsets when publishing legacy calendar rows.
-// Schema bumps force a full rebuild before readers use an older publication,
-// so committed caches never mix shards of different shapes.
-const CacheSchemaVersion = 36
+// Version 35 and 36 diverged between upstream and USL. Upstream excluded
+// unlinked calendar rooms and rebuilt sender projections for relayed authors.
+// USL added mailbox state, revision-pinned related-email facts and recovery
+// journals, and preserved offsets when publishing legacy calendar timestamps.
+// Version 37 combines all those projections. Either version 36 must rebuild
+// before readers use the merged shape.
+const CacheSchemaVersion = 37
 
 // CacheSyncState is the commit marker written after a complete analytics
 // cache publication. SQLite remains authoritative; these watermarks only

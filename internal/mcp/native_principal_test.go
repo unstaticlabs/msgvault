@@ -58,7 +58,7 @@ func TestNativeMCPKeepsNamedKeyRoleAndSources(t *testing.T) {
 	server := api.NewServerWithOptions(api.ServerOptions{Config: cfg, Engine: engine, Store: st, SavedViewStore: st, UserStore: st, Logger: slog.New(slog.DiscardHandler)})
 	t.Cleanup(func() {
 		requirements := require.New(t)
-		requirements.NoError(server.Shutdown(context.Background()))
+		requirements.NoError(server.Shutdown(context.WithoutCancel(t.Context())))
 	})
 	client, err := daemonclient.New(daemonclient.Config{URL: "http://msgvault.internal", APIKey: "synthetic-owner", AllowInsecure: true, HTTPClient: &http.Client{Transport: principalAPIRoundTripper{server.Router()}}})
 	requirements.NoError(err)

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { putSettingsPersonEnrichmentProvider as generatedPutSettingsPersonEnrichmentProvider } from '../../api/generated/api/api';
-  import { Button, Chip, NumberInput, Toggle } from '@kenn-io/kit-ui';
+  import { Disclosure, Button, Chip, NumberInput, Toggle } from '@kenn-io/kit-ui';
   import { untrack } from 'svelte';
   import type { APIClient } from '../../api/client';
   import type {
@@ -9,11 +9,14 @@
     SettingsResponse as SettingsDocument,
   } from '../../api/generated/models';
   import { providerUpdate } from '../../settings/catalog';
+  import { trackUnsavedForm } from '../../settings/unsaved-forms.svelte';
   import ProviderCredentialControl from './ProviderCredentialControl.svelte';
   let {
     client,
     provider,
     configETag,
+    configSaving,
+    runProviderSave,
     credentialETag,
     onSaved,
     onConfigConflict,
@@ -23,6 +26,8 @@
     client: APIClient;
     provider: ProviderSetting;
     configETag: string;
+    configSaving: boolean;
+    runProviderSave: (save: () => Promise<void>) => Promise<void>;
     credentialETag: string;
     onSaved: (document: SettingsDocument, etag: string) => void;
     onConfigConflict: () => void | Promise<void>;
@@ -34,6 +39,13 @@
   let dirty = $state(false);
   let saving = $state(false);
   let error = $state('');
+  trackUnsavedForm({
+    dirty: () => dirty,
+    discard: () => {
+      draft = cloneProvider(provider);
+      dirty = false;
+    },
+  });
   const endpointDirty = $derived(
     draft.endpoint !== provider.endpoint || draft.poll_endpoint !== provider.poll_endpoint,
   );
@@ -136,8 +148,7 @@
       onConflict={onCredentialConflict}
     />
   </div>
-  <details class="advanced">
-    <summary>Advanced</summary>
+  <Disclosure variant="plain" class="advanced">{#snippet summary()}Advanced{/snippet}
     <div class="provider-grid">
       <label class="wide">
         Endpoint
@@ -279,13 +290,13 @@
         />
       </div>
     </div>
-  </details>
+  </Disclosure>
   {#if error}<p class="provider-error" role="alert">{error}</p>{/if}
   <footer>
     <Button
-      disabled={saving}
+      disabled={configSaving}
       label={saving ? 'Saving…' : `Save ${provider.name} provider`}
-      onclick={() => void saveProvider()}
+      onclick={() => void runProviderSave(saveProvider)}
     />
   </footer>
 </article>
@@ -329,7 +340,7 @@
     color: var(--status-error-ink);
     font-size: var(--font-size-sm);
   }
-  .advanced summary {
+  .provider-card :global(.advanced .kit-disclosure__summary) {
     color: var(--text-secondary);
     font-size: var(--font-size-sm);
     cursor: pointer;

@@ -29,6 +29,7 @@ export interface EntryRow {
   participant_labels?: string[];
   preview: string;
   read_state?: EntryRowReadState;
+  sender_label?: string;
   source_id: number;
   source_identifier: string;
   source_type: string;
