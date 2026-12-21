@@ -30,7 +30,7 @@ func TestBackupRetentionRestoresBeforeAndAfterCleanup(t *testing.T) {
 	require.NoError(os.Mkdir(attachments, 0700))
 	source, err := st.GetOrCreateSource("gmail", "retention@example.test")
 	require.NoError(err)
-	conversation, err := st.EnsureConversation(source.ID, "retention", "Retention fixture")
+	conversation, err := st.EnsureConversation(t.Context(), source.ID, "retention", "Retention fixture")
 	require.NoError(err)
 	message, err := st.UpsertMessage(&store.Message{ConversationID: conversation, SourceID: source.ID, SourceMessageID: "retention", MessageType: "email"})
 	require.NoError(err)
@@ -39,7 +39,7 @@ func TestBackupRetentionRestoresBeforeAndAfterCleanup(t *testing.T) {
 	relative := digest[:2] + "/" + digest
 	require.NoError(os.MkdirAll(filepath.Join(attachments, digest[:2]), 0700))
 	require.NoError(os.WriteFile(filepath.Join(attachments, relative), content, 0600))
-	require.NoError(st.UpsertAttachment(message, "fixture.txt", "text/plain", relative, digest, len(content)))
+	require.NoError(st.UpsertAttachment(t.Context(), message, "fixture.txt", "text/plain", relative, digest, len(content)))
 	repo, err := backup.Init(filepath.Join(t.TempDir(), "repo"))
 	require.NoError(err)
 	app := backupapp.New("test")

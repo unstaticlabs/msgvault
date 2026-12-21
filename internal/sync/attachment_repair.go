@@ -1,0 +1,288 @@
+package sync
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"strconv"
+	"strings"
+
+	"go.kenn.io/kit/packstore"
+	"go.kenn.io/msgvault/internal/attachmentstore"
+	"go.kenn.io/msgvault/internal/export"
+	"go.kenn.io/msgvault/internal/mime"
+	"go.kenn.io/msgvault/internal/store"
+	"go.kenn.io/msgvault/internal/textutil"
+)
+
+var errAttachmentRepairInconclusive = errors.New("attachment repair is inconclusive")
+
+const (
+	syncItemKindAttachmentInconclusive = "attachment_inconclusive"
+	syncItemKindAttachmentRepaired     = "attachment_repaired"
+)
+
+func attachmentDecoderVersion(detail string) int {
+	version, ok := strings.CutPrefix(detail, "MIME decoder v")
+	if !ok {
+		return 0
+	}
+	n, err := strconv.Atoi(version)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+func (s *Syncer) queueChangedAttachmentRepairs(ctx context.Context, sourceID int64, ids []string) ([]string, error) {
+	deferred, err := s.store.ListDeferredAttachmentRepairsContext(ctx, sourceID)
+	if err != nil {
+		return nil, err
+	}
+	s.deferredAttachmentRepairs = make(map[string]int, len(deferred))
+	queued := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		queued[id] = true
+	}
+
+	for _, repair := range deferred {
+		id := repair.SourceMessageID
+		version := attachmentDecoderVersion(repair.Detail)
+		s.deferredAttachmentRepairs[id] = version
+		if version >= mime.DecoderVersion || s.opts.AttachmentsDir == "" || s.pendingAttachmentRepairs[id]&materializeMIME != 0 {
+			continue
+		}
+		s.pendingAttachmentRepairs[id] |= materializeMIME
+		if !queued[id] {
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
+}
+
+func (s *Syncer) recordAttachmentRepairOutcome(ctx context.Context, messageID, status, kind, detail string) error {
+	if err := s.store.RecordSyncRunItemContext(ctx, store.SyncRunItem{
+		SyncRunID:       s.acquisitionSyncID,
+		SourceMessageID: messageID,
+		Phase:           store.SyncRunItemPhaseAttachmentRepair,
+		Status:          status,
+		ErrorKind:       kind,
+		ErrorMessage:    detail,
+	}); err != nil {
+		return fmt.Errorf("%w: record attachment repair outcome: %w", errAcquisitionFailureRecord, err)
+	}
+	return nil
+}
+
+func (s *Syncer) deferAttachmentRepair(ctx context.Context, messageID string) error {
+	if version, ok := s.deferredAttachmentRepairs[messageID]; ok && version >= mime.DecoderVersion {
+		return nil
+	}
+	detail := fmt.Sprintf("MIME decoder v%d", mime.DecoderVersion)
+	if err := s.recordAttachmentRepairOutcome(ctx, messageID, store.SyncRunItemStatusSkipped, syncItemKindAttachmentInconclusive, detail); err != nil {
+		return err
+	}
+	if s.deferredAttachmentRepairs == nil {
+		s.deferredAttachmentRepairs = make(map[string]int)
+	}
+	s.deferredAttachmentRepairs[messageID] = mime.DecoderVersion
+	return nil
+}
+
+func (s *Syncer) resolveAttachmentRepair(ctx context.Context, messageID string) error {
+	if _, ok := s.deferredAttachmentRepairs[messageID]; !ok {
+		return nil
+	}
+	if err := s.recordAttachmentRepairOutcome(ctx, messageID, store.SyncRunItemStatusResolved, syncItemKindAttachmentRepaired, "attachment repair completed"); err != nil {
+		return err
+	}
+	delete(s.deferredAttachmentRepairs, messageID)
+	return nil
+}
+
+func (s *Syncer) repairPendingMIME(ctx context.Context, sourceID int64, messageID string) (inconclusive bool, err error) {
+	ids, err := s.store.MessageExistsBatchContext(ctx, sourceID, []string{messageID})
+	if err != nil {
+		return false, err
+	}
+	id, ok := ids[messageID]
+	if !ok {
+		return false, errors.New("attachment repair requires an archived message")
+	}
+	raw, err := s.store.GetMessageRawContext(ctx, id)
+	if err != nil {
+		return false, fmt.Errorf("read saved message: %w", err)
+	}
+	if s.opts.AttachmentsDir == "" {
+		return false, errors.New("attachment repair requires an attachments directory")
+	}
+	if len(raw) == 0 {
+		return false, errors.New("saved message is empty")
+	}
+	parsed, err := mime.ParseWithRecovery(raw, "")
+	if err != nil {
+		// When recovery fails, the parser returns only salvaged headers.
+		return true, s.deferAttachmentRepair(ctx, messageID)
+	}
+	if s.deferredAttachmentRepairs[messageID] > mime.DecoderVersion {
+		parsed.Incomplete = true
+	}
+	err = s.restoreMIMEAttachments(ctx, store.MessageIdentityGuard{
+		ID: id, SourceID: sourceID, SourceMessageID: messageID,
+	}, parsed)
+	if err != nil {
+		return parsed.Incomplete, err
+	}
+	if parsed.Incomplete {
+		return true, s.deferAttachmentRepair(ctx, messageID)
+	}
+	return false, s.resolveAttachmentRepair(ctx, messageID)
+}
+
+// RepairMessageAttachments restores nonempty MIME attachments from one retained
+// Gmail RAW. It never contacts Gmail or rewrites RAW, bodies, labels or existing
+// attachment metadata. Corruption and conflicting metadata require inspection.
+func (s *Syncer) RepairMessageAttachments(ctx context.Context, request RepairRequest) error {
+	if strings.TrimSpace(request.Reference) == "" || request.SourceID < 0 {
+		return errors.New("attachment repair requires a message reference and a nonnegative source ID")
+	}
+	targets, err := s.store.FindRepairMessageTargetsContext(ctx, strings.TrimSpace(request.Reference), request.SourceID)
+	if err != nil {
+		return err
+	}
+	if len(targets) == 0 {
+		return fmt.Errorf("attachment repair: message %q not found", request.Reference)
+	}
+	if len(targets) > 1 {
+		return fmt.Errorf("attachment repair: message %q matches %d archive rows; specify --source-id", request.Reference, len(targets))
+	}
+	target := targets[0]
+	if target.SourceType != sourceTypeGmail {
+		return errors.New("attachment repair requires a Gmail source")
+	}
+	if s.opts.AttachmentsDir == "" {
+		return errors.New("attachment repair requires an attachments directory")
+	}
+	raw, err := s.store.GetMessageRawContext(ctx, target.ID)
+	if err != nil {
+		return fmt.Errorf("read saved message: %w", err)
+	}
+	parsed, err := parseAttachmentRepairMIME(raw)
+	if err != nil {
+		return err
+	}
+	// Partial parses cannot certify that every expected occurrence was restored.
+	if parsed.Incomplete {
+		return fmt.Errorf("saved message is incomplete: %w", errAttachmentRepairInconclusive)
+	}
+	return s.restoreMIMEAttachments(ctx, target.MessageIdentityGuard, parsed)
+}
+
+func parseAttachmentRepairMIME(raw []byte) (*mime.Message, error) {
+	if len(raw) == 0 {
+		return nil, errors.New("saved message is empty")
+	}
+	parsed, err := mime.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("decode saved message: %w: %w", err, errAttachmentRepairInconclusive)
+	}
+	return parsed, nil
+}
+
+func (s *Syncer) restoreMIMEAttachments(ctx context.Context, target store.MessageIdentityGuard, parsed *mime.Message) (repairErr error) {
+	parsed.OmitNULIdentities()
+	existing, err := s.store.MessageMIMEAttachmentsContext(ctx, target.ID)
+	if err != nil {
+		return err
+	}
+	for _, ref := range existing {
+		if ref.Size == 0 {
+			continue
+		}
+		matched, decodedAtKey := false, false
+		for _, att := range parsed.Attachments {
+			if len(att.Content) == 0 || (ref.SourcePartKey != "" && ref.SourcePartKey != att.PartKey) {
+				continue
+			}
+			decodedAtKey = ref.SourcePartKey != ""
+			if store.AttachmentContentHashesEqual(ref.ContentHash, att.ContentHash) && ref.Size == len(att.Content) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			// A partial parse may omit archived parts or lose their content.
+			// Without decoded bytes at the same key, keep the existing evidence.
+			if parsed.Incomplete && !decodedAtKey {
+				continue
+			}
+			return fmt.Errorf("saved message conflicts with attachment %q", ref.Filename)
+		}
+		if ref.State == "skipped" || ref.State == "unavailable" {
+			return fmt.Errorf("attachment %q was deliberately omitted (%s)", ref.Filename, ref.State)
+		}
+	}
+	catalog := store.NewPackCatalog(s.store)
+	blobs, err := attachmentstore.New(catalog, s.opts.AttachmentsDir)
+	if err != nil {
+		return err
+	}
+	defer func() { repairErr = errors.Join(repairErr, blobs.Close()) }()
+	created := make(map[string]export.DurableAttachmentReceipt)
+	defer func() {
+		if repairErr != nil {
+			repairErr = errors.Join(repairErr, s.cleanupRepairAttachments(context.WithoutCancel(ctx), created))
+		}
+	}()
+	writes := make([]store.AttachmentWrite, 0, len(parsed.Attachments))
+	for _, att := range parsed.Attachments {
+		if len(att.Content) == 0 {
+			continue
+		} // Ordinary sync deliberately omits empty content.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		reader, size, readErr := blobs.OpenStream(ctx, att.ContentHash)
+		if readErr == nil {
+			_, copyErr := io.Copy(io.Discard, reader)
+			readErr = errors.Join(copyErr, reader.Close())
+			if readErr == nil && size != int64(len(att.Content)) {
+				readErr = errors.New("stored attachment size differs from retained MIME")
+			}
+		}
+		storagePath := att.ContentHash[:2] + "/" + att.ContentHash
+		if readErr != nil {
+			// Preserve damaged or unavailable evidence. Only a physically missing
+			// blob (or a new hash with no membership yet) may be materialized.
+			if errors.Is(readErr, packstore.ErrPhysicalCorrupt) ||
+				(!errors.Is(readErr, fs.ErrNotExist) && !errors.Is(readErr, packstore.ErrPhysicalMissing) && !errors.Is(readErr, packstore.ErrPhysicalAuthorityMissing)) {
+				return fmt.Errorf("verify attachment %q: %w", att.Filename, readErr)
+			}
+		}
+		location, err := catalog.Resolve(ctx, packstore.Hash(att.ContentHash))
+		if err != nil {
+			return err
+		}
+		if location.Pack != nil && readErr != nil {
+			return fmt.Errorf("attachment %q is in a pack whose storage file is missing; restore that file: %w", att.Filename, readErr)
+		}
+		if location.Pack == nil {
+			// A readable loose file can be residue from a failed directory sync.
+			// Durable dedup verifies and syncs it without replacing valid bytes.
+			receipt, err := export.StoreAttachmentFileDurable(ctx, s.opts.AttachmentsDir, &att)
+			if receipt.Created {
+				created[receipt.StoragePath] = receipt
+			}
+			if err != nil {
+				return fmt.Errorf("restore attachment %q: %w", att.Filename, err)
+			}
+			storagePath = receipt.StoragePath
+		}
+		write := mimeAttachmentWrite(&att, storagePath)
+		write.Filename, write.MIMEType = textutil.EnsureUTF8(write.Filename), textutil.EnsureUTF8(write.MIMEType)
+		writes = append(writes, write)
+	}
+	return s.store.RestoreMIMEAttachmentRecordsContext(ctx, target, writes, parsed.Incomplete)
+}

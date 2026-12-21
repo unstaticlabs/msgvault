@@ -65,6 +65,9 @@ func (s *Server) handleCalendarEvents(w http.ResponseWriter, r *http.Request) {
 		}
 		ctx = sourcescope.WithSourceIDs(ctx, visible)
 	}
+	if s.requestAuthentication(r).Grant != nil && !explicit {
+		ctx = sourcescope.WithSourceIDs(ctx, agentReadSourceIDs(r))
+	}
 	limit, paged, limitErr := queryInt(r, "limit")
 	offset, hasOffset, offsetErr := queryInt(r, "offset")
 	if limitErr != nil || offsetErr != nil || (paged && (limit < 1 || limit > 100)) || (hasOffset && (!paged || offset < 0)) {
@@ -81,6 +84,9 @@ func (s *Server) handleCalendarEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, 500, "calendar_failed", err.Error())
+		return
+	}
+	if !s.maskCalendarOccurrences(w, r, page.Occurrences) {
 		return
 	}
 	if paged {

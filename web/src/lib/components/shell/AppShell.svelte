@@ -12,6 +12,7 @@
     getThemeMode,
     IconButton,
     PageHeader,
+    Setting,
     appShortcuts,
     initShortcuts,
     type PaletteCommand,
@@ -37,10 +38,11 @@
     FileViewerTarget,
     FileSearchSort,
   } from '../../explore/models';
+  import { ranksByRelevance } from '../../explore/models';
   import { parseAttachmentSelection } from '../../explore/attachment-authority';
   import { filtersForGroup } from '../../explore/group-context';
   import { ExploreLoader, type MessagesTable } from '../../explore/loader.svelte';
-  import { GROUPING_CATALOG, groupingByDimension } from '../../grouping/catalog';
+  import { groupingOptions, groupingByDimension } from '../../grouping/catalog';
   import { canonicalFingerprint, predicateFingerprint } from '../../explore/selection';
   import { ExploreSelectionState, ExploreState, navigationFingerprint } from '../../explore/state.svelte';
   import { contextPredicate, RelationshipsController } from '../../relationships/controller.svelte';
@@ -54,7 +56,8 @@
     type CardDAVSettingsRequest,
     type SettingsNavigationTarget
   } from '../../carddav/navigation';
-  import { createCommandRegistry, type AppCommand, type CommandHandlers } from '../../commands/registry';
+  import { createCommandRegistry, type CommandHandlers } from '../../commands/registry';
+  import { PALETTE_ACTIONS } from '../../commands/palette';
   import {
     createAppearancePreferences,
     type AppearanceDefaults,
@@ -65,6 +68,7 @@
   import SavedViewsWorkspace from '../saved-views/SavedViewsWorkspace.svelte';
   import SaveViewDialog from '../saved-views/SaveViewDialog.svelte';
   import SourcesWorkspace from '../sources/SourcesWorkspace.svelte';
+  import FirstRun from '../sources/FirstRun.svelte';
   import DeletionReview from '../deletions/DeletionReview.svelte';
   import FileFilters from '../files/FileFilters.svelte';
   import { fileFilterChips } from '../files/filter-chips';
@@ -72,6 +76,8 @@
   import FilesWorkspace from '../files/FilesWorkspace.svelte';
   import FileViewer from '../files/FileViewer.svelte';
   import PeopleWorkspace from '../people/PeopleWorkspace.svelte';
+  import TimelineWorkspace from '../timeline/TimelineWorkspace.svelte';
+  import { TimelineController } from '../../timeline/controller.svelte';
   import KeyboardHelp from './KeyboardHelp.svelte';
   import ArchivedMeetingReader from '../meetings/ArchivedMeetingReader.svelte';
   import { ArchiveMeetingNavigation, archiveMeetingSelection, parseArchiveMeetingSelection } from '../../meetings/archive-navigation.svelte';
@@ -79,11 +85,20 @@
   import { recordingSelection, parseRecordingSelection } from '../../archive/recording-selection';
   import EverythingWorkspace from './EverythingWorkspace.svelte';
   import AppSidebar from './AppSidebar.svelte';
+  import AccountFilter from '../explore/AccountFilter.svelte';
+  import { inHostTab, provideSidebarAccountPicker } from '../../hosted';
   import DisplayMenu from './DisplayMenu.svelte';
   import NavigationDrawer from './NavigationDrawer.svelte';
   import SearchBar from '../search/SearchBar.svelte';
-  import { NAVIGATION_ITEMS, SETTINGS_ITEM, SIDEBAR_COLLAPSED_KEY, workspaceLabel } from './navigation';
+  import { NAVIGATION_ITEMS, SETTINGS_ITEM, DELETIONS_ITEM, SIDEBAR_COLLAPSED_KEY, workspaceLabel } from './navigation';
   import Menu from '@lucide/svelte/icons/menu';
+  import Bookmark from '@lucide/svelte/icons/bookmark';
+  import Copy from '@lucide/svelte/icons/copy';
+  import Palette from '@lucide/svelte/icons/palette';
+  import Rows3 from '@lucide/svelte/icons/rows-3';
+  import Search from '@lucide/svelte/icons/search';
+  import Users from '@lucide/svelte/icons/users';
+  import Group from '@lucide/svelte/icons/group';
   import { EverythingSessionState } from './EverythingSessionState.svelte';
   import { bufferedCallback } from '../../util/buffered-callback';
 
@@ -93,6 +108,7 @@
   import type { SavedView } from '../../api/generated/models';
   import RunHistoryDialog from './RunHistoryDialog.svelte';
   import PersonBindingConflictModal from '../directory/PersonBindingConflictModal.svelte';
+  import InlineNotice from '../common/InlineNotice.svelte';
 
   const media = mediaReadiness();
   const visual = visualReadiness();
@@ -111,10 +127,12 @@
       (authority: RelatedOperationStatus) => void,
       () => void,
       OperationsController,
-      () => Promise<void>
+      () => Promise<void>,
+      (personID: number) => void
     ]>;
     appearanceDefaults?: AppearanceDefaults;
     searchModeDefault?: ExploreSearchMode;
+    onLogout?: () => void;
   }
   let {
     client,
@@ -124,9 +142,28 @@
     settings = undefined,
     appearanceDefaults = { theme: 'system', density: 'compact' },
     searchModeDefault = undefined,
+    onLogout = undefined,
   }: Props = $props();
   const ownsState = untrack(() => providedState === undefined);
   const exploreState = untrack(() => providedState ?? new ExploreState());
+  let destroyed = false;
+  function logOut(): void {
+    if (!onLogout) return;
+    const leave = async () => {
+      if (destroyed) return;
+      do {
+        const viewError = await shellData.settleDeletes();
+        if (destroyed) return;
+        const decision = await directoryReviewController.settleDecision();
+        if (destroyed) return;
+        if (viewError) showFlash(viewError, { tone: 'danger', durationMs: 8000 });
+        if (decision && !decision.ok && decision.kind === 'merge_required') flashDecisionError('Resolve the possible duplicate before logging out.');
+        if (viewError || (decision && !decision.ok)) return;
+      } while (shellData.hasPendingDeletes || directoryReviewController.pending);
+      if (!exploreState.holdNavigation({ workspace: 'everything' }, () => void leave())) onLogout();
+    };
+    if (!exploreState.holdNavigation({ workspace: 'everything' }, () => void leave())) void leave();
+  }
   const reportedWorkspace = $derived(exploreState.current.workspace);
   $effect(() => {
     if (!enabled) return;
@@ -260,6 +297,23 @@
   }
   let historyDialog = $state<{ restoreFocus: () => Promise<void> }>();
   let sourcesPage = $state<{ refresh: () => void }>();
+  let filesPage = $state<{ reloadListing: () => void }>();
+
+  // Registration saves the account before setup shows its first sync or its
+  // registration error, so hold setup from registration start until Done or
+  // leaving Messages; late callbacks from an abandoned form only refresh jobs.
+  let holdFirstRun = $state(false);
+  function holdFirstRunSetup(): void {
+    if (showFirstRun) holdFirstRun = true;
+  }
+  function refreshFirstSource(): void {
+    void shellData.jobs.refresh(true);
+  }
+  function firstSourceDone(): void {
+    holdFirstRun = false;
+    void shellData.jobs.refresh(true);
+    loader.retry();
+  }
   const runHistory = $derived(exploreState.current.operationHistory
     ? { operationLane: exploreState.current.operationLane, operationKind: exploreState.current.operationKind, operationState: exploreState.current.operationState, operationStartedFrom: exploreState.current.operationStartedFrom, operationStartedBefore: exploreState.current.operationStartedBefore, operationRunID: exploreState.current.operationRunID, operationStatus: exploreState.current.operationStatus }
     : undefined);
@@ -274,6 +328,7 @@
   let displayOpen = $state(false);
   let personMessages = $state<MessagesTable>();
   let resultsWidth = $state(0);
+  let readingTitle = $state('');
   const displayState = $derived(exploreState.current.workspace === 'everything' ? exploreState : exploreState.current.workspace === 'relationships' ? personMessages?.state : undefined);
   const displayResultsWidth = $derived(exploreState.current.workspace === 'everything' ? resultsWidth : exploreState.current.workspace === 'relationships' ? personMessages?.resultsWidth ?? 0 : 0);
   const operationsController = new OperationsController(untrack(() => client));
@@ -315,8 +370,6 @@
       Exclude<RelatedOperationStatus, 'listSourceStatus' | 'getCardDAVStatus'>,
       string
     > = {
-      getDocumentIndexStatus: 'Opening live document index status.',
-      getDocumentVectorStatus: 'Opening live document vector status.',
       getVisualAttachmentStatus: 'Opening live visual attachment status.'
     };
     announceOperation(statusTargets[target]);
@@ -368,18 +421,41 @@
   const directoryController = new DirectoryController(
     untrack(() => client),
     (patch, history) => (history === 'replace' ? replaceCommittedDraft(patch) : commitNavigation(patch)),
-    () => { void relationshipsController.loadList(exploreState.predicate()); void identityChanged(); },
+    () => { void relationshipsController.refreshList(); void identityChanged(); },
   );
+  const timelineController = new TimelineController(untrack(() => client), (patch) => commitNavigation(patch));
+  // The URL owns the Timeline's tab, date, person, and anchor, so reload and Back/Forward restore the view.
+  $effect(() => {
+    if (exploreState.current.workspace !== 'timeline') return;
+    const { timelineTab, timelineDate, timelineWith, timelineAround } = exploreState.current;
+    untrack(() => void timelineController.applyURLState({ timelineTab, timelineDate, timelineWith, timelineAround }));
+  });
   const directoryReviewController = new DirectoryReviewController(
     untrack(() => client),
     (patch) => commitNavigation(patch),
     async result => {
       if (!result.ok && result.kind !== 'merge_required') flashDecisionError(result.message);
-      if (result.ok) await reconcileIdentity();
+      if (result.ok) { relationshipsController.recordIdentityCacheState(result.identityRevision, result.cacheState); await reconcileIdentity(); }
     },
   );
   async function reconcileIdentity(): Promise<void> {
-    await Promise.all([shellData.refreshDuplicates(), directoryController.loadFirstPage(), directoryController.refreshSelectedPerson(), relationshipsController.reconcilePersonMerge(relationshipsController.personMergeContextSnapshot())]);
+    await Promise.all([refreshIdentityProfiles(), relationshipsController.reconcilePersonMerge(relationshipsController.personMergeContextSnapshot())]);
+  }
+  async function refreshIdentityProfiles(): Promise<void> {
+    await Promise.all([shellData.refreshDuplicates(), directoryController.loadFirstPage(), directoryController.refreshSelectedPerson()]);
+  }
+  let mergeCacheError = $state<{ revision: number; message: string; unsupported: boolean; dismissible: boolean }>();
+  const pendingMergeCacheError = $derived(mergeCacheError?.revision === relationshipsController.pendingIdentityCacheRevision ? mergeCacheError : undefined);
+  async function retryMergeCache(): Promise<void> {
+    const revision = relationshipsController.pendingIdentityCacheRevision;
+    const result = await relationshipsController.refreshIdentityCache();
+    if (result.ok && result.cacheState === 'ready') {
+      if (exploreState.current.workspace === 'everything' || exploreState.current.workspace === 'files' && exploreState.current.groupingChain.length > 0) loader.retry();
+      else if (exploreState.current.workspace === 'files') filesPage?.reloadListing();
+      directoryReviewController.refreshSummaries(exploreState.current.workspace === 'relationships' && exploreState.current.peopleDuplicates);
+      await refreshIdentityProfiles();
+    }
+    else if (!result.ok && revision !== null && revision === relationshipsController.pendingIdentityCacheRevision) mergeCacheError = { revision, message: result.message, unsupported: result.code === 'cache_unsupported', dismissible: true };
   }
   async function identityChanged(): Promise<void> {
     await Promise.all([
@@ -400,6 +476,7 @@
   const NARROW_WIDTH = 900;
   let viewportWidth = $state(typeof window === 'undefined' ? 1280 : window.innerWidth);
   const narrow = $derived(viewportWidth < NARROW_WIDTH);
+  const hostTab = inHostTab();
   let drawerOpen = $state(false);
   let drawerOpenerHost = $state<HTMLElement>();
   let shellRoot = $state<HTMLElement>();
@@ -440,23 +517,18 @@
     document.getElementById(`duplicate-${candidateID}`)?.focus();
   }
 
-  let sidebarCollapsed = $state(readSidebarCollapsed());
-
-  function readSidebarCollapsed(): boolean {
-    try {
-      return localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === 'true';
-    } catch {
-      return false;
-    }
-  }
+  const sidebarCollapsed = new Setting(SIDEBAR_COLLAPSED_KEY, false, {
+    parse: (text) => text === 'true' ? true : text === 'false' ? false : undefined
+  });
+  const settingsOpen = $derived(exploreState.current.workspace === 'settings');
+  // In a host tab the sidebar corner holds the account picker on Messages and
+  // Files. The collapsed rail has no room for it, so Filter keeps it there.
+  const accountCorner = $derived(hostTab &&
+    (exploreState.current.workspace === 'everything' || exploreState.current.workspace === 'files'));
+  provideSidebarAccountPicker(() => accountCorner && (narrow || !sidebarCollapsed.value));
 
   function toggleSidebar(): void {
-    sidebarCollapsed = !sidebarCollapsed;
-    try {
-      localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(sidebarCollapsed));
-    } catch {
-      // Storage may be disabled; the rail still toggles for this page view.
-    }
+    sidebarCollapsed.set(!sidebarCollapsed.value);
   }
 
   function drawerOpener(): HTMLElement | null {
@@ -486,7 +558,11 @@
   });
 
   $effect(() => {
-    document.title = `${workspaceLabel(exploreState.current.workspace)} · msgvault`;
+    const workspace = exploreState.current.workspace;
+    const meeting = archivedMeeting.detail?.id === archiveMeetingID ? archivedMeeting.detail : undefined;
+    const detail = archiveMeetingID !== undefined ? (meeting ? meeting.tab_title || '(untitled)' : '') :
+      workspace === 'everything' ? readingTitle : workspace === 'relationships' ? personMessages?.readingTitle ?? '' : '';
+    document.title = [detail, workspaceLabel(workspace), 'msgvault'].filter(Boolean).join(' · ');
   });
 
   $effect(() => {
@@ -531,6 +607,23 @@
       onSearchAccepted: (query, mode, signal, count) => { reportWhenVisible(() => reportSearch(client, query, mode, exploreState.current.workspace === 'everything' && !media?.absent ? undefined : count), signal); },
     },
   );
+  // A search, filter, or grouping keeps its own results even before the first source.
+  const defaultMessagesView = $derived(exploreState.current.workspace === 'everything' && !exploreState.current.query.trim()
+    && exploreState.current.filters.length === 0 && exploreState.current.groupingChain.length === 0);
+  // Setup's progress lives in its component, so once setup leaves the screen
+  // it comes back as a blank form; let the new source's results show instead.
+  $effect(() => { if (holdFirstRun && !defaultMessagesView) holdFirstRun = false; });
+  // Set only when a default-view load succeeds or reports cache building: the
+  // reload every second while the cache builds, or a transient failure on one
+  // of those retries, would otherwise remount setup and clear its form.
+  let emptyArchive = $state(false);
+  $effect(() => {
+    if (!defaultMessagesView || loader.loading || loader.error) return;
+    if (loader.result || loader.unavailable) {
+      emptyArchive = loader.rows.length === 0 && loader.groupRows.length === 0;
+    }
+  });
+  const showFirstRun = $derived(defaultMessagesView && (holdFirstRun || (shellData.jobs.noSources && emptyArchive)));
   // Owned here (not by EverythingWorkspace) so coverage-poll backoff, the
   // exact lexical match-count cache, and loaded reading-pane group detail
   // survive a workspace round-trip: AppShell renders EverythingWorkspace
@@ -539,12 +632,11 @@
   const everythingSession = new EverythingSessionState();
   $effect(() => { if (archivedMeeting.error) return reportError(() => client, () => 'message'); });
   $effect(() => { if ((exploreState.current.workspace === 'everything' || exploreState.current.workspace === 'files' && exploreState.current.groupingChain.length > 0) && (loader.error || loader.pageError || loader.unavailable && loader.unavailable.readiness !== 'building')) return reportError(() => client, () => loader.errorKind ?? (exploreState.current.query.trim() ? 'search' : 'other')); });
-  function submitGlobalSearch(query: string, mode: ExploreSearchMode): void {
+  function submitGlobalSearch(query: string, mode: ExploreSearchMode, workspace: ExploreWorkspace = exploreState.current.workspace): void {
     loader.submitted = true;
     loader.retry();
-    const workspace = exploreState.current.workspace;
     if (workspace === 'relationships') { commitNavigation({ identityQuery: query }); return; }
-    if (workspace === 'everything' || workspace === 'files') {
+    if (workspace === exploreState.current.workspace && (workspace === 'everything' || workspace === 'files')) {
       commitSearch(query, mode);
       focusGrid();
       return;
@@ -553,6 +645,7 @@
     exploreState.commitSearchIn('everything', query, mode);
   }
   let paletteOpen = $state(false);
+  let paletteQuery = $state('');
   let keyboardHelpOpen = $state(false);
   let keyboardHelpReturnFocus: HTMLElement | undefined;
   let keyboardHelpScopeCleanup: (() => void) | undefined;
@@ -605,6 +698,25 @@
         previousSortNoticeWorkspace = workspace;
         sortNotice = '';
       }
+    });
+  });
+  // Announce every change in the order Messages shows: the Sort menu, the Time header, r, Back or
+  // Forward, and entering or leaving a grouped or relevance-ranked view, which have no time order.
+  // Leaving time order clears only a notice written here, so other sort notices survive.
+  const TIME_ORDER_NOTICES = { asc: 'Showing oldest first.', desc: 'Showing newest first.' } as const;
+  function shownTimeOrder(current: ExploreURLState): 'asc' | 'desc' | null {
+    if (current.workspace !== 'everything' || current.groupingChain.length > 0 || ranksByRelevance(current)) return null;
+    return current.sort[0]?.direction ?? 'desc';
+  }
+  let previousTimeOrder = untrack(() => shownTimeOrder(exploreState.current));
+  $effect(() => {
+    const order = shownTimeOrder(exploreState.current);
+    untrack(() => {
+      if (order === previousTimeOrder) return;
+      const enteredTimeOrder = previousTimeOrder === null;
+      previousTimeOrder = order;
+      if (order !== null && !enteredTimeOrder) sortNotice = TIME_ORDER_NOTICES[order];
+      else if (Object.values(TIME_ORDER_NOTICES).includes(sortNotice as never)) sortNotice = '';
     });
   });
   const selectedAttachmentID = $derived(parseAttachmentSelection(exploreState.current.selectedRow));
@@ -724,7 +836,7 @@
     }
   }
   function syncEditableShortcutScope(target: EventTarget | null): void {
-    const focused = editableTarget(target);
+    const focused = editableTarget(target) && !keyboardHelpOpen;
     if (focused && appShortcuts.activeScope() === 'everything-editable') return;
     if (!focused && !editableScopeCleanup) return;
     editableScopeCleanup?.();
@@ -763,6 +875,7 @@
       '[role="grid"][aria-label="Messages results"]',
       '[role="grid"][aria-label^="Messages grouped by"]',
       '[role="grid"][aria-label^="Files grouped by"]',
+      '[data-timeline-rows]',
     ].join(', '));
   }
   function focusableResultsGrid(): HTMLElement | null {
@@ -789,7 +902,7 @@
     archiveReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
     commitNavigation({ selectedRow: recordingSelection(messageID), conversationAnchor: null });
   }
-  async function openArchivedMeeting(meeting: MeetingRef): Promise<void> {
+  async function openArchivedMeeting(meeting: Pick<MeetingRef, 'message_id'> & Partial<Pick<MeetingRef, 'conversation_id'>>): Promise<void> {
     const origin = navigationFingerprint(exploreState.current);
     const returnSelectedRow = archiveMeetingID !== undefined ? archiveReturnSelection : exploreState.current.selectedRow;
     if (archiveMeetingID === undefined) archiveReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
@@ -928,8 +1041,20 @@
       ? 'Sorting isn’t available while grouped.'
       : exploreState.current.workspace === 'files'
         ? 'Use the Sort menu to change the order.'
-        : 'Messages is always shown newest first.';
+        : ranksByRelevance(exploreState.current)
+          ? 'Search by meaning ranks results by relevance.'
+          : 'Messages is always shown newest first.';
     document.querySelector<HTMLButtonElement>('[data-sort-menu] button')?.focus();
+  }
+  function reverseSort(): void {
+    const current = exploreState.current;
+    if (current.workspace !== 'everything' || current.groupingChain.length > 0 || ranksByRelevance(current)) {
+      fixedSortNotice();
+      return;
+    }
+    const direction = current.sort[0]?.direction === 'asc' ? 'desc' : 'asc';
+    // The reader resolves its entry from the loaded page, which starts over at the other end.
+    commitNavigation({ sort: [{ field: 'occurred_at', direction }], activeRow: null, selectedRow: null, conversationAnchor: null, scrollAnchor: null });
   }
   function navigateReader(delta: number, { state, loader: { rows }, openRow: open }: MessagesTable = personMessages ?? { state: exploreState, loader, openRow, resultsWidth }): void {
     if (!state.current.selectedRow || rows.length === 0) return;
@@ -968,7 +1093,9 @@
     },
     'toggle-selection': (event) => relay(event, ' '),
     'extend-selection': (event) => relay(event, ' ', { shiftKey: true }),
-    'select-visible': (event) => relay(event, 'A'),
+    // In the Timeline, a shows activity around the focused entry.
+    'select-visible': (event) => relay(event, exploreState.current.workspace === 'timeline' ? 'a' : 'A'),
+    'timeline-around': (event) => relay(event, 'a'),
     'clear-selection': (event) => {
       if (event) relay(event, 'x');
       else {
@@ -981,73 +1108,89 @@
     'open-filters': () => openContextControl('filters'),
     'open-grouping': () => openContextControl('grouping'),
     'change-sort': () => openContextControl('sort'),
-    'reverse-sort': fixedSortNotice,
+    'reverse-sort': reverseSort,
     'open-keyboard-help': openKeyboardHelp,
     'open-command-palette': (event) => {
-      if (!editableTarget(event?.target ?? null)) paletteOpen = true;
+      if (!editableTarget(event?.target ?? null)) {
+        paletteQuery = '';
+        paletteOpen = true;
+      }
     },
   };
   const groupingCommands = $derived(
-    GROUPING_CATALOG.flatMap((entry) => {
-      if (!entry.requestable)
-        return [
-          {
-            id: `unavailable:${entry.concept}`,
-            label: `Group by ${entry.label} (not available yet)`,
-            section: 'Group by',
-            keywords: `${entry.keywords} ${entry.unavailableReason ?? ''}`,
-            keys: [],
-            combos: [],
-            scopes: [],
-            destructive: false,
-            review: false,
-            disabled: true,
-            run: () => undefined,
-          },
-        ];
-      return entry.requestDimensions.map((dimension) => ({
+    groupingOptions().map(({ value, label }) => {
+      const dimension = value as ExploreGroupDimension;
+      return {
         id: `group:${dimension}`,
-        label: `Group by ${dimension === 'year' ? 'Year' : dimension === 'month' ? 'Month' : entry.label}`,
-        section: 'Group by',
-        keywords: entry.keywords,
-        keys: [],
-        combos: [],
-        scopes: [],
-        destructive: false,
-        review: false,
+        label,
+        icon: Group,
+        keywords: `Group by ${label} ${groupingByDimension(dimension).keywords}`,
         disabled: exploreState.current.groupingChain.includes(dimension),
         run: () => {
           commitGrouping(dimension);
           void focusGridAfterUpdate();
         },
-      }));
+      };
     }),
   );
-  const commandRegistry = $derived([
-    ...createCommandRegistry(commandHandlers),
-    ...groupingCommands,
-  ]);
+  const commandRegistry = createCommandRegistry(commandHandlers);
   const shellCommands = $derived([
-    { id: 'go:duplicates', label: 'Possible duplicates', section: 'Go to', run: () => commitNavigation({ workspace: 'relationships', peopleDuplicates: true, identityState: 'candidate' }) },
-    ...[...NAVIGATION_ITEMS, SETTINGS_ITEM, ...(['deletions'] as const).map(id => ({ id, label: workspaceLabel(id) }))].map(({ id, label }) => ({ id: `go:${id}`, label, section: 'Go to', run: () => openWorkspaceTab(id) })),
-    ...shellData.views.filter(view => !viewIncompatibility(view)).map(view => ({ id: `view:${view.id}`, label: view.name, section: 'Saved views', run: () => void openSavedView(viewState(view)) })),
-    { id: 'display', label: 'Display', section: 'Appearance', run: () => { displayOpen = true; } },
-    ...(['theme', 'density'] as const).filter(kind => appearance.temporary[kind] !== undefined).map(kind => ({ id: `display:reset-${kind}`, label: `Use Settings ${kind}`, section: 'Appearance', run: () => appearance.clearTemporary(kind) }))
+    ...[...NAVIGATION_ITEMS, SETTINGS_ITEM, DELETIONS_ITEM].map(({ id, label, icon }) => ({ id: `go:${id}`, label, icon, section: 'Go to', run: () => openWorkspaceTab(id) })),
+    { id: 'go:duplicates', label: 'Possible duplicates', icon: Copy, section: 'Go to', run: () => commitNavigation({ workspace: 'relationships', peopleDuplicates: true, identityState: 'candidate' }) },
+    ...shellData.views.filter(view => !viewIncompatibility(view)).map(view => ({ id: `view:${view.id}`, label: view.name, icon: Bookmark, section: 'Saved views', run: () => void openSavedView(viewState(view)) })),
+    { id: 'display', label: 'Display', icon: Palette, section: 'Appearance', run: () => { displayOpen = true; } },
+    ...(['theme', 'density'] as const).filter(kind => appearance.temporary[kind] !== undefined).map(kind => ({ id: `display:reset-${kind}`, label: `Use Settings ${kind}`, icon: kind === 'theme' ? Palette : Rows3, section: 'Appearance', run: () => appearance.clearTemporary(kind) }))
   ]);
-  const paletteCommands = $derived(
-    [...commandRegistry.map(
-      (command): PaletteCommand => ({
-        id: command.id,
-        label: command.label,
-        section: command.section,
+  const paletteCommands: PaletteCommand[] = $derived([
+    ...shellCommands.filter(command => command.section !== 'Appearance'),
+    ...PALETTE_ACTIONS.map(({ id, icon, label }): PaletteCommand => {
+      const command = commandRegistry.find(command => command.id === id)!;
+      return {
+        id,
+        label: label ?? command.label,
+        icon,
+        section: 'Actions',
         keywords: command.keywords,
         combo: command.combos[0],
-        disabled: command.disabled,
-      }),
-    ), ...shellCommands],
-  );
-  function runPalette(command: PaletteCommand): void {
-    [...commandRegistry, ...shellCommands].find(({ id }) => id === command.id)?.run();
+        children: id === 'open-grouping' ? groupingCommands : undefined,
+      };
+    }),
+    ...shellCommands.filter(command => command.section === 'Appearance'),
+  ]);
+  const PALETTE_RECENT_KEY = 'msgvault.palette.recent';
+  const savedPaletteRecent = new Setting(PALETTE_RECENT_KEY, [] as string[], {
+    parse(text) {
+      try {
+        const ids: unknown = JSON.parse(text);
+        return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string').slice(0, 5) : undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    format: (value) => JSON.stringify(value)
+  });
+  let paletteRecent = $state(savedPaletteRecent.value.slice(0, 5));
+  const recentIds = $derived(paletteRecent.filter(id => paletteCommands.some(command =>
+    !command.disabled && (command.children ? command.children.some(child => child.id === id && !child.disabled) : command.id === id)
+  )));
+  $effect(() => {
+    savedPaletteRecent.set(paletteRecent);
+  });
+  function fallbacks(query: string): PaletteCommand[] {
+    return [
+      { id: 'search:archive', label: `Search archive for "${query}"`, icon: Search, section: 'Search', combo: 'enter' },
+      { id: 'search:person', label: 'Find person…', icon: Users, section: 'Search' },
+    ];
+  }
+  function runPalette(command: PaletteCommand, query: string): void {
+    if (command.id === 'search:archive') {
+      submitGlobalSearch(query, exploreState.current.searchMode, 'everything');
+    } else if (command.id === 'search:person') {
+      commitNavigation({ workspace: 'relationships', identityQuery: query, relationshipFacet: 'people', peopleDuplicates: false, relationshipTarget: null, directoryPersonID: null, relationshipFiles: false });
+    } else {
+      paletteRecent = [command.id, ...paletteRecent.filter(id => id !== command.id)].slice(0, 5);
+      [...commandRegistry, ...groupingCommands, ...shellCommands].find(({ id }) => id === command.id)?.run();
+    }
   }
   // KeyboardHelp's search input takes focus before the Modal's trap records
   // where focus came from, so the shell remembers the return target itself.
@@ -1065,16 +1208,25 @@
     keyboardHelpReturnFocus = undefined;
     target?.focus();
   }
+  async function openCommandsFromHelp(query = ''): Promise<void> {
+    await closeKeyboardHelp();
+    paletteQuery = query;
+    paletteOpen = true;
+  }
   function openRow(row: EntryRow): void {
     // Single-click selects AND opens; re-opening the already-open row must
     // not push a duplicate history entry.
     if (exploreState.current.selectedRow === row.key) return;
     commitNavigation({ selectedRow: row.key });
   }
+  function groupIsDrillable(dimension: ExploreGroupDimension | undefined): boolean {
+    return !!dimension && groupingByDimension(dimension).drillable && (exploreState.current.workspace !== 'files' || dimension !== 'kind');
+  }
+
   function drillGroup(row: ExploreGroupRow): void {
     const [dimension, ...remaining] = exploreState.current.groupingChain;
-    if (!dimension || !groupingByDimension(dimension).drillable) return;
-    const filters = filtersForGroup(exploreState.current.filters, dimension, row.key);
+    if (!dimension || !groupIsDrillable(dimension)) return;
+    const filters = filtersForGroup(exploreState.current.filters, dimension, row.key, exploreState.current.workspace === 'files');
     if (!filters) {
       commitNavigation({ selectedRow: `group:${dimension}:${row.key}` });
       return;
@@ -1089,7 +1241,20 @@
   }
   $effect(() => {
     keyboardHelpScopeCleanup?.();
-    keyboardHelpScopeCleanup = keyboardHelpOpen ? appShortcuts.pushScope('everything-keyboard-help') : undefined;
+    if (!keyboardHelpOpen) {
+      keyboardHelpScopeCleanup = undefined;
+      return;
+    }
+    const scope = 'everything-keyboard-help';
+    const popScope = appShortcuts.pushScope(scope);
+    const palette = commandRegistry.find(({ id }) => id === 'open-command-palette')!;
+    const unregister = palette.combos.map(combo => appShortcuts.register(combo, () => {
+      void openCommandsFromHelp();
+    }, { scope }));
+    keyboardHelpScopeCleanup = () => {
+      unregister.forEach(remove => remove());
+      popScope();
+    };
   });
   // AppShell owns the People controller and opens the URL target on initial
   // load and Back/Forward navigation.
@@ -1183,6 +1348,7 @@
     };
   });
   onDestroy(() => {
+    destroyed = true;
     debouncedSearchPatch.cancel();
     loader.destroy();
     archivedMeeting.cancel();
@@ -1194,6 +1360,7 @@
     appearance.destroy();
     relationshipsController.destroy();
     directoryController.destroy();
+    timelineController.destroy();
     directoryReviewController.destroy();
     operationsController.destroy();
     void flashViewError(shellData.expireDelete());
@@ -1203,15 +1370,23 @@
 
 <svelte:window bind:innerWidth={viewportWidth} />
 
+{#snippet corner()}
+  {#if accountCorner}
+    <AccountFilter {client} filters={exploreState.current.filters} showSingleMailbox showLabel={false}
+      onChange={(filters) => commitNavigation({ filters, activeRow: null, selectedRow: null, scrollAnchor: null })} />
+  {/if}
+{/snippet}
+
 <div class="app-shell" class:app-shell--narrow={narrow} bind:this={shellRoot}>
   <span class="kit-sr-only" role="status" aria-label="Operation status" aria-live="polite">
     {#key operationAnnouncement.key}<span>{operationAnnouncement.message}</span>{/key}
   </span>
   {#if !narrow}
     <AppSidebar
+      corner={hostTab ? corner : undefined}
       active={exploreState.current.workspace}
-      collapsed={sidebarCollapsed}
-      showCollapseToggle
+      collapsed={sidebarCollapsed.value || settingsOpen}
+      showCollapseToggle={!settingsOpen}
       jobs={shellData.jobs}
       duplicateCount={shellData.duplicateCount}
       views={shellData.views}
@@ -1227,6 +1402,7 @@
       onNavigate={openWorkspaceTab}
       onToggleCollapsed={toggleSidebar}
       onOpenHelp={openKeyboardHelp}
+      onLogout={onLogout ? logOut : undefined}
     />
   {/if}
   <div class="app-column" inert={drawerOpen}>
@@ -1267,6 +1443,12 @@
         />
       </div>
     </header>
+    {#if relationshipsController.pendingIdentityCacheRevision !== null}
+      <div class="identity-cache-notice"><InlineNotice tone="warning" message={relationshipsController.identityCacheRefreshing ? 'Refreshing...' : pendingMergeCacheError?.message ?? 'Changes saved, but related views may be out of date.'} actions={[
+          ...(pendingMergeCacheError?.dismissible ? [{ label: 'Dismiss', onclick: () => (relationshipsController.pendingIdentityCacheRevision = null), disabled: relationshipsController.identityCacheRefreshing }] : []),
+          ...(pendingMergeCacheError?.unsupported ? [] : [{ label: 'Retry', onclick: () => void retryMergeCache(), disabled: relationshipsController.identityCacheRefreshing }]),
+        ]} /></div>
+    {/if}
     <div class="app-main">
       {#if exploreState.current.workspace === 'settings'}
         {#if settings}{@render settings(
@@ -1279,7 +1461,8 @@
           openOperationAuthority,
           () => void shellData.jobs.refresh(true),
           operationsController,
-          () => directoryController.reloadFirstPage()
+          () => directoryController.reloadFirstPage(),
+          openDirectoryPerson
         )}{/if}
       {:else if exploreState.current.workspace === 'saved_views'}
         <SavedViewsWorkspace
@@ -1288,6 +1471,22 @@
           onOpen={(state) => {
             void openSavedView(state);
           }}
+        />
+      {:else if exploreState.current.workspace === 'timeline'}
+        <TimelineWorkspace
+          controller={timelineController}
+          onOpenMessage={(id) => openFileItem(`message:${id}`)}
+          onOpenConversation={(id, anchor) => commitRestorableNavigation({
+            workspace: 'everything',
+            presentation: 'table',
+            selectedRow: `conversation:${id}`,
+            conversationAnchor: anchor ? String(anchor) : null,
+            conversationTitleAnchor: anchor ? String(anchor) : null,
+            activeRow: null,
+            scrollAnchor: null,
+          })}
+          onOpenPerson={openDirectoryPerson}
+          onOpenMeeting={(id) => void openArchivedMeeting({ message_id: id })}
         />
       {:else if exploreState.current.workspace === 'sources'}
         <SourcesWorkspace bind:this={sourcesPage} {client} onStatusChange={() => void shellData.jobs.refresh(true)} onOpenSettings={(settingsCategory, connection) => { cardDAVSettingsRequest = connection ? { connection, key: ++cardDAVSettingsRequestKey } : undefined; commitNavigation({ workspace: 'settings', settingsCategory, settingsAuthority: '' }); }} onOpenOperations={() => openOperations('source_sync')} />
@@ -1345,11 +1544,13 @@
           <PageHeader title="Files">
             {#snippet actions()}<Button surface="outline" label="Save view…" onclick={() => (saveViewOpen = true)} />{/snippet}
           </PageHeader>
-          {#snippet filesToolbar(controls: Snippet | undefined)}
+          {#snippet filesToolbar(controls: Snippet | undefined, clearVisualSearch: (() => void) | undefined, visualActive: boolean)}
           <ContextBar
             {client}
             messages
             extraControls={controls}
+            extraActive={visualActive}
+            onClearExtra={clearVisualSearch}
             query={exploreState.current.query}
             searchMode={exploreState.current.searchMode}
             filters={exploreState.current.filters}
@@ -1402,10 +1603,10 @@
             {#snippet filterExtra()}{#key fileFiltersReset}<FileFilters filenameQuery={exploreState.current.fileFilenameQuery} mimeFamilies={exploreState.current.fileMIMEFamilies} onFilenameQueryChange={(fileFilenameQuery) => debouncedSearchPatch({ fileFilenameQuery, activeRow: null, selectedRow: null, scrollAnchor: null })} onMIMEFamiliesChange={(fileMIMEFamilies) => commitNavigation({ fileMIMEFamilies, activeRow: null, selectedRow: null, scrollAnchor: null })} />{/key}{/snippet}
           </ContextBar>
           {/snippet}
-          {#if exploreState.current.groupingChain.length > 0}{@render filesToolbar(undefined)}{/if}
+          {#if exploreState.current.groupingChain.length > 0}{@render filesToolbar(undefined, undefined, false)}{/if}
           <span class="kit-sr-only" role="status" aria-label="Sort status" aria-live="polite">{sortNotice}</span>
           {#if exploreState.current.groupingChain.length > 0}
-            <GroupTable
+            <GroupTable sources={shellData.jobs.sources}
               rows={loader.groupRows}
               dimension={exploreState.current.groupingChain[0]!}
               workspaceLabel="Files"
@@ -1415,9 +1616,10 @@
               totalCount={loader.result?.totalCount}
               generation={loader.resultGeneration}
               error={loader.error}
+              loadFailure={loader.loadFailure}
               pageError={loader.pageError}
               unavailable={loader.unavailable}
-              drillable={groupingByDimension(exploreState.current.groupingChain[0]!).drillable}
+              drillable={groupIsDrillable(exploreState.current.groupingChain[0])}
               focusedKey={exploreState.current.activeRow}
               inspectedKey={readingTargetKey}
               scrollAnchor={exploreState.current.scrollAnchor}
@@ -1432,6 +1634,8 @@
             />
           {:else}
             <FilesWorkspace
+              onOpenTaskSettings={() => commitNavigation(tasksSettingsDestination())}
+              bind:this={filesPage}
               onConfigureVisualSearch={openVisualAttachmentSettings}
               bind:submitted={loader.submitted}
               {client}
@@ -1476,16 +1680,22 @@
                   scrollAnchor: null,
                 })}
               onActiveKey={(activeRow) => replaceTransient({ activeRow })}
-              onSelectedKey={(selectedRow) =>
-                selectedRow ? commitNavigation({ selectedRow }) : replaceCommittedNavigation({ selectedRow: null })}
+              onSelectedKey={(selectedRow, options) =>
+                selectedRow ? (options?.replace ? replaceCommittedNavigation({ selectedRow }) : commitNavigation({ selectedRow })) : replaceCommittedNavigation({ selectedRow: null })}
               onOpenItem={openFileItem}
               onOpenConversation={openFileConversation}
             />
           {/if}
         </main>
       {:else}
+        {#snippet firstRun()}
+          <FirstRun {client} onregistering={holdFirstRunSetup} onadded={refreshFirstSource} onpartial={refreshFirstSource} ondone={firstSourceDone} onimport={() => commitWorkspace('sources')} onOpenContacts={openCardDAVSettings} onAnnounce={announceOperation} />
+        {/snippet}
         <EverythingWorkspace
+          sources={shellData.jobs.sources}
+          firstRun={showFirstRun ? firstRun : undefined}
           bind:resultsWidth
+          bind:readingTitle
           {client}
           {principal}
           {exploreState}
@@ -1537,8 +1747,11 @@
   {#if narrow && drawerOpen}
     <NavigationDrawer onclose={() => void closeDrawer()}>
       <AppSidebar
+        corner={hostTab ? corner : undefined}
         active={exploreState.current.workspace}
         collapsed={false}
+        onCloseNavigation={() => void closeDrawer()}
+        onLogout={onLogout ? () => { void closeDrawer().then(logOut); } : undefined}
         showCollapseToggle={false}
         jobs={shellData.jobs}
         duplicateCount={shellData.duplicateCount}
@@ -1588,18 +1801,20 @@
   {@const merge = directoryReviewController.mergeRequired}
   {#key merge.candidateID}<PersonBindingConflictModal {client} conflict={merge.conflict}
     onOpenProfile={(id) => { directoryReviewController.mergeRequired = null; openDirectoryPerson(id); }}
-    onSuccess={async success => { if (exploreState.current.directoryPersonID === success.result.merge.absorbed_person_id) replaceCommittedNavigation({ directoryPersonID: success.survivor.id }); await reconcileIdentity(); await directoryReviewController.completePersonMerge(merge.candidateID, success); }}
+    onSuccess={async success => { relationshipsController.recordIdentityCacheState(success.result.identity_revision, success.result.cache_state); if (exploreState.current.directoryPersonID === success.result.merge.absorbed_person_id) replaceCommittedNavigation({ directoryPersonID: success.survivor.id }); await reconcileIdentity(); await directoryReviewController.completePersonMerge(merge.candidateID, success); }}
     onClose={() => directoryReviewController.mergeRequired = null} />{/key}
 {/if}
 
 
-<CommandPalette bind:open={paletteOpen} commands={paletteCommands} ariaLabel="Messages commands" onrun={runPalette} />
+<CommandPalette bind:open={paletteOpen} commands={paletteCommands} initialQuery={paletteQuery} {recentIds} {fallbacks} placeholder="Type a command or search…" class="messages-palette" ariaLabel="Messages commands" onrun={runPalette} />
 
 {#if keyboardHelpOpen}
   <KeyboardHelp
     commands={commandRegistry}
     onclose={() => void closeKeyboardHelp()}
-    onOpenCommands={() => { void closeKeyboardHelp().then(() => { paletteOpen = true; }); }}
+    onOpenCommands={(query) => {
+      void openCommandsFromHelp(query);
+    }}
   />
 {/if}
 
@@ -1607,6 +1822,7 @@
   <FileViewer
     {client}
     file={contextualViewerFile}
+    onOpenTaskSettings={() => { contextualViewerFile = undefined; commitNavigation(tasksSettingsDestination()); }}
     returnFocus={contextualViewerReturnFocus}
     onClose={() => {
       void closeContextualViewer();
@@ -1627,6 +1843,11 @@
 {/if}
 
 <style>
+  :global(.messages-palette) {
+    --label-transform: none;
+    --letter-spacing-label: normal;
+  }
+
   .archive-navigation-status { padding: var(--control-gap) var(--pane-pad-x); color: var(--text-secondary); }
 
   .app-shell {
@@ -1644,6 +1865,8 @@
     flex: 1;
     flex-direction: column;
   }
+
+  .identity-cache-notice { padding: var(--space-box); }
 
   .app-top-bar {
     display: flex;

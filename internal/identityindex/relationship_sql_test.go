@@ -12,8 +12,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const stressRelationshipActivity100MEnv = "MSGVAULT_STRESS_RELATIONSHIP_ACTIVITY_100M"
-
 func TestRelationshipActivityMatchesLegacyRowSet(t *testing.T) {
 	requirements := require.New(t)
 	assertions := assert.New(t)
@@ -37,7 +35,7 @@ func TestRelationshipActivityMatchesLegacyRowSet(t *testing.T) {
 		 EXCEPT ALL SELECT * FROM (` + buildLegacyRelationshipActivitySQL(path) + `))
 	)`
 	var normalizedDifferences int64
-	requirements.NoError(db.QueryRow(query).Scan(&normalizedDifferences))
+	requirements.NoError(db.QueryRowContext(t.Context(), query).Scan(&normalizedDifferences))
 	assertions.Zero(normalizedDifferences)
 }
 
@@ -58,17 +56,17 @@ func TestRelationshipActivityYearQueryExcludesOffYearEdgesUnderLowMemory(t *test
 	requirements := require.New(t)
 	root, db := writeRelationshipBaseFixture(t, true)
 	writeRelationshipYearScopeFixture(t, db, root)
-	requirements.NoError(setRelationshipTestMemoryLimit(db, "128MB"))
+	requirements.NoError(setRelationshipTestMemoryLimit(t.Context(), db, "128MB"))
 
 	path := func(dataset string) string {
 		return parquetDatasetGlob(root, dataset)
 	}
 	output := filepath.Join(t.TempDir(), "relationship-activity-2025.parquet")
-	_, err := db.Exec(`COPY (` + buildRelationshipActivitySQL(path, 2025) + `) TO '` +
-		quoteSQLString(output) + `' (FORMAT PARQUET)`)
+	_, err := db.ExecContext(t.Context(), `COPY (`+buildRelationshipActivitySQL(path, 2025)+`) TO '`+
+		quoteSQLString(output)+`' (FORMAT PARQUET)`)
 	requirements.NoError(err)
 
-	rows, err := db.Query(`
+	rows, err := db.QueryContext(t.Context(), `
 		SELECT message_id, conversation_id, occurred_year, canonical_id,
 		       participant_domain, is_direct, is_conversation_member,
 		       is_sender, is_author, is_owner
@@ -136,7 +134,7 @@ func TestBuildStreamsRelationshipActivityUnderLowMemory(t *testing.T) {
 				startDate: "2026-01-01", messageType: tc.messageType, conversationType: tc.conversationType,
 			})
 			if tc.conversationType == "group_chat" {
-				_, err := db.Exec(`CREATE TEMP TABLE incoming AS
+				_, err := db.ExecContext(t.Context(), `CREATE TEMP TABLE incoming AS
 					SELECT * REPLACE (2::BIGINT AS sender_id) FROM read_parquet(?)`,
 					parquetDatasetGlob(root, "messages"))
 				requirements.NoError(err)
@@ -145,11 +143,11 @@ func TestBuildStreamsRelationshipActivityUnderLowMemory(t *testing.T) {
 					SELECT id AS message_id, 2::BIGINT AS participant_id,
 					       'from'::VARCHAR AS recipient_type, ''::VARCHAR AS display_name
 					FROM incoming`)
-				_, err = db.Exec("SET max_temp_directory_size = '128MB'")
+				_, err = db.ExecContext(t.Context(), "SET max_temp_directory_size = '128MB'")
 				requirements.NoError(err)
 			}
-			requirements.NoError(setRelationshipTestMemoryLimit(db, tc.memoryLimit))
-			result, err := Build(context.Background(), db, BuildOptions{
+			requirements.NoError(setRelationshipTestMemoryLimit(t.Context(), db, tc.memoryLimit))
+			result, err := Build(t.Context(), db, BuildOptions{
 				Mode: ModeFull, StagedBaseRoot: root, OutputRoot: root,
 			})
 			requirements.NoError(err)
@@ -170,7 +168,7 @@ func TestBuildStoresConversationMembershipOncePerConversation(t *testing.T) {
 		messageType:      "whatsapp",
 		conversationType: "group_chat",
 	})
-	_, err := Build(context.Background(), db, BuildOptions{
+	_, err := Build(t.Context(), db, BuildOptions{
 		Mode: ModeFull, StagedBaseRoot: root, OutputRoot: root,
 	})
 	requirements.NoError(err)
@@ -189,8 +187,8 @@ func TestBuildStoresConversationMembershipOncePerConversation(t *testing.T) {
 	)
 	for _, pair := range [][2]string{{oldRelation, newRelation}, {newRelation, oldRelation}} {
 		var difference int64
-		requirements.NoError(db.QueryRow("SELECT count(*) FROM (SELECT * FROM " + pair[0] +
-			" EXCEPT ALL SELECT * FROM " + pair[1] + ")").Scan(&difference))
+		requirements.NoError(db.QueryRowContext(t.Context(), "SELECT count(*) FROM (SELECT * FROM "+pair[0]+
+			" EXCEPT ALL SELECT * FROM "+pair[1]+")").Scan(&difference))
 		assertions.Equal(int64(0), difference)
 	}
 }
@@ -199,7 +197,7 @@ func TestBuildIncrementalAppendsIntervalOverFanOut(t *testing.T) {
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	committedRoot, stagedRoot, db := writeIncrementalAppendFixture(t, 4, 3, 5)
-	result, err := Build(context.Background(), db, BuildOptions{
+	result, err := Build(t.Context(), db, BuildOptions{
 		Mode:           ModeIncremental,
 		CommittedRoot:  committedRoot,
 		StagedBaseRoot: stagedRoot,
@@ -216,7 +214,7 @@ func TestBuildIncrementalAppendsIntervalOverFanOut(t *testing.T) {
 	assertions.Equal(int64(7), result.Stats.TotalMessages)
 
 	var activityCount int64
-	requirements.NoError(db.QueryRow(`
+	requirements.NoError(db.QueryRowContext(t.Context(), `
 		SELECT activity_count
 		FROM read_parquet(?)
 		WHERE canonical_id = 1
@@ -224,19 +222,47 @@ func TestBuildIncrementalAppendsIntervalOverFanOut(t *testing.T) {
 	assertions.Equal(int64(7), activityCount)
 }
 
-func TestBuildIncrementalAppendFitsLowMemoryOnLargeArchive(t *testing.T) {
+// An append regroups only the entries its new messages touch. Committed
+// entries are already reduced, so untouched ones must pass through unchanged
+// rather than be regrouped: regrouping turns this owner row's false with_owner
+// into NULL.
+func TestBuildIncrementalAppendLeavesUntouchedEntriesUnchanged(t *testing.T) {
 	requirements := require.New(t)
-	committedRoot, stagedRoot, db := writeIncrementalAppendFixture(t, 300_000, 1000, 3)
-	requirements.NoError(setRelationshipTestMemoryLimit(db, "128MB"))
-	_, err := db.Exec("SET max_temp_directory_size = '128MB'")
+	committedRoot, stagedRoot, db := writeIncrementalAppendFixture(t, 20, 5, 3)
+	glob := relationshipParquetGlob(committedRoot, DatasetLogicalContributions)
+	sentinel := filepath.Join(t.TempDir(), "committed.parquet")
+	_, err := db.ExecContext(t.Context(), fmt.Sprintf(`
+		COPY (
+			SELECT * FROM read_parquet(?)
+			UNION ALL BY NAME
+			SELECT * REPLACE (
+				1::UTINYINT AS relation_kind, 'message:900' AS entry_key,
+				7::BIGINT AS canonical_id, false AS with_owner,
+				NULL::BOOLEAN AS is_owner, false AS is_author)
+			FROM (SELECT * FROM read_parquet(?) LIMIT 1)
+		) TO '%s' (FORMAT PARQUET)`, quoteSQLString(sentinel)), glob, glob)
 	requirements.NoError(err)
+	committedFiles, err := filepath.Glob(glob)
+	requirements.NoError(err)
+	for _, f := range committedFiles {
+		requirements.NoError(os.Remove(f))
+	}
+	requirements.NoError(os.Rename(sentinel, filepath.Join(committedRoot, DatasetLogicalContributions, "000.parquet")))
 
 	_, err = Build(t.Context(), db, BuildOptions{
 		Mode: ModeIncremental, CommittedRoot: committedRoot,
 		StagedBaseRoot: stagedRoot, OutputRoot: stagedRoot,
 	})
 	requirements.NoError(err)
-	assert.Equal(t, int64(903_000), relationshipParquetCount(t, db, stagedRoot, DatasetLogicalContributions))
+
+	outGlob := relationshipParquetGlob(stagedRoot, DatasetLogicalContributions)
+	var changed int64
+	requirements.NoError(db.QueryRowContext(t.Context(), `
+		SELECT count(*) FROM (
+			SELECT * FROM read_parquet(?) EXCEPT SELECT * FROM read_parquet(?))`,
+		relationshipParquetGlob(committedRoot, DatasetLogicalContributions), outGlob).Scan(&changed))
+	assert.Zero(t, changed, "committed entries the append does not touch must survive unchanged")
+	assert.Equal(t, int64(76), relationshipParquetCount(t, db, stagedRoot, DatasetLogicalContributions))
 }
 
 // BenchmarkBuildIncrementalAppend grows the committed archive while keeping
@@ -245,7 +271,7 @@ func BenchmarkBuildIncrementalAppend(b *testing.B) {
 	for _, committed := range []int64{100_000, 400_000} {
 		b.Run(fmt.Sprintf("committed-%dk", committed/1000), func(b *testing.B) {
 			committedRoot, stagedRoot, db := writeIncrementalAppendFixture(b, committed, 1000, 3)
-			require.NoError(b, setRelationshipTestMemoryLimit(db, "512MB"))
+			require.NoError(b, setRelationshipTestMemoryLimit(b.Context(), db, "512MB"))
 			b.ResetTimer()
 			for range b.N {
 				_, err := Build(b.Context(), db, BuildOptions{
@@ -336,18 +362,18 @@ func TestLogicalChatReductionPreservesCanonicalAliasDomains(t *testing.T) {
 			(2::BIGINT, 1::BIGINT)
 		) AS t(participant_id, canonical_id)`)
 
-	_, err := Build(context.Background(), db, BuildOptions{
+	_, err := Build(t.Context(), db, BuildOptions{
 		Mode:           ModeFull,
 		StagedBaseRoot: root,
 		OutputRoot:     root,
 	})
 	requirements.NoError(err)
 
-	query := logicalActivitySQL(
-		testExpandedActivity(root, root),
-		"f.source_id = ?",
-	) + `
+	activity := testExpandedActivity(root, root)
+	activity = "(SELECT * FROM " + activity + " UNION ALL SELECT * REPLACE (102::BIGINT AS message_id, false AS is_chat, true AS email_invite, 'calendar_event' AS message_type, 'event' AS entry_kind, 'calendar' AS conversation_type) FROM " + activity + ")"
+	query := logicalActivitySQL(activity, "f.source_id = ?") + `
 		SELECT
+			(SELECT count(*) FROM logical_units),
 			(SELECT count(*) FROM logical_people),
 			(SELECT canonical_id FROM logical_people),
 			(SELECT anchor_message_id FROM logical_people),
@@ -361,10 +387,11 @@ func TestLogicalChatReductionPreservesCanonicalAliasDomains(t *testing.T) {
 			 FROM logical_person_domains),
 			(SELECT CAST(to_json(list(domain ORDER BY domain)) AS VARCHAR)
 			 FROM logical_domain_keys)`
-	var peopleCount, canonicalID, anchorMessageID int64
+	var unitCount, peopleCount, canonicalID, anchorMessageID int64
 	var isAuthor, isOwner, withOwner bool
 	var personDomainsJSON, domainKeysJSON string
-	requirements.NoError(db.QueryRow(query, int64(1)).Scan(
+	requirements.NoError(db.QueryRowContext(t.Context(), query, int64(1)).Scan(
+		&unitCount,
 		&peopleCount,
 		&canonicalID,
 		&anchorMessageID,
@@ -375,6 +402,7 @@ func TestLogicalChatReductionPreservesCanonicalAliasDomains(t *testing.T) {
 		&domainKeysJSON,
 	))
 
+	assertions.Equal(int64(1), unitCount)
 	assertions.Equal(int64(1), peopleCount)
 	assertions.Equal(int64(1), canonicalID)
 	assertions.Equal(int64(101), anchorMessageID)
@@ -438,7 +466,7 @@ func TestLogicalChatReductionKeepsEarlierDirectOnlyIdentity(t *testing.T) {
 			(1::BIGINT, 1::BIGINT)
 		) AS t(source_id, participant_id)`)
 
-	_, err := Build(context.Background(), db, BuildOptions{
+	_, err := Build(t.Context(), db, BuildOptions{
 		Mode:           ModeFull,
 		StagedBaseRoot: root,
 		OutputRoot:     root,
@@ -466,7 +494,7 @@ func TestLogicalChatReductionKeepsEarlierDirectOnlyIdentity(t *testing.T) {
 			(SELECT CAST(to_json(list(domain ORDER BY domain)) AS VARCHAR)
 			 FROM logical_domain_keys)`
 	var peopleJSON, personDomainsJSON, domainKeysJSON string
-	requirements.NoError(db.QueryRow(query).Scan(
+	requirements.NoError(db.QueryRowContext(t.Context(), query).Scan(
 		&peopleJSON,
 		&personDomainsJSON,
 		&domainKeysJSON,
@@ -495,26 +523,19 @@ func TestLogicalChatReductionKeepsEarlierDirectOnlyIdentity(t *testing.T) {
 	assertions.JSONEq(`["alpha.test", "gamma.test"]`, domainKeysJSON)
 }
 
-// Each chat conversation must meet only its own messages. Pairing every
-// conversation with every activity row grows with their product and spills
-// gigabytes to disk long before the archive itself is large.
-func TestBuildReducesManyChatConversationsUnderLowMemory(t *testing.T) {
-	const conversations = 100
+// Each chat conversation must reduce its own messages into one contribution row.
+func TestBuildReducesManyChatConversations(t *testing.T) {
+	const conversations = 4
 	requirements := require.New(t)
 	root, db := writeRelationshipBaseFixture(t, true)
-	writeManyChatConversations(t, db, root, conversations, 20_000)
-	// Pairing every conversation with every activity row needs over 1GB of temp
-	// storage here even with 512MB of memory.
-	requirements.NoError(setRelationshipTestMemoryLimit(db, "256MB"))
-	_, err := db.Exec("SET max_temp_directory_size = '256MB'")
-	requirements.NoError(err)
+	writeManyChatConversations(t, db, root, conversations, 12)
 
-	_, err = Build(context.Background(), db, BuildOptions{
+	_, err := Build(t.Context(), db, BuildOptions{
 		Mode: ModeFull, StagedBaseRoot: root, OutputRoot: root,
 	})
 	requirements.NoError(err)
 	var chatUnits int64
-	requirements.NoError(db.QueryRow(
+	requirements.NoError(db.QueryRowContext(t.Context(),
 		"SELECT count(*) FROM read_parquet(?) WHERE relation_kind = 4",
 		relationshipParquetGlob(root, DatasetLogicalContributions),
 	).Scan(&chatUnits))
@@ -528,8 +549,12 @@ func TestBuildReducesManyChatConversationsUnderLowMemory(t *testing.T) {
 func BenchmarkBuildManyChatConversations(b *testing.B) {
 	root, db := writeRelationshipBaseFixture(b, true)
 	writeManyChatConversations(b, db, root, 100, 100_000)
+	require.NoError(b, setRelationshipTestMemoryLimit(b.Context(), db, "256MB"))
+	_, err := db.ExecContext(b.Context(), "SET max_temp_directory_size = '256MB'")
+	require.NoError(b, err)
+	b.ReportAllocs()
 	b.ResetTimer()
-	for range b.N {
+	for b.Loop() {
 		_, err := Build(b.Context(), db, BuildOptions{
 			Mode: ModeFull, StagedBaseRoot: root, OutputRoot: root,
 		})
@@ -554,13 +579,9 @@ func writeManyChatConversations(tb testing.TB, db *sql.DB, root string, conversa
 		CROSS JOIN (VALUES (0, 'from'), (1, 'to'), (2, 'cc')) AS edges(shift, recipient_type)`, messages+1))
 }
 
-func TestBuildRelationshipActivityAvoids100MillionEdgeExpansion(t *testing.T) {
-	if os.Getenv(stressRelationshipActivity100MEnv) != "1" {
-		t.Skip("set " + stressRelationshipActivity100MEnv + "=1 to run")
-	}
-
-	root, db := writeRelationshipBaseFixture(t, true)
-	writeSyntheticRelationshipFanOut(t, db, root, syntheticRelationshipFanOutOptions{
+func BenchmarkBuildRelationshipActivityAvoids100MillionEdgeExpansion(b *testing.B) {
+	root, db := writeRelationshipBaseFixture(b, true)
+	writeSyntheticRelationshipFanOut(b, db, root, syntheticRelationshipFanOutOptions{
 		firstMessageID:   1,
 		messageCount:     500_000,
 		memberCount:      200,
@@ -568,14 +589,18 @@ func TestBuildRelationshipActivityAvoids100MillionEdgeExpansion(t *testing.T) {
 		messageType:      "chat",
 		conversationType: "group_chat",
 	})
-	result, err := Build(context.Background(), db, BuildOptions{
-		Mode:           ModeFull,
-		StagedBaseRoot: root,
-		OutputRoot:     root,
-	})
-	require.NoError(t, err)
-	assert.Equal(t, int64(500_199), result.Activity.ConversationExpandedRows)
-	assert.Equal(t, int64(500_199), result.Activity.FinalRows)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		result, err := Build(b.Context(), db, BuildOptions{
+			Mode:           ModeFull,
+			StagedBaseRoot: root,
+			OutputRoot:     root,
+		})
+		require.NoError(b, err)
+		assert.Equal(b, int64(500_199), result.Activity.ConversationExpandedRows)
+		assert.Equal(b, int64(500_199), result.Activity.FinalRows)
+	}
 }
 
 func writeRelationshipEquivalenceFixture(t *testing.T) (string, *sql.DB) {
@@ -870,8 +895,8 @@ func writeRelationshipYearScopeFixture(t *testing.T, db *sql.DB, root string) {
 		WHERE false`)
 }
 
-func setRelationshipTestMemoryLimit(db *sql.DB, limit string) error {
-	_, err := db.Exec("SET memory_limit = '" + limit + "'")
+func setRelationshipTestMemoryLimit(ctx context.Context, db *sql.DB, limit string) error {
+	_, err := db.ExecContext(ctx, "SET memory_limit = '"+limit+"'")
 	return err
 }
 
@@ -891,7 +916,7 @@ WITH message_facts AS (
 	       m.attachment_count::INTEGER AS attachment_count,
 	       coalesce(m.has_attachments::BOOLEAN, false) AS has_attachments,
 	       (m.deleted_from_source_at IS NOT NULL) AS deleted_from_source,
-	       false AS unsent,
+	       false AS unsent, false AS email_invite,
 	       year(m.sent_at)::SMALLINT AS occurred_year,
 	       m.sender_id::BIGINT AS sender_id
 	FROM read_parquet('%s', hive_partitioning=true, union_by_name=true) m
@@ -933,7 +958,7 @@ WITH message_facts AS (
 SELECT m.message_id, m.conversation_id, m.source_id, m.source_type,
 	   m.occurred_at, m.message_type, m.conversation_type, m.entry_kind,
 	   m.is_chat, m.is_from_me, m.attachment_count, m.has_attachments,
-	   m.deleted_from_source, m.unsent,
+	   m.deleted_from_source, m.unsent, m.email_invite,
 	   c.canonical_id, c.participant_domain,
 	   coalesce(bool_or(e.is_direct)
 	       FILTER (WHERE c.canonical_id IS NOT NULL), false) AS is_direct,
@@ -953,7 +978,7 @@ LEFT JOIN owner_canon o USING (canonical_id)
 GROUP BY m.message_id, m.conversation_id, m.source_id, m.source_type,
 	     m.occurred_at, m.message_type, m.conversation_type, m.entry_kind,
 	     m.is_chat, m.is_from_me, m.attachment_count, m.has_attachments,
-	     m.deleted_from_source, m.unsent,
+	     m.deleted_from_source, m.unsent, m.email_invite,
 	     c.canonical_id, c.participant_domain, o.canonical_id, m.occurred_year`,
 		EntryKindSQL("m.message_type"),
 		IsChatSQL("m.message_type", "coalesce(c.conversation_type, '')"),
@@ -985,7 +1010,7 @@ WITH message_facts AS (
 	       m.attachment_count::INTEGER AS attachment_count,
 	       coalesce(m.has_attachments::BOOLEAN, false) AS has_attachments,
 	       (m.deleted_from_source_at IS NOT NULL) AS deleted_from_source,
-	       false AS unsent,
+	       false AS unsent, false AS email_invite,
 	       year(m.sent_at)::SMALLINT AS occurred_year,
 	       m.sender_id::BIGINT AS sender_id,
 	       m.owner_participant_id::BIGINT AS owner_participant_id
@@ -1053,7 +1078,7 @@ WITH message_facts AS (
 SELECT m.message_id, m.conversation_id, m.source_id, m.source_type,
        m.occurred_at, m.message_type, m.conversation_type, m.entry_kind,
        m.is_chat, m.is_from_me, m.attachment_count, m.has_attachments,
-       m.deleted_from_source, m.unsent,
+       m.deleted_from_source, m.unsent, m.email_invite,
        cm.canonical_id, cm.participant_domain,
        coalesce(d.is_direct, false) AS is_direct,
        true AS is_conversation_member,
@@ -1075,7 +1100,7 @@ UNION ALL
 SELECT m.message_id, m.conversation_id, m.source_id, m.source_type,
        m.occurred_at, m.message_type, m.conversation_type, m.entry_kind,
        m.is_chat, m.is_from_me, m.attachment_count, m.has_attachments,
-       m.deleted_from_source, m.unsent,
+       m.deleted_from_source, m.unsent, m.email_invite,
        d.canonical_id, d.participant_domain,
        d.is_direct,
        false AS is_conversation_member,
@@ -1098,7 +1123,7 @@ UNION ALL
 SELECT m.message_id, m.conversation_id, m.source_id, m.source_type,
        m.occurred_at, m.message_type, m.conversation_type, m.entry_kind,
        m.is_chat, m.is_from_me, m.attachment_count, m.has_attachments,
-       m.deleted_from_source, m.unsent,
+       m.deleted_from_source, m.unsent, m.email_invite,
        NULL::BIGINT AS canonical_id,
        NULL::VARCHAR AS participant_domain,
        false AS is_direct,

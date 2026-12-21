@@ -15,13 +15,13 @@ func TestPersonFactLedgerReadsOneRepeatableSnapshot(t *testing.T) {
 	reader, personID := newPersonFactLedgerStore(t)
 	evidenceKey := seedPersonFactEvidence(t, reader, personID, "snapshot")
 
-	writer, err := OpenForTest(reader.dbPath)
+	writer, err := OpenForTest(t.Context(), reader.dbPath)
 	require.NoError(err)
 	t.Cleanup(func() { _ = writer.Close() })
 
 	var inside []personfacts.Evidence
 	err = reader.withReadSnapshotContext(t.Context(), func(tx *loggedTx) error {
-		inside, err = reader.queryPersonFactEvidenceTx(t.Context(), tx, personID,
+		inside, err = reader.queryPersonFactEvidenceTx(t.Context(), tx, personID, nil,
 			personfacts.EvidenceFilter{Limit: 50})
 		if err != nil {
 			return err

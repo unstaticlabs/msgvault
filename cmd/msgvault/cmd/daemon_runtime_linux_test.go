@@ -81,7 +81,7 @@ func runDaemonPIDNamespace(t *testing.T, dataDir, mode string) {
 	t.Helper()
 	bwrap, err := exec.LookPath("bwrap")
 	if errors.Is(err, exec.ErrNotFound) {
-		if os.Getenv("CI") != "" {
+		if runningInCI {
 			require.NoError(t, err, "Bubblewrap is required for PID namespace tests in CI")
 		}
 		t.Skip("Bubblewrap is required for PID namespace tests")
@@ -92,15 +92,16 @@ func runDaemonPIDNamespace(t *testing.T, dataDir, mode string) {
 	args := []string{
 		"--unshare-user", "--unshare-pid", "--die-with-parent",
 		"--ro-bind", "/", "/", "--bind", dataDir, dataDir, "--proc", "/proc",
-		// TestMain creates its isolated home inside the writable fixture.
-		"--setenv", "TMPDIR", dataDir, "--",
+		// TestMain creates its isolated home inside the writable fixture; the
+		// parent's GOTMPDIR sits on the read-only root and takes precedence.
+		"--setenv", "TMPDIR", dataDir, "--setenv", "GOTMPDIR", dataDir, "--",
 	}
 	daemonPIDNamespaceProbe.Do(func() {
 		probe := exec.CommandContext(ctx, bwrap, append(args, os.Args[0], "-test.run=^$")...) //nolint:gosec // Bubblewrap comes from LookPath; the test binary and flags are controlled here.
 		daemonPIDNamespaceProbe.output, daemonPIDNamespaceProbe.err = probe.CombinedOutput()
 	})
 	if daemonPIDNamespaceProbe.err != nil {
-		if os.Getenv("CI") != "" {
+		if runningInCI {
 			require.NoError(t, daemonPIDNamespaceProbe.err, "user/PID namespaces unavailable in CI:\n%s", daemonPIDNamespaceProbe.output)
 		}
 		t.Skipf("user/PID namespaces unavailable: %v\n%s", daemonPIDNamespaceProbe.err, daemonPIDNamespaceProbe.output)

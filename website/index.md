@@ -11,7 +11,7 @@ look up a person's history, and work from a browser, terminal, or AI assistant.
 msgvault is usable through the CLI, browser application, terminal interface,
 HTTP API, MCP server, and bundled agent skills. It is alpha software — back up
 your data.
-[See what changed in 0.23.0 and read the upgrade notes](/docs/changelog/#0230).
+[See what changed in 0.28.0 and read the upgrade notes](/docs/changelog/#0280).
 
 ## Install
 
@@ -33,9 +33,10 @@ On Windows (PowerShell):
 irm https://msgvault.io/install.ps1 | iex
 ```
 
-The installers fetch the latest GitHub release and verify its SHA-256
+The install scripts fetch the latest GitHub release and verify its SHA-256
 checksum. msgvault is also on
-[conda-forge](https://prefix.dev/channels/conda-forge/packages/msgvault), and
+[conda-forge](https://prefix.dev/channels/conda-forge/packages/msgvault) and
+[PyPI](https://pypi.org/project/msgvault/), and
 the [setup documentation](/docs/setup/) covers building from source.
 
 Then [read how msgvault works](/guide/).
@@ -48,12 +49,19 @@ attachments alongside the records you browse.
 
 - **Mail** — Gmail, IMAP, and Microsoft 365 sync; MBOX, Maildir, Apple Mail, PST, and
   EML imports.
-- **Chat** — Matrix, Slack, Teams, Discord, Inline, Chatwoot, and chats
-  available through Beeper Desktop; WhatsApp, iMessage, Telegram, Google Voice,
-  Messenger, and SMS imports.
-- **Meetings** — Granola, Plaud, Pocket, Circleback, Omi, Twenty, Twilio, Notion
-  AI Meeting Notes, and Muesli in the same searchable record.
-- **Calendar** — Google Calendar events, organizers, and attendees, read-only.
+- **Chat** — Matrix, Slack, Teams, Discord, Inline, Chatwoot, Facebook Page
+  and Instagram inboxes, Telegram, and chats available through Beeper Desktop;
+  WhatsApp, Signal, iMessage, Telegram, LINE, Reddit, Google Chat, Instagram,
+  WeeChat IRC, X, Discord, Google Voice, Messenger, LinkedIn, TikTok, and SMS
+  imports.
+- **Meetings** — Granola, Plaud, Pocket, Circleback, Omi, Twenty, Twilio,
+  Bland, Notion AI Meeting Notes, Muesli, and Hex in the same searchable record.
+- **Social and feeds** — Facebook Page and Instagram comments, GitHub activity,
+  Parcel deliveries, RSS, Atom, and JSON feeds, and messages from any other
+  source through the import API.
+- **Calendar** — Google Calendar, Microsoft 365 or Outlook.com, and CalDAV
+  calendars, read-only, plus invitations found in archived email and imported
+  .ics files.
 - **Contacts** — import contacts from a CardDAV address book and choose which
   saved profiles to sync back.
 
@@ -87,16 +95,17 @@ have not heard from recently.
 
 ## Browse your archive
 
-Use the sidebar to open Messages, People, Files, and Sources. Press `/` to
+Use the sidebar to open Messages, Timeline, People, Files, and Sources. Press `/` to
 search from any page. Save the current view from Messages or Files, or share
 its URL with someone who has access to your archive. Use Back and Forward to
 return to earlier views.
 
 Maintain profiles, review possible duplicates, publish contacts through
 CardDAV, and catch up with a saved conversation brief in **People → Details**.
-Open the status dot for running and failed jobs, or Past runs for history. Update provider credentials
-in **Settings**, which shows changes that take effect after a restart.
-[Explore the workspaces](/docs/web-ui/).
+Add mail accounts or import mail files from Sources, open the status dot for
+running and failed jobs, or check Past runs for history. Update provider
+credentials and restart msgvault from **Settings** when a change needs a
+restart. [Explore the workspaces](/docs/web-ui/).
 
 ## Search messages and attachments
 
@@ -163,7 +172,7 @@ Use msgvault alongside your mail client and provider exports. Keep searching
 your saved history after messages leave the provider.
 
 - **Mail client:** read, compose, and send mail. msgvault can prepare managed
-  IMAP drafts and Gmail reply drafts for review there; it does not send mail.
+  IMAP and Gmail drafts for review there; it does not send mail.
 - **Export archive:** keep a snapshot in a provider's format. Import supported
   exports into msgvault to browse and search them alongside other sources.
 - **msgvault:** keep captured history available after it leaves the provider.

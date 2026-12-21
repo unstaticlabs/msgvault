@@ -14,7 +14,7 @@ func TestUnifiedSchemaNormalizesDraftRolesWithoutLosingEvidence(t *testing.T) {
 	st := testutil.NewTestStore(t)
 	source, err := st.GetOrCreateSource("imap", "legacy-draft@example.test")
 	requirements.NoError(err)
-	ids, err := st.EnsureLabelsBatch(source.ID, map[string]store.LabelInfo{
+	ids, err := st.EnsureLabelsBatch(t.Context(), source.ID, map[string]store.LabelInfo{
 		"old":    {Name: "[QA] legacy draft", Type: "system", SystemRole: "draft"},
 		"native": {Name: "[QA] native draft", Type: "system", SystemRole: "drafts"},
 		"sent":   {Name: "[QA] contradictory sent", Type: "system", SystemRole: "sent"},

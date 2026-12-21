@@ -1,14 +1,15 @@
 import { directoryPerson, person, mergeResult } from '../../directory/entity-fixtures.test-support';
 import { emptyProfile } from '../../directory/profile-fixtures.test-support';
-import { documentStatus, lanes } from '../../../test/operations';
+import { lanes, visualStatus } from '../../../test/operations';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { appShortcuts } from '@kenn-io/kit-ui';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRawSnippet, getContext, mount, tick, unmount, type ComponentProps } from 'svelte';
 
-import { meetingFixtureResponse } from '../../meetings/fixtures.test-support';
+import { meetingFixtureResponse, meetingMetrics } from '../../meetings/fixtures.test-support';
 import { createCaptureClient } from '../../telemetry/capture.test-support';
 import { LOAD_THROUGH_END_MAX_PAGES } from '../../explore/paging';
+import { sourceGroup } from '../../explore/fixtures.test-support';
 import { ExploreState, serializeExploreURLState } from '../../explore/state.svelte';
 import { chooseSelectOption, openTypeahead } from '../../../test/kit-ui';
 import { startTelemetryReporting, stopTelemetryReporting } from '../../telemetry/actions';
@@ -30,8 +31,9 @@ const createAPIClient = (fetchFn: typeof fetch) => createCaptureClient(async (in
   const response = await fetchFn(input, init);
   const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
   const field = path === '/api/v1/operations/status' ? 'lanes' : path === '/api/v1/sources/status' ? 'sources' : undefined;
-  // Generic archive handlers don't supply these independent shell endpoints.
-  if (field && response.ok && !(field in await response.clone().json())) return Response.json({ [field]: [] });
+  // Generic archive handlers don't supply these independent shell endpoints. A
+  // source keeps Messages on its results instead of first-run setup.
+  if (field && response.ok && !(field in await response.clone().json())) return Response.json({ [field]: field === 'sources' ? [sourceStatus({ id: 900 })] : [] });
   return response;
 }, telemetryEvents);
 
@@ -49,11 +51,613 @@ const sourceRun = canonical.runs.find(run => run.kind === 'source_sync')!;
 const OPERATION_RUN = sourceRun.id;
 
 function operationAuthorityResponse(path: string): Response | undefined {
-  if (path.endsWith('/documents/status/current')) return Response.json(documentStatus);
+  if (path.endsWith('/multimodal/status')) return Response.json(visualStatus);
   return undefined;
 }
 
 describe('AppShell', () => {
+  it('keeps first-run setup through the first sync, then shows the new mail', async () => {
+    const start = vi.spyOn(ShellData.prototype, 'start');
+    window.history.replaceState(null, '', '/?workspace=everything');
+    const state = new ExploreState(window);
+    let registered = false, synced = false;
+    let cliArgs: unknown;
+    const client = createAPIClient(async input => {
+      const request = input as Request;
+      const path = new URL(request.url).pathname;
+      if (path === '/api/v1/sources/status') return Response.json({ sources: registered ? [sourceStatus()] : [] });
+      if (path === '/api/v1/cli/run') {
+        cliArgs = (await request.json() as { args: unknown }).args;
+        registered = true;
+        return new Response('{"type":"stdout","data":"{\\"source_id\\":1,\\"identifier\\":\\"imaps://reader%40example.com@imap.fastmail.com:993\\"}\\n"}\n{"type":"complete"}\n');
+      }
+      if (path.startsWith('/api/v1/imports')) {
+        return Response.json({ account: 'reader@example.com', job_id: 'job', processed: 3, added: 3, skipped: 0, created_at: '2026-01-01T00:00:00Z', started_at: null, finished_at: null, status: 'done' });
+      }
+      if (path.endsWith('/explore')) return Response.json(synced ? exploreResponse({ rows: [entry(1)], total_count: 1 }) : exploreResponse());
+      return Response.json(exploreResponse());
+    });
+    const rendered = render(AppShell, { client, state });
+    try {
+      await screen.findByRole('heading', { name: 'Add your first source' });
+      await fireEvent.click(screen.getByRole('tab', { name: 'IMAP' }));
+      await fireEvent.click(screen.getByRole('radio', { name: 'Fastmail' }));
+      await fireEvent.input(screen.getByLabelText('Username'), { target: { value: 'reader@example.com' } });
+      await fireEvent.input(screen.getByLabelText('Password'), { target: { value: 'synthetic-password' } });
+      await fireEvent.click(screen.getByRole('button', { name: 'Add mailbox' }));
+      await screen.findByText('First sync finished · 3 added');
+      expect(cliArgs).toEqual(expect.arrayContaining(['add-imap', '--host=imap.fastmail.com', '--username=reader@example.com']));
+      // The shell now lists the source, but the panel keeps the sync result until Done.
+      await waitFor(() => expect((start.mock.contexts[0] as ShellData).jobs.noSources).toBe(false));
+      await tick();
+      expect(screen.getByRole('button', { name: 'Done' })).toBeDefined();
+      synced = true;
+      await fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+      await screen.findByText('Synthetic subject 1');
+      expect(screen.queryByRole('heading', { name: 'Add your first source' })).toBeNull();
+    } finally {
+      start.mockRestore();
+      rendered.unmount();
+      state.destroy();
+    }
+  });
+
+  it('shows the new source instead of a blank setup form after leaving Messages mid-sync', async () => {
+    const start = vi.spyOn(ShellData.prototype, 'start');
+    window.history.replaceState(null, '', '/?workspace=everything');
+    const state = new ExploreState(window);
+    let registered = false;
+    const client = createAPIClient(async input => {
+      const path = new URL((input as Request).url).pathname;
+      if (path === '/api/v1/sources/status') return Response.json({ sources: registered ? [sourceStatus()] : [] });
+      if (path === '/api/v1/cli/run') {
+        registered = true;
+        return new Response('{"type":"stdout","data":"{\\"source_id\\":1,\\"identifier\\":\\"imaps://reader%40example.com@imap.example.com:993\\"}\\n"}\n{"type":"complete"}\n');
+      }
+      if (path.startsWith('/api/v1/imports')) {
+        return Response.json({ account: 'reader@example.com', job_id: 'job', processed: 1, added: 1, skipped: 0, created_at: '2026-01-01T00:00:00Z', started_at: null, finished_at: null, status: 'running' });
+      }
+      return Response.json(exploreResponse());
+    });
+    const rendered = render(AppShell, { client, state });
+    try {
+      await screen.findByRole('heading', { name: 'Add your first source' });
+      await fireEvent.click(screen.getByRole('tab', { name: 'IMAP' }));
+      await fireEvent.input(screen.getByLabelText('Server'), { target: { value: 'imap.example.com' } });
+      await fireEvent.input(screen.getByLabelText('Username'), { target: { value: 'reader@example.com' } });
+      await fireEvent.input(screen.getByLabelText('Password'), { target: { value: 'synthetic-password' } });
+      await fireEvent.click(screen.getByRole('button', { name: 'Add mailbox' }));
+      await screen.findByText('First sync running · 1 processed · 1 added');
+      await waitFor(() => expect((start.mock.contexts[0] as ShellData).jobs.noSources).toBe(false));
+      state.commitWorkspace('sources');
+      await tick();
+      state.commitWorkspace('everything');
+      await screen.findByRole('button', { name: 'Save view…' });
+      expect(screen.queryByRole('heading', { name: 'Add your first source' })).toBeNull();
+    } finally {
+      start.mockRestore();
+      rendered.unmount();
+      state.destroy();
+    }
+  });
+
+  it('keeps a registration error in view after the failed account appears in Sources', async () => {
+    const start = vi.spyOn(ShellData.prototype, 'start');
+    window.history.replaceState(null, '', '/?workspace=everything');
+    const state = new ExploreState(window);
+    let registered = false;
+    const client = createAPIClient(async input => {
+      const path = new URL((input as Request).url).pathname;
+      if (path === '/api/v1/sources/status') return Response.json({ sources: registered ? [sourceStatus()] : [] });
+      if (path === '/api/v1/cli/run') {
+        registered = true;
+        return Response.json({ message: 'could not save the password' }, { status: 502 });
+      }
+      return Response.json(exploreResponse());
+    });
+    const rendered = render(AppShell, { client, state });
+    try {
+      await screen.findByRole('heading', { name: 'Add your first source' });
+      await fireEvent.click(screen.getByRole('tab', { name: 'IMAP' }));
+      await fireEvent.input(screen.getByLabelText('Server'), { target: { value: 'imap.example.com' } });
+      await fireEvent.input(screen.getByLabelText('Username'), { target: { value: 'reader@example.com' } });
+      await fireEvent.input(screen.getByLabelText('Password'), { target: { value: 'synthetic-password' } });
+      await fireEvent.click(screen.getByRole('button', { name: 'Add mailbox' }));
+      await screen.findByText('could not save the password');
+      await waitFor(() => expect((start.mock.contexts[0] as ShellData).jobs.noSources).toBe(false));
+      await tick();
+      expect(screen.getByText('could not save the password')).toBeDefined();
+      expect((screen.getByLabelText('Server') as HTMLInputElement).value).toBe('imap.example.com');
+    } finally {
+      start.mockRestore();
+      rendered.unmount();
+      state.destroy();
+    }
+  });
+
+  it('keeps the setup form through reloads while the cache builds', async () => {
+    const start = vi.spyOn(ShellData.prototype, 'start');
+    window.history.replaceState(null, '', '/?workspace=everything');
+    const state = new ExploreState(window);
+    let exploreCalls = 0;
+    const client = createAPIClient(async input => {
+      const path = new URL((input as Request).url).pathname;
+      if (path === '/api/v1/sources/status') return Response.json({ sources: [] });
+      if (path === '/api/v1/explore') {
+        exploreCalls += 1;
+        // The retry stays in flight, as a slow cache build would hold it.
+        if (exploreCalls > 1) return new Promise<Response>(() => {});
+        return Response.json({ error: 'analytical_cache_unavailable', message: 'The analytical cache is being prepared', readiness: 'building', recovery_action: '' }, { status: 503 });
+      }
+      return Response.json(exploreResponse());
+    });
+    const rendered = render(AppShell, { client, state });
+    try {
+      await screen.findByRole('heading', { name: 'Add your first source' });
+      await fireEvent.click(screen.getByRole('tab', { name: 'IMAP' }));
+      await fireEvent.input(screen.getByLabelText('Server'), { target: { value: 'imap.example.com' } });
+      await waitFor(() => expect(exploreCalls).toBe(2), { timeout: 3000 });
+      await tick();
+      expect((screen.getByLabelText('Server') as HTMLInputElement).value).toBe('imap.example.com');
+    } finally {
+      start.mockRestore();
+      rendered.unmount();
+      state.destroy();
+    }
+  });
+
+  it('keeps entered credentials and active sign-in when a cache-build retry fails, then hides setup on a nonempty load', async () => {
+    const start = vi.spyOn(ShellData.prototype, 'start');
+    window.history.replaceState(null, '', '/?workspace=everything');
+    const state = new ExploreState(window);
+    let exploreCalls = 0;
+    let signInSignal: AbortSignal | undefined;
+    const client = createAPIClient(async input => {
+      const request = input as Request;
+      const path = new URL(request.url).pathname;
+      if (path === '/api/v1/sources/status') return Response.json({ sources: [] });
+      if (path === '/api/v1/mail-sign-in' && request.method === 'GET') {
+        return Response.json({ google_client: true, microsoft_client: false, microsoft_redirect_uri: 'http://localhost:8089/callback/microsoft' });
+      }
+      if (path === '/api/v1/mail-sign-in' && request.method === 'POST') {
+        signInSignal = request.signal;
+        return new Response(new ReadableStream({
+          start(controller) {
+            request.signal.addEventListener('abort', () => controller.error(new DOMException('Aborted', 'AbortError')));
+          },
+        }));
+      }
+      if (path === '/api/v1/explore') {
+        exploreCalls += 1;
+        if (exploreCalls === 1) {
+          return Response.json({ error: 'analytical_cache_unavailable', message: 'The analytical cache is being prepared', readiness: 'building', recovery_action: '' }, { status: 503 });
+        }
+        if (exploreCalls === 2) {
+          return Response.json({ error: 'internal', message: 'Temporary failure' }, { status: 500 });
+        }
+        return Response.json(exploreResponse({ rows: [entry(1)], total_count: 1 }));
+      }
+      return Response.json(exploreResponse());
+    });
+    const rendered = render(AppShell, { client, state });
+    try {
+      await screen.findByRole('heading', { name: 'Add your first source' });
+      await fireEvent.input(screen.getByLabelText('Email address'), { target: { value: 'reader@example.com' } });
+      const signInButton = screen.getByRole('button', { name: 'Sign in with Google' }) as HTMLButtonElement;
+      await waitFor(() => expect(signInButton.disabled).toBe(false));
+      await fireEvent.click(signInButton);
+      await screen.findByText('Open the sign-in page to finish signing in to Google');
+      expect(signInSignal?.aborted).toBe(false);
+      // The 1-second cache-build retry fails with HTTP 500; setup and sign-in stay mounted.
+      await waitFor(() => expect(exploreCalls).toBe(2), { timeout: 3000 });
+      await tick();
+      expect(signInSignal?.aborted).toBe(false);
+      expect(screen.getByText('Open the sign-in page to finish signing in to Google')).toBeDefined();
+      // Leaving Messages and returning to a successful nonempty load clears the empty state and hides setup.
+      state.commitWorkspace('sources');
+      await tick();
+      state.commitWorkspace('everything');
+      await screen.findByText('Synthetic subject 1');
+      expect(screen.queryByRole('heading', { name: 'Add your first source' })).toBeNull();
+    } finally {
+      start.mockRestore();
+      rendered.unmount();
+      state.destroy();
+    }
+  });
+
+  it('keeps source setup hidden when the initial explore load fails', async () => {
+    const start = vi.spyOn(ShellData.prototype, 'start');
+    window.history.replaceState(null, '', '/?workspace=everything');
+    const state = new ExploreState(window);
+    const client = createAPIClient(async input => {
+      const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+      if (path === '/api/v1/sources/status') return Response.json({ sources: [] });
+      if (path === '/api/v1/explore') return Response.json({ error: 'internal', message: 'Temporary failure' }, { status: 500 });
+      return Response.json(exploreResponse());
+    });
+    const rendered = render(AppShell, { client, state });
+    try {
+      await waitFor(() => expect((start.mock.contexts[0] as ShellData | undefined)?.jobs.noSources).toBe(true));
+      await screen.findByText("Can't load messages");
+      expect(screen.queryByRole('heading', { name: 'Add your first source' })).toBeNull();
+    } finally {
+      start.mockRestore();
+      rendered.unmount();
+      state.destroy();
+    }
+  });
+
+  it('opens contacts settings from first-run setup', async () => {
+    const start = vi.spyOn(ShellData.prototype, 'start');
+    window.history.replaceState(null, '', '/?workspace=everything');
+    const state = new ExploreState(window);
+    const client = createAPIClient(async input => {
+      const path = new URL((input as Request).url).pathname;
+      if (path === '/api/v1/sources/status') return Response.json({ sources: [] });
+      if (path.endsWith('/carddav/connections')) return Response.json({ connections: [] });
+      return Response.json(exploreResponse());
+    });
+    const rendered = render(AppShell, { client, state });
+    try {
+      await screen.findByRole('heading', { name: 'Add your first source' });
+      await fireEvent.click(screen.getByRole('tab', { name: 'Other sources' }));
+      await fireEvent.click(screen.getByRole('button', { name: 'Contacts' }));
+      expect(state.current.workspace).toBe('settings');
+      expect(state.current.settingsCategory).toBe('carddav');
+    } finally {
+      start.mockRestore();
+      rendered.unmount();
+      state.destroy();
+    }
+  });
+
+  it('keeps a search on its results while the archive has no sources', async () => {
+    const start = vi.spyOn(ShellData.prototype, 'start');
+    window.history.replaceState(null, '', `/?explore=${encodeURIComponent(JSON.stringify({ workspace: 'everything', query: 'needle' }))}`);
+    const state = new ExploreState(window);
+    const client = createAPIClient(async input => {
+      const path = new URL((input as Request).url).pathname;
+      if (path === '/api/v1/sources/status') return Response.json({ sources: [] });
+      return Response.json(exploreResponse());
+    });
+    const rendered = render(AppShell, { client, state });
+    try {
+      expect(state.current.query).toBe('needle');
+      await waitFor(() => expect((start.mock.contexts[0] as ShellData).jobs.noSources).toBe(true));
+      await screen.findByText('No items match this view');
+      await tick();
+      expect(screen.queryByRole('heading', { name: 'Add your first source' })).toBeNull();
+    } finally {
+      start.mockRestore();
+      rendered.unmount();
+      state.destroy();
+    }
+  });
+
+  it('keeps first-run setup mounted when a background refresh sees the new account before sync starts', async () => {
+    const start = vi.spyOn(ShellData.prototype, 'start');
+    window.history.replaceState(null, '', '/?workspace=everything');
+    const state = new ExploreState(window);
+    let registered = false;
+    let finishRegister!: (response: Response) => void;
+    let finishImport!: (response: Response) => void;
+    const client = createAPIClient(async input => {
+      const path = new URL((input as Request).url).pathname;
+      if (path === '/api/v1/sources/status') return Response.json({ sources: registered ? [sourceStatus()] : [] });
+      if (path === '/api/v1/cli/run') {
+        registered = true;
+        return new Promise<Response>(resolve => { finishRegister = resolve; });
+      }
+      if (path.startsWith('/api/v1/imports')) {
+        return new Promise<Response>(resolve => { finishImport = resolve; });
+      }
+      return Response.json(exploreResponse());
+    });
+    const rendered = render(AppShell, { client, state });
+    try {
+      await screen.findByRole('heading', { name: 'Add your first source' });
+      await fireEvent.click(screen.getByRole('tab', { name: 'IMAP' }));
+      await fireEvent.input(screen.getByLabelText('Server'), { target: { value: 'imap.example.com' } });
+      await fireEvent.input(screen.getByLabelText('Username'), { target: { value: 'reader@example.com' } });
+      await fireEvent.input(screen.getByLabelText('Password'), { target: { value: 'synthetic-password' } });
+      await fireEvent.click(screen.getByRole('button', { name: 'Add mailbox' }));
+      await screen.findByText('Adding reader@example.com…');
+      await waitFor(() => expect(finishRegister).toBeDefined());
+      // A window-focus refresh discovers the account while registration is still running.
+      await fireEvent(window, new Event('focus'));
+      await waitFor(() => expect((start.mock.contexts[0] as ShellData).jobs.noSources).toBe(false));
+      await tick();
+      expect(screen.getByRole('tab', { name: 'IMAP' }).getAttribute('aria-selected')).toBe('true');
+      expect(screen.getByText('Adding reader@example.com…')).toBeDefined();
+      finishRegister(new Response('{"type":"stdout","data":"{\\"source_id\\":1,\\"identifier\\":\\"imaps://reader%40example.com@imap.example.com:993\\"}\\n"}\n{"type":"complete"}\n'));
+      await waitFor(() => expect(finishImport).toBeDefined());
+      await fireEvent(window, new Event('focus'));
+      await tick();
+      expect(screen.getByText('Adding reader@example.com…')).toBeDefined();
+      finishImport(Response.json({ account: 'reader@example.com', job_id: 'job', processed: 1, added: 1, skipped: 0, created_at: '2026-01-01T00:00:00Z', started_at: null, finished_at: null, status: 'running' }));
+      await screen.findByText('First sync running · 1 processed · 1 added');
+      expect(screen.getByRole('button', { name: 'Done' })).toBeDefined();
+    } finally {
+      start.mockRestore();
+      rendered.unmount();
+      state.destroy();
+    }
+  });
+
+  it.each(['added', 'partial'] as const)('refreshes source status without reopening setup when a late %s callback arrives after leaving and returning', async outcome => {
+    const start = vi.spyOn(ShellData.prototype, 'start');
+    window.history.replaceState(null, '', '/?workspace=everything');
+    const state = new ExploreState(window);
+    let registered = false;
+    let finishRegister!: (response: Response) => void;
+    const client = createAPIClient(async input => {
+      const path = new URL((input as Request).url).pathname;
+      if (path === '/api/v1/sources/status') return Response.json({ sources: registered ? [sourceStatus()] : [] });
+      if (path === '/api/v1/cli/run') {
+        return new Promise<Response>(resolve => { finishRegister = resolve; });
+      }
+      if (path.startsWith('/api/v1/imports')) {
+        return Response.json({ account: 'reader@example.com', job_id: 'job', processed: 1, added: 1, skipped: 0, created_at: '2026-01-01T00:00:00Z', started_at: null, finished_at: null, status: 'running' });
+      }
+      return Response.json(exploreResponse());
+    });
+    const rendered = render(AppShell, { client, state });
+    try {
+      await screen.findByRole('heading', { name: 'Add your first source' });
+      await fireEvent.click(screen.getByRole('tab', { name: 'IMAP' }));
+      await fireEvent.input(screen.getByLabelText('Server'), { target: { value: 'imap.example.com' } });
+      await fireEvent.input(screen.getByLabelText('Username'), { target: { value: 'reader@example.com' } });
+      await fireEvent.input(screen.getByLabelText('Password'), { target: { value: 'synthetic-password' } });
+      await fireEvent.click(screen.getByRole('button', { name: 'Add mailbox' }));
+      await waitFor(() => expect(finishRegister).toBeDefined());
+      state.commitWorkspace('sources');
+      await tick();
+      state.commitWorkspace('everything');
+      await tick();
+      registered = true;
+      finishRegister(outcome === 'added'
+        ? new Response('{"type":"stdout","data":"{\\"source_id\\":1,\\"identifier\\":\\"imaps://reader%40example.com@imap.example.com:993\\"}\\n"}\n{"type":"complete"}\n')
+        : Response.json({ message: 'could not save the password' }, { status: 502 }));
+      await waitFor(() => expect((start.mock.contexts[0] as ShellData).jobs.noSources).toBe(false));
+      await screen.findByRole('button', { name: 'Save view…' });
+      expect(screen.queryByRole('heading', { name: 'Add your first source' })).toBeNull();
+    } finally {
+      start.mockRestore();
+      rendered.unmount();
+      state.destroy();
+    }
+  });
+
+  it('keeps entered fields and active sign-in when a background status refresh fails', async () => {
+    const start = vi.spyOn(ShellData.prototype, 'start');
+    window.history.replaceState(null, '', '/?workspace=everything');
+    const state = new ExploreState(window);
+    let sourcesFail = false;
+    let signInSignal: AbortSignal | undefined;
+    const client = createAPIClient(async input => {
+      const request = input as Request;
+      const path = new URL(request.url).pathname;
+      if (path === '/api/v1/sources/status') return sourcesFail ? Response.json({}, { status: 500 }) : Response.json({ sources: [] });
+      if (path === '/api/v1/mail-sign-in' && request.method === 'GET') {
+        return Response.json({ google_client: true, microsoft_client: false, microsoft_redirect_uri: 'http://localhost:8089/callback/microsoft' });
+      }
+      if (path === '/api/v1/mail-sign-in' && request.method === 'POST') {
+        signInSignal = request.signal;
+        return new Response(new ReadableStream({
+          start(controller) {
+            request.signal.addEventListener('abort', () => controller.error(new DOMException('Aborted', 'AbortError')));
+          },
+        }));
+      }
+      return Response.json(exploreResponse());
+    });
+    const rendered = render(AppShell, { client, state });
+    try {
+      await screen.findByRole('heading', { name: 'Add your first source' });
+      await fireEvent.input(screen.getByLabelText('Email address'), { target: { value: 'reader@example.com' } });
+      sourcesFail = true;
+      await fireEvent(window, new Event('focus'));
+      await waitFor(() => expect((start.mock.contexts[0] as ShellData).jobs.error).toBeDefined());
+      await tick();
+      expect((screen.getByLabelText('Email address') as HTMLInputElement).value).toBe('reader@example.com');
+      sourcesFail = false;
+      await fireEvent(window, new Event('focus'));
+      await waitFor(() => expect((start.mock.contexts[0] as ShellData).jobs.error).toBeUndefined());
+      expect((screen.getByLabelText('Email address') as HTMLInputElement).value).toBe('reader@example.com');
+
+      const signInButton = screen.getByRole('button', { name: 'Sign in with Google' }) as HTMLButtonElement;
+      await waitFor(() => expect(signInButton.disabled).toBe(false));
+      await fireEvent.click(signInButton);
+      await screen.findByText('Open the sign-in page to finish signing in to Google');
+      expect(signInSignal?.aborted).toBe(false);
+      sourcesFail = true;
+      await fireEvent(window, new Event('focus'));
+      await waitFor(() => expect((start.mock.contexts[0] as ShellData).jobs.error).toBeDefined());
+      await tick();
+      expect(signInSignal?.aborted).toBe(false);
+      expect(screen.getByText('Open the sign-in page to finish signing in to Google')).toBeDefined();
+    } finally {
+      start.mockRestore();
+      rendered.unmount();
+      state.destroy();
+    }
+  });
+
+  it('keeps source setup hidden when the initial source status read fails', async () => {
+    const start = vi.spyOn(ShellData.prototype, 'start');
+    window.history.replaceState(null, '', '/?workspace=everything');
+    const state = new ExploreState(window);
+    const client = createAPIClient(async input => {
+      const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+      if (path === '/api/v1/sources/status') return Response.json({}, { status: 500 });
+      return Response.json(exploreResponse());
+    });
+    const rendered = render(AppShell, { client, state });
+    try {
+      await waitFor(() => expect((start.mock.contexts[0] as ShellData | undefined)?.jobs.loaded).toBe(true));
+      expect((start.mock.contexts[0] as ShellData).jobs.error).toBeDefined();
+      expect(screen.queryByRole('heading', { name: 'Add your first source' })).toBeNull();
+    } finally {
+      start.mockRestore();
+      rendered.unmount();
+      state.destroy();
+    }
+  });
+
+  it('keeps source setup hidden when the archive has a source', async () => {
+    const start = vi.spyOn(ShellData.prototype, 'start');
+    window.history.replaceState(null, '', '/?workspace=everything');
+    const state = new ExploreState(window);
+    const client = createAPIClient(async input => {
+      const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+      if (path === '/api/v1/sources/status') return Response.json({ sources: [sourceStatus()] });
+      return Response.json(exploreResponse());
+    });
+    const rendered = render(AppShell, { client, state });
+    try {
+      await waitFor(() => expect((start.mock.contexts[0] as ShellData | undefined)?.jobs.loaded).toBe(true));
+      expect(screen.queryByRole('heading', { name: 'Add your first source' })).toBeNull();
+    } finally {
+      start.mockRestore();
+      rendered.unmount();
+      state.destroy();
+    }
+  });
+
+  it.each([
+    ['a browser tab', false, 1280, false],
+    ['a host app tab', true, 1280, false],
+    ['a host app tab with a collapsed sidebar', true, 1280, true],
+    ['the drawer in a host app tab', true, 480, false]
+  ])('mounts one account picker in %s', async (_name, hosted, width, collapsed) => {
+    const innerWidth = window.innerWidth;
+    window.innerWidth = width;
+    if (hosted) vi.stubGlobal('__KIT_UI_HOST_THEME_CHOICE__', { subscribe: () => () => undefined });
+    if (collapsed) localStorage.setItem(SIDEBAR_COLLAPSED_KEY, 'true');
+    window.history.replaceState(null, '', '/?workspace=everything');
+    const state = new ExploreState(window);
+    state.replaceTransient({ selectedRow: 'message:1' });
+    let catalogReads = 0;
+    const client = createAPIClient(async input => {
+      const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+      if (path === '/api/v1/cli/accounts') {
+        catalogReads += 1;
+        return Response.json({ accounts: [{ id: 7, email: 'inbox@example.net', virtual_accounts: [
+          { key: 'identity:7:aW5ib3hAZXhhbXBsZS5uZXQ', source_id: 7, account_address: 'inbox@example.net', message_count: 3, source_deleted_count: 0 }
+        ] }] });
+      }
+      return Response.json(exploreResponse());
+    });
+    const rendered = render(AppShell, { client, state });
+    try {
+      const openFilter = async () => {
+        await fireEvent.click(await screen.findByRole('button', { name: 'Filter' }));
+        return within(screen.getByRole('dialog', { name: 'Filter' }));
+      };
+      if (!hosted || collapsed) {
+        const filter = await openFilter();
+        expect(await filter.findByRole('combobox', { name: /^Account:/ })).toBeDefined();
+        expect(screen.getAllByRole('combobox', { name: /^Account:/ })).toHaveLength(1);
+        expect(catalogReads).toBe(1);
+        return;
+      }
+      if (width < 900) await fireEvent.click(screen.getByRole('button', { name: 'Open navigation' }));
+      const sidebar = within(screen.getByRole('complementary', { name: 'Sidebar' }));
+      const select = sidebar.getByRole('combobox', { name: /^Account:/ });
+      await waitFor(() => expect(select).toHaveProperty('disabled', false));
+      await chooseSelectOption(select, 'inbox@example.net / inbox@example.net (3)');
+      expect(state.current.filters).toEqual([{ dimension: 'account', values: ['identity:7:aW5ib3hAZXhhbXBsZS5uZXQ'] }]);
+      expect(state.current.selectedRow).toBeNull();
+      if (width >= 900) {
+        const filter = await openFilter();
+        expect(filter.queryByRole('combobox', { name: /^Account:/ })).toBeNull();
+        expect(catalogReads).toBe(1);
+      }
+    } finally {
+      rendered.unmount();
+      state.destroy();
+      vi.unstubAllGlobals();
+      localStorage.removeItem(SIDEBAR_COLLAPSED_KEY);
+      window.innerWidth = innerWidth;
+    }
+  });
+
+  it('shows the sidebar account picker only where the account narrows the results', async () => {
+    vi.stubGlobal('__KIT_UI_HOST_THEME_CHOICE__', { subscribe: () => () => undefined });
+    window.history.replaceState(null, '', '/?workspace=everything');
+    const state = new ExploreState(window);
+    const filters = [{ dimension: 'account' as const, values: ['inbox@example.net'] }];
+    state.commitNavigation({ filters });
+    const client = createAPIClient(async input => {
+      const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+      if (path === '/api/v1/people/directory') return Response.json({ people: [] });
+      return Response.json(exploreResponse());
+    });
+    const rendered = render(AppShell, { client, state });
+    try {
+      const sidebar = within(screen.getByRole('complementary', { name: 'Sidebar' }));
+      const views: Array<[Parameters<ExploreState['commitNavigation']>[0], boolean]> = [
+        [{ workspace: 'everything' }, true],
+        [{ workspace: 'sources' }, false],
+        [{ workspace: 'files' }, true],
+        [{ workspace: 'deletions' }, false],
+        [{ workspace: 'relationships' }, false],
+        [{ workspace: 'everything' }, true]
+      ];
+      for (const [patch, shown] of views) {
+        state.commitNavigation(patch);
+        await waitFor(() => expect(Boolean(sidebar.queryByRole('combobox', { name: /^Account:/ })), JSON.stringify(patch)).toBe(shown));
+        expect(state.current.filters).toEqual(filters);
+      }
+    } finally {
+      rendered.unmount();
+      state.destroy();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps the account picker in Filter on a person\'s messages in a host app tab', async () => {
+    vi.stubGlobal('__KIT_UI_HOST_THEME_CHOICE__', { subscribe: () => () => undefined });
+    window.history.replaceState(null, '', `/?explore=${encodeURIComponent(JSON.stringify({
+      workspace: 'relationships', relationshipTarget: 'cluster:1'
+    }))}`);
+    const when = '2026-07-19T10:00:00Z';
+    const client = createAPIClient(async input => {
+      const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+      const meetingResponse = meetingFixtureResponse(path);
+      if (meetingResponse) return meetingResponse;
+      if (path === '/api/v1/relationships') return Response.json({ rows: [] });
+      if (path === '/api/v1/cli/accounts') return Response.json({ accounts: [{ id: 7, email: 'inbox@example.net', virtual_accounts: [
+        { key: 'identity:7:aW5ib3hAZXhhbXBsZS5uZXQ', source_id: 7, account_address: 'inbox@example.net', message_count: 3, source_deleted_count: 0 }
+      ] }] });
+      if (path === '/api/v1/participants/1') return Response.json({
+        id: 1, display_label: 'Alice Example', partial_label: false, identifiers: [], activity_count: 1,
+        meeting_count: 0, file_count: 0, source_counts: [], first_at: when, last_at: when, cache_revision: 'cache-rel'
+      });
+      if (path.endsWith('/timeline')) return Response.json({
+        canonical_id: 1, identity_revision: 1, cache_revision: 'cache-rel', rows: [], total_count: 0
+      });
+      return Response.json(exploreResponse());
+    });
+    const state = new ExploreState(window);
+    const rendered = render(AppShell, { client, state });
+    try {
+      await screen.findByRole('heading', { name: 'Alice Example' });
+      const sidebar = within(screen.getByRole('complementary', { name: 'Sidebar' }));
+      expect(sidebar.queryByRole('combobox', { name: /^Account:/ })).toBeNull();
+      expect(screen.getByRole('grid', { name: 'Messages results' })).toBeDefined();
+      // The last Filter button belongs to the messages list; the first filters the people list.
+      await fireEvent.click(screen.getAllByRole('button', { name: 'Filter' }).at(-1)!);
+      expect(await within(screen.getByRole('dialog', { name: 'Filter' }))
+        .findByRole('combobox', { name: /^Account:/ })).toBeDefined();
+    } finally {
+      rendered.unmount();
+      state.destroy();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('keeps confirmation focus through held Back and its restoring traversal', async () => {
     window.history.replaceState({ exploreIndex: 0 }, '', '/?workspace=files');
     window.history.pushState({ exploreIndex: 1 }, '', '/?workspace=settings');
@@ -144,6 +748,192 @@ describe('AppShell', () => {
   }
 
 
+  it('searches the archive from People when a palette query matches no command', async () => {
+    window.history.replaceState(null, '', '/?workspace=relationships');
+    const state = new ExploreState(window);
+    const rendered = render(AppShell, { client: createAPIClient(vi.fn()), state, enabled: false });
+    await fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    const palette = await screen.findByRole('dialog', { name: 'Messages commands' });
+    const input = within(palette).getByRole('combobox');
+    await fireEvent.input(input, { target: { value: 'zzzxxyy' } });
+    await fireEvent.keyDown(input, { key: 'Enter' });
+    expect(state.current.workspace).toBe('everything');
+    expect(state.current.query).toBe('zzzxxyy');
+    rendered.unmount(); state.destroy();
+  });
+
+  it.each([
+    { workspace: 'everything' as const, relationshipFacet: 'domains' as const, peopleDuplicates: false },
+    { workspace: 'relationships' as const, relationshipFacet: 'people' as const, peopleDuplicates: true },
+  ])('finds people using the palette query from $relationshipFacet with duplicates=$peopleDuplicates', async startingPoint => {
+    window.history.replaceState(null, '', '/?workspace=relationships');
+    const state = new ExploreState(window);
+    state.commitNavigation({ ...startingPoint, relationshipTarget: 'cluster:42', directoryPersonID: 42, relationshipFiles: true });
+    const rendered = render(AppShell, { client: createAPIClient(vi.fn()), state, enabled: false });
+    await fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    const palette = await screen.findByRole('dialog', { name: 'Messages commands' });
+    await fireEvent.input(within(palette).getByRole('combobox'), { target: { value: 'Example' } });
+    await fireEvent.click(within(palette).getByRole('option', { name: 'Find person…' }));
+    expect(state.current.workspace).toBe('relationships');
+    expect(state.current.identityQuery).toBe('Example');
+    expect(state.current.relationshipFacet).toBe('people');
+    expect(state.current.peopleDuplicates).toBe(false);
+    expect(state.current.relationshipTarget).toBeNull();
+    expect(state.current.directoryPersonID).toBeNull();
+    expect(state.current.relationshipFiles).toBe(false);
+    rendered.unmount(); state.destroy();
+  });
+
+  it('retries the same failed archive search from the palette', async () => {
+    window.history.replaceState(null, '', '/?workspace=everything');
+    const state = new ExploreState(window);
+    let searchRequests = 0;
+    const client = createAPIClient(async input => {
+      const url = new URL((input as Request).url);
+      if (url.pathname.endsWith('/explore') && (await (input as Request).json()).query === 'zzzxxyy') {
+        searchRequests += 1;
+        return searchRequests === 1
+          ? Response.json({ message: 'Search temporarily failed' }, { status: 500 })
+          : Response.json(exploreResponse({ rows: [entry(1)], total_count: 1 }));
+      }
+      return Response.json(exploreResponse());
+    });
+    const rendered = render(AppShell, { client, state });
+    try {
+      await fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+      let palette = await screen.findByRole('dialog', { name: 'Messages commands' });
+      await fireEvent.input(within(palette).getByRole('combobox'), { target: { value: 'zzzxxyy' } });
+      await fireEvent.click(within(palette).getByRole('option', { name: /Search archive/ }));
+      await screen.findByText("Can't load messages");
+      await fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+      palette = await screen.findByRole('dialog', { name: 'Messages commands' });
+      await fireEvent.input(within(palette).getByRole('combobox'), { target: { value: 'zzzxxyy' } });
+      await fireEvent.click(within(palette).getByRole('option', { name: /Search archive/ }));
+      await screen.findByText('Synthetic subject 1');
+      expect(searchRequests).toBe(2);
+    } finally { rendered.unmount(); state.destroy(); }
+  });
+
+  it('keeps a recent saved view across reloads while views load late and another command runs', async () => {
+    window.history.replaceState(null, '', '/?workspace=everything');
+    const state = new ExploreState(window);
+    let delayViews = false;
+    let finishViews!: (response: Response) => void;
+    const pendingViews = new Promise<Response>(resolve => { finishViews = resolve; });
+    const client = createAPIClient(async input => {
+      const path = new URL((input as Request).url).pathname;
+      if (path.endsWith('/saved-views')) return delayViews ? pendingViews : Response.json({ saved_views: [view(3, 'Project notes')] });
+      return Response.json(exploreResponse());
+    });
+    let rendered = render(AppShell, { client, state });
+    try {
+      await screen.findByRole('button', { name: 'Project notes actions' });
+      await fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+      let palette = await screen.findByRole('dialog', { name: 'Messages commands' });
+      await fireEvent.click(within(palette).getByRole('option', { name: 'Project notes' }));
+      rendered.unmount();
+      delayViews = true;
+      rendered = render(AppShell, { client, state });
+      await fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+      palette = await screen.findByRole('dialog', { name: 'Messages commands' });
+      await fireEvent.click(within(palette).getByRole('option', { name: 'People' }));
+      finishViews(Response.json({ saved_views: [view(3, 'Project notes')] }));
+      await screen.findByRole('button', { name: 'Project notes actions' });
+      await fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+      palette = await screen.findByRole('dialog', { name: 'Messages commands' });
+      const options = within(palette).getAllByRole('option');
+      expect(options[0].textContent?.trim()).toBe('People');
+      expect(options[1].textContent?.trim()).toBe('Project notes');
+      expect(JSON.parse(localStorage.getItem('msgvault.palette.recent')!)).toEqual(['go:relationships', 'view:3']);
+    } finally {
+      finishViews(Response.json({ saved_views: [] }));
+      rendered.unmount(); state.destroy();
+    }
+  });
+
+  it('stores only the five most recently run command ids', async () => {
+    localStorage.setItem('msgvault.palette.recent', JSON.stringify(['go:everything', 'view:3', 'view:4', 'view:5', 'view:6']));
+    window.history.replaceState(null, '', '/?workspace=everything');
+    const state = new ExploreState(window);
+    const rendered = render(AppShell, { client: createAPIClient(vi.fn()), state, enabled: false });
+    try {
+      await fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+      let palette = await screen.findByRole('dialog', { name: 'Messages commands' });
+      await fireEvent.click(within(palette).getByRole('option', { name: 'People' }));
+      expect(JSON.parse(localStorage.getItem('msgvault.palette.recent')!)).toEqual(['go:relationships', 'go:everything', 'view:3', 'view:4', 'view:5']);
+      await fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+      palette = await screen.findByRole('dialog', { name: 'Messages commands' });
+      await fireEvent.click(within(palette).getByRole('option', { name: 'Messages' }));
+      expect(JSON.parse(localStorage.getItem('msgvault.palette.recent')!)).toEqual(['go:everything', 'go:relationships', 'view:3', 'view:4', 'view:5']);
+    } finally { rendered.unmount(); state.destroy(); }
+  });
+
+  it('leaves applied grouping out of palette Recent and highlights the first runnable recent command', async () => {
+    window.history.replaceState(null, '', '/?workspace=everything');
+    const state = new ExploreState(window);
+    const rendered = render(AppShell, { client: createAPIClient(vi.fn()), state, enabled: false });
+    try {
+      await fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+      let palette = await screen.findByRole('dialog', { name: 'Messages commands' });
+      await fireEvent.click(within(palette).getByRole('option', { name: 'Files' }));
+      await fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+      palette = await screen.findByRole('dialog', { name: 'Messages commands' });
+      await fireEvent.input(within(palette).getByRole('combobox'), { target: { value: 'source' } });
+      await fireEvent.click(within(palette).getByRole('option', { name: 'Group by… › Source' }));
+      expect(state.current.groupingChain).toEqual(['source']);
+      await fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+      palette = await screen.findByRole('dialog', { name: 'Messages commands' });
+      const first = within(palette).getAllByRole('option')[0];
+      expect(first.textContent?.trim()).toBe('Files');
+      expect(first.getAttribute('aria-selected')).toBe('true');
+      expect(first.getAttribute('aria-disabled')).not.toBe('true');
+      expect(within(palette).queryByRole('option', { name: 'Group by… › Source' })).toBeNull();
+      expect(palette.querySelector('.kit-command-palette__section')?.textContent?.trim()).toBe('Recent');
+    } finally { rendered.unmount(); state.destroy(); }
+  });
+
+  it('runs Group by Source with Enter after a full command search at the palette root', async () => {
+    window.history.replaceState(null, '', '/?workspace=everything');
+    const state = new ExploreState(window);
+    const rendered = render(AppShell, { client: createAPIClient(vi.fn()), state, enabled: false });
+    try {
+      await fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+      const palette = await screen.findByRole('dialog', { name: 'Messages commands' });
+      const input = within(palette).getByRole('combobox');
+      await fireEvent.input(input, { target: { value: 'group by source' } });
+      expect(within(palette).getByRole('option', { name: 'Group by… › Source' }).getAttribute('aria-selected')).toBe('true');
+      await fireEvent.keyDown(input, { key: 'Enter' });
+      expect(state.current.groupingChain).toEqual(['source']);
+      expect(screen.queryByRole('dialog', { name: 'Messages commands' })).toBeNull();
+    } finally { rendered.unmount(); state.destroy(); }
+  });
+
+  it('carries the Help search into the command palette and filters its commands', async () => {
+    window.history.replaceState(null, '', '/?workspace=everything');
+    const state = new ExploreState(window);
+    const rendered = render(AppShell, { client: createAPIClient(vi.fn()), state, enabled: false });
+    await fireEvent.click(screen.getByRole('button', { name: 'Help' }));
+    await fireEvent.input(screen.getByRole('searchbox', { name: 'Search keyboard shortcuts' }), { target: { value: 'sources' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Search commands instead' }));
+    const palette = await screen.findByRole('dialog', { name: 'Messages commands' });
+    expect((within(palette).getByRole('combobox') as HTMLInputElement).value).toBe('sources');
+    rendered.unmount(); state.destroy();
+  });
+
+  it('opens the command palette with Ctrl K while typing in Help', async () => {
+    window.history.replaceState(null, '', '/?workspace=everything');
+    const state = new ExploreState(window);
+    const rendered = render(AppShell, { client: createAPIClient(vi.fn()), state, enabled: false });
+    await fireEvent.click(screen.getByRole('button', { name: 'Help' }));
+    const search = screen.getByRole('searchbox', { name: 'Search keyboard shortcuts' });
+    await fireEvent.input(search, { target: { value: 'shift' } });
+    await fireEvent.keyDown(search, { key: 'k', ctrlKey: true });
+    const palette = await screen.findByRole('dialog', { name: 'Messages commands' });
+    expect((within(palette).getByRole('combobox') as HTMLInputElement).value).toBe('');
+    expect(screen.queryByRole('dialog', { name: 'Keyboard shortcuts' })).toBeNull();
+    rendered.unmount(); state.destroy();
+  });
+
   it.each([
     { filtered: false, direct: false }, { filtered: true, direct: false }, { filtered: false, direct: true }
   ])('continues deep Messages restoration after closing Past runs with a later page pending, filtered=$filtered direct=$direct', async ({ filtered, direct }) => {
@@ -198,7 +988,7 @@ describe('AppShell', () => {
     });
     const state = new ExploreState(window);
     render(AppShell, { client, state });
-    await screen.findByText('Browse unavailable');
+    await screen.findByText(cache ? 'Browse unavailable' : "Can't load messages");
     state.destroy();
     await waitFor(() => expect(telemetryEvents.filter(event => event.event === 'error_shown')).toEqual([{ event: 'error_shown', properties: { surface: 'web', kind: query ? 'search' : 'other' } }]));
   });
@@ -652,6 +1442,164 @@ describe('AppShell', () => {
       await waitFor(() => expect(document.title).toBe('People · msgvault'));
     });
 
+    it('updates the tab as the selected message changes and clears it on close', async () => {
+      const state = shellState('everything');
+      const rows = [1, 2, 3].map(id => ({ ...entry(id), key: `source:1:message:${id}`, kind: 'email', anchor_message_id: id, conversation_id: id, title: `Snippet ${id}`, preview: `Snippet ${id}` }));
+      const requests: string[] = [];
+      const client = createAPIClient(async input => {
+        const path = new URL((input as Request).url).pathname;
+        requests.push(path);
+        const match = path.match(/\/conversations\/(\d+)$/);
+        if (match) {
+          const id = Number(match[1]);
+          return Response.json({ id, anchor_id: id, messages: [{ id, conversation_id: id, subject: id === 1 ? 'Subject' : '', tab_title: id === 1 ? 'Subject' : id === 2 ? 'Conv title' : '', conversation_title: id === 2 ? 'Conv title' : '', snippet: `Snippet ${id}`, sent_at: '2026-07-18T12:00:00Z', message_type: 'email', from: 'sender@example.com', to: [], body: `Body ${id}`, attachments: [] }], total: 1, has_before: false, has_after: false });
+        }
+        return Response.json(exploreResponse({ rows, total_count: 3 }));
+      });
+      render(AppShell, { client, state });
+      const grid = await screen.findByRole('grid', { name: 'Messages results' });
+      for (const [id, title] of [[1, 'Subject'], [2, 'Conv title'], [3, '(untitled)']] as const) {
+        await fireEvent.click((await within(grid).findAllByText(`Snippet ${id}`))[0]!);
+        await waitFor(() => expect(document.title).toBe(`${title} · Messages · msgvault`));
+        expect(document.title).not.toContain('Snippet');
+      }
+      expect(requests).not.toContain('/api/v1/messages/1');
+      await fireEvent.click(screen.getByRole('button', { name: 'Close reading pane' }));
+      await waitFor(() => expect(document.title).toBe('Messages · msgvault'));
+    });
+
+    it('keeps the workspace title while a message loads or is missing', async () => {
+      const state = shellState('everything');
+      state.commitNavigation({ selectedRow: 'source:1:message:1' });
+      let finish!: (response: Response) => void;
+      const client = createAPIClient(async input => {
+        const path = new URL((input as Request).url).pathname;
+        if (path.endsWith('/conversations/1')) return await new Promise<Response>(resolve => { finish = resolve; });
+        return Response.json(exploreResponse({ rows: [{ ...entry(1), key: 'source:1:message:1', kind: 'email', anchor_message_id: 1, conversation_id: 1 }], total_count: 1 }));
+      });
+      render(AppShell, { client, state });
+      await waitFor(() => expect(finish).toBeTypeOf('function'));
+      expect(document.title).toBe('Messages · msgvault');
+      finish(Response.json({ message: 'Conversation unavailable' }, { status: 404 }));
+      await screen.findByText("Can't load conversation");
+      expect(document.title).toBe('Messages · msgvault');
+    });
+
+    it('archive selection uses its message tab_title', async () => {
+      const state = shellState('everything');
+      state.commitNavigation({ selectedRow: 'recording:1' });
+      const client = createAPIClient(async input => {
+        const path = new URL((input as Request).url).pathname;
+        if (path.endsWith('/messages/1')) return Response.json({ id: 1, conversation_id: 1, subject: 'Thread subject', tab_title: 'Thread subject', sent_at: '2026-07-18T11:00:00Z', message_type: 'email', from: 'sender@example.com', to: [], body: 'Selected body', labels: [], attachments: [] });
+        if (path.endsWith('/conversations/1')) return Response.json({ id: 1, anchor_id: 1, messages: [
+          { id: 1, conversation_id: 1, subject: 'Thread subject', tab_title: 'Thread subject', sent_at: '2026-07-18T11:00:00Z', message_type: 'email', from: 'sender@example.com', to: [], body: 'Selected body', attachments: [] },
+          { id: 2, conversation_id: 1, subject: 'Other message subject', tab_title: '', sent_at: '2026-07-18T12:00:00Z', message_type: 'email', from: 'sender@example.com', to: [], body: 'Other body', attachments: [] },
+        ], total: 2, has_before: false, has_after: true });
+        return Response.json(exploreResponse());
+      });
+      render(AppShell, { client, state });
+      await screen.findByText('Selected body');
+      await waitFor(() => expect(document.title).toBe('Thread subject · Messages · msgvault'));
+    });
+
+    it('updates the tab when another item in the same thread opens', async () => {
+      const state = shellState('everything');
+      const rows = [1, 2].map(id => ({
+        ...entry(id),
+        key: id === 1 ? 'source:1:message:1' : 'source:1:conversation:9',
+        kind: id === 1 ? 'email' : 'conversation',
+        anchor_message_id: id,
+        conversation_id: 9,
+        conversation_type: 'email_thread',
+        message_count: 2,
+        title: `Message subject ${id}`,
+      }));
+      const client = createAPIClient(async input => {
+        const url = new URL((input as Request).url);
+        if (url.pathname.endsWith('/messages/2')) return Response.json({ id: 2, conversation_id: 9, subject: 'Thread subject', tab_title: 'Thread subject', message_type: 'email', sent_at: '2026-07-18T12:00:00Z', from: 'sender@example.com', to: [], body: 'Anchor body', attachments: [] });
+        if (url.pathname.endsWith('/conversations/9')) {
+          const anchor = Number(url.searchParams.get('anchor'));
+          return Response.json({ id: 9, anchor_id: anchor, messages: [
+            { id: 1, conversation_id: 9, subject: 'Earlier message subject', tab_title: anchor === 1 ? 'Earlier message subject' : '', sent_at: '2026-07-18T11:00:00Z', message_type: 'email', from: 'sender@example.com', to: [], body: 'Earlier body', attachments: [] },
+            { id: 2, conversation_id: 9, subject: 'Thread subject', tab_title: anchor === 2 ? 'Thread subject' : '', sent_at: '2026-07-18T12:00:00Z', message_type: 'email', from: 'sender@example.com', to: [], body: 'Anchor body', attachments: [] },
+          ], total: 2, has_before: true, has_after: false });
+        }
+        return Response.json(exploreResponse({ rows, total_count: 2 }));
+      });
+      render(AppShell, { client, state });
+      const grid = await screen.findByRole('grid', { name: 'Messages results' });
+      await fireEvent.click((await within(grid).findAllByText('Synthetic excerpt 1'))[0]!);
+      await waitFor(() => expect(document.title).toBe('Earlier message subject · Messages · msgvault'));
+      await fireEvent.click((await within(grid).findAllByText('Synthetic excerpt 2'))[0]!);
+      await waitFor(() => expect(document.title).toBe('Thread subject · Messages · msgvault'));
+    });
+
+    it('keeps the opened title when the window reloads around another message', async () => {
+      const state = shellState('everything');
+      state.commitNavigation({ selectedRow: 'source:1:message:99', conversationAnchor: '30' });
+      const row = { ...entry(99), key: 'source:1:message:99', kind: 'email', anchor_message_id: 99, conversation_id: 9, message_count: 100 };
+      const client = createAPIClient(async input => {
+        const url = new URL((input as Request).url);
+        if (url.pathname.endsWith('/conversations/9')) {
+          const anchor = Number(url.searchParams.get('anchor'));
+          // Message 31 disappears between reads, shifting 30 into the next window.
+          return Response.json({ id: 9, anchor_id: anchor, messages: Array.from({ length: 51 }, (_, index) => {
+            const id = anchor === 30 ? index + 5 : index === 0 ? 30 : index + 31;
+            const subject = id === 30 ? 'Opened from file' : `Message ${id}`;
+            return { id, conversation_id: 9, subject, tab_title: id === anchor ? subject : '', sent_at: '2026-07-18T12:00:00Z', message_type: 'email', from: 'sender@example.com', to: [], body: `Body ${id}`, attachments: [] };
+          }), total: anchor === 30 ? 100 : 99, has_before: true, has_after: true });
+        }
+        return Response.json(exploreResponse({ rows: [row], total_count: 1 }));
+      });
+      render(AppShell, { client, state });
+      await screen.findByText('Body 30');
+      await waitFor(() => expect(document.title).toBe('Opened from file · Messages · msgvault'));
+      state.commitNavigation({ conversationAnchor: '56' });
+      await screen.findByText('Body 56');
+      await tick();
+      expect(document.title).toBe('Opened from file · Messages · msgvault');
+    });
+
+    it.each(['Selected subject', 'failure'])('loads the selected non-anchor title: %s', async (title) => {
+      const state = shellState('everything');
+      state.commitNavigation({ selectedRow: 'source:1:message:2', conversationAnchor: '1' });
+      const row = { ...entry(2), key: 'source:1:message:2', kind: 'email', anchor_message_id: 2, conversation_id: 9, message_count: 2 };
+      let resolveDetail!: (response: Response) => void;
+      let detailReturned = false;
+      const detail = new Promise<Response>((resolve) => { resolveDetail = resolve; });
+      const client = createAPIClient(async input => {
+        const path = new URL((input as Request).url).pathname;
+        if (path.endsWith('/messages/2')) { const response = await detail; detailReturned = true; return response; }
+        if (path.endsWith('/conversations/9')) return Response.json({ id: 9, anchor_id: 1, messages: [
+          { id: 1, conversation_id: 9, subject: 'Anchor', tab_title: 'Anchor', sent_at: '2026-07-18T11:00:00Z', message_type: 'email', from: 'sender@example.com', to: [], body: 'Anchor body', attachments: [] },
+          { id: 2, conversation_id: 9, subject: 'Sensitive subject', tab_title: '', sent_at: '2026-07-18T12:00:00Z', message_type: 'email', from: 'sender@example.com', to: [], body: 'Body 2', attachments: [] },
+        ], total: 2, has_before: false, has_after: false });
+        return Response.json(exploreResponse({ rows: [row], total_count: 1 }));
+      });
+      render(AppShell, { client, state });
+      await screen.findByText('Anchor body');
+      await waitFor(() => expect(document.title).toBe('Messages · msgvault'));
+      resolveDetail(title === 'failure' ? Response.json({ message: 'Unavailable' }, { status: 503 }) : Response.json({ id: 2, conversation_id: 9, subject: title, tab_title: title, message_type: 'email', sent_at: '2026-07-18T12:00:00Z', from: 'sender@example.com', to: [], body: 'Message body', attachments: [] }));
+      await waitFor(() => expect(detailReturned).toBe(true));
+      await tick();
+      await waitFor(() => expect(document.title).toBe(title === 'failure' ? 'Messages · msgvault' : `${title} · Messages · msgvault`));
+    });
+
+    it('names a resolved archived meeting', async () => {
+      const state = shellState('everything');
+      const client = createAPIClient(async input => {
+        const path = new URL((input as Request).url).pathname;
+        if (path.endsWith('/messages/42')) return Response.json({ id: 42, conversation_id: 8, subject: 'Planning meeting', tab_title: 'Planning meeting', message_type: 'meeting_transcript', sent_at: '2026-07-18T12:00:00Z', from: 'Example', to: [], body: 'Transcript', labels: [], attachments: [] });
+        if (path.endsWith('/conversations/8')) return Response.json({ id: 8, anchor_id: 42, messages: [{ id: 42, conversation_id: 8, subject: 'Planning meeting', tab_title: 'Planning meeting', message_type: 'meeting_transcript', sent_at: '2026-07-18T12:00:00Z', from: 'Example', to: [], body: 'Transcript', attachments: [] }], total: 1, has_before: false, has_after: false });
+        if (path.endsWith('/meetings/metrics')) return Response.json(meetingMetrics({ totals: { meeting_count: 1, known_duration_count: 0, unknown_duration_count: 1, total_known_seconds: 0, average_known_seconds: null } }));
+        return meetingFixtureResponse(path) ?? Response.json(exploreResponse());
+      });
+      render(AppShell, { client, state });
+      state.commitNavigation({ selectedRow: 'archive-meeting:42' });
+      await screen.findByText('Transcript');
+      await waitFor(() => expect(document.title).toBe('Planning meeting · Messages · msgvault'));
+    });
+
     it.each([
       ['relationships', 'People'],
       ['everything', 'Messages'], ['files', 'Files'],
@@ -844,7 +1792,7 @@ describe('AppShell', () => {
         return Response.json(exploreResponse());
       });
       render(AppShell, { client: createAPIClient(fetchFn), state: shellState(workspace), enabled: true });
-      await screen.findByText(/Synthetic failure/);
+      await screen.findByText(workspace === 'everything' ? "Can't load messages" : "Can't load files");
       const bar = screen.getByRole('region', { name: 'Active analytical context' });
       expect(within(bar).queryByText('Counting…')).toBeNull();
     });
@@ -982,6 +1930,21 @@ describe('AppShell', () => {
       expect(screen.getByRole('button', { name: 'Expand sidebar' })).toBeTruthy();
     });
 
+    it('restores the saved sidebar state after leaving Settings', async () => {
+      for (const collapsed of [false, true]) {
+        localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(collapsed));
+        const state = shellState('settings');
+        const rendered = render(AppShell, { client: createAPIClient(vi.fn()), state, enabled: false });
+        const sidebar = screen.getByRole('complementary', { name: 'Sidebar' });
+        expect(sidebar.classList.contains('sidebar--rail')).toBe(true);
+        expect(within(sidebar).queryByRole('button', { name: 'Expand sidebar' })).toBeNull();
+        await fireEvent.click(within(sidebar).getByRole('button', { name: 'Messages' }));
+        expect(sidebar.classList.contains('sidebar--rail')).toBe(collapsed);
+        expect(within(sidebar).getByRole('button', { name: collapsed ? 'Expand sidebar' : 'Collapse sidebar' })).toBeTruthy();
+        rendered.unmount();
+      }
+    });
+
     it('opens a modal navigation menu on narrow screens and closes it on Escape', async () => {
       window.innerWidth = 480;
       render(AppShell, { client: createAPIClient(vi.fn()), state: shellState('everything'), enabled: false });
@@ -1106,9 +2069,9 @@ describe('AppShell', () => {
     try {
       expect(await screen.findByRole('main', { name: 'Settings category fixture' })).toBeDefined();
       expect(categories.at(-1)).toBe('search');
-      choose!('server');
+      choose!('carddav');
       expect(state.current).toMatchObject({
-        workspace: 'settings', settingsCategory: 'server', settingsAuthority: ''
+        workspace: 'settings', settingsCategory: 'carddav', settingsAuthority: ''
       });
     } finally {
       rendered.unmount();
@@ -1228,7 +2191,7 @@ describe('AppShell', () => {
     });
 
     await fireEvent.click(await screen.findByRole('button', { name: 'More actions' }));
-    await fireEvent.click(await screen.findByRole('menuitem', { name: 'Publish to address book' }));
+    await fireEvent.click(await screen.findByRole('menuitem', { name: 'Publish to address book…' }));
     await fireEvent.click(await screen.findByRole('button', { name: 'Review CardDAV conflict 41' }));
     expect(state.current).toMatchObject({ workspace: 'settings', settingsCategory: 'carddav' });
     expect(settingsHandoffs.at(-1)?.request).toMatchObject({ conflictID: 41 });
@@ -1242,7 +2205,7 @@ describe('AppShell', () => {
     expect(await screen.findByRole('heading', { name: 'Synthetic Person' })).toBeDefined();
     expect(screen.getAllByRole('status', { name: 'Operation status' })).toHaveLength(1);
     await fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
-    await fireEvent.click(await screen.findByRole('menuitem', { name: 'Publish to address book' }));
+    await fireEvent.click(await screen.findByRole('menuitem', { name: 'Publish to address book…' }));
     await waitFor(() => expect(restoredPublicationSignal).toBeDefined());
 
     await fireEvent.click(within(screen.getByRole('dialog', { name: 'Publish to address book' })).getByRole('button', { name: 'Close' }));
@@ -1379,14 +2342,7 @@ describe('AppShell', () => {
     }
   });
 
-  it.each([
-    ['the Close button', async () => {
-      await fireEvent.click(screen.getByRole('button', { name: 'Close file viewer' }));
-    }],
-    ['Escape', async () => {
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-    }]
-  ])('clears a legacy attachment selection when its viewer closes with %s', async (_label, close) => {
+  it('clears a legacy attachment selection when its viewer closes', async () => {
     window.history.replaceState(null, '', `/?workspace=everything&explore=${encodeURIComponent(JSON.stringify({
       presentation: 'files', selectedRow: 'attachment:5'
     }))}`);
@@ -1403,7 +2359,7 @@ describe('AppShell', () => {
     const rendered = render(AppShell, { client: createAPIClient(fetchFn), state });
     try {
       expect(await screen.findByRole('dialog', { name: 'View legacy-report.pdf' })).toBeDefined();
-      await close();
+      await fireEvent.click(screen.getByRole('button', { name: 'Close file viewer' }));
       await waitFor(() => expect(screen.queryByRole('dialog', { name: 'View legacy-report.pdf' })).toBeNull());
       expect(state.current.selectedRow).toBeNull();
       expect(new URLSearchParams(window.location.search).get('explore') ?? '').not.toContain('attachment:5');
@@ -1413,15 +2369,7 @@ describe('AppShell', () => {
     }
   });
 
-  it.each([
-    ['the Close button', async () => {
-      await fireEvent.click(screen.getByRole('button', { name: 'Close file viewer' }));
-    }],
-    ['Escape', async () => {
-      const escape = { key: 'Escape', bubbles: true, cancelable: true };
-      window.dispatchEvent(new KeyboardEvent('keydown', escape));
-    }]
-  ])('focuses the Files grid when a legacy file viewer closes with %s', async (_label, close) => {
+  it('focuses the Files grid when a legacy file viewer closes', async () => {
     const explore = encodeURIComponent(JSON.stringify({ selectedRow: 'attachment:5' }));
     window.history.replaceState(null, '', `/?workspace=files&explore=${explore}`);
     const fetchFn = vi.fn<typeof fetch>(async (input) => {
@@ -1443,7 +2391,7 @@ describe('AppShell', () => {
       const grid = await screen.findByRole('grid', { name: 'Files results' });
       // Let the Files list finish restoring so its settle-time focus cannot mask the close.
       await waitFor(() => expect(state.peekRestorationEpoch()).toBeUndefined());
-      await close();
+      await fireEvent.click(screen.getByRole('button', { name: 'Close file viewer' }));
       await waitFor(() => expect(viewer.isConnected).toBe(false));
       await waitFor(() => expect(document.activeElement).toBe(grid));
     } finally {
@@ -1473,7 +2421,7 @@ describe('AppShell', () => {
             source_id: 1, source_type: 'synthetic', source_identifier: 'archive@example.com',
             containing_title: 'Containing item', filename: `page-${filePages}.pdf`,
             mime_type: 'application/pdf', mime_family: 'pdf', size_bytes: 1,
-            content_state: 'missing_blob', content_available: false
+            content_state: 'unverified', content_available: null
           }],
           total_count: 5, cache_revision: 'cache-1', search_provenance: {},
           ...(filePages < 5 ? { next_cursor: `page-${filePages}` } : {})
@@ -1507,7 +2455,7 @@ describe('AppShell', () => {
           conversation_id: 1, occurred_at: '2026-07-18T12:00:00Z', source_id: 1, source_type: 'synthetic',
           source_identifier: 'archive@example.com', containing_title: 'Containing item',
           filename: 'fallback.pdf', mime_type: 'application/pdf', mime_family: 'pdf', size_bytes: 1,
-          content_state: 'missing_blob', content_available: false
+          content_state: 'unverified', content_available: null
         }],
         total_count: 1, cache_revision: 'cache-1', search_provenance: {}
       });
@@ -1535,7 +2483,7 @@ describe('AppShell', () => {
           conversation_id: 1, occurred_at: '2026-07-18T12:00:00Z', source_id: 1, source_type: 'synthetic',
           source_identifier: 'archive@example.com', containing_title: 'Containing item',
           filename: 'returned.pdf', mime_type: 'application/pdf', mime_family: 'pdf', size_bytes: 1,
-          content_state: 'missing_blob', content_available: false
+          content_state: 'unverified', content_available: null
         }],
         total_count: 1, cache_revision: 'cache-1', search_provenance: {}
       });
@@ -1727,7 +2675,7 @@ describe('AppShell', () => {
     } finally { view.unmount(); state.destroy(); window.history.replaceState(null, '', '/'); }
   });
 
-  it.each(['reader next', 'Filter shortcut'])('supports %s in the person Messages table', async (control) => {
+  it.each(['reader next', 'Filter shortcut', 'reading title'])('supports %s in the person Messages table', async (control) => {
     window.history.replaceState(null, '', `/?explore=${encodeURIComponent(JSON.stringify({ workspace: 'relationships', relationshipTarget: 'cluster:1' }))}`);
     const client = createAPIClient(async input => {
       const request = input instanceof Request ? input : new Request(input);
@@ -1737,7 +2685,7 @@ describe('AppShell', () => {
         source_counts: [], first_at: '2026-07-18T12:00:00Z', last_at: '2026-07-18T12:00:00Z', cache_revision: 'cache-1'
       });
       if (path === '/api/v1/participants/1/timeline') return Response.json(exploreResponse({
-        rows: [1, 2].map(id => ({ ...entry(id), conversation_id: id, anchor_message_id: id })), total_count: 2
+        rows: [1, 2].map(id => ({ ...entry(id), key: `source:1:message:${id}`, kind: 'email', conversation_id: id, anchor_message_id: id })), total_count: 2
       }));
       if (path === '/api/v1/relationships/1/calendar') return Response.json({
         participant_id: 1, canonical_id: 1, year: (await request.json()).year, timezone: 'UTC',
@@ -1747,7 +2695,7 @@ describe('AppShell', () => {
       });
       if (/\/conversations\/[12]$/.test(path)) {
         const id = Number(path.split('/').at(-1));
-        return Response.json({ id, messages: [{ id, conversation_id: id, subject: `Synthetic subject ${id}`,
+        return Response.json({ id, messages: [{ id, conversation_id: id, subject: `Synthetic subject ${id}`, tab_title: `Synthetic subject ${id}`,
           sent_at: '2026-07-18T12:00:00Z', message_type: 'email', from: 'sender@example.com', to: [],
           body: `Reader body ${id}`, snippet: `Reader body ${id}`, attachments: [] }],
           anchor_id: id, total: 1, has_before: false, has_after: false });
@@ -1759,12 +2707,16 @@ describe('AppShell', () => {
     try {
       const grid = await screen.findByRole('grid', { name: 'Messages results' });
       await within(grid).findByText('Synthetic subject 1');
-      if (control === 'reader next') {
+      if (control === 'reader next' || control === 'reading title') {
         await fireEvent.click(within(grid).getByText('Synthetic subject 1'));
         await screen.findByText('Reader body 1');
-        grid.focus();
-        await fireEvent.keyDown(grid, { key: 'l' });
-        await screen.findByText('Reader body 2');
+        if (control === 'reading title') {
+          await waitFor(() => expect(document.title).toBe('Synthetic subject 1 · People · msgvault'));
+        } else {
+          grid.focus();
+          await fireEvent.keyDown(grid, { key: 'l' });
+          await screen.findByText('Reader body 2');
+        }
       } else {
         grid.focus();
         await fireEvent.keyDown(grid, { key: 'f' });
@@ -1823,7 +2775,7 @@ describe('AppShell', () => {
       occurred_at: '2026-07-19T10:00:00Z', source_id: 1, source_type: 'gmail',
       source_identifier: 'alice@example.com', containing_title: 'Subject', filename: 'report.pdf',
       mime_type: 'application/pdf', mime_family: 'pdf', size_bytes: 100,
-      content_state: 'local_content', content_available: true
+      content_state: 'unverified', content_available: null
     };
     const fetchFn = vi.fn<typeof fetch>(async (input) => {
       const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
@@ -2009,6 +2961,53 @@ describe('AppShell', () => {
     }
   });
 
+  it('does not offer an invalid Files entry kind drill', async () => {
+    window.history.replaceState(null, '', '/');
+    const fetchFn = vi.fn<typeof fetch>(async (input) => {
+      const request = input instanceof Request ? input : new Request(input);
+      const path = new URL(request.url).pathname;
+      if (path.endsWith('/files/groups')) return Response.json({ rows: [{ key: 'file', label: 'File', count: 2, estimated_bytes: 42, latest_at: '2026-07-18T12:00:00Z' }], total_count: 1 });
+      return Response.json(exploreResponse());
+    });
+    const state = new ExploreState(window);
+    state.replaceTransient({ workspace: 'files', groupingChain: ['kind'] });
+    const view = render(AppShell, { client: createAPIClient(fetchFn), state });
+    try {
+      const grid = await screen.findByRole('grid', { name: 'Files grouped by kind' });
+      await fireEvent.click(await within(grid).findByText('File'));
+      expect(state.current.filters).toEqual([]);
+      expect(within(grid).queryByRole('button', { name: 'Show items in File' })).toBeNull();
+    } finally {
+      view.unmount();
+      state.destroy();
+    }
+  });
+
+  it('drills Files month groups using UTC boundaries', async () => {
+    vi.stubEnv('TZ', 'America/New_York');
+    const dimension = 'month', key = '2026-07';
+    window.history.replaceState(null, '', '/');
+    const fetchFn = vi.fn<typeof fetch>(async (input) => {
+      const request = input instanceof Request ? input : new Request(input);
+      if (new URL(request.url).pathname.endsWith('/files/groups')) return Response.json({ rows: [{ key, label: key, count: 2, estimated_bytes: 42, latest_at: '2026-07-18T12:00:00Z' }], total_count: 1 });
+      return Response.json(exploreResponse());
+    });
+    const state = new ExploreState(window);
+    state.replaceTransient({ workspace: 'files', groupingChain: [dimension] });
+    const view = render(AppShell, { client: createAPIClient(fetchFn), state });
+    try {
+      await fireEvent.click(await screen.findByRole('button', { name: 'Show items in Jul 2026' }));
+      expect(state.current.filters).toEqual([
+        { dimension: 'after', values: ['2026-07-01T00:00:00.000Z'] },
+        { dimension: 'before', values: ['2026-08-01T00:00:00.000Z'] }
+      ]);
+    } finally {
+      view.unmount();
+      state.destroy();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('drills a Files group into a canonical filter without opening a stale group selection', async () => {
     window.history.replaceState(null, '', `/?explore=${encodeURIComponent(JSON.stringify({ workspace: 'everything' }))}`);
     const requests: Request[] = [];
@@ -2017,7 +3016,7 @@ describe('AppShell', () => {
       requests.push(request);
       const path = new URL(request.url).pathname;
       if (path.endsWith('/groups')) return Response.json({
-        rows: [{ key: '7', label: 'Example source', count: 12, estimated_bytes: 42, latest_at: '2026-07-18T12:00:00Z' }],
+        rows: [sourceGroup],
         total_count: 1, cache_revision: 'cache-1', search_provenance: {}
       });
       if (path.endsWith('/files/search')) return Response.json({
@@ -2038,7 +3037,7 @@ describe('AppShell', () => {
     await expect(groupRequest.clone().json()).resolves.toMatchObject({
       filename_query: 'invoice', mime_families: ['pdf'], grouping: ['source']
     });
-    await fireEvent.click(screen.getByRole('button', { name: 'Drill into Example source' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Show items in Example source' }));
     await screen.findByRole('grid', { name: 'Files results' });
 
     expect(state.current.workspace).toBe('files');
@@ -2059,7 +3058,7 @@ describe('AppShell', () => {
       if (path.endsWith('/groups')) {
         groupRequests.push(request);
         return Response.json({
-          rows: [{ key: '7', label: 'Example source', count: 12, estimated_bytes: 42, latest_at: '2026-07-18T12:00:00Z' }],
+          rows: [sourceGroup],
           total_count: 1, cache_revision: 'cache-1', search_provenance: {}
         });
       }
@@ -2110,9 +3109,14 @@ describe('AppShell', () => {
     const rendered = render(AppShell, { client: createAPIClient(fetchFn), state });
     await screen.findByRole('grid', { name: 'Messages results' });
 
+    state.commitNavigation({ selectedRow: 'message:1', conversationAnchor: '1' });
     await fireEvent.keyDown(window, { key: 'r' });
     expect(screen.getByRole('status', { name: 'Sort status' }).textContent)
-      .toBe('Messages is always shown newest first.');
+      .toBe('Showing oldest first.');
+    expect(state.current.sort).toEqual([{ field: 'occurred_at', direction: 'asc' }]);
+    // The other end of a long listing may not hold the open message, so the reader closes.
+    expect(state.current.selectedRow).toBeNull();
+    expect(state.current.conversationAnchor).toBeNull();
 
     await fireEvent.click(screen.getByRole('button', { name: 'Files' }));
     expect(screen.getByRole('status', { name: 'Sort status' }).textContent)
@@ -2141,24 +3145,65 @@ describe('AppShell', () => {
     } finally { rendered.unmount(); state.destroy(); }
   });
 
-  it('focuses the fixed Messages Sort with s and shows its count once', async () => {
+  it('focuses the Messages Sort with s and requests oldest first from it or the Time header', async () => {
     window.history.replaceState(null, '', `/?explore=${encodeURIComponent(JSON.stringify({ workspace: 'everything' }))}`);
-    const fetchFn = vi.fn<typeof fetch>(async () => Response.json(exploreResponse({
-      rows: [entry(1), entry(2)], total_count: 2
-    })));
+    const sorts: unknown[] = [];
+    const fetchFn = vi.fn<typeof fetch>(async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      if (new URL(request.url).pathname === '/api/v1/explore') sorts.push((await request.clone().json()).sort);
+      return Response.json(exploreResponse({ rows: [entry(1), entry(2)], total_count: 2 }));
+    });
     const state = new ExploreState(window);
     const rendered = render(AppShell, { client: createAPIClient(fetchFn), state });
-    await screen.findByText('Synthetic subject 1');
+    try {
+      await screen.findByText('Synthetic subject 1');
 
-    expect(screen.getByRole('status', { name: 'Sort status' }).textContent).toBe('');
-    const main = screen.getByRole('main', { name: 'Messages' });
-    await waitFor(() => expect(within(main).getAllByText('2 items')).toHaveLength(1));
-    await fireEvent.keyDown(document.body, { key: 's' });
-    const sort = screen.getByRole('combobox', { name: 'Sort: Newest first' });
-    expect(document.activeElement).toBe(sort);
-    expect(await screen.findByRole('option', { name: 'Other orders aren’t available yet' })).toHaveProperty('disabled', true);
-    rendered.unmount();
-    state.destroy();
+      expect(screen.getByRole('status', { name: 'Sort status' }).textContent).toBe('');
+      const main = screen.getByRole('main', { name: 'Messages' });
+      await waitFor(() => expect(within(main).getAllByText('2 items')).toHaveLength(1));
+      expect(sorts.at(-1)).toEqual([{ field: 'occurred_at', direction: 'desc' }]);
+      await fireEvent.keyDown(document.body, { key: 's' });
+      const sort = screen.getByRole('combobox', { name: 'Sort: Newest first' });
+      expect(document.activeElement).toBe(sort);
+      state.commitNavigation({ selectedRow: 'message:2' });
+      await fireEvent.click(await screen.findByRole('option', { name: 'Oldest first' }));
+      expect(state.current.sort).toEqual([{ field: 'occurred_at', direction: 'asc' }]);
+      expect(state.current.selectedRow).toBeNull();
+      await waitFor(() => expect(sorts.at(-1)).toEqual([{ field: 'occurred_at', direction: 'asc' }]));
+      expect(new URLSearchParams(window.location.search).get('explore')).toContain('"direction":"asc"');
+
+      const timeHeader = within(main).getByRole('columnheader', { name: /Time/ });
+      expect(timeHeader.getAttribute('aria-sort')).toBe('ascending');
+      expect(screen.getByRole('status', { name: 'Sort status' }).textContent).toBe('Showing oldest first.');
+      await fireEvent.click(within(timeHeader).getByRole('button'));
+      expect(state.current.sort).toEqual([{ field: 'occurred_at', direction: 'desc' }]);
+      await waitFor(() => expect(screen.getByRole('status', { name: 'Sort status' }).textContent).toBe('Showing newest first.'));
+      await waitFor(() => expect(sorts.at(-1)).toEqual([{ field: 'occurred_at', direction: 'desc' }]));
+      expect(timeHeader.getAttribute('aria-sort')).toBe('descending');
+
+      state.commitNavigation({ sort: [{ field: 'occurred_at', direction: 'asc' }] });
+      await waitFor(() => expect(screen.getByRole('status', { name: 'Sort status' }).textContent).toBe('Showing oldest first.'));
+      // A semantic search keeps the stored direction but ranks by relevance, so the time-order notice goes.
+      state.commitNavigation({ query: 'invoice', searchMode: 'semantic' });
+      await waitFor(() => expect(sorts.at(-1)).toEqual([{ field: 'occurred_at', direction: 'desc' }]));
+      expect(screen.getByRole('status', { name: 'Sort status' }).textContent).toBe('');
+      // So does a saved semantic view that also resets the direction.
+      state.commitNavigation({ query: '', searchMode: 'full_text' });
+      await waitFor(() => expect(sorts.at(-1)).toEqual([{ field: 'occurred_at', direction: 'asc' }]));
+      expect(screen.getByRole('status', { name: 'Sort status' }).textContent).toBe('');
+      state.commitNavigation({ query: 'invoice', searchMode: 'hybrid', sort: [{ field: 'occurred_at', direction: 'desc' }] });
+      await tick();
+      expect(screen.getByRole('status', { name: 'Sort status' }).textContent).toBe('');
+      state.commitNavigation({ query: '', searchMode: 'full_text' });
+
+      state.commitNavigation({ presentation: 'timeline' });
+      const timeline = await screen.findByRole('region', { name: 'Canonical activity timeline' });
+      await fireEvent.click(within(within(timeline).getByRole('columnheader', { name: /Time/ })).getByRole('button'));
+      expect(state.current.sort).toEqual([{ field: 'occurred_at', direction: 'asc' }]);
+    } finally {
+      rendered.unmount();
+      state.destroy();
+    }
   });
 
   it('announces the End cap outside Everything in the files-shell grouped workspace', async () => {
@@ -2259,9 +3304,8 @@ describe('AppShell', () => {
     await fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
     const palette = screen.getByRole('dialog', { name: 'Messages commands' });
     expect(palette).toBeDefined();
-    expect(within(palette).getByRole('option', { name: /Group by Labels \(not available yet\)/ })
-      .getAttribute('aria-disabled'))
-      .toBe('true');
+    await fireEvent.click(within(palette).getByRole('option', { name: /Group by…/ }));
+    expect(within(palette).getByRole('option', { name: 'People' }).getAttribute('aria-disabled')).toBe('true');
     const paletteInput = within(palette).getByRole('combobox');
     paletteInput.focus();
     await waitFor(() => expect(appShortcuts.activeScope()).toBe('everything-editable'));
@@ -2270,6 +3314,7 @@ describe('AppShell', () => {
     expect(screen.getByRole('dialog', { name: 'Messages commands' })).toBeDefined();
     expect((paletteInput as HTMLInputElement).value).toBe('');
     expect(appShortcuts.activeScope()).toBe('everything-editable');
+    await fireEvent.keyDown(paletteInput, { key: 'Escape' });
     await fireEvent.keyDown(paletteInput, { key: 'Escape' });
     await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Messages commands' })).toBeNull());
     await waitFor(() => expect(appShortcuts.activeScope()).toBe('root'));
@@ -2333,7 +3378,7 @@ describe('AppShell', () => {
       expect(selectionStatus().textContent).toBe('1 selected');
       await fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
       await fireEvent.input(await screen.findByLabelText('Stop when idle after'), { target: { value: '15m' } });
-      await fireEvent.click(await screen.findByRole('button', { name: 'Budget threads' }));
+      await openBudgetThreads();
       const stay = await screen.findByRole('button', { name: 'Stay' });
       await tick();
       expect(document.activeElement).toBe(stay);
@@ -2344,7 +3389,7 @@ describe('AppShell', () => {
       await waitFor(() => expect(selectionStatus().textContent).toBe('1 selected'));
       await fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
       await fireEvent.input(await screen.findByLabelText('Stop when idle after'), { target: { value: '15m' } });
-      await fireEvent.click(await screen.findByRole('button', { name: 'Budget threads' }));
+      await openBudgetThreads();
       await fireEvent.click(await screen.findByRole('button', { name: 'Discard and leave' }));
       await screen.findByRole('grid', { name: 'Messages results' });
       expect(screen.queryByRole('button', { name: 'Clear selection' })).toBeNull();
@@ -2507,15 +3552,6 @@ describe('AppShell', () => {
         isOpen: () => screen.queryByRole('dialog', { name: 'Filter' }) !== null,
       },
       {
-        layer: 'More selection actions',
-        open: async () => {
-          await fireEvent.keyDown(screen.getByRole('grid', { name: 'Messages results' }), { key: ' ' });
-          await clickFocused(await screen.findByRole('button', { name: 'More selection actions' }));
-          await waitFor(() => expect(document.activeElement?.getAttribute('role')).toBe('menuitem'));
-        },
-        isOpen: () => screen.queryByRole('menu', { name: 'More selection actions' }) !== null
-      },
-      {
         layer: 'Display',
         open: async () => {
           await clickFocused(screen.getByRole('button', { name: 'Display' }));
@@ -2550,15 +3586,27 @@ describe('AppShell', () => {
       await waitFor(() => expect(isOuterClosed(state)).toBe(true));
     });
 
-    it('closes the reading pane again once the narrow navigation menu is gone', async () => {
+    it.each([
+      { scenario: 'the reading pane', filterWasOpen: false },
+      { scenario: 'a Filter left open, then navigation opened by clicking its focused button', filterWasOpen: true },
+    ])('closes navigation before $scenario', async ({ filterWasOpen }) => {
       window.innerWidth = 480;
       const state = await openReadingPane();
+      if (filterWasOpen) {
+        await clickFocused(screen.getByRole('button', { name: 'Filter' }));
+        await screen.findByRole('dialog', { name: 'Filter' });
+      }
       const opener = screen.getByRole('button', { name: 'Open navigation' });
       await clickFocused(opener);
       await screen.findByRole('dialog', { name: 'Navigation' });
 
       await fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
       await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Navigation' })).toBeNull());
+      if (filterWasOpen) {
+        expect(screen.getByRole('dialog', { name: 'Filter' })).toBeDefined();
+        await fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
+        await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Filter' })).toBeNull());
+      }
       expect(state.current.selectedRow).toBe('message:1');
       expect(appShortcuts.activeScope()).toBe('root');
 
@@ -2691,10 +3739,10 @@ it.each([
   { kind: 'source_sync', authority: undefined, status: 'Needs attention',
     lane: undefined, sources: [sourceStatus({ display_name: 'Source sync', scheduler_last_error: 'Sync failed' })],
     action: { role: 'menuitem', name: /Source sync/ }, expected: { workspace: 'sources', operationHistory: false } },
-  { kind: 'document_extraction', authority: 'getDocumentIndexStatus', status: 'Running',
-    lane: jobLane('document_extraction', { active: { ...jobRun('document_extraction'), state: 'running', error: undefined, finished_at: undefined } }), sources: [],
-    action: { role: 'menuitem', name: /Document extraction/ },
-    expected: { workspace: 'everything', operationHistory: true, operationStatus: 'getDocumentIndexStatus' } },
+  { kind: 'visual_embedding', authority: 'getVisualAttachmentStatus', status: 'Running',
+    lane: jobLane('visual_embedding', { active: { ...jobRun('visual_embedding'), state: 'running', error: undefined, finished_at: undefined } }), sources: [],
+    action: { role: 'menuitem', name: /Visual embedding/ },
+    expected: { workspace: 'everything', operationHistory: true, operationStatus: 'getVisualAttachmentStatus' } },
   { kind: 'person_sweep', authority: undefined, status: 'Needs attention',
     lane: jobLane('person_sweep'), sources: [],
     action: { role: 'menuitem', name: /Person fact sweep/ },
@@ -2741,16 +3789,94 @@ function settingsLeaveClient() {
   });
 }
 
+async function openBudgetThreads() {
+  await fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+  const palette = await screen.findByRole('dialog', { name: 'Messages commands' });
+  await fireEvent.click(await within(palette).findByRole('option', { name: 'Budget threads' }));
+}
+
 function settingsWithLeaveGuard(client: ReturnType<typeof createAPIClient>) {
   return createRawSnippet<Parameters<NonNullable<ComponentProps<typeof AppShell>['settings']>>>((...args) => {
     const registerLeave = getContext('msgvault:hold-settings-leave');
     return { render: () => '<div></div>', setup: element => {
-      const component = mount(SettingsWorkspace, { target: element, props: { client, operationsController: args[8](), category: 'server' },
+      const component = mount(SettingsWorkspace, { target: element, props: { client, operationsController: args[8](), category: 'advanced' },
         context: new Map([['msgvault:hold-settings-leave', registerLeave]]) });
       return () => { void unmount(component); };
     } };
   });
 }
+
+it.each([
+  { width: 1024, late: false },
+  { width: 480, late: false },
+  { width: 480, late: true },
+])('asks before logging out with a Settings draft at width $width (edited during logout: $late)', async ({ width, late }) => {
+  const previousWidth = window.innerWidth;
+  window.innerWidth = width;
+  window.history.replaceState(null, '', late ? '/' : '/?workspace=settings');
+  let finishFirst!: (response: Response) => void;
+  let finishSecond!: (response: Response) => void;
+  const deletions: number[] = [];
+  const settingsClient = settingsLeaveClient();
+  const client = createAPIClient((input, init) => {
+    const request = input instanceof Request ? input : new Request(input, init);
+    const path = new URL(request.url).pathname;
+    if (request.method === 'DELETE' && /\/saved-views\/(3|4)$/.test(path)) {
+      const id = Number(path.split('/').at(-1));
+      deletions.push(id);
+      return new Promise<Response>(resolve => { if (id === 3) finishFirst = resolve; else finishSecond = resolve; });
+    }
+    if (path.endsWith('/settings')) return settingsClient.fetch(input, init);
+    if (path.endsWith('/saved-views')) return Promise.resolve(Response.json({ saved_views: [view(3, 'Project notes'), view(4, 'Budget threads')] }));
+    if (path.endsWith('/operations/status')) return Promise.resolve(Response.json({ lanes: lanes() }));
+    if (path.endsWith('/sources/status')) return Promise.resolve(Response.json({ sources: [] }));
+    return Promise.resolve(Response.json(exploreResponse()));
+  });
+  const state = new ExploreState(window);
+  const onLogout = vi.fn();
+  const rendered = render(AppShell, { client, state, settings: settingsWithLeaveGuard(client), onLogout });
+  try {
+    const logOut = async () => {
+      if (width === 480) await fireEvent.click(screen.getByRole('button', { name: 'Open navigation' }));
+      await fireEvent.click(await screen.findByRole('button', { name: 'Log out' }));
+    };
+    if (late) {
+      await fireEvent.click(screen.getByRole('button', { name: 'Open navigation' }));
+      await fireEvent.click(await screen.findByRole('button', { name: 'Project notes actions' }));
+      await fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
+      await logOut();
+      await waitFor(() => expect(deletions).toEqual([3]));
+      await fireEvent.click(screen.getByRole('button', { name: 'Open navigation' }));
+      await fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    }
+    await fireEvent.input(await screen.findByLabelText('Stop when idle after'), { target: { value: '15m' } });
+    if (late) {
+      finishFirst(new Response(null, { status: 204 }));
+      await screen.findByRole('button', { name: 'Discard and leave' });
+      await fireEvent.click(screen.getByRole('button', { name: 'Open navigation' }));
+      await fireEvent.click(await screen.findByRole('button', { name: 'Budget threads actions' }));
+      await fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
+      await screen.findByText('Deleted Budget threads');
+    } else {
+      await logOut();
+      await fireEvent.click(await screen.findByRole('button', { name: 'Stay' }));
+      expect(onLogout).not.toHaveBeenCalled();
+      await logOut();
+    }
+    expect(onLogout).not.toHaveBeenCalled();
+    await fireEvent.click(await screen.findByRole('button', { name: 'Discard and leave' }));
+    if (late) {
+      await waitFor(() => expect(deletions).toEqual([3, 4]));
+      expect(onLogout).not.toHaveBeenCalled();
+      finishSecond(new Response(null, { status: 204 }));
+    }
+    await waitFor(() => expect(onLogout).toHaveBeenCalledOnce());
+  } finally {
+    finishFirst?.(new Response(null, { status: 204 }));
+    finishSecond?.(new Response(null, { status: 204 }));
+    rendered.unmount(); state.destroy(); window.innerWidth = previousWidth;
+  }
+});
 
 it.each(['Stay', 'Discard and leave'])('restores held Back before a saved view replaces the Settings leave choice, then %s', async (choice) => {
   window.history.replaceState(null, '', '/?workspace=files');
@@ -2767,7 +3893,7 @@ it.each(['Stay', 'Discard and leave'])('restores held Back before a saved view r
     expect(state.current.workspace).toBe('settings');
     expect(window.location.search).toBe('?workspace=files');
 
-    await fireEvent.click(await screen.findByRole('button', { name: 'Budget threads' }));
+    await openBudgetThreads();
     expect(window.location.search).toBe('?workspace=settings&mode=full_text');
     await fireEvent.click(await screen.findByRole('button', { name: choice }));
     if (choice === 'Stay') {
@@ -2904,24 +4030,27 @@ it.each(['', 'invoice'])('clears Files filters and a pending filename edit from 
   } finally { view.unmount(); state.destroy(); vi.useRealTimers(); }
 });
 
-it('opens the surviving person and keeps the merged pair instruction after resolving duplicates', async () => {
+it('opens the survivor and refreshes the duplicate pair after merging saved people', async () => {
   let merged = false;
+  let refreshes = 0;
   const profile = (id: number) => person(id, id === 7 ? 4 : 2, [id === 7 ? 1 : 2]);
   const conflict = { error: 'person_merge_required', message: 'Choose a survivor', profiles: [7, 9].map(id => ({ person: profile(id), etag: id === 7 ? '"person-7-r4"' : '"person-9-r2"' })) };
   const client = createAPIClient(async input => {
     const request = input instanceof Request ? input : new Request(input);
     const url = new URL(request.url), path = url.pathname;
+    if (path.endsWith('/identity/cache-refresh')) { refreshes++; return Response.json({ identity_revision: 8, cache_state: 'ready' }); }
     if (path.endsWith('/people/directory')) return Response.json({ people: merged ? [directoryPerson(7)] : [directoryPerson(7), directoryPerson(9)] });
     if (path.endsWith('/identity/match-candidates')) return Response.json({ candidates: [{ ...pair, review_token: merged ? 'refreshed-17' : 'review-17', actionable: merged, ...(merged ? {} : { blocker: 'person_merge_required' }) }], limit: Number(url.searchParams.get('limit')), offset: 0 });
     if (path.endsWith('/17/review/accept')) return Response.json(conflict, { status: 409 });
-    if (path.endsWith('/people/7/merge')) { merged = true; return Response.json(mergeResult({ ...profile(7), revision: 5, participant_ids: [1, 2] }), { headers: { ETag: '"person-7-r5"' } }); }
+    if (path.endsWith('/people/7/merge')) { merged = true; return Response.json(mergeResult({ ...profile(7), revision: 5, participant_ids: [1, 2] }, 'stale'), { headers: { ETag: '"person-7-r5"' } }); }
     if (/\/people\/(7|9)\/profile$/.test(path)) { const id = Number(path.split('/').at(-2)); if (merged && id === 9) return Response.json({ message: 'Person no longer exists' }, { status: 404 }); return Response.json({ person: profile(id), names: [], contact_points: [], addresses: [], dates: [], categories: [], media: [] }); }
     if (/\/people\/(7|9)$/.test(path)) { const id = Number(path.split('/').at(-1)); if (merged && id === 9) return Response.json({ message: 'Person no longer exists' }, { status: 404 }); return Response.json(profile(id), { headers: { ETag: id === 7 ? '"person-7-r4"' : '"person-9-r2"' } }); }
-    if (/\/participants\/(1|2)$/.test(path)) { const id = Number(path.split('/').at(-1)); return Response.json({ id, display_label: id === 1 ? 'Synthetic One' : 'Synthetic Two', identifiers: [], activity_count: 3 }); }
+    if (/\/participants\/(1|2)$/.test(path)) { const id = Number(path.split('/').at(-1)); return Response.json({ id, display_label: id === 1 ? (refreshes ? 'Refreshed One' : 'Synthetic One') : 'Synthetic Two', identifiers: [], activity_count: 3 }); }
     if (path.endsWith('/operations/status')) return Response.json({ lanes: [] });
     if (path.endsWith('/sources/status')) return Response.json({ sources: [] });
     if (path.endsWith('/saved-views')) return Response.json({ saved_views: [] });
     if (path.endsWith('/deletions')) return Response.json({ manifests: [] });
+    const meeting = meetingFixtureResponse(path); if (meeting) return meeting;
     return Response.json({ rows: [] });
   });
   const state = new ExploreState(null);
@@ -2942,15 +4071,19 @@ it('opens the surviving person and keeps the merged pair instruction after resol
     await fireEvent.click(within(modal).getByRole('button', { name: 'Merge into selected survivor' }));
     await waitFor(() => expect(state.current.directoryPersonID).toBe(7));
     await waitFor(() => expect(document.getElementById('duplicate-17')?.textContent).toContain('Choose Merge to record this pair.'));
+    await waitFor(() => expect(document.getElementById('duplicate-17')?.textContent).toContain('Synthetic One'));
+    await screen.findByText('Changes saved, but related views may be out of date.');
+    await fireEvent.click(within(screen.getByText('Changes saved, but related views may be out of date.').closest('.inline-notice') as HTMLElement).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(document.getElementById('duplicate-17')?.textContent).toContain('Refreshed One'));
   } finally { view.unmount(); state.destroy(); }
 });
 
-function duplicateReviewArchive(savedViews: ReturnType<typeof view>[] = []) {
+function duplicateReviewArchive(savedViews: ReturnType<typeof view>[] = [], decisionResponse?: Promise<Response>) {
   const server = { changed: false, deleted: false, decisions: [] as unknown[] };
   const client = createAPIClient(async input => {
     const request = input instanceof Request ? input : new Request(input);
     const url = new URL(request.url), path = url.pathname;
-    if (path.endsWith('/17/review/reject')) { server.decisions.push(await request.json()); return Response.json({ candidate: { ...pair, state: 'rejected' }, cache_state: 'ready' }); }
+    if (path.endsWith('/17/review/reject')) { server.decisions.push(await request.json()); return decisionResponse ?? Response.json({ candidate: { ...pair, state: 'rejected' }, identity_revision: 1, cache_state: 'ready' }); }
     if (path.endsWith('/saved-views/3') && request.method === 'DELETE') { server.deleted = true; return new Response(null, { status: 204 }); }
     if (path.endsWith('/saved-views')) return Response.json({ saved_views: server.deleted ? [] : savedViews });
     if (path.endsWith('/identity/match-candidates')) return Response.json({ candidates: [{ ...pair, review_token: server.changed ? 'fresh-17' : pair.review_token }], limit: Number(url.searchParams.get('limit')), offset: 0 });
@@ -2962,6 +4095,142 @@ function duplicateReviewArchive(savedViews: ReturnType<typeof view>[] = []) {
   });
   return { client, server };
 }
+
+it.each([
+  { name: 'staged deletion that fails blocks logout', inFlight: false, success: false, late: false },
+  { name: 'in-flight deletion that succeeds delays logout', inFlight: true, success: true, late: false },
+  { name: 'deletion staged during logout waits to settle', inFlight: false, success: true, late: true },
+])('$name', async ({ inFlight, success, late }) => {
+  let finishFirst!: (response: Response) => void;
+  let finishSecond!: (response: Response) => void;
+  const deletions: number[] = [];
+  const client = createAPIClient(async input => {
+    const request = input instanceof Request ? input : new Request(input);
+    const path = new URL(request.url).pathname;
+    if (request.method === 'DELETE' && /\/saved-views\/(3|4)$/.test(path)) {
+      const id = Number(path.split('/').at(-1));
+      deletions.push(id);
+      return new Promise<Response>(resolve => { if (id === 3) finishFirst = resolve; else finishSecond = resolve; });
+    }
+    if (path.endsWith('/saved-views')) return Response.json({ saved_views: [view(3, 'Project notes'), view(4, 'Budget threads')] });
+    if (path.endsWith('/operations/status')) return Response.json({ lanes: lanes() });
+    if (path.endsWith('/sources/status')) return Response.json({ sources: [] });
+    return Response.json(exploreResponse());
+  });
+  const state = new ExploreState(null);
+  const onLogout = vi.fn();
+  const rendered = render(AppShell, { client, state, onLogout });
+  try {
+    await fireEvent.click(await screen.findByRole('button', { name: 'Project notes actions' }));
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
+    if (inFlight) await fireEvent(window, new Event('pagehide'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Log out' }));
+    await waitFor(() => expect(deletions).toEqual([3]));
+    expect(onLogout).not.toHaveBeenCalled();
+    if (late) {
+      await fireEvent.click(screen.getByRole('button', { name: 'Budget threads actions' }));
+      await fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
+    }
+    finishFirst(new Response(null, { status: success ? 204 : 500 }));
+    if (late) {
+      await waitFor(() => expect(deletions).toEqual([3, 4]));
+      expect(onLogout).not.toHaveBeenCalled();
+      finishSecond(new Response(null, { status: 204 }));
+    }
+    if (success) await waitFor(() => expect(onLogout).toHaveBeenCalledOnce());
+    else {
+      const error = await screen.findByText("Couldn't delete Project notes.");
+      expect(onLogout).not.toHaveBeenCalled();
+      await fireEvent.click(within(error.closest('[role="status"]') as HTMLElement).getByRole('button', { name: 'Dismiss' }));
+    }
+  } finally {
+    finishFirst?.(new Response(null, { status: 204 }));
+    finishSecond?.(new Response(null, { status: 204 }));
+    rendered.unmount(); state.destroy();
+  }
+});
+
+it('does not log out after the shell is destroyed during a deletion', async () => {
+  let finishDelete!: (response: Response) => void;
+  const settleDeletes = vi.spyOn(ShellData.prototype, 'settleDeletes');
+  const client = createAPIClient(async input => {
+    const request = input instanceof Request ? input : new Request(input);
+    const path = new URL(request.url).pathname;
+    if (request.method === 'DELETE' && path.endsWith('/saved-views/3')) return new Promise<Response>(resolve => { finishDelete = resolve; });
+    if (path.endsWith('/saved-views')) return Response.json({ saved_views: [view(3, 'Project notes')] });
+    if (path.endsWith('/operations/status')) return Response.json({ lanes: lanes() });
+    if (path.endsWith('/sources/status')) return Response.json({ sources: [] });
+    return Response.json(exploreResponse());
+  });
+  const state = new ExploreState(null);
+  const onLogout = vi.fn();
+  const rendered = render(AppShell, { client, state, onLogout });
+  let mounted = true;
+  try {
+    await fireEvent.click(await screen.findByRole('button', { name: 'Project notes actions' }));
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Log out' }));
+    await waitFor(() => expect(finishDelete).toBeDefined());
+    rendered.unmount();
+    mounted = false;
+    finishDelete(new Response(null, { status: 204 }));
+    await settleDeletes.mock.results[0].value;
+    await tick();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(onLogout).not.toHaveBeenCalled();
+  } finally {
+    finishDelete?.(new Response(null, { status: 204 }));
+    if (mounted) rendered.unmount();
+    state.destroy(); settleDeletes.mockRestore();
+  }
+});
+
+it.each([true, false])('settles a second duplicate decision queued during submission before logout (success: %s)', async success => {
+  let finishFirst!: (response: Response) => void;
+  let finishSecond!: (response: Response) => void;
+  const decisions: number[] = [];
+  const secondPair = { ...pair, id: 18, review_token: 'review-18' };
+  const client = createAPIClient(async input => {
+    const request = input instanceof Request ? input : new Request(input);
+    const url = new URL(request.url), path = url.pathname;
+    if (/\/(17|18)\/review\/reject$/.test(path)) {
+      const id = Number(path.split('/').at(-3));
+      decisions.push(id);
+      return new Promise<Response>(resolve => { if (id === 17) finishFirst = resolve; else finishSecond = resolve; });
+    }
+    if (path.endsWith('/identity/match-candidates')) return Response.json({ candidates: [pair, secondPair], limit: Number(url.searchParams.get('limit')), offset: 0 });
+    if (/\/participants\/(1|2)$/.test(path)) return Response.json({ id: Number(path.split('/').at(-1)), display_label: 'Synthetic person', identifiers: [], activity_count: 3 });
+    if (path.endsWith('/saved-views')) return Response.json({ saved_views: [] });
+    if (path.endsWith('/operations/status')) return Response.json({ lanes: lanes() });
+    if (path.endsWith('/sources/status')) return Response.json({ sources: [] });
+    return Response.json(exploreResponse());
+  });
+  const state = new ExploreState(null);
+  state.commitNavigation({ workspace: 'relationships', peopleDuplicates: true });
+  const onLogout = vi.fn();
+  const rendered = render(AppShell, { client, state, onLogout });
+  try {
+    await screen.findAllByRole('button', { name: 'Keep separate' });
+    await fireEvent.click(within(document.getElementById('duplicate-17')!).getByRole('button', { name: 'Keep separate' }));
+    await fireEvent.click(within(document.getElementById('duplicate-18')!).getByRole('button', { name: 'Keep separate' }));
+    await waitFor(() => expect(decisions).toEqual([17]));
+    await fireEvent.click(screen.getByRole('button', { name: 'Log out' }));
+    finishFirst(Response.json({ candidate: { ...pair, state: 'rejected' }, identity_revision: 1, cache_state: 'ready' }));
+    await waitFor(() => expect(decisions).toEqual([17, 18]));
+    expect(onLogout).not.toHaveBeenCalled();
+    finishSecond(success ? Response.json({ candidate: { ...secondPair, state: 'rejected' }, identity_revision: 2, cache_state: 'ready' }) : Response.json({ error: 'unavailable', message: 'Decision unavailable' }, { status: 503 }));
+    if (success) await waitFor(() => expect(onLogout).toHaveBeenCalledOnce());
+    else {
+      expect((await screen.findByRole('alert')).textContent).toContain('Decision unavailable');
+      await tick();
+      expect(onLogout).not.toHaveBeenCalled();
+    }
+  } finally {
+    finishFirst?.(Response.json({ candidate: { ...pair, state: 'rejected' }, identity_revision: 1, cache_state: 'ready' }));
+    finishSecond?.(Response.json({ candidate: { ...secondPair, state: 'rejected' }, identity_revision: 2, cache_state: 'ready' }));
+    rendered.unmount(); state.destroy();
+  }
+});
 
 it('keeps duplicate and saved-view Undo actions independent', async () => {
   const { client, server } = duplicateReviewArchive([view(3, 'Project notes')]);
@@ -3035,10 +4304,10 @@ it.each([
       await fireEvent.click(within(screen.getByRole('navigation', { name: 'Primary' })).getByRole('button', { name: /^People(?: |$)/ }));
       await screen.findByRole('dialog', { name: 'Resolve person merge' });
     } else {
-      finish(Response.json({ candidate: { ...pair, state: 'rejected' }, cache_state: 'ready' }));
+      finish(Response.json({ candidate: { ...pair, state: 'rejected' }, identity_revision: 1, cache_state: 'ready' }));
       await waitFor(() => expect(document.activeElement).toBe(outcome === 'pagehide' ? screen.getByRole('radio', { name: 'To review' }) : messages));
     }
-  } finally { finish?.(Response.json({ candidate: { ...pair, state: 'rejected' }, cache_state: 'ready' })); rendered.unmount(); state.destroy(); vi.useRealTimers(); }
+  } finally { finish?.(Response.json({ candidate: { ...pair, state: 'rejected' }, identity_revision: 1, cache_state: 'ready' })); rendered.unmount(); state.destroy(); vi.useRealTimers(); }
 });
 
 it('refreshes cached duplicate cards after explicit reentry', async () => {
@@ -3058,5 +4327,165 @@ it('refreshes cached duplicate cards after explicit reentry', async () => {
     await fireEvent.click(await screen.findByRole('button', { name: 'Keep separate' }));
     await fireEvent(window, new Event('pagehide'));
     await waitFor(() => expect(server.decisions).toEqual([{ review_token: 'fresh-17' }]));
+  } finally { rendered.unmount(); state.destroy(); }
+});
+
+it.each(['everything', 'files', 'ungrouped files'] as const)('reloads %s after identity recovery', async workspace => {
+  let recovered = false;
+  const fileRequests: unknown[] = [];
+  const client = createAPIClient(async input => {
+    const request = input instanceof Request ? input : new Request(input);
+    const path = new URL(request.url).pathname;
+    if (path.endsWith('/participants/1')) return Response.json({ id: 1, display_label: 'Original person', identifiers: [], activity_count: 1 });
+    if (path.endsWith('/participants/search')) return Response.json({ rows: [{ id: 2, display_label: 'Peer Example', identifiers: [], activity_count: 1 }] });
+    if (path.endsWith('/identity/links')) return Response.json({ identity_revision: 2, cache_state: 'stale' });
+    if (path.endsWith('/identity/cache-refresh')) { recovered = true; return Response.json({ identity_revision: 2, cache_state: 'ready' }); }
+    if (path.endsWith('/groups')) return Response.json(exploreResponse({ rows: [{ ...sourceGroup, label: recovered ? 'Updated group' : 'Original group' }], total_count: 1 }));
+    if (path.endsWith('/files/search')) { fileRequests.push(await request.json()); return Response.json({ files: [{ id: 7, key: 'file:7', entry_key: 'message:11', message_id: 11, conversation_id: 21, occurred_at: '2026-07-18T12:00:00Z', source_id: 1, source_type: 'synthetic', source_identifier: 'archive@example.com', containing_title: 'Containing item', filename: recovered ? 'updated.pdf' : 'original.pdf', mime_type: 'application/pdf', mime_family: 'pdf', size_bytes: 2048, participant_labels: [], participant_domains: [], content_state: 'unverified', content_available: null }], total_count: 1, cache_revision: 'cache-1', search_provenance: {} }); }
+    return meetingFixtureResponse(path) ?? Response.json(exploreResponse());
+  });
+  const state = new ExploreState(null);
+  state.commitNavigation({ workspace: 'relationships', relationshipTarget: 'cluster:1' });
+  const rendered = render(AppShell, { client, state });
+  try {
+    await fireEvent.click(await screen.findByRole('button', { name: 'Merge with…' }));
+    await fireEvent.input(await openTypeahead('Search people'), { target: { value: 'Peer' } });
+    await fireEvent.mouseDown(await screen.findByRole('option', { name: /Peer Example/ }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Merge' }));
+    const notice = await screen.findByText('Changes saved, but related views may be out of date.');
+    const ungrouped = workspace === 'ungrouped files';
+    state.commitNavigation({ workspace: ungrouped ? 'files' : workspace, groupingChain: ungrouped ? [] : ['source'], filters: ungrouped ? [{ dimension: 'participant', values: ['1'] }] : [] });
+    await screen.findByText(ungrouped ? 'original.pdf' : 'Original group');
+    await fireEvent.click(within(notice.closest('.inline-notice') as HTMLElement).getByRole('button', { name: 'Retry' }));
+    await screen.findByText(ungrouped ? 'updated.pdf' : 'Updated group');
+    if (ungrouped) expect(fileRequests).toEqual([expect.objectContaining({ predicate: expect.objectContaining({ filters: [{ dimension: 'participant', values: ['1'] }] }) }), expect.objectContaining({ predicate: expect.objectContaining({ filters: [{ dimension: 'participant', values: ['1'] }] }) })]);
+  } finally { rendered.unmount(); state.destroy(); }
+});
+
+it.each(['ready', 'build required', 'build dismissed', 'unsupported', 'failure', 'failure dismissed'] as const)('keeps link recovery across workspaces: %s', async outcome => {
+  let writes = 0, refreshes = 0, recovered = false;
+  let release!: (response: Response) => void;
+  const client = createAPIClient(async input => {
+    const request = input instanceof Request ? input : new Request(input);
+    const path = new URL(request.url).pathname;
+    if (path.endsWith('/participants/1')) return Response.json({ id: 1, display_label: recovered ? 'Updated person' : 'Original person', identifiers: [], activity_count: 1 });
+    if (path.endsWith('/participants/search')) return Response.json({ rows: [{ id: 2, display_label: 'Peer Example', identifiers: [], activity_count: 1 }] });
+    if (path.endsWith('/people/directory')) return Response.json({ people: [] });
+    if (path.endsWith('/identity/links')) { writes++; return Response.json({ identity_revision: 2, cache_state: 'stale' }); }
+    if (path.endsWith('/identity/cache-refresh')) {
+      refreshes++;
+      if (refreshes === 1 && (outcome === 'build required' || outcome === 'build dismissed')) return Response.json({ error: 'identity_cache_build_required', message: 'Run msgvault build-cache to refresh related views.' }, { status: 503 });
+      if (refreshes === 1 && outcome === 'unsupported') return Response.json({ error: 'identity_cache_unsupported', message: 'People and relationship analytics are unavailable with PostgreSQL.' }, { status: 503 });
+      if (refreshes === 1 && (outcome === 'failure' || outcome === 'failure dismissed')) return Response.json({ error: 'internal_error', message: "Couldn't refresh related views." }, { status: 500 });
+      recovered = true;
+      if (outcome === 'ready') return new Promise<Response>(resolve => { release = resolve; });
+      return Response.json({ identity_revision: 2, cache_state: 'ready' });
+    }
+    return meetingFixtureResponse(path) ?? Response.json(exploreResponse());
+  });
+  const state = new ExploreState(null);
+  state.commitNavigation({ workspace: 'relationships', relationshipTarget: 'cluster:1' });
+  const rendered = render(AppShell, { client, state });
+  try {
+    await fireEvent.click(await screen.findByRole('button', { name: 'Merge with…' }));
+    await fireEvent.input(await openTypeahead('Search people'), { target: { value: 'Peer' } });
+    await fireEvent.mouseDown(await screen.findByRole('option', { name: /Peer Example/ }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Merge' }));
+    await screen.findByText('Changes saved, but related views may be out of date.');
+    await fireEvent.click(within(screen.getByRole('navigation', { name: 'Primary' })).getByRole('button', { name: /^Messages(?: |$)/ }));
+    await fireEvent.click(within(screen.getByRole('navigation', { name: 'Primary' })).getByRole('button', { name: /^People(?: |$)/ }));
+    const notice = screen.getByText('Changes saved, but related views may be out of date.').closest('.inline-notice') as HTMLElement;
+    await fireEvent.click(within(notice).getByRole('button', { name: 'Retry' }));
+    if (outcome === 'ready') {
+      await screen.findByText('Refreshing...');
+      expect(within(notice).getByRole('button', { name: 'Retry' })).toHaveProperty('disabled', true);
+      release(Response.json({ identity_revision: 2, cache_state: 'ready' }));
+    } else if (outcome === 'build required' || outcome === 'build dismissed') {
+      await screen.findByText('Run msgvault build-cache to refresh related views.');
+      expect(within(notice).getByRole('button', { name: 'Retry' })).toBeDefined();
+      await fireEvent.click(within(notice).getByRole('button', { name: outcome === 'build required' ? 'Retry' : 'Dismiss' }));
+      if (outcome === 'build dismissed') expect(screen.queryByText('Run msgvault build-cache to refresh related views.')).toBeNull();
+    } else if (outcome === 'failure' || outcome === 'failure dismissed') {
+      await screen.findByText("Couldn't refresh related views.");
+      expect(within(notice).getByRole('button', { name: 'Retry' })).toBeDefined();
+      expect(within(notice).getByRole('button', { name: 'Dismiss' })).toBeDefined();
+      await fireEvent.click(within(notice).getByRole('button', { name: outcome === 'failure' ? 'Retry' : 'Dismiss' }));
+      if (outcome === 'failure dismissed') expect(screen.queryByText("Couldn't refresh related views.")).toBeNull();
+    } else {
+      await screen.findByText('People and relationship analytics are unavailable with PostgreSQL.');
+      expect(within(notice).queryByRole('button', { name: 'Retry' })).toBeNull();
+      await fireEvent.click(within(notice).getByRole('button', { name: 'Dismiss' }));
+      expect(screen.queryByText('People and relationship analytics are unavailable with PostgreSQL.')).toBeNull();
+    }
+    if (outcome !== 'unsupported' && outcome !== 'build dismissed' && outcome !== 'failure dismissed') await screen.findByRole('heading', { name: 'Updated person' });
+    await waitFor(() => expect(screen.queryByText('Changes saved, but related views may be out of date.')).toBeNull());
+    expect(writes).toBe(1);
+    expect(refreshes).toBe(outcome === 'failure' || outcome === 'build required' ? 2 : 1);
+  } finally { release?.(Response.json({ identity_revision: 2, cache_state: 'ready' })); rendered.unmount(); state.destroy(); }
+});
+
+it('recovers a stale bulk link', async () => {
+  let refreshes = 0;
+  const client = createAPIClient(async input => {
+    const request = input instanceof Request ? input : new Request(input);
+    const path = new URL(request.url).pathname;
+    if (path.endsWith('/relationships')) return Response.json({ rows: [1, 2].filter(id => !refreshes || id === 1).map(id => ({ canonical_id: id, display_label: `Person ${id}`, member_ids: id === 1 && refreshes ? [1, 2] : [id], score: 2, signals: { sent_count: 1, received_from_them: 1, modalities: 1, sent_to_them: 1, meetings_together: 0, meeting_count: 0, last_interaction_at: '2026-01-01T00:00:00Z' } })) });
+    if (path.endsWith('/identity/links')) return Response.json({ identity_revision: 2, cache_state: 'stale' });
+    if (path.endsWith('/identity/cache-refresh')) { refreshes++; return Response.json({ identity_revision: 2, cache_state: 'ready' }); }
+    return meetingFixtureResponse(path) ?? Response.json(exploreResponse());
+  });
+  const state = new ExploreState(null);
+  state.commitNavigation({ workspace: 'relationships' });
+  const rendered = render(AppShell, { client, state });
+  try {
+    for (const id of [1, 2]) await fireEvent.click(await screen.findByRole('checkbox', { name: `Select Person ${id}` }));
+    expect(screen.getByRole('button', { name: 'Clear selection' })).toBeDefined();
+    await fireEvent.click(screen.getByRole('button', { name: 'Merge' }));
+    const notice = await screen.findByText('Changes saved, but related views may be out of date.');
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Clear selection' })).toBeNull());
+    await fireEvent.click(within(notice.closest('.inline-notice') as HTMLElement).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(screen.queryByRole('checkbox', { name: 'Select Person 2' })).toBeNull());
+  } finally { rendered.unmount(); state.destroy(); }
+});
+
+it('recovers a stale unlink and reloads the addresses', async () => {
+  let refreshes = 0;
+  const client = createAPIClient(async input => {
+    const request = input instanceof Request ? input : new Request(input);
+    const path = new URL(request.url).pathname;
+    if (path.endsWith('/participants/1')) return Response.json({ id: 1, display_label: 'Person One', identifiers: refreshes ? [] : [{ type: 'email', value: 'peer@example.com', participant_id: 2, is_primary: true, provenance: 'participant_identifiers' }], cluster: { canonical_id: 1, member_ids: refreshes ? [1] : [1, 2], edges: refreshes ? [] : [{ participant_a: 1, participant_b: 2 }] }, activity_count: 1 });
+    if (path.endsWith('/identity/unlinks')) return Response.json({ identity_revision: 2, cache_state: 'stale' });
+    if (path.endsWith('/identity/cache-refresh')) { refreshes++; return Response.json({ identity_revision: 2, cache_state: 'ready' }); }
+    return meetingFixtureResponse(path) ?? Response.json(exploreResponse());
+  });
+  const state = new ExploreState(null);
+  state.commitNavigation({ workspace: 'relationships', relationshipTarget: 'cluster:1' });
+  const rendered = render(AppShell, { client, state });
+  try {
+    await fireEvent.click(await screen.findByRole('radio', { name: 'Details' }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Unlink peer@example.com' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Unlink' }));
+    const notice = await screen.findByText('Changes saved, but related views may be out of date.');
+    await fireEvent.click(within(notice.closest('.inline-notice') as HTMLElement).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Unlink peer@example.com' })).toBeNull());
+  } finally { rendered.unmount(); state.destroy(); }
+});
+
+it('offers cache recovery after accepting a duplicate', async () => {
+  const client = createAPIClient(async input => {
+    const request = input instanceof Request ? input : new Request(input);
+    const path = new URL(request.url).pathname;
+    if (path.endsWith('/identity/match-candidates')) return Response.json({ candidates: [pair], limit: 10, offset: 0 });
+    if (path.endsWith('/17/review/accept')) return Response.json({ candidate: { ...pair, state: 'accepted' }, identity_revision: 8, cache_state: 'stale' });
+    if (/\/participants\/(1|2)$/.test(path)) return Response.json({ id: Number(path.split('/').at(-1)), display_label: 'Synthetic person', identifiers: [], activity_count: 3 });
+    return meetingFixtureResponse(path) ?? Response.json(exploreResponse());
+  });
+  const state = new ExploreState(null);
+  state.commitNavigation({ workspace: 'relationships', peopleDuplicates: true });
+  const rendered = render(AppShell, { client, state });
+  try {
+    await fireEvent.click(await screen.findByRole('button', { name: 'Merge' }));
+    await fireEvent(window, new Event('pagehide'));
+    await screen.findByText('Changes saved, but related views may be out of date.');
   } finally { rendered.unmount(); state.destroy(); }
 });

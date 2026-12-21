@@ -42,7 +42,7 @@ func TestEmailWorkMemberBodyRejectsReusedNativeID(t *testing.T) {
 			requirements.NoError(st.InitSchema())
 			source, err := st.GetOrCreateSource("gmail", "qa-copy@example.test")
 			requirements.NoError(err)
-			conversation, err := st.EnsureConversation(source.ID, "qa-thread", "[QA]")
+			conversation, err := st.EnsureConversation(t.Context(), source.ID, "qa-thread", "[QA]")
 			requirements.NoError(err)
 			message := &store.Message{SourceID: source.ID, ConversationID: conversation, SourceMessageID: "original", MessageType: "email", Subject: sql.NullString{String: "[QA] Original", Valid: true}}
 			id, err := st.UpsertMessage(message)
@@ -102,8 +102,8 @@ func (s *emailWorkHTTPNativeStore) GetArchivedMessageRaw(ctx context.Context, id
 	return s.storeAPIAdapter.GetArchivedMessageRaw(ctx, id)
 }
 
-func (s *emailWorkHTTPNativeStore) RefreshIdentityDatasets(context.Context) (int64, error) {
-	if _, err := buildCache(s.dbPath, s.cache, false); err != nil {
+func (s *emailWorkHTTPNativeStore) RefreshIdentityDatasets(ctx context.Context) (int64, error) {
+	if _, err := buildCache(ctx, s.dbPath, s.cache, false); err != nil {
 		return 0, err
 	}
 	state, err := query.ReadCacheSyncState(s.cache)
@@ -129,7 +129,7 @@ func TestEmailWorkRecoveryThroughAuthenticatedNativeHTTP(t *testing.T) {
 		source, err := st.GetOrCreateSource("gmail", fmt.Sprintf("qa-%d@example.test", i))
 		requirements.NoError(err)
 		sourceIDs = append(sourceIDs, source.ID)
-		conversation, err := st.EnsureConversation(source.ID, "qa-thread", "[QA]")
+		conversation, err := st.EnsureConversation(t.Context(), source.ID, "qa-thread", "[QA]")
 		requirements.NoError(err)
 		id, err := st.PersistMessage(&store.MessagePersistData{Message: &store.Message{SourceID: source.ID, ConversationID: conversation, SourceMessageID: fmt.Sprintf("original-%d", i), MessageType: "email", SentAt: sql.NullTime{Time: time.Date(2026, 1, 1, 12, i, 0, 0, time.UTC), Valid: true}}, RawMIME: []byte(fmt.Sprintf("Message-ID: <original-%d@example.test>\r\n\r\n[QA]", i))})
 		requirements.NoError(err)
@@ -137,9 +137,9 @@ func TestEmailWorkRecoveryThroughAuthenticatedNativeHTTP(t *testing.T) {
 		requirements.NoError(err)
 		targets = append(targets, store.EmailWorkActionTarget{UID: seed.UID, SourceID: source.ID})
 	}
-	_, err = buildCache(dbPath, cache, true)
+	_, err = buildCache(t.Context(), dbPath, cache, true)
 	requirements.NoError(err)
-	engine, err := query.NewDuckDBEngine(cache, dbPath, nil)
+	engine, err := query.NewDuckDBEngine(t.Context(), cache, dbPath, nil)
 	requirements.NoError(err)
 	defer func() { requirements.NoError(engine.Close()) }()
 	native := &emailWorkHTTPNativeStore{storeAPIAdapter: &storeAPIAdapter{store: st, analyticsDir: cache}, dbPath: dbPath, cache: cache}
@@ -476,7 +476,7 @@ func TestEmailWorkLegacySignedIDsThroughNativeExport(t *testing.T) {
 			st, dbPath := testutil.NewLegacyNullableSQLiteEmailStore(t)
 			source, err := st.GetOrCreateSource("gmail", "qa-legacy-export@example.test")
 			r.NoError(err)
-			conv, err := st.EnsureConversation(source.ID, "legacy-thread", "[QA] Legacy copies")
+			conv, err := st.EnsureConversation(t.Context(), source.ID, "legacy-thread", "[QA] Legacy copies")
 			r.NoError(err)
 			for _, id := range []int64{-7, 0, 10} {
 				_, err = st.DB().Exec(`INSERT INTO messages(id,source_id,conversation_id,source_message_id,message_type,sent_at) VALUES (?,?,?,?,NULL,?)`, id, source.ID, conv, fmt.Sprintf("legacy-%d", id), "2026-01-01T12:00:00Z")
@@ -490,9 +490,9 @@ func TestEmailWorkLegacySignedIDsThroughNativeExport(t *testing.T) {
 			r.True(prepared.Done)
 			seed, err := st.EmailWorkSeedForMessage(ctx, 0)
 			r.NoError(err)
-			_, err = buildCache(dbPath, cache, true)
+			_, err = buildCache(t.Context(), dbPath, cache, true)
 			r.NoError(err)
-			engine, err := query.NewDuckDBEngine(cache, dbPath, st.DB())
+			engine, err := query.NewDuckDBEngine(t.Context(), cache, dbPath, st.DB())
 			r.NoError(err)
 			defer func() { r.NoError(engine.Close()) }()
 			work := query.ExploreRequest{Context: query.Context{RowUnit: query.RowUnitEmailWork, WorkAuthorityKey: "synthetic-legacy"}}

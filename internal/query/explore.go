@@ -3,10 +3,14 @@ package query
 import (
 	"context"
 	"database/sql"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"go.kenn.io/msgvault/internal/identityindex"
 	"go.kenn.io/msgvault/internal/search"
@@ -29,28 +33,7 @@ func (e *DuckDBEngine) Explore(ctx context.Context, request ExploreRequest) (*Ex
 	}
 	defer release()
 
-	if err := search.ValidateAccountScopes(request.Context.AccountScopes); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidExploreRequest, err)
-	}
-	if request.Page.Offset < 0 || request.Page.Limit < 0 || request.Page.Limit > maxExploreLimit {
-		return nil, fmt.Errorf("%w: page is outside the supported range", ErrInvalidExploreRequest)
-	}
-	if request.Context.Deletion != DeletionAny &&
-		request.Context.Deletion != DeletionActive &&
-		request.Context.Deletion != DeletionDeleted {
-		return nil, fmt.Errorf("%w: unknown deletion filter %q", ErrInvalidExploreRequest, request.Context.Deletion)
-	}
-	if len(request.Grouping) > 0 {
-		return nil, fmt.Errorf("%w: grouped exploration is not available in the entry-row query", ErrInvalidExploreRequest)
-	}
-	if request.Presentation != PresentationDefault && request.Presentation != PresentationTable {
-		return nil, fmt.Errorf("%w: unsupported presentation %q", ErrInvalidExploreRequest, request.Presentation)
-	}
-	if len(request.Sort) > 1 || (len(request.Sort) == 1 &&
-		(request.Sort[0].Field != "sent_at" || request.Sort[0].Direction != sortDirectionDesc)) {
-		return nil, fmt.Errorf("%w: only sent_at descending sort is supported", ErrInvalidExploreRequest)
-	}
-	searchProvenance, err := validateResolvedSearch(request.Search)
+	searchProvenance, err := validateExploreRequest(request)
 	if err != nil {
 		return nil, err
 	}
@@ -66,7 +49,7 @@ func (e *DuckDBEngine) Explore(ctx context.Context, request ExploreRequest) (*Ex
 	if err != nil {
 		return nil, err
 	}
-	conditions, conditionArgs := buildExploreConditions(request)
+	conditions, conditionArgs := e.exploreConditions(request)
 	candidateRankExpression, candidateRankArgs := buildExploreCandidateRank(request.Search)
 	limit := request.Page.Limit
 	if limit == 0 {
@@ -88,7 +71,7 @@ func (e *DuckDBEngine) Explore(ctx context.Context, request ExploreRequest) (*Ex
 			return nil, err
 		}
 		defer cleanup()
-		queryText = buildExplorePageSQL(workLogicalSQL, e.parquetPath(datasetParticipantClusters), e.parquetPath(datasetOwnerParticipants))
+		queryText = buildExplorePageSQL(workLogicalSQL, e.parquetPath(datasetParticipantClusters), e.parquetPath(datasetOwnerParticipants), exploreEntryOrder(request, "", "occurred_at"))
 	} else if fastPath {
 		shareFilteredPopulation := len(request.Context.Domains) > 0 || len(request.Context.ParticipantIDs) > 0 || len(request.Context.AdditionalParticipantGroups) > 0
 		for _, group := range request.Context.AdditionalDomainGroups {
@@ -98,17 +81,18 @@ func (e *DuckDBEngine) Explore(ctx context.Context, request ExploreRequest) (*Ex
 			}
 		}
 		queryText = buildExploreFastListingSQL(conditions, candidateRankExpression,
-			e.parquetPath(datasetParticipantClusters), e.parquetPath(datasetOwnerParticipants), shareFilteredPopulation)
+			e.parquetPath(datasetParticipantClusters), e.parquetPath(datasetOwnerParticipants), shareFilteredPopulation,
+			exploreEntryOrder(request, "", "occurred_at"))
 		if !shareFilteredPopulation {
 			args = append(args, conditionArgs...) // membership rescan
 			args = append(args, conditionArgs...) // total-count scan
 		}
 	} else {
 		queryText = buildExploreSQL(conditions, candidateRankExpression,
-			e.parquetPath(datasetParticipantClusters), e.parquetPath(datasetOwnerParticipants))
+			e.parquetPath(datasetParticipantClusters), e.parquetPath(datasetOwnerParticipants), exploreEntryOrder(request, "", "occurred_at"))
 	}
 
-	rows, err := e.db.QueryContext(ctx, queryText, args...)
+	rows, err := e.db.QueryContext(ctx, withCounterpartLabel(queryText, exploreEntryOrder(request, "page_rows.", "occurred_at")), args...)
 	if err != nil {
 		return nil, fmt.Errorf("explore analytical entries: %w", err)
 	}
@@ -119,48 +103,8 @@ func (e *DuckDBEngine) Explore(ctx context.Context, request ExploreRequest) (*Ex
 		CacheRevision:    state.Revision(),
 		SearchProvenance: searchProvenance,
 	}
-	for rows.Next() {
-		var row EntryRow
-		var anchorID, conversationID, strongestMatchedMessageID, counterpartParticipantID sql.NullInt64
-		var participantIDsJSON, participantLabelsJSON string
-		if err := rows.Scan(
-			&row.Key, &row.Kind, &anchorID, &conversationID, &row.OccurredAt,
-			&row.SourceID, &row.SourceType, &row.SourceIdentifier, &row.InboxState, &row.ReadState,
-			&row.MessageType, &row.ConversationType, &row.Title, &row.Preview,
-			&participantIDsJSON, &participantLabelsJSON, &strongestMatchedMessageID, &row.MessageCount,
-			&row.HasAttachments, &row.AttachmentCount, &row.AttachmentSize,
-			&row.DeletedFromSource, &response.TotalCount, &counterpartParticipantID,
-		); err != nil {
-			return nil, fmt.Errorf("scan analytical entry: %w", err)
-		}
-		if row.Title == row.Preview {
-			row.Title = FlattenSnippet(row.Title)
-		}
-		row.Preview = FlattenSnippet(row.Preview)
-		if anchorID.Valid {
-			row.AnchorMessageID = &anchorID.Int64
-		}
-		if conversationID.Valid {
-			row.ConversationID = &conversationID.Int64
-		}
-		if strongestMatchedMessageID.Valid {
-			row.StrongestMatchedMessageID = &strongestMatchedMessageID.Int64
-		}
-		if counterpartParticipantID.Valid {
-			row.CounterpartParticipantID = &counterpartParticipantID.Int64
-		}
-		if err := json.Unmarshal([]byte(participantIDsJSON), &row.ParticipantIDs); err != nil {
-			return nil, fmt.Errorf("decode analytical participant IDs: %w", err)
-		}
-		if err := json.Unmarshal([]byte(participantLabelsJSON), &row.ParticipantLabels); err != nil {
-			return nil, fmt.Errorf("decode analytical participant labels: %w", err)
-		}
-		row.MatchedSenderIdentities = make([]string, 0)
-		row.MatchedRecipientIdentities = make([]string, 0)
-		response.Rows = append(response.Rows, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate analytical entries: %w", err)
+	if err := scanExploreRows(rows, response); err != nil {
+		return nil, err
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
@@ -238,46 +182,78 @@ func (e *DuckDBEngine) ExploreCoverage(
 	if err != nil {
 		return nil, err
 	}
-	conditions, args := buildExploreConditions(explore)
+	conditions, args := e.exploreConditions(explore)
 	conditions += " AND NOT internally_deleted AND NOT deleted_from_source"
+	// DuckDB may return ORDER BY message_id as separately sorted runs when the
+	// parallel scan/sort runs with preserve_insertion_order=false, so the
+	// streamed rows cannot be trusted to be globally ascending. Buffer the
+	// population (one int64 per eligible message, ~3 MB for 400k messages) and
+	// sort it here so the ascending-batch contract is independent of engine
+	// output order.
 	rows, err := e.db.QueryContext(ctx,
-		"SELECT message_id FROM analytical_entries WHERE "+conditions+" ORDER BY message_id", args...)
+		"SELECT message_id FROM analytical_entries WHERE "+conditions, args...)
 	if err != nil {
 		return nil, fmt.Errorf("resolve analytical coverage context: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
-	result := &ExploreCoverageResult{CacheRevision: state.Revision()}
-	batch := make([]int64, 0, batchSize)
-	var previous int64
+	ids := make([]int64, 0)
 	for rows.Next() {
 		var id int64
 		if err := rows.Scan(&id); err != nil {
 			return nil, fmt.Errorf("scan analytical coverage message: %w", err)
 		}
-		if id <= previous {
-			return nil, fmt.Errorf("analytical coverage scan is not strictly ordered after message %d", previous)
-		}
-		previous = id
-		result.EligibleCount++
-		batch = append(batch, id)
-		if len(batch) == batchSize {
-			if visit != nil {
-				if err := visit(batch); err != nil {
-					return nil, err
-				}
-			}
-			batch = batch[:0]
-		}
+		ids = append(ids, id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate analytical coverage messages: %w", err)
 	}
-	if len(batch) > 0 && visit != nil {
-		if err := visit(batch); err != nil {
-			return nil, err
-		}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ids, err = sortedExploreCoverageIDs(ids)
+	if err != nil {
+		return nil, err
+	}
+	result := &ExploreCoverageResult{
+		CacheRevision: state.Revision(),
+		EligibleCount: int64(len(ids)),
+	}
+	if err := visitExploreCoverageBatches(ctx, ids, batchSize, visit); err != nil {
+		return nil, err
 	}
 	return result, nil
+}
+
+// sortedExploreCoverageIDs sorts a complete coverage population ascending and
+// rejects duplicate IDs instead of silently deduplicating them.
+func sortedExploreCoverageIDs(ids []int64) ([]int64, error) {
+	slices.Sort(ids)
+	for i := 1; i < len(ids); i++ {
+		if ids[i] == ids[i-1] {
+			return nil, fmt.Errorf("analytical coverage scan returned duplicate message %d", ids[i])
+		}
+	}
+	return ids, nil
+}
+
+// visitExploreCoverageBatches delivers sorted coverage IDs as bounded batches,
+// stopping before the next batch on cancellation or a visit error. Each batch
+// is capped to its own length so a caller appending to it cannot overwrite
+// later IDs.
+func visitExploreCoverageBatches(ctx context.Context, ids []int64, batchSize int, visit func([]int64) error) error {
+	if visit == nil {
+		return nil
+	}
+	for start := 0; start < len(ids); start += batchSize {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		end := min(start+batchSize, len(ids))
+		if err := visit(ids[start:end:end]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func buildExploreCandidateRank(search SearchSpec) (string, []any) {
@@ -334,16 +310,62 @@ func validateResolvedSearch(search SearchSpec) (SearchProvenance, error) {
 	}
 }
 
+type exploreConditionDialect struct {
+	unicodeLower   func(string) string
+	envelopeColumn string
+	dateComparison func(string, string) string
+	dateParam      func(time.Time) any
+	messageTypes   func(string, []string) (string, []any)
+	candidates     func([]int64) (string, []any)
+	domainMembers  func(string) (string, []any)
+}
+
 func buildExploreConditions(request ExploreRequest) (string, []any) {
+	return buildExploreConditionsWithDialect(request, duckDBExploreDialect())
+}
+
+func duckDBExploreDialect() exploreConditionDialect {
+	return exploreConditionDialect{
+		unicodeLower:   func(column string) string { return "LOWER(" + column + ")" },
+		envelopeColumn: "envelope_address",
+		dateComparison: func(column, operator string) string { return column + " " + operator + " CAST(? AS TIMESTAMP)" },
+		dateParam:      func(value time.Time) any { return value.UTC() },
+		messageTypes:   duckDBMessageTypeCondition,
+		candidates: func(ids []int64) (string, []any) {
+			// Large literal lists cost more to parse than the bound array.
+			if len(ids) > 4096 {
+				return "message_id IN (SELECT UNNEST(?::BIGINT[]))", []any{ids}
+			}
+			buf := []byte("message_id IN (")
+			for i, id := range ids {
+				if i > 0 {
+					buf = append(buf, ',')
+				}
+				buf = strconv.AppendInt(buf, id, 10)
+			}
+			return string(append(buf, ')')), nil
+		},
+	}
+}
+
+func (e *DuckDBEngine) exploreConditions(request ExploreRequest) (string, []any) {
+	dialect := duckDBExploreDialect()
+	dialect.domainMembers = func(value string) (string, []any) {
+		path := quoteIdentitySQLPath(e.parquetPath(identityindex.DatasetDomainMembers))
+		return `message_id IN (SELECT id FROM read_parquet('` + path + `') WHERE kind = 0 AND domain = lower(?))`, []any{value}
+	}
+	return buildExploreConditionsWithDialect(request, dialect)
+}
+
+func buildExploreConditionsWithDialect(request ExploreRequest, dialect exploreConditionDialect) (string, []any) {
 	var conditions []string
 	var args []any
 	if request.SentOnly {
 		conditions = append(conditions, sentIdentityConditions("true"))
 	}
 	if request.PersonInteractionsOnly {
-		conditions = append(conditions, `(`+identityindex.EntryKindSQL("analytical_entries.message_type")+` NOT IN ('event', 'meeting') OR EXISTS (
-			SELECT 1 FROM relationship_activity_expanded a
-			WHERE a.message_id = analytical_entries.message_id AND a.is_owner AND a.is_direct
+		conditions = append(conditions, `(`+identityindex.EntryKindSQL("analytical_entries.message_type")+` NOT IN ('event', 'meeting') OR analytical_entries.message_id IN (
+			SELECT message_id FROM relationship_owner_event_messages
 		))`)
 	}
 	appendIntAnyOf := func(values []int64, expression string) {
@@ -358,25 +380,15 @@ func buildExploreConditions(request ExploreRequest) (string, []any) {
 		conditions = append(conditions, "("+strings.Join(parts, " OR ")+")")
 	}
 	appendIntAnyOf(request.Context.SourceIDs, "source_id = ?")
-	appendState := func(values []string, column string) {
-		if len(values) == 0 {
-			return
-		}
-		placeholders := make([]string, len(values))
-		for i, v := range values {
-			placeholders[i] = "?"
-			args = append(args, v)
-		}
-		conditions = append(conditions, column+" IN ("+strings.Join(placeholders, ",")+")")
-	}
-	appendState(request.Context.InboxStates, "inbox_state")
-	appendState(request.Context.ReadStates, "read_state")
+	mailboxConditions, mailboxArgs := mailboxStateConditions(request.Context, "")
+	conditions = append(conditions, mailboxConditions...)
+	args = append(args, mailboxArgs...)
 
 	if scopeConditions, scopeArgs := search.AccountScopeConditions(request.Context.AccountScopes, "account_m"); len(scopeConditions) > 0 {
 		conditions = append(conditions, "message_id IN (SELECT account_m.id FROM messages account_m WHERE "+strings.Join(scopeConditions, " AND ")+")")
 		args = append(args, scopeArgs...)
 	}
-	if identityCondition, identityArgs := buildIdentityPredicateCondition(request.Context.Identity, ""); identityCondition != "" {
+	if identityCondition, identityArgs := buildIdentityPredicateCondition(request.Context.Identity, "", dialect.unicodeLower, dialect.envelopeColumn); identityCondition != "" {
 		conditions = append(conditions, identityCondition)
 		args = append(args, identityArgs...)
 	}
@@ -406,16 +418,22 @@ func buildExploreConditions(request ExploreRequest) (string, []any) {
 		}
 		parts := make([]string, len(values))
 		for i, value := range values {
+			if dialect.domainMembers != nil && value != "" {
+				var memberArgs []any
+				parts[i], memberArgs = dialect.domainMembers(value)
+				args = append(args, memberArgs...)
+				continue
+			}
 			// Test the same sender, recipient, and roster membership as the
 			// list columns without aggregating lists for the whole archive.
-			parts[i] = `(lower(sender_domain) = lower(?) OR message_id IN (
+			parts[i] = `(` + dialect.unicodeLower("sender_domain") + ` = ` + dialect.unicodeLower("?") + ` OR message_id IN (
 				SELECT domain_recipient.message_id FROM message_recipients domain_recipient
 				JOIN participants domain_person ON domain_person.id = domain_recipient.participant_id
-				WHERE COALESCE(domain_person.domain, '') = lower(?)
+				WHERE COALESCE(` + identityindex.SenderDomainExpr("domain_recipient", "domain_person") + `, '') = ` + dialect.unicodeLower("?") + `
 			) OR conversation_id IN (
 				SELECT domain_member.conversation_id FROM conversation_participants domain_member
 				JOIN participants domain_person ON domain_person.id = domain_member.participant_id
-				WHERE COALESCE(domain_person.domain, '') = lower(?)
+				WHERE COALESCE(domain_person.domain, '') = ` + dialect.unicodeLower("?") + `
 			))`
 			args = append(args, value, value, value)
 		}
@@ -428,7 +446,7 @@ func buildExploreConditions(request ExploreRequest) (string, []any) {
 		}
 		parts := make([]string, len(values))
 		for i, value := range values {
-			parts[i] = "LOWER(list_id) = LOWER(?)"
+			parts[i] = "(list_id IS NOT NULL AND " + dialect.unicodeLower("COALESCE(list_id, '')") + " = " + dialect.unicodeLower("?") + ")"
 			args = append(args, value)
 		}
 		conditions = append(conditions, "("+strings.Join(parts, " OR ")+")")
@@ -449,7 +467,7 @@ func buildExploreConditions(request ExploreRequest) (string, []any) {
 	}
 	// duckDBMessageTypeCondition treats "email" as also matching NULL/empty
 	// message_type: legacy rows imported before message_type existed are email.
-	if messageTypeCondition, messageTypeArgs := duckDBMessageTypeCondition("", request.Context.MessageTypes); messageTypeCondition != "" {
+	if messageTypeCondition, messageTypeArgs := dialect.messageTypes("", request.Context.MessageTypes); messageTypeCondition != "" {
 		conditions = append(conditions, messageTypeCondition)
 		args = append(args, messageTypeArgs...)
 	}
@@ -469,12 +487,12 @@ func buildExploreConditions(request ExploreRequest) (string, []any) {
 	// TIMESTAMPTZ on every row — a per-row ICU session-timezone conversion
 	// (the relationship index avoids the same measured conversion hazard).
 	if request.Context.After != nil {
-		conditions = append(conditions, "occurred_at >= CAST(? AS TIMESTAMP)")
-		args = append(args, request.Context.After.UTC())
+		conditions = append(conditions, dialect.dateComparison("occurred_at", ">="))
+		args = append(args, dialect.dateParam(*request.Context.After))
 	}
 	if request.Context.Before != nil {
-		conditions = append(conditions, "occurred_at < CAST(? AS TIMESTAMP)")
-		args = append(args, request.Context.Before.UTC())
+		conditions = append(conditions, dialect.dateComparison("occurred_at", "<"))
+		args = append(args, dialect.dateParam(*request.Context.Before))
 	}
 	switch request.Context.Deletion {
 	case DeletionAny:
@@ -487,8 +505,9 @@ func buildExploreConditions(request ExploreRequest) (string, []any) {
 		if len(request.Search.CandidateMessageIDs) == 0 {
 			conditions = append(conditions, "false")
 		} else {
-			conditions = append(conditions, "message_id IN (SELECT UNNEST(?::BIGINT[]))")
-			args = append(args, request.Search.CandidateMessageIDs)
+			condition, candidateArgs := dialect.candidates(request.Search.CandidateMessageIDs)
+			conditions = append(conditions, condition)
+			args = append(args, candidateArgs...)
 		}
 	}
 	if len(conditions) == 0 {
@@ -497,7 +516,7 @@ func buildExploreConditions(request ExploreRequest) (string, []any) {
 	return strings.Join(conditions, " AND "), args
 }
 
-func buildIdentityPredicateCondition(identity *IdentityPredicate, prefix string) (string, []any) {
+func buildIdentityPredicateCondition(identity *IdentityPredicate, prefix string, lower func(string) string, envelopeColumn string) (string, []any) {
 	if identity == nil {
 		return "", nil
 	}
@@ -557,11 +576,12 @@ func buildIdentityPredicateCondition(identity *IdentityPredicate, prefix string)
 			return participantMatch(alias + ".participant_id")
 		}
 		args = append(args, identity.EmailIdentifier)
-		envelope := "(COALESCE(" + alias + ".envelope_address, '') <> '' AND LOWER(" + alias + ".envelope_address) = LOWER(?))"
+		column := alias + "." + envelopeColumn
+		envelope := "(COALESCE(" + column + ", '') <> '' AND " + lower("COALESCE("+column+", '')") + " = " + lower("?") + ")"
 		if len(identity.ParticipantIDs) == 0 {
 			return envelope
 		}
-		return "(" + envelope + " OR (COALESCE(" + alias + ".envelope_address, '') = '' AND " +
+		return "(" + envelope + " OR (COALESCE(" + alias + "." + envelopeColumn + ", '') = '' AND " +
 			participantMatch(alias+".participant_id") + fallbackGuard + "))"
 	}
 	senderCondition := func() string {
@@ -569,7 +589,7 @@ func buildIdentityPredicateCondition(identity *IdentityPredicate, prefix string)
 			SELECT 1 FROM message_recipients identity_mr_sender_envelope
 			WHERE identity_mr_sender_envelope.message_id = ` + outerPrefix + `message_id
 			  AND identity_mr_sender_envelope.recipient_type = 'from'
-			  AND COALESCE(identity_mr_sender_envelope.envelope_address, '') <> ''
+			  AND COALESCE(identity_mr_sender_envelope.` + envelopeColumn + `, '') <> ''
 		)`
 		explicitFrom := `EXISTS (
 			SELECT 1 FROM message_recipients identity_mr_sender
@@ -618,29 +638,39 @@ func buildIdentityPredicateCondition(identity *IdentityPredicate, prefix string)
 // smallest remaining participant ID on the entry is returned. If neither a
 // global owner nor a message-relative outbound owner is known, the column is
 // NULL — never a guess at "the other side" from participant_ids[0] alone.
-func buildExploreSQL(conditions, candidateRankExpression, clustersGlob, ownersGlob string) string {
-	return buildExplorePageSQL(buildExploreLogicalSQLWithCandidateRank(conditions, candidateRankExpression), clustersGlob, ownersGlob)
+func buildExploreSQL(conditions, candidateRankExpression, clustersGlob, ownersGlob, order string) string {
+	return buildExplorePageSQL(buildExploreLogicalSQLWithCandidateRank(conditions, candidateRankExpression), clustersGlob, ownersGlob, order)
 }
 
-func buildExplorePageSQL(logicalSQL, clustersGlob, ownersGlob string) string {
+func buildExplorePageSQL(logicalSQL, clustersGlob, ownersGlob, order string) string {
 	return logicalSQL + fmt.Sprintf(`
 ), counted AS (
     SELECT *, COUNT(*) OVER () AS total_count
     FROM logical_entries
+), page AS MATERIALIZED (
+    SELECT * FROM counted
+    ORDER BY `+order+`
+    LIMIT ? OFFSET ?
+), page_senders AS (
+    %s
 ), clusters AS (
     SELECT participant_id, canonical_id FROM read_parquet('%s')
 ), owners AS (
     SELECT DISTINCT participant_id FROM read_parquet('%s')
 ), canon AS (
-    SELECT p.id AS participant_id, COALESCE(c.canonical_id, p.id) AS canonical_id
-    FROM participants p LEFT JOIN clusters c ON c.participant_id = p.id
+    %s
 ), owner_canon AS (
     SELECT DISTINCT cn.canonical_id FROM owners o JOIN canon cn ON cn.participant_id = o.participant_id
 ), owner_participant_ids AS (
     SELECT DISTINCT cn.participant_id FROM canon cn
     WHERE cn.canonical_id IN (SELECT canonical_id FROM owner_canon)
 ), message_owner_canon AS (
-    SELECT m.id AS message_id, cn.canonical_id
+    SELECT m.conversation_id AS owner_conversation_id, NULL AS message_id, cn.canonical_id
+    FROM messages m
+    JOIN canon cn ON cn.participant_id = m.owner_participant_id
+    WHERE m.is_from_me AND m.conversation_id IS NOT NULL
+    UNION ALL
+    SELECT NULL AS owner_conversation_id, m.id AS message_id, cn.canonical_id
     FROM messages m
     JOIN canon cn ON cn.participant_id = m.owner_participant_id
     WHERE m.is_from_me
@@ -654,8 +684,6 @@ SELECT
     source_id,
     source_type,
     source_identifier,
-    inbox_state,
-    read_state,
     message_type,
     conversation_type,
     title,
@@ -667,23 +695,31 @@ SELECT
     has_attachments,
     attachment_count,
     attachment_size,
+    CASE WHEN page.entry_kind = 'email_work_item' THEN page.inbox_state ELSE COALESCE(mailbox.inbox_state, 'unknown') END AS inbox_state,
+    CASE WHEN page.entry_kind = 'email_work_item' THEN page.read_state ELSE COALESCE(mailbox.read_state, 'unknown') END AS read_state,
     deleted_from_source,
     total_count,
     CASE WHEN NOT EXISTS (SELECT 1 FROM owners)
-                  AND NOT (is_from_me AND message_owner.canonical_id IS NOT NULL) THEN NULL
+                  AND NOT EXISTS (SELECT 1 FROM message_owner_canon message_owner
+                      WHERE (page.entry_kind = 'conversation' AND message_owner.owner_conversation_id = page.conversation_id)
+                         OR (page.entry_kind <> 'conversation' AND message_owner.message_id = page.anchor_message_id)) THEN NULL
         ELSE (SELECT MIN(pid) FROM UNNEST(participant_ids) AS u(pid)
-              WHERE pid NOT IN (SELECT participant_id FROM owner_participant_ids)
-                AND NOT (is_from_me AND EXISTS (
+              WHERE pid IN (SELECT participant_id FROM canon)
+                AND pid NOT IN (SELECT participant_id FROM owner_participant_ids)
+                AND NOT EXISTS (
                     SELECT 1 FROM canon participant_canon
+                    JOIN message_owner_canon message_owner ON message_owner.canonical_id = participant_canon.canonical_id
                     WHERE participant_canon.participant_id = pid
-                      AND participant_canon.canonical_id = message_owner.canonical_id
-                )))
-    END AS counterpart_participant_id
-FROM counted
-LEFT JOIN message_owner_canon message_owner
-  ON message_owner.message_id = counted.anchor_message_id
-ORDER BY occurred_at DESC, source_id ASC, entry_key ASC
-LIMIT ? OFFSET ?`, clustersGlob, ownersGlob)
+                      AND ((page.entry_kind = 'conversation' AND message_owner.owner_conversation_id = page.conversation_id)
+                        OR (page.entry_kind <> 'conversation' AND message_owner.message_id = page.anchor_message_id))
+                ))
+    END AS counterpart_participant_id,
+    COALESCE(senders.sender_label, '') AS sender_label
+FROM page
+LEFT JOIN page_senders senders ON senders.sender_message_id = page.anchor_message_id
+LEFT JOIN mailbox_state mailbox ON mailbox.message_id = page.anchor_message_id
+`,
+		sqlPageSenderLabels("SELECT anchor_message_id FROM page"), clustersGlob, ownersGlob, identityindex.CanonicalParticipantsSQL("participants", "clusters"))
 }
 
 func buildExploreCountSQL(conditions, candidateRankExpression string) string {
@@ -740,7 +776,7 @@ SELECT COUNT(*) FROM logical_entries`
 //
 // Output columns, ordering, and pagination are identical to buildExploreSQL;
 // TestExploreListingFastPathMatchesLegacy pins the equivalence.
-func buildExploreFastListingSQL(conditions, candidateRankExpression, clustersGlob, ownersGlob string, shareFilteredPopulation bool) string {
+func buildExploreFastListingSQL(conditions, candidateRankExpression, clustersGlob, ownersGlob string, shareFilteredPopulation bool, pageOrder string) string {
 	population := "entry_core AS analytical_entries"
 	populationConditions := conditions
 	if shareFilteredPopulation {
@@ -751,7 +787,7 @@ func buildExploreFastListingSQL(conditions, candidateRankExpression, clustersGlo
 		exploreLogicalEntryKeysCTE() + fmt.Sprintf(`
 ), page_keys AS MATERIALIZED (
     SELECT * FROM logical_entry_keys
-    ORDER BY occurred_at DESC, source_id ASC, entry_key ASC
+    ORDER BY `+pageOrder+`
     LIMIT ? OFFSET ?
 ), page AS MATERIALIZED (
     SELECT k.*,
@@ -764,9 +800,7 @@ func buildExploreFastListingSQL(conditions, candidateRankExpression, clustersGlo
             ELSE COALESCE(NULLIF(m.subject, ''), NULLIF(c.title, ''), m.snippet, '')
         END AS title,
         COALESCE(m.snippet, '') AS preview,
-        m.is_from_me,
-        CASE WHEN k.entry_kind = 'conversation' THEN 'unknown' ELSE m.inbox_state END AS inbox_state,
-        CASE WHEN k.entry_kind = 'conversation' THEN 'unknown' ELSE m.read_state END AS read_state
+        m.is_from_me
     FROM page_keys k
     JOIN messages m ON m.id = k.anchor_message_id
     JOIN sources s ON s.id = m.source_id
@@ -775,6 +809,8 @@ func buildExploreFastListingSQL(conditions, candidateRankExpression, clustersGlo
     SELECT source_id, conversation_id, message_id
     FROM %s
     WHERE (%s) AND (%s)
+), page_senders AS (
+    %s
 ), page_messages AS (
     SELECT p.entry_key, p.anchor_message_id AS message_id
     FROM page p WHERE p.entry_kind <> 'conversation'
@@ -820,18 +856,22 @@ func buildExploreFastListingSQL(conditions, candidateRankExpression, clustersGlo
 ), owners AS (
     SELECT DISTINCT participant_id FROM read_parquet('%s')
 ), canon AS (
-    SELECT p.id AS participant_id, COALESCE(c.canonical_id, p.id) AS canonical_id
-    FROM participants p LEFT JOIN clusters c ON c.participant_id = p.id
+    %s
 ), owner_canon AS (
     SELECT DISTINCT cn.canonical_id FROM owners o JOIN canon cn ON cn.participant_id = o.participant_id
 ), owner_participant_ids AS (
     SELECT DISTINCT cn.participant_id FROM canon cn
     WHERE cn.canonical_id IN (SELECT canonical_id FROM owner_canon)
 ), message_owner_canon AS (
-    SELECT m.id AS message_id, cn.canonical_id
+    SELECT m.conversation_id AS owner_conversation_id, NULL AS message_id, cn.canonical_id
     FROM messages m
     JOIN canon cn ON cn.participant_id = m.owner_participant_id
-    WHERE m.is_from_me
+    WHERE m.is_from_me AND m.conversation_id IN (SELECT conversation_id FROM page WHERE entry_kind = 'conversation')
+    UNION ALL
+    SELECT NULL AS owner_conversation_id, m.id AS message_id, cn.canonical_id
+    FROM messages m
+    JOIN canon cn ON cn.participant_id = m.owner_participant_id
+    WHERE m.is_from_me AND m.id IN (SELECT anchor_message_id FROM page WHERE entry_kind <> 'conversation')
 )
 SELECT
     p.entry_key,
@@ -842,8 +882,6 @@ SELECT
     p.source_id,
     p.source_type,
     p.source_identifier,
-    p.inbox_state,
-    p.read_state,
     p.message_type,
     p.conversation_type,
     p.title,
@@ -855,26 +893,50 @@ SELECT
     p.has_attachments,
     p.attachment_count,
     p.attachment_size,
+    COALESCE(mailbox.inbox_state, 'unknown') AS inbox_state,
+    COALESCE(mailbox.read_state, 'unknown') AS read_state,
     p.deleted_from_source,
     (SELECT total_count FROM total) AS total_count,
     CASE WHEN NOT EXISTS (SELECT 1 FROM owners)
-                  AND NOT (p.is_from_me AND message_owner.canonical_id IS NOT NULL) THEN NULL
+                  AND NOT EXISTS (SELECT 1 FROM message_owner_canon message_owner
+                      WHERE (p.entry_kind = 'conversation' AND message_owner.owner_conversation_id = p.conversation_id)
+                         OR (p.entry_kind <> 'conversation' AND message_owner.message_id = p.anchor_message_id)) THEN NULL
         ELSE (SELECT MIN(pid) FROM UNNEST(COALESCE(f.participant_ids, []::BIGINT[])) AS u(pid)
-              WHERE pid NOT IN (SELECT participant_id FROM owner_participant_ids)
-                AND NOT (p.is_from_me AND EXISTS (
+              WHERE pid IN (SELECT participant_id FROM canon)
+                AND pid NOT IN (SELECT participant_id FROM owner_participant_ids)
+                AND NOT EXISTS (
                     SELECT 1 FROM canon participant_canon
+                    JOIN message_owner_canon message_owner ON message_owner.canonical_id = participant_canon.canonical_id
                     WHERE participant_canon.participant_id = pid
-                      AND participant_canon.canonical_id = message_owner.canonical_id
-                )))
-    END AS counterpart_participant_id
+                      AND ((p.entry_kind = 'conversation' AND message_owner.owner_conversation_id = p.conversation_id)
+                        OR (p.entry_kind <> 'conversation' AND message_owner.message_id = p.anchor_message_id))
+                ))
+    END AS counterpart_participant_id,
+    COALESCE(senders.sender_label, '') AS sender_label
 FROM page p
+LEFT JOIN page_senders senders ON senders.sender_message_id = p.anchor_message_id
+LEFT JOIN mailbox_state mailbox ON mailbox.message_id = p.anchor_message_id
 LEFT JOIN page_participant_facts f ON f.entry_key = p.entry_key
-LEFT JOIN message_owner_canon message_owner ON message_owner.message_id = p.anchor_message_id
-ORDER BY p.occurred_at DESC, p.source_id ASC, p.entry_key ASC`,
+`,
 		population, populationConditions, sqlIsChatPredicate("message_type", "conversation_type"),
+		sqlPageSenderLabels("SELECT anchor_message_id FROM page"),
 		sqlAnalyticalEntriesParticipantLabel("pt"),
 		sqlIsChatPredicate("message_type", "conversation_type"), population, populationConditions,
-		clustersGlob, ownersGlob)
+		clustersGlob, ownersGlob, identityindex.CanonicalParticipantsSQL("participants", "clusters"))
+}
+
+// withCounterpartLabel appends counterpart_label to an entry page query:
+// the counterpart's name, with the label participant_labels uses.
+// participant_labels and participant_ids are sorted independently, so a
+// client cannot pair them to name the other side of an entry itself.
+// The outer ORDER BY preserves page order after the join.
+func withCounterpartLabel(pageSQL, order string) string {
+	return "SELECT page_rows.*, CASE WHEN page_rows.entry_kind <> 'conversation' OR cp.id IS NULL THEN '' ELSE " + sqlAnalyticalEntriesParticipantLabel("cp") + ` END AS counterpart_label
+FROM (
+` + pageSQL + `
+) page_rows
+LEFT JOIN participants cp ON cp.id = page_rows.counterpart_participant_id
+ORDER BY ` + order
 }
 
 func buildExploreLogicalSQL(conditions string) string {
@@ -882,12 +944,9 @@ func buildExploreLogicalSQL(conditions string) string {
 }
 
 // buildExploreLogicalSQLNoLists renders logical_entries without the
-// participant list columns. It retains the wide analytical_entries view for
-// filters that need those lists. Queries whose filters need only scalar
-// columns can use buildExploreNarrowFilteredClassifiedCTE to avoid building
-// the lists at all, including when DuckDB materializes a shared CTE.
+// participant list columns and avoids building archive-wide participant lists.
 func buildExploreLogicalSQLNoLists(conditions string) string {
-	return buildExploreFilteredClassifiedCTE(conditions, "NULL::BIGINT") +
+	return buildExploreNarrowFilteredClassifiedCTE(conditions, "NULL::BIGINT") +
 		exploreLogicalEntriesCTE(false)
 }
 
@@ -929,7 +988,8 @@ WITH filtered AS (
 // while evaluating conditions so identity predicates keep their established
 // qualification without forcing participant-list aggregation.
 func buildExploreNarrowFilteredClassifiedCTE(conditions, candidateRankExpression string) string {
-	return "WITH " + buildNarrowAnalyticalEntriesCTE("entry_core") + `,
+	// The empty-domain fallback reads sender_domain.
+	return "WITH " + buildNarrowAnalyticalEntriesCTE("entry_core", strings.Contains(conditions, "sender_domain")) + `,
 filtered AS (
 	SELECT * FROM entry_core AS analytical_entries WHERE ` + conditions + `
 ), classified AS (
@@ -945,11 +1005,7 @@ func buildExploreLogicalSQLWithCandidateRank(conditions, candidateRankExpression
 		exploreLogicalEntriesCTE(true)
 }
 
-// These importers include attachment bytes in their message estimates.
-// Known attachment bytes still bound an incomplete estimate from below.
-const exploreEstimatedBytesSQL = `CASE WHEN lower(source_type) IN ('beeper', 'slack', 'teams', 'inline')
-	THEN GREATEST(size_estimate, attachment_size)
-	ELSE size_estimate + attachment_size END`
+const exploreEstimatedBytesSQL = identityindex.ExploreEstimatedBytesSQL
 
 // exploreLogicalEntriesCTE renders the logical_entries CTE (appended directly
 // after buildExploreFilteredClassifiedCTE, left unclosed for the caller).
@@ -1078,4 +1134,89 @@ func exploreLogicalEntryKeysCTE() string {
     FROM classified
     WHERE is_chat
     GROUP BY source_id, conversation_id`
+}
+
+// exploreEntryOrder renders the entry page order for a validated request:
+// timeColumn in the requested direction (newest first by default), then the
+// fixed source and entry-key tie-breakers that keep offset pages stable.
+// columnPrefix qualifies the columns, such as "p.".
+func exploreEntryOrder(request ExploreRequest, columnPrefix, timeColumn string) string {
+	direction := sqlSortDirections[sortDirectionDesc]
+	if len(request.Sort) == 1 {
+		direction = sqlSortDirections[request.Sort[0].Direction]
+	}
+	return columnPrefix + timeColumn + " " + direction + ", " + columnPrefix + "source_id ASC, " + columnPrefix + "entry_key ASC"
+}
+
+func validateExploreRequest(request ExploreRequest) (SearchProvenance, error) {
+	if err := search.ValidateAccountScopes(request.Context.AccountScopes); err != nil {
+		return SearchProvenance{}, fmt.Errorf("%w: %w", ErrInvalidExploreRequest, err)
+	}
+	if request.Page.Offset < 0 || request.Page.Limit < 0 || request.Page.Limit > maxExploreLimit {
+		return SearchProvenance{}, fmt.Errorf("%w: page is outside the supported range", ErrInvalidExploreRequest)
+	}
+	if request.Context.Deletion != DeletionAny &&
+		request.Context.Deletion != DeletionActive &&
+		request.Context.Deletion != DeletionDeleted {
+		return SearchProvenance{}, fmt.Errorf("%w: unknown deletion filter %q", ErrInvalidExploreRequest, request.Context.Deletion)
+	}
+	if len(request.Grouping) > 0 {
+		return SearchProvenance{}, fmt.Errorf("%w: grouped exploration is not available in the entry-row query", ErrInvalidExploreRequest)
+	}
+	if request.Presentation != PresentationDefault && request.Presentation != PresentationTable {
+		return SearchProvenance{}, fmt.Errorf("%w: unsupported presentation %q", ErrInvalidExploreRequest, request.Presentation)
+	}
+	if len(request.Sort) > 1 || (len(request.Sort) == 1 &&
+		(request.Sort[0].Field != "sent_at" || sqlSortDirections[request.Sort[0].Direction] == "")) {
+		return SearchProvenance{}, fmt.Errorf("%w: only sent_at sort, ascending or descending, is supported", ErrInvalidExploreRequest)
+	}
+	return validateResolvedSearch(request.Search)
+}
+
+func scanExploreRows(rows *sql.Rows, response *ExploreResponse) error {
+	for rows.Next() {
+		var row EntryRow
+		var anchorID, conversationID, strongestMatchedMessageID, counterpartParticipantID sql.NullInt64
+		var participantIDsJSON, participantLabelsJSON string
+		if err := rows.Scan(
+			&row.Key, &row.Kind, &anchorID, &conversationID, &row.OccurredAt,
+			&row.SourceID, &row.SourceType, &row.SourceIdentifier,
+			&row.MessageType, &row.ConversationType, &row.Title, &row.Preview,
+			&participantIDsJSON, &participantLabelsJSON, &strongestMatchedMessageID, &row.MessageCount,
+			&row.HasAttachments, &row.AttachmentCount, &row.AttachmentSize,
+			&row.InboxState, &row.ReadState, &row.DeletedFromSource, &response.TotalCount, &counterpartParticipantID, &row.SenderLabel,
+			&row.CounterpartLabel,
+		); err != nil {
+			return fmt.Errorf("scan analytical entry: %w", err)
+		}
+		if row.Title == row.Preview {
+			row.Title = FlattenSnippet(row.Title)
+		}
+		row.Preview = FlattenSnippet(row.Preview)
+		if anchorID.Valid {
+			row.AnchorMessageID = &anchorID.Int64
+		}
+		if conversationID.Valid {
+			row.ConversationID = &conversationID.Int64
+		}
+		if strongestMatchedMessageID.Valid {
+			row.StrongestMatchedMessageID = &strongestMatchedMessageID.Int64
+		}
+		if counterpartParticipantID.Valid {
+			row.CounterpartParticipantID = &counterpartParticipantID.Int64
+		}
+		if err := json.Unmarshal([]byte(participantIDsJSON), &row.ParticipantIDs); err != nil {
+			return fmt.Errorf("decode analytical participant IDs: %w", err)
+		}
+		if err := json.Unmarshal([]byte(participantLabelsJSON), &row.ParticipantLabels, jsontext.AllowInvalidUTF8(true)); err != nil {
+			return fmt.Errorf("decode analytical participant labels: %w", err)
+		}
+		row.MatchedSenderIdentities = make([]string, 0)
+		row.MatchedRecipientIdentities = make([]string, 0)
+		response.Rows = append(response.Rows, row)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate analytical entries: %w", err)
+	}
+	return nil
 }

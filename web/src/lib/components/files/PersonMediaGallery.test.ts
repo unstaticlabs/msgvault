@@ -38,6 +38,8 @@ describe('PersonMediaGallery', () => {
     expect(screen.getByText('To them (to, cc) · Group conversation')).toBeDefined();
     expect(screen.getByText('Summer thread')).toBeDefined();
     expect(screen.getByText(/Jul 18, 2026/)).toBeDefined();
+    expect(screen.getByText('No preview')).toBeDefined();
+    expect(screen.getAllByText('photo.png')).toHaveLength(1);
     await fireEvent.click(screen.getByRole('button', { name: 'Open photo.png' }));
     expect(onOpen).toHaveBeenCalledWith(expect.objectContaining({ key: 'file:7' }), expect.any(HTMLElement));
   });
@@ -82,7 +84,7 @@ describe('PersonMediaGallery', () => {
     Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
     const rows = Array.from({ length: 6 }, (_, index) => media({
       id: index + 1, key: `file:${index + 1}`, filename: `photo-${index + 1}.png`,
-      content_state: 'local_content', content_available: true
+      content_state: 'unverified', content_available: null
     }));
     render(PersonMediaGallery, { client: createAPIClient(fetchFn), rows });
 

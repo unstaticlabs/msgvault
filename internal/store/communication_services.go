@@ -86,6 +86,10 @@ const (
 	ContactAddressContactURI   ContactAddressKind = "contact_uri"
 	ContactAddressOrgDirectory ContactAddressKind = "org_directory"
 	ContactAddressLanguage     ContactAddressKind = "language"
+	// ContactAddressDisplayName is an importer-only exact-name observation.
+	// It can support a participant display name while its source room is Full,
+	// but it is not a person contact point.
+	ContactAddressDisplayName ContactAddressKind = "display_name"
 	// ContactAddressProviderIdentity is an importer-only observation kind for
 	// a provider identity that has no exportable phone, email, or username.
 	// It is valid in participant observations so matching can use the stable
@@ -99,7 +103,7 @@ func (k ContactAddressKind) Valid() bool {
 		ContactAddressIMPP, ContactAddressURL, ContactAddressSocial,
 		ContactAddressCalendar, ContactAddressContactURI,
 		ContactAddressOrgDirectory, ContactAddressLanguage,
-		ContactAddressProviderIdentity:
+		ContactAddressDisplayName, ContactAddressProviderIdentity:
 		return true
 	default:
 		return false
@@ -110,7 +114,7 @@ func (k ContactAddressKind) Valid() bool {
 // Provider identities remain valid importer evidence, but they are opaque
 // matching keys rather than contact points that profiles may publish.
 func (k ContactAddressKind) Exportable() bool {
-	return k.Valid() && k != ContactAddressProviderIdentity
+	return k.Valid() && k != ContactAddressDisplayName && k != ContactAddressProviderIdentity
 }
 
 var serviceSlugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
@@ -145,15 +149,29 @@ var seededCommunicationServices = []CommunicationServiceInput{
 }
 
 func (s *Store) ListCommunicationServicesContext(ctx context.Context, includeInactive bool) ([]CommunicationService, error) {
-	query := `SELECT id, slug, display_label, scope_policy, default_scope_kind,
-		normalization, normalization_version, uri_scheme, profile_url_template,
-		is_system, is_active, created_at, updated_at
-		FROM communication_services`
+	services, err := listCommunicationServicesContext(ctx, s.db, includeInactive)
+	if err != nil {
+		return nil, err
+	}
+	aliases, err := s.loadAllServiceAliasesContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range services {
+		services[i].Aliases = aliases[services[i].ID]
+	}
+	return services, nil
+}
+
+func listCommunicationServicesContext(ctx context.Context, reader interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*loggedRows, error)
+}, includeInactive bool) ([]CommunicationService, error) {
+	query := serviceSelect
 	if !includeInactive {
 		query += ` WHERE is_active = TRUE`
 	}
 	query += ` ORDER BY slug`
-	rows, err := s.db.QueryContext(ctx, query)
+	rows, err := reader.QueryContext(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("list communication services: %w", err)
 	}
@@ -169,13 +187,6 @@ func (s *Store) ListCommunicationServicesContext(ctx context.Context, includeIna
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("list communication services: %w", err)
-	}
-	aliases, err := s.loadAllServiceAliasesContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for i := range services {
-		services[i].Aliases = aliases[services[i].ID]
 	}
 	return services, nil
 }

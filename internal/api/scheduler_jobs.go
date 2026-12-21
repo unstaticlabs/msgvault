@@ -2,13 +2,21 @@ package api
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
+	"go.kenn.io/msgvault/internal/bland"
+	"go.kenn.io/msgvault/internal/caldav"
 	"go.kenn.io/msgvault/internal/chatwoot"
 	"go.kenn.io/msgvault/internal/circleback"
+	"go.kenn.io/msgvault/internal/feeds"
 	"go.kenn.io/msgvault/internal/gcal"
 	"go.kenn.io/msgvault/internal/granola"
+	"go.kenn.io/msgvault/internal/hex"
 	"go.kenn.io/msgvault/internal/meetingimport"
+	"go.kenn.io/msgvault/internal/messageimport"
+	"go.kenn.io/msgvault/internal/meta"
+	"go.kenn.io/msgvault/internal/mscalendar"
 	"go.kenn.io/msgvault/internal/muesli"
 	"go.kenn.io/msgvault/internal/notionmeetings"
 	"go.kenn.io/msgvault/internal/omi"
@@ -36,11 +44,13 @@ type sourceScheduleClassification struct {
 // internal/beeper (and cmd/msgvault/cmd/constants.go); it can't be imported
 // because it isn't exported, so the literal is duplicated here.
 const (
-	sourceTypeBeeper = "beeper"
-	sourceTypeGmail  = "gmail"
-	sourceTypeMatrix = "matrix"
-	sourceTypeSlack  = "slack"
-	sourceTypeInline = "inline"
+	sourceTypeBeeper       = "beeper"
+	sourceTypeGmail        = "gmail"
+	sourceTypeMatrix       = "matrix"
+	sourceTypeSlack        = "slack"
+	sourceTypeTelegram     = "telegram"
+	sourceTypeTelegramSync = "telegram_sync"
+	sourceTypeInline       = "inline"
 )
 
 // BeeperJobName is the single generic-job name that drives every beeper
@@ -51,12 +61,32 @@ const BeeperJobName = sourceTypeBeeper
 // MatrixJobName is the singleton scheduler job for all Matrix accounts.
 const MatrixJobName = sourceTypeMatrix
 
+// TelegramSyncJobName is the singleton scheduler job for all Telegram accounts.
+const TelegramSyncJobName = "telegram-sync"
+
 // SlackJobName is the single generic-job name that drives the configured
 // Slack workspace source.
 const SlackJobName = sourceTypeSlack
 
 // InlineJobName drives every configured Inline account and its chat selection.
 const InlineJobName = sourceTypeInline
+
+// FeedsJobName drives every followed feed; all feeds share one source.
+const FeedsJobName = "feeds"
+
+// GitHubJobName drives the GitHub source.
+const GitHubJobName = "github"
+
+// ParcelJobName identifies the scheduled Parcel sync.
+const ParcelJobName = "parcel"
+
+// IMessageJobName drives the selected Apple Messages source.
+const IMessageJobName = "apple-messages"
+
+// WhatsAppAppleJobName identifies a native WhatsApp store by its owner phone.
+func WhatsAppAppleJobName(phone string) string {
+	return "whatsapp:" + phone
+}
 
 // CardDAVJobName is the scheduler identity for the default CardDAV connection.
 const CardDAVJobName = "carddav"
@@ -77,7 +107,7 @@ func classifySourceScheduling(sourceType, identifier string) sourceScheduleClass
 	switch sourceType {
 	case "", sourceTypeGmail, "imap", "msmail", "teams", "discord":
 		return sourceScheduleClassification{kind: sourceScheduleAccount}
-	case meetingimport.SourceType:
+	case meetingimport.SourceType, messageimport.SourceType:
 		return sourceScheduleClassification{kind: sourceScheduleNonSchedulable}
 	default:
 		jobName, ok := SchedulerJobNameForSource(sourceType, identifier)
@@ -102,6 +132,20 @@ func classifySourceScheduling(sourceType, identifier string) sourceScheduleClass
 // they are governed by the account scheduler, not a generic job.
 func SchedulerJobNameForSource(sourceType, identifier string) (string, bool) {
 	switch sourceType {
+	case "whatsapp":
+		return WhatsAppAppleJobName(identifier), true
+	case "apple_messages":
+		return IMessageJobName, true
+	case meta.InstagramSourceType, meta.MentionsSourceType, meta.InstagramMessagesSourceType:
+		if _, ok := meta.ParseInstagramSourceIdentifier(identifier); !ok {
+			return "", false
+		}
+		return sourceType + ":" + identifier, true
+	case meta.SourceType, meta.FacebookMessagesSourceType:
+		if _, _, ok := meta.ParseSourceIdentifier(identifier); !ok {
+			return "", false
+		}
+		return sourceType + ":" + identifier, true
 	case chatwoot.SourceType:
 		baseURL, accountID, _, ok := chatwoot.ParseSourceIdentifier(identifier)
 		if !ok {
@@ -112,8 +156,9 @@ func SchedulerJobNameForSource(sourceType, identifier string) (string, bool) {
 		// Store identifier == config OwnerPhone (see
 		// internal/synctechsms/importer.go GetOrCreateSource call).
 		return "synctech-sms:" + identifier, true
-	case gcal.SourceType:
-		// Store identifier is "<accountEmail>/<calendarID>" (one store
+	case gcal.SourceType, mscalendar.SourceType:
+		// A [[gcal]] entry also schedules Microsoft calendars (see
+		// runConfiguredGCalSync). Store identifier is "<accountEmail>/<calendarID>" (one store
 		// source per calendar; see internal/calsync/calsync.go
 		// sourceIdentifier). One scheduler job syncs every calendar for an
 		// account, so the job name is keyed on the account-email prefix.
@@ -122,6 +167,14 @@ func SchedulerJobNameForSource(sourceType, identifier string) (string, bool) {
 			return "", false
 		}
 		return gcalJobName(email), true
+	case caldav.SourceType:
+		// Store identifier is "<account name>/<collection URL>"; one job
+		// syncs every calendar of a [[caldav]] entry.
+		name, _, found := strings.Cut(identifier, "/")
+		if !found || name == "" {
+			return "", false
+		}
+		return CalDAVJobName(name), true
 	case omi.SourceType:
 		return "omi:" + identifier, true
 	case granola.SourceType:
@@ -140,8 +193,12 @@ func SchedulerJobNameForSource(sourceType, identifier string) (string, bool) {
 		return "notion-meetings:" + identifier, true
 	case twilio.SourceType:
 		return "twilio:" + identifier, true
+	case bland.SourceType:
+		return "bland:" + identifier, true
 	case twenty.SourceType:
 		return "twenty:" + identifier, true
+	case hex.SourceType:
+		return hex.SourceType + ":" + identifier, true
 	case muesli.SourceType:
 		// Store identifier == config Identifier (see
 		// internal/muesli/importer.go GetSourceByTypeAndIdentifier call).
@@ -153,8 +210,16 @@ func SchedulerJobNameForSource(sourceType, identifier string) (string, bool) {
 		return BeeperJobName, true
 	case sourceTypeInline:
 		return InlineJobName, true
+	case "github":
+		return GitHubJobName, true
+	case "parcel":
+		return ParcelJobName, true
+	case feeds.SourceType:
+		return FeedsJobName, true
 	case sourceTypeMatrix:
 		return MatrixJobName, true
+	case sourceTypeTelegramSync:
+		return TelegramSyncJobName, true
 	case sourceTypeSlack:
 		// One configured Slack workspace maps to one store source and one
 		// singleton daemon job.
@@ -166,9 +231,13 @@ func SchedulerJobNameForSource(sourceType, identifier string) (string, bool) {
 
 // isSourceSyncJobName reports whether a generic scheduler job syncs a source.
 func isSourceSyncJobName(name string) bool {
-	kind, _, _ := strings.Cut(name, ":")
+	kind, identifier, _ := strings.Cut(name, ":")
 	if kind == CardDAVJobName {
 		return true
+	}
+	if slices.Contains([]string{meta.SourceType, meta.InstagramSourceType, meta.MentionsSourceType, meta.FacebookMessagesSourceType, meta.InstagramMessagesSourceType}, kind) {
+		canonical, ok := SchedulerJobNameForSource(kind, identifier)
+		return ok && canonical == name
 	}
 	_, ok := SchedulerJobNameForSource(strings.ReplaceAll(kind, "-", "_"), "source/calendar")
 	return ok
@@ -189,6 +258,11 @@ func gcalJobName(normalizedEmail string) string {
 // account — under this exact name.
 func GCalJobNameForAccountEmail(normalizedEmail string) string {
 	return gcalJobName(normalizedEmail)
+}
+
+// CalDAVJobName is the scheduler job of one [[caldav]] entry.
+func CalDAVJobName(name string) string {
+	return caldav.SourceType + ":" + name
 }
 
 // ChatwootJobNameForAccount groups every registered inbox of one account under

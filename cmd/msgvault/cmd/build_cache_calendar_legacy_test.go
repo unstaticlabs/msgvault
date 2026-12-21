@@ -6,287 +6,454 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"testing"
 	"time"
-	_ "time/tzdata"
 
+	_ "github.com/duckdb/duckdb-go/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.kenn.io/msgvault/internal/calsync"
 	"go.kenn.io/msgvault/internal/gcal"
 	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/testutil"
 )
 
-type legacyCalendarTime struct {
-	id, stored, want string
-	event            gcal.Event
+type legacyCalendarCase struct {
+	id         string
+	rawSentAt  string
+	wantUTC    time.Time
+	wantYear   int
+	wantMonth  int
+	wantDayKey string
 }
 
-func legacyCalendarTimes(t *testing.T) []legacyCalendarTime {
-	t.Helper()
-	timed := func(id, start, zone, want string) legacyCalendarTime {
-		instant, err := time.Parse(time.RFC3339Nano, start)
-		require.NoError(t, err)
-		return legacyCalendarTime{id: id, stored: start, want: want, event: gcal.Event{
-			ID: id, Status: gcal.StatusConfirmed,
-			Start: gcal.EventDateTime{DateTime: instant, TimeZone: zone},
-			End:   gcal.EventDateTime{DateTime: instant.Add(time.Hour), TimeZone: zone},
-		}}
+func legacyCalendarCases() []legacyCalendarCase {
+	return []legacyCalendarCase{
+		{
+			id:         "paris-cet",
+			rawSentAt:  "2026-03-10 09:00:00+01:00",
+			wantUTC:    time.Date(2026, 3, 10, 8, 0, 0, 0, time.UTC),
+			wantYear:   2026,
+			wantMonth:  3,
+			wantDayKey: "2026-03-10",
+		},
+		{
+			id:         "paris-cest-dst",
+			rawSentAt:  "2026-07-10 09:00:00+02:00",
+			wantUTC:    time.Date(2026, 7, 10, 7, 0, 0, 0, time.UTC),
+			wantYear:   2026,
+			wantMonth:  7,
+			wantDayKey: "2026-07-10",
+		},
+		{
+			id:         "ny-est-cross-year",
+			rawSentAt:  "2025-12-31 22:30:00-05:00",
+			wantUTC:    time.Date(2026, 1, 1, 3, 30, 0, 0, time.UTC),
+			wantYear:   2026,
+			wantMonth:  1,
+			wantDayKey: "2026-01-01",
+		},
+		{
+			id:         "ny-edt-dst",
+			rawSentAt:  "2026-06-15 21:15:00-04:00",
+			wantUTC:    time.Date(2026, 6, 16, 1, 15, 0, 0, time.UTC),
+			wantYear:   2026,
+			wantMonth:  6,
+			wantDayKey: "2026-06-16",
+		},
+		{
+			id:         "athens-cross-year-back",
+			rawSentAt:  "2026-01-01 00:30:00+02:00",
+			wantUTC:    time.Date(2025, 12, 31, 22, 30, 0, 0, time.UTC),
+			wantYear:   2025,
+			wantMonth:  12,
+			wantDayKey: "2025-12-31",
+		},
+		{
+			id:         "rfc3339-t-separator",
+			rawSentAt:  "2026-03-10T09:00:00+01:00",
+			wantUTC:    time.Date(2026, 3, 10, 8, 0, 0, 0, time.UTC),
+			wantYear:   2026,
+			wantMonth:  3,
+			wantDayKey: "2026-03-10",
+		},
+		{
+			id:         "fractional-seconds",
+			rawSentAt:  "2026-03-10 09:00:00.250000+01:00",
+			wantUTC:    time.Date(2026, 3, 10, 8, 0, 0, 250_000_000, time.UTC),
+			wantYear:   2026,
+			wantMonth:  3,
+			wantDayKey: "2026-03-10",
+		},
+		{
+			id:         "all-day-utc",
+			rawSentAt:  "2026-04-01 00:00:00+00:00",
+			wantUTC:    time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC),
+			wantYear:   2026,
+			wantMonth:  4,
+			wantDayKey: "2026-04-01",
+		},
+		{
+			id:         "offset-free-naive-utc",
+			rawSentAt:  "2026-05-20 14:45:00",
+			wantUTC:    time.Date(2026, 5, 20, 14, 45, 0, 0, time.UTC),
+			wantYear:   2026,
+			wantMonth:  5,
+			wantDayKey: "2026-05-20",
+		},
 	}
-	fixtures := []legacyCalendarTime{
-		timed("summer", "2026-06-02T09:00:00+02:00", "Europe/Paris", "2026-06-02T07:00:00Z"),
-		timed("winter", "2026-01-02T09:00:00+01:00", "Europe/Paris", "2026-01-02T08:00:00Z"),
-		timed("fold-first", "2026-10-25T02:30:00+02:00", "Europe/Paris", "2026-10-25T00:30:00Z"),
-		timed("fold-second", "2026-10-25T02:30:00+01:00", "Europe/Paris", "2026-10-25T01:30:00Z"),
-		timed("previous-year", "2026-01-01T00:30:00+05:30", "Asia/Kolkata", "2025-12-31T19:00:00Z"),
-		timed("next-year", "2025-12-31T23:30:00-05:00", "America/New_York", "2026-01-01T04:30:00Z"),
-		timed("fraction", "2026-06-02T09:00:00.123456+02:00", "Europe/Paris", "2026-06-02T07:00:00.123456Z"),
-		timed("weekly", "2026-03-22T09:00:00+01:00", "Europe/Paris", "2026-03-22T08:00:00Z"),
-	}
-	naive := timed("offset-free", "2026-06-02T07:00:00Z", "UTC", "2026-06-02T07:00:00Z")
-	naive.stored = "2026-06-02 07:00:00"
-	fixtures[len(fixtures)-1].event.Recurrence = []string{"RRULE:FREQ=WEEKLY;COUNT=3"}
-	fixtures = append(fixtures, naive, legacyCalendarTime{
-		id: "all-day", stored: "2026-03-29T00:00:00Z", want: "2026-03-29T00:00:00Z",
-		event: gcal.Event{ID: "all-day", Status: gcal.StatusConfirmed,
-			Start: gcal.EventDateTime{Date: "2026-03-29"}, End: gcal.EventDateTime{Date: "2026-03-30"}},
-	})
-	return fixtures
 }
 
-func legacyCalendarArchive(t *testing.T, dbPath string) ([]legacyCalendarTime, map[int64]string) {
+func seedLegacyCalendarRows(t *testing.T, dbPath string, cases []legacyCalendarCase) (int64, int64) {
 	t.Helper()
+	require := require.New(t)
+
 	st := testutil.NewSQLiteTestStoreAt(t, dbPath)
-	fixtures := legacyCalendarTimes(t)
-	mock := gcal.NewMockAPI()
-	mock.Calendars = []gcal.Calendar{{ID: "primary", AccessRole: "owner", TimeZone: "Europe/Paris"}}
-	var events []gcal.Event
-	for _, fixture := range fixtures {
-		event := fixture.event
-		event.Organizer = gcal.Person{Email: "organizer@example.com"}
-		event.Attendees = []gcal.Attendee{{Email: "guest@example.com"}}
-		events = append(events, event)
+	src, err := st.GetOrCreateSource(gcal.SourceType, "alice@example.com/primary")
+	require.NoError(err)
+	aliceID, err := st.EnsureParticipant("alice@example.com", "Alice", "example.com")
+	require.NoError(err)
+
+	for _, tc := range cases {
+		convID, err := st.EnsureConversationWithType(src.ID, "event:"+tc.id, gcal.ConversationType, tc.id)
+		require.NoError(err)
+		res, err := st.DB().ExecContext(t.Context(), `
+			INSERT INTO messages (
+				conversation_id, source_id, source_message_id, message_type,
+				sent_at, sender_id, is_from_me, subject, snippet, size_estimate
+			) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 10)`,
+			convID, src.ID, tc.id, gcal.MessageTypeCalendarEvent,
+			tc.rawSentAt, aliceID, tc.id, tc.id,
+		)
+		require.NoError(err, "insert legacy row %s", tc.id)
+		msgID, err := res.LastInsertId()
+		require.NoError(err)
+		require.NoError(st.ReplaceMessageRecipients(msgID, "from", []int64{aliceID}, []string{"Alice"}))
 	}
-	mock.FullEvents["primary"] = [][]gcal.Event{events}
-	mock.FullSyncToken["primary"] = "synthetic-sync-token"
-	_, err := calsync.New(mock, st, calsync.Options{AccountEmail: "organizer@example.com"}).Full(t.Context())
-	require.NoError(t, err)
-	ids := make(map[int64]string)
-	for _, fixture := range fixtures {
-		var id int64
-		require.NoError(t, st.DB().QueryRow(`SELECT id FROM messages WHERE source_message_id = ?`, fixture.id).Scan(&id))
-		// Reproduce archives written before UTC persistence was introduced.
-		_, err := st.DB().Exec(`UPDATE messages SET sent_at = ? WHERE id = ?`, fixture.stored, id)
-		require.NoError(t, err)
-		ids[id] = fixture.id
-		detail, err := query.NewSQLiteEngine(st.DB()).GetMessage(t.Context(), id)
-		require.NoError(t, err)
-		require.Equal(t, fixture.want, detail.SentAt.UTC().Format(time.RFC3339Nano), "canonical get_message instant")
-	}
-	// Any attempt to fix archive/provider state instead of its derived cache
-	// must fail. Cache journals remain writable for their normal acknowledgments.
-	for _, table := range []string{"messages", "sources", "sync_runs", "message_raw", "message_bodies", "calendar_events", "calendar_event_attendees"} {
-		for _, operation := range []string{"INSERT", "UPDATE", "DELETE"} {
-			_, err := st.DB().Exec(fmt.Sprintf(`CREATE TRIGGER reject_cache_repair_%s_%s BEFORE %s ON %s BEGIN SELECT RAISE(ABORT, 'canonical archive writes forbidden'); END`, table, operation, operation, table))
-			require.NoError(t, err)
-		}
-	}
-	require.NoError(t, st.Close())
-	return fixtures, ids
+
+	require.NoError(st.Close())
+	return src.ID, aliceID
 }
 
-func assertLegacyCalendarCache(t *testing.T, dbPath, analyticsDir string, fixtures []legacyCalendarTime, ids map[int64]string) {
+func configureCacheSnapshotPath(t *testing.T, forceCSV bool) {
 	t.Helper()
-	duck, err := sql.Open("duckdb", "")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, duck.Close()) }()
-	path := filepath.Join(analyticsDir, "messages", "**", "*.parquet")
-	var timestampType string
-	require.NoError(t, duck.QueryRow(`SELECT typeof(sent_at) FROM read_parquet(?) LIMIT 1`, path).Scan(&timestampType))
-	assert.Equal(t, "TIMESTAMP", timestampType, "existing Parquet type contract")
-	for _, fixture := range fixtures {
-		var got time.Time
-		var year, month int
-		require.NoError(t, duck.QueryRow(`SELECT sent_at, year, month FROM read_parquet(?, hive_partitioning=true) WHERE source_message_id = ?`, path, fixture.id).Scan(&got, &year, &month))
-		assert.Equal(t, fixture.want, got.UTC().Format(time.RFC3339Nano), fixture.id)
-		expected, err := time.Parse(time.RFC3339Nano, fixture.want)
-		require.NoError(t, err)
-		assert.Equal(t, expected.Year(), year, "UTC year partition: %s", fixture.id)
-		assert.Equal(t, int(expected.Month()), month, "UTC month: %s", fixture.id)
+	oldGOOS := cacheSnapshotGOOS
+	cacheSnapshotGOOS = "linux"
+	t.Cleanup(func() { cacheSnapshotGOOS = oldGOOS })
+
+	if forceCSV {
+		t.Setenv("MSGVAULT_FORCE_CSV_SNAPSHOT", "1")
+		return
 	}
-	st, err := store.Open(dbPath)
+	t.Setenv("MSGVAULT_FORCE_CSV_SNAPSHOT", "")
+	probe, err := sql.Open("duckdb", "")
 	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
-	for id, key := range ids {
-		var stored string
-		require.NoError(t, st.DB().QueryRow(`SELECT CAST(sent_at AS TEXT) FROM messages WHERE id = ?`, id).Scan(&stored))
-		for _, fixture := range fixtures {
-			if fixture.id == key {
-				assert.Equal(t, fixture.stored, stored, "canonical timestamp bytes are unchanged")
-			}
-		}
-	}
-	from := time.Date(2026, 3, 22, 0, 0, 0, 0, time.UTC)
-	page, err := st.ListCalendarOccurrencesContext(t.Context(), from, from.AddDate(0, 0, 16))
-	require.NoError(t, err)
-	require.Empty(t, page.Unexpandable)
-	var weekly []string
-	var allDay []store.CalendarOccurrence
-	for _, occurrence := range page.Occurrences {
-		if ids[occurrence.SeriesMessageID] == "weekly" {
-			weekly = append(weekly, occurrence.Start.UTC().Format(time.RFC3339))
-		}
-		if ids[occurrence.MessageID] == "all-day" {
-			allDay = append(allDay, occurrence)
-		}
-	}
-	assert.Equal(t, []string{"2026-03-22T08:00:00Z", "2026-03-29T07:00:00Z", "2026-04-05T07:00:00Z"}, weekly)
-	require.Len(t, allDay, 1)
-	assert.True(t, allDay[0].AllDay)
-	assert.Equal(t, "2026-03-29", allDay[0].StartDate)
-	assert.Equal(t, "2026-03-30", allDay[0].EndDate)
+	requireSQLiteScanner(t, probe)
+	require.NoError(t, probe.Close())
 }
 
-func TestBuildCache_LegacyCalendarOffsetsPreserveInstantsWithoutArchiveWrites(t *testing.T) {
-	// serial: selects the platform snapshot implementation through a package global.
-	for _, mode := range []string{"csv", "scanner"} {
-		t.Run(mode, func(t *testing.T) {
-			original := cacheSnapshotGOOS
-			cacheSnapshotGOOS = "linux"
-			t.Cleanup(func() { cacheSnapshotGOOS = original })
-			t.Setenv("MSGVAULT_FORCE_CSV_SNAPSHOT", "")
-			if mode == "csv" {
-				t.Setenv("MSGVAULT_FORCE_CSV_SNAPSHOT", "1")
-			} else {
-				duck, err := sql.Open("duckdb", "")
-				require.NoError(t, err)
-				defer func() { require.NoError(t, duck.Close()) }()
-				requireSQLiteScanner(t, duck)
+var cacheSnapshotTestModes = []struct {
+	name     string
+	forceCSV bool
+}{
+	{name: "sqlite_scanner", forceCSV: false},
+	{name: "csv_fallback", forceCSV: true},
+}
+
+func TestBuildCache_RepairsLegacyOffsetTimestamps(t *testing.T) {
+	cases := legacyCalendarCases()
+
+	for _, mode := range cacheSnapshotTestModes {
+		t.Run(mode.name, func(t *testing.T) {
+			configureCacheSnapshotPath(t, mode.forceCSV)
+			assert := assert.New(t)
+			require := require.New(t)
+
+			tmp := t.TempDir()
+			dbPath := filepath.Join(tmp, "msgvault.db")
+			analyticsDir := filepath.Join(tmp, "analytics")
+			seedLegacyCalendarRows(t, dbPath, cases)
+
+			result, err := buildCache(t.Context(), dbPath, analyticsDir, false)
+			require.NoError(err)
+			require.False(result.Skipped)
+			assert.Equal(int64(len(cases)), result.ExportedCount)
+
+			// Verify raw Parquet values, year partitions, and month columns.
+			duckDB, err := sql.Open("duckdb", "")
+			require.NoError(err)
+			defer func() { _ = duckDB.Close() }()
+
+			pattern := filepath.Join(analyticsDir, "messages", "**", "*.parquet")
+			wantByID := make(map[string]legacyCalendarCase, len(cases))
+			for _, tc := range cases {
+				wantByID[tc.id] = tc
 			}
-			root := t.TempDir()
-			dbPath, analyticsDir := filepath.Join(root, "archive.db"), filepath.Join(root, "analytics")
-			fixtures, ids := legacyCalendarArchive(t, dbPath)
-			_, err := buildCache(dbPath, analyticsDir, false)
-			require.NoError(t, err)
-			assertLegacyCalendarCache(t, dbPath, analyticsDir, fixtures, ids)
+
+			rows, err := duckDB.QueryContext(t.Context(), `
+			SELECT source_message_id, sent_at, year, month, typeof(sent_at)
+			FROM read_parquet(?, hive_partitioning=true)`, pattern)
+			require.NoError(err)
+			defer func() { _ = rows.Close() }()
+
+			seen := 0
+			for rows.Next() {
+				var smid, colType string
+				var gotTime time.Time
+				var year, month int
+				require.NoError(rows.Scan(&smid, &gotTime, &year, &month, &colType))
+				tc, ok := wantByID[smid]
+				require.True(ok, "unexpected row %q", smid)
+				assert.Equal("TIMESTAMP", colType, "Parquet sent_at column type for %s", smid)
+				assert.Equal(tc.wantUTC, gotTime.UTC(), "sent_at for %s (raw %q)", smid, tc.rawSentAt)
+				assert.Equal(tc.wantYear, year, "year partition for %s", smid)
+				assert.Equal(tc.wantMonth, month, "month for %s", smid)
+				seen++
+			}
+			require.NoError(rows.Err())
+			assert.Equal(len(cases), seen)
+
+			// Verify SQLite and DuckDB query engines agree on both message timestamps
+			// and UTC day buckets.
+			sqliteDB, err := sql.Open("sqlite3", dbPath+"?mode=ro")
+			require.NoError(err)
+			defer func() { _ = sqliteDB.Close() }()
+
+			sqliteEngine := query.NewSQLiteEngine(sqliteDB)
+			duckEngine, err := query.NewDuckDBEngine(t.Context(), analyticsDir, dbPath, sqliteDB)
+			require.NoError(err)
+			defer func() { _ = duckEngine.Close() }()
+
+			filter := query.MessageFilter{
+				MessageType: gcal.MessageTypeCalendarEvent,
+				Pagination:  query.Pagination{Limit: len(cases) + 10},
+			}
+			sqliteMsgs, err := sqliteEngine.ListMessages(t.Context(), filter)
+			require.NoError(err)
+			duckMsgs, err := duckEngine.ListMessages(t.Context(), filter)
+			require.NoError(err)
+			require.Len(sqliteMsgs, len(cases))
+			require.Len(duckMsgs, len(cases))
+
+			sqliteByKey := make(map[string]time.Time, len(sqliteMsgs))
+			for _, m := range sqliteMsgs {
+				sqliteByKey[m.SourceMessageID] = m.SentAt.UTC()
+			}
+			for _, m := range duckMsgs {
+				assert.Equal(sqliteByKey[m.SourceMessageID], m.SentAt.UTC(),
+					"DuckDB and SQLite disagree on sent_at for %s", m.SourceMessageID)
+				assert.Equal(wantByID[m.SourceMessageID].wantUTC, m.SentAt.UTC(),
+					"DuckDB engine sent_at for %s", m.SourceMessageID)
+			}
+
+			// Check day-bucket aggregation matches expected UTC dates.
+			aggOpts := query.AggregateOptions{
+				TimeGranularity: query.TimeDay,
+				Limit:           100,
+			}
+			dayFilter := query.MessageFilter{MessageType: gcal.MessageTypeCalendarEvent}
+			sqliteDays, err := sqliteEngine.SubAggregate(t.Context(), dayFilter, query.ViewTime, aggOpts)
+			require.NoError(err)
+			duckDays, err := duckEngine.SubAggregate(t.Context(), dayFilter, query.ViewTime, aggOpts)
+			require.NoError(err)
+
+			wantDayCounts := make(map[string]int64)
+			for _, tc := range cases {
+				wantDayCounts[tc.wantDayKey]++
+			}
+			toMap := func(rows []query.AggregateRow) map[string]int64 {
+				m := make(map[string]int64, len(rows))
+				for _, r := range rows {
+					m[r.Key] = r.Count
+				}
+				return m
+			}
+			assert.Equal(wantDayCounts, toMap(duckDays), "DuckDB UTC day buckets")
+			assert.Equal(toMap(sqliteDays), toMap(duckDays), "SQLite vs DuckDB day buckets")
 		})
 	}
 }
 
-func TestBuildCache_RepairsPreviousCalendarTimePublication(t *testing.T) {
-	require := require.New(t)
-	root := t.TempDir()
-	dbPath, analyticsDir := filepath.Join(root, "archive.db"), filepath.Join(root, "analytics")
-	fixtures, ids := legacyCalendarArchive(t, dbPath)
-	_, err := buildCache(dbPath, analyticsDir, false)
-	require.NoError(err)
-	state, err := query.ReadCacheSyncState(analyticsDir)
-	require.NoError(err)
-	// Recreate a valid older publication with the actual +02:00 wall-clock
-	// error. Refresh its file fingerprint so schema compatibility alone, not
-	// corruption detection, is what requires a repair.
-	duck, err := sql.Open("duckdb", "")
-	require.NoError(err)
-	var shard string
-	require.NoError(duck.QueryRow(`SELECT filename FROM read_parquet(?, filename=true) WHERE source_message_id = 'summer'`,
-		filepath.Join(analyticsDir, "messages", "**", "*.parquet")).Scan(&shard))
-	staged := filepath.Join(root, "old-time.parquet")
-	_, err = duck.Exec(fmt.Sprintf(`COPY (SELECT * REPLACE (
-		CASE WHEN source_message_id = 'summer' THEN TIMESTAMP '2026-06-02 09:00:00'
-		ELSE sent_at END AS sent_at) FROM read_parquet(?, hive_partitioning=false)) TO '%s' (FORMAT PARQUET)`, staged), shard)
-	require.NoError(err)
-	require.NoError(duck.Close())
-	require.NoError(os.Rename(staged, shard))
-	state.DatasetFingerprint, err = query.CacheDatasetFingerprint(analyticsDir)
-	require.NoError(err)
-	state.SchemaVersion = 35
-	encoded, err := json.Marshal(state)
-	require.NoError(err)
-	require.NoError(os.WriteFile(query.CacheStatePath(analyticsDir), encoded, 0o600))
-	stale := cacheNeedsBuild(dbPath, analyticsDir)
-	require.True(stale.NeedsBuild, "the previous cache must not silently remain current")
-	require.True(stale.FullRebuild)
-	result, err := buildCache(dbPath, analyticsDir, false)
-	require.NoError(err)
-	require.False(result.Skipped)
-	assertLegacyCalendarCache(t, dbPath, analyticsDir, fixtures, ids)
-	current := cacheNeedsBuild(dbPath, analyticsDir)
-	require.False(current.NeedsBuild)
-	result, err = buildCache(dbPath, analyticsDir, false)
-	require.NoError(err)
-	require.True(result.Skipped, "repair runs once per publication")
+func TestBuildCache_RepairsAllQuarterHourOffsets(t *testing.T) {
+	// Every 15-minute offset from -12:00 through +14:00 (26*4 + 1 = 105 offsets).
+	baseUTC := time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)
+	var cases []legacyCalendarCase
+	for offsetMin := -12 * 60; offsetMin <= 14*60; offsetMin += 15 {
+		sign := "+"
+		absMin := offsetMin
+		if absMin < 0 {
+			sign = "-"
+			absMin = -absMin
+		}
+		hours := absMin / 60
+		mins := absMin % 60
+		loc := time.FixedZone(fmt.Sprintf("UTC%s%02d:%02d", sign, hours, mins), offsetMin*60)
+		local := baseUTC.In(loc)
+		raw := fmt.Sprintf("%s%s%02d:%02d", local.Format("2006-01-02 15:04:05"), sign, hours, mins)
+		cases = append(cases, legacyCalendarCase{
+			id:         fmt.Sprintf("offset-%s%02d%02d", sign, hours, mins),
+			rawSentAt:  raw,
+			wantUTC:    baseUTC,
+			wantYear:   2026,
+			wantMonth:  3,
+			wantDayKey: "2026-03-10",
+		})
+	}
+	require.Len(t, cases, 105)
+
+	for _, mode := range cacheSnapshotTestModes {
+		t.Run(mode.name, func(t *testing.T) {
+			configureCacheSnapshotPath(t, mode.forceCSV)
+			assert := assert.New(t)
+			require := require.New(t)
+
+			tmp := t.TempDir()
+			dbPath := filepath.Join(tmp, "msgvault.db")
+			analyticsDir := filepath.Join(tmp, "analytics")
+			seedLegacyCalendarRows(t, dbPath, cases)
+
+			result, err := buildCache(t.Context(), dbPath, analyticsDir, false)
+			require.NoError(err)
+			require.False(result.Skipped)
+			assert.Equal(int64(len(cases)), result.ExportedCount)
+
+			duckDB, err := sql.Open("duckdb", "")
+			require.NoError(err)
+			defer func() { _ = duckDB.Close() }()
+
+			pattern := filepath.Join(analyticsDir, "messages", "**", "*.parquet")
+			rows, err := duckDB.QueryContext(t.Context(), `
+				SELECT source_message_id, sent_at
+				FROM read_parquet(?, hive_partitioning=true)`, pattern)
+			require.NoError(err)
+			defer func() { _ = rows.Close() }()
+
+			seen := 0
+			for rows.Next() {
+				var smid string
+				var gotTime time.Time
+				require.NoError(rows.Scan(&smid, &gotTime))
+				assert.Equal(baseUTC, gotTime.UTC(), "quarter-hour offset %s", smid)
+				seen++
+			}
+			require.NoError(rows.Err())
+			assert.Equal(105, seen)
+		})
+	}
 }
 
-// Keep generated offsets on the same instant, including quarter-hour zones.
-func TestBuildCache_LegacyOffsetDomain(t *testing.T) {
-	require := require.New(t)
+func TestBuildCache_IncrementalBuildRepairsLegacyOffsetTimestamps(t *testing.T) {
+	for _, mode := range cacheSnapshotTestModes {
+		t.Run(mode.name, func(t *testing.T) {
+			configureCacheSnapshotPath(t, mode.forceCSV)
+			assert := assert.New(t)
+			require := require.New(t)
+
+			tmp := t.TempDir()
+			dbPath := filepath.Join(tmp, "msgvault.db")
+			analyticsDir := filepath.Join(tmp, "analytics")
+
+			srcID, aliceID := seedLegacyCalendarRows(t, dbPath, []legacyCalendarCase{
+				{
+					id:        "initial-utc",
+					rawSentAt: "2026-03-09 10:00:00+00:00",
+					wantUTC:   time.Date(2026, 3, 9, 10, 0, 0, 0, time.UTC),
+				},
+			})
+
+			first, err := buildCache(t.Context(), dbPath, analyticsDir, false)
+			require.NoError(err)
+			require.False(first.Skipped)
+
+			// Append a second row with a non-UTC offset after the initial build so
+			// the next build takes the incremental (after > 0) path.
+			st, err := store.Open(dbPath)
+			require.NoError(err)
+			convID, err := st.EnsureConversationWithType(srcID, "event:incremental-paris", gcal.ConversationType, "incremental-paris")
+			require.NoError(err)
+			res, err := st.DB().ExecContext(t.Context(), `
+			INSERT INTO messages (
+				conversation_id, source_id, source_message_id, message_type,
+				sent_at, sender_id, is_from_me, subject, snippet, size_estimate
+			) VALUES (?, ?, 'incremental-paris', ?, '2026-03-10 09:00:00+01:00', ?, 1, 'Paris', 'Paris', 10)`,
+				convID, srcID, gcal.MessageTypeCalendarEvent, aliceID,
+			)
+			require.NoError(err)
+			msgID, err := res.LastInsertId()
+			require.NoError(err)
+			require.NoError(st.ReplaceMessageRecipients(msgID, "from", []int64{aliceID}, []string{"Alice"}))
+			require.NoError(st.Close())
+
+			second, err := buildCache(t.Context(), dbPath, analyticsDir, false)
+			require.NoError(err)
+			require.False(second.Skipped)
+			assert.Equal(int64(2), second.ExportedCount)
+
+			// Incremental build appends a second Parquet shard in year=2026.
+			shards, err := filepath.Glob(filepath.Join(analyticsDir, "messages", "year=2026", "*.parquet"))
+			require.NoError(err)
+			assert.GreaterOrEqual(len(shards), 2, "expected incremental build to append a new shard")
+
+			duckDB, err := sql.Open("duckdb", "")
+			require.NoError(err)
+			defer func() { _ = duckDB.Close() }()
+
+			pattern := filepath.Join(analyticsDir, "messages", "**", "*.parquet")
+			var gotInitial, gotIncremental time.Time
+			require.NoError(duckDB.QueryRowContext(t.Context(), `
+			SELECT sent_at FROM read_parquet(?, hive_partitioning=true)
+			WHERE source_message_id = 'initial-utc'`, pattern).Scan(&gotInitial))
+			require.NoError(duckDB.QueryRowContext(t.Context(), `
+			SELECT sent_at FROM read_parquet(?, hive_partitioning=true)
+			WHERE source_message_id = 'incremental-paris'`, pattern).Scan(&gotIncremental))
+			assert.Equal(time.Date(2026, 3, 9, 10, 0, 0, 0, time.UTC), gotInitial.UTC())
+			assert.Equal(time.Date(2026, 3, 10, 8, 0, 0, 0, time.UTC), gotIncremental.UTC())
+		})
+	}
+}
+
+func TestBuildCache_SchemaVersionBumpForcesLegacyRebuild(t *testing.T) {
 	assert := assert.New(t)
-	root := t.TempDir()
-	dbPath, analyticsDir := filepath.Join(root, "archive.db"), filepath.Join(root, "analytics")
-	st := testutil.NewSQLiteTestStoreAt(t, dbPath)
-	source, err := st.GetOrCreateSource("gcal", "calendar@example.com")
-	require.NoError(err)
-	conversation, err := st.EnsureConversationWithType(source.ID, "offsets", "calendar", "Offset examples")
-	require.NoError(err)
-	want := time.Date(2026, 1, 1, 0, 15, 30, 123456000, time.UTC)
-	for minutes := -12 * 60; minutes <= 14*60; minutes += 15 {
-		_, err := st.UpsertMessage(&store.Message{SourceID: source.ID, ConversationID: conversation,
-			SourceMessageID: strconv.Itoa(minutes), MessageType: "calendar_event",
-			SentAt: sql.NullTime{Time: want.In(time.FixedZone("", minutes*60)), Valid: true}})
-		require.NoError(err)
-	}
-	require.NoError(st.Close())
-	_, err = buildCache(dbPath, analyticsDir, false)
-	require.NoError(err)
-	duck, err := sql.Open("duckdb", "")
-	require.NoError(err)
-	defer func() { require.NoError(duck.Close()) }()
-	var minimum, maximum time.Time
-	var count int
-	require.NoError(duck.QueryRow(`SELECT min(sent_at), max(sent_at), count(*) FROM read_parquet(?)`, filepath.Join(analyticsDir, "messages", "**", "*.parquet")).Scan(&minimum, &maximum, &count))
-	assert.Equal(105, count)
-	assert.Equal(want, minimum.UTC())
-	assert.Equal(want, maximum.UTC())
-}
+	require := require.New(t)
 
-// BenchmarkBuildCacheLegacyOffsets measures the one-time read-only rebuild on
-// a 100,000-message archive with sender/attendee relationships. The source has
-// legacy offset-bearing timestamps; message bodies are deliberately absent
-// because cache publication must never read them.
-func BenchmarkBuildCacheLegacyOffsets(b *testing.B) {
-	original := cacheSnapshotGOOS
-	cacheSnapshotGOOS = "linux"
-	b.Cleanup(func() { cacheSnapshotGOOS = original })
-	root := b.TempDir()
-	dbPath := filepath.Join(root, "archive.db")
-	st, err := store.Open(dbPath)
-	require.NoError(b, err)
-	require.NoError(b, st.InitSchema())
-	source, err := st.GetOrCreateSource("gcal", "calendar@example.com")
-	require.NoError(b, err)
-	conversation, err := st.EnsureConversationWithType(source.ID, "synthetic-series", "calendar", "Synthetic events")
-	require.NoError(b, err)
-	organizer, err := st.EnsureParticipant("organizer@example.com", "Organizer", "example.com")
-	require.NoError(b, err)
-	guest, err := st.EnsureParticipant("guest@example.com", "Guest", "example.com")
-	require.NoError(b, err)
-	_, err = st.DB().Exec(`WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i < 100000)
-        INSERT INTO messages (source_id, source_message_id, conversation_id, message_type, sent_at, sender_id, subject)
-        SELECT ?, CAST(i AS TEXT), ?, 'calendar_event',
-               strftime('%Y-%m-%dT%H:%M:%S', '2023-01-01', printf('+%d minutes', i*17)) || '+02:00', ?, 'Synthetic event'
-        FROM seq`, source.ID, conversation, organizer)
-	require.NoError(b, err)
-	_, err = st.DB().Exec(`INSERT INTO message_recipients (message_id, participant_id, recipient_type)
-        SELECT id, ?, 'from' FROM messages UNION ALL SELECT id, ?, 'to' FROM messages`, organizer, guest)
-	require.NoError(b, err)
-	require.NoError(b, st.Close())
-	b.ResetTimer()
-	for range b.N {
-		result, err := buildCache(dbPath, filepath.Join(root, "analytics"), true)
-		require.NoError(b, err)
-		require.Equal(b, int64(100000), result.ExportedCount)
-	}
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "msgvault.db")
+	analyticsDir := filepath.Join(tmp, "analytics")
+	seedLegacyCalendarRows(t, dbPath, []legacyCalendarCase{
+		{
+			id:        "paris-cet",
+			rawSentAt: "2026-03-10 09:00:00+01:00",
+			wantUTC:   time.Date(2026, 3, 10, 8, 0, 0, 0, time.UTC),
+		},
+	})
+
+	_, err := buildCache(t.Context(), dbPath, analyticsDir, false)
+	require.NoError(err)
+
+	// Simulate an existing cache built on the previous schema version (v40).
+	statePath := filepath.Join(analyticsDir, "_last_sync.json")
+	rawState, err := os.ReadFile(statePath)
+	require.NoError(err)
+	var state syncState
+	require.NoError(json.Unmarshal(rawState, &state))
+	require.Equal(query.CacheSchemaVersion, state.SchemaVersion)
+
+	state.SchemaVersion = query.CacheSchemaVersion - 1
+	downgraded, err := json.Marshal(state)
+	require.NoError(err)
+	require.NoError(os.WriteFile(statePath, downgraded, 0o600))
+
+	staleness := cacheNeedsBuild(dbPath, analyticsDir)
+	assert.True(staleness.NeedsBuild, "previous schema version must trigger a rebuild")
+
+	rebuilt, err := buildCache(t.Context(), dbPath, analyticsDir, false)
+	require.NoError(err)
+	require.False(rebuilt.Skipped)
+	assert.Equal(int64(1), rebuilt.ExportedCount)
+
+	updatedRaw, err := os.ReadFile(statePath)
+	require.NoError(err)
+	var updated syncState
+	require.NoError(json.Unmarshal(updatedRaw, &updated))
+	assert.Equal(query.CacheSchemaVersion, updated.SchemaVersion)
 }

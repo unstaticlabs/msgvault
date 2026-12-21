@@ -18,7 +18,9 @@ import (
 	"go.kenn.io/msgvault/internal/beeper"
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/jobctx"
+	"go.kenn.io/msgvault/internal/scheduler"
 	"go.kenn.io/msgvault/internal/store"
+	"go.kenn.io/msgvault/internal/syncalert"
 	"go.kenn.io/msgvault/internal/textutil"
 )
 
@@ -60,7 +62,7 @@ Examples:
 				return runDaemonCLICommandHTTPFromCobra(cmd, args)
 			}
 
-			imp, s, accountIDs, dbPath, cleanup, err := openBeeperImporter(syncBeeperAccounts, state, false)
+			imp, s, accountIDs, dbPath, cleanup, err := openBeeperImporter(cmd.Context(), syncBeeperAccounts, state, false)
 			if err != nil {
 				return err
 			}
@@ -68,7 +70,7 @@ Examples:
 			ctx, stop := withInterruptCancel(cmd, "\nInterrupted. Saving checkpoint...")
 			defer stop()
 
-			syncErrors := runBeeperSyncAccounts(ctx, cmd.OutOrStdout(), s, accountIDs,
+			syncErrors := runBeeperSyncAccounts(ctx, cmd.OutOrStdout(), s, accountIDs, len(syncBeeperAccounts) > 0,
 				func(ctx context.Context, accountID string) (*beeper.ImportSummary, error) {
 					opts := beeperImportOptions(accountID, cfg)
 					opts.Limit = syncBeeperLimit
@@ -102,10 +104,11 @@ Examples:
 	cmd.Flags().BoolVar(&syncBeeperFull, "full", false, "ignore stored cursors and re-fetch every message (repairs/backfills existing rows in place)")
 	cmd.Flags().StringArrayVar(&syncBeeperAccounts, "account", nil, "Beeper accountID to sync (repeatable; default: all registered accounts)")
 	cmd.Flags().BoolVar(&syncBeeperNoMedia, "no-media", false, "skip attachment downloads for this run")
+	cmd.AddCommand(newSyncBeeperReanchorCmd())
 	return cmd
 }
 
-func runBeeperSyncAccounts(ctx context.Context, out io.Writer, s *store.Store, accountIDs []string,
+func runBeeperSyncAccounts(ctx context.Context, out io.Writer, s *store.Store, accountIDs []string, explicitSelection bool,
 	importAccount func(context.Context, string) (*beeper.ImportSummary, error),
 ) []string {
 	var syncErrors []string
@@ -117,6 +120,15 @@ func runBeeperSyncAccounts(ctx context.Context, out io.Writer, s *store.Store, a
 		sum, err := importAccount(ctx, accountID)
 		if ctx.Err() != nil {
 			break
+		}
+		if _, ok := errors.AsType[*beeper.ReanchorPausedError](err); ok {
+			safeAccount := textutil.SanitizeTerminal(accountID)
+			_, _ = fmt.Fprintf(out, "  %s paused: re-anchor required; run 'msgvault sync-beeper reanchor --account %s' to preview candidate anchors without deleting archived history (keep any --local, --remote, --home, or --config flags used above)\n",
+				safeAccount, safeAccount)
+			if explicitSelection {
+				syncErrors = append(syncErrors, fmt.Sprintf("%s: %v", accountID, err))
+			}
+			continue
 		}
 		var partial *beeper.PartialSyncError
 		if sum != nil && (err == nil || errors.As(err, &partial)) {
@@ -132,66 +144,112 @@ func runBeeperSyncAccounts(ctx context.Context, out io.Writer, s *store.Store, a
 
 func writeBeeperRunFailures(ctx context.Context, out io.Writer, s *store.Store, sum *beeper.ImportSummary, accountID, fetchCmd string) {
 	const mediaCmd = "backfill-beeper-media"
-	if sum == nil || sum.Errors == 0 {
+	if sum == nil || (sum.Errors == 0 && len(sum.SkippedRetiredMatches) == 0) {
 		return
 	}
-	ids := make([]string, 0, len(sum.FailedChats))
-	var total, fetch, media int64
-	for id, cf := range sum.FailedChats {
-		ids = append(ids, id)
-		fetch += cf.FetchErrors
-		media += cf.MediaErrors
-	}
-	total = fetch + media
-	slices.SortFunc(ids, func(a, b string) int {
-		ac, bc := sum.FailedChats[a], sum.FailedChats[b]
-		if diff := ac.FetchErrors + ac.MediaErrors - bc.FetchErrors - bc.MediaErrors; diff != 0 {
-			if diff > 0 {
-				return -1
-			}
-			return 1
+	if sum.Errors > 0 {
+		ids := make([]string, 0, len(sum.FailedChats))
+		var total, fetch, media int64
+		for id, cf := range sum.FailedChats {
+			ids = append(ids, id)
+			fetch += cf.FetchErrors
+			media += cf.MediaErrors
 		}
-		return strings.Compare(a, b)
-	})
-	titles, _ := s.ConversationTitlesBatchContext(ctx, sum.SourceID, ids[:min(len(ids), 20)])
-	if len(ids) > 0 {
-		_, _ = fmt.Fprintf(out, "  Failed chats (%d errors in %d chats):\n", total, len(ids))
+		total = fetch + media
+		slices.SortFunc(ids, func(a, b string) int {
+			ac, bc := sum.FailedChats[a], sum.FailedChats[b]
+			if diff := ac.FetchErrors + ac.MediaErrors - bc.FetchErrors - bc.MediaErrors; diff != 0 {
+				if diff > 0 {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a, b)
+		})
+		titles, _ := s.ConversationTitlesBatchContext(ctx, sum.SourceID, ids[:min(len(ids), 20)])
+		if len(ids) > 0 {
+			_, _ = fmt.Fprintf(out, "  Failed chats (%d errors in %d chats):\n", total, len(ids))
+		}
+		for i, id := range ids {
+			if i == 20 {
+				_, _ = fmt.Fprintf(out, "    ...and %d more chats\n", len(ids)-i)
+				break
+			}
+			cf := sum.FailedChats[id]
+			label := textutil.SanitizeTerminal(id)
+			if title := textutil.SanitizeTerminal(titles[id]); title != "" {
+				label = fmt.Sprintf("%s (%s)", title, label)
+			}
+			var phases []string
+			if cf.MediaErrors > 0 {
+				phases = append(phases, fmt.Sprintf("%d attachment", cf.MediaErrors))
+			}
+			if cf.FetchErrors > 0 {
+				phases = append(phases, fmt.Sprintf("%d fetch", cf.FetchErrors))
+			}
+			_, _ = fmt.Fprintf(out, "    %s: %s %s; last: %s\n", label, strings.Join(phases, ", "), plural(cf.MediaErrors+cf.FetchErrors, "error", "errors"), textutil.TruncateRunes(textutil.SanitizeTerminal(cf.LastError), 160))
+		}
+		if remaining := sum.Errors - total; remaining > 0 {
+			_, _ = fmt.Fprintf(out, "  %d other %s listed by chat; re-run to retry.\n", remaining, plural(remaining, "error isn't", "errors aren't"))
+		}
+		if total > 0 {
+			_, _ = fmt.Fprintln(out, "  Retry with the same global options (such as --local):")
+			if fetch > 0 && media > 0 && fetchCmd == mediaCmd {
+				_, _ = fmt.Fprintf(out, "    msgvault %s --account %s\n", fetchCmd, textutil.SanitizeTerminal(accountID))
+			} else {
+				if fetch > 0 {
+					_, _ = fmt.Fprintf(out, "    fetch errors: msgvault %s --account %s\n", fetchCmd, textutil.SanitizeTerminal(accountID))
+				}
+				if media > 0 {
+					_, _ = fmt.Fprintf(out, "    attachment errors: msgvault %s --account %s\n", mediaCmd, textutil.SanitizeTerminal(accountID))
+				}
+			}
+		}
 	}
-	for i, id := range ids {
+	if len(sum.SkippedRetiredMatches) > 0 {
+		writeBeeperSkippedRetiredMatches(ctx, out, s, sum, accountID)
+	}
+}
+
+func writeBeeperSkippedRetiredMatches(ctx context.Context, out io.Writer, s *store.Store, sum *beeper.ImportSummary, accountID string) {
+	chatSet := make(map[string]struct{}, len(sum.SkippedRetiredMatches))
+	var chatIDs []string
+	for _, sk := range sum.SkippedRetiredMatches {
+		if _, ok := chatSet[sk.ChatID]; !ok {
+			chatSet[sk.ChatID] = struct{}{}
+			chatIDs = append(chatIDs, sk.ChatID)
+		}
+	}
+	slices.Sort(chatIDs)
+	titles, _ := s.ConversationTitlesBatchContext(ctx, sum.SourceID, chatIDs[:min(len(chatIDs), 20)])
+	_, _ = fmt.Fprintf(out, "  Warning: skipped %d live %s matching retired archived history ambiguously across %d %s:\n",
+		len(sum.SkippedRetiredMatches),
+		plural(int64(len(sum.SkippedRetiredMatches)), "message", "messages"),
+		len(chatIDs),
+		plural(int64(len(chatIDs)), "chat", "chats"))
+	for i, sk := range sum.SkippedRetiredMatches {
 		if i == 20 {
-			_, _ = fmt.Fprintf(out, "    ...and %d more chats\n", len(ids)-i)
+			_, _ = fmt.Fprintf(out, "    ...and %d more skipped messages\n", len(sum.SkippedRetiredMatches)-i)
 			break
 		}
-		cf := sum.FailedChats[id]
-		label := textutil.SanitizeTerminal(id)
-		if title := textutil.SanitizeTerminal(titles[id]); title != "" {
+		label := textutil.SanitizeTerminal(sk.ChatID)
+		if title := textutil.SanitizeTerminal(titles[sk.ChatID]); title != "" {
 			label = fmt.Sprintf("%s (%s)", title, label)
 		}
-		var phases []string
-		if cf.MediaErrors > 0 {
-			phases = append(phases, fmt.Sprintf("%d attachment", cf.MediaErrors))
+		var archIDs []string
+		for _, id := range sk.ArchivedMessageIDs {
+			archIDs = append(archIDs, fmt.Sprintf("#%d", id))
 		}
-		if cf.FetchErrors > 0 {
-			phases = append(phases, fmt.Sprintf("%d fetch", cf.FetchErrors))
-		}
-		_, _ = fmt.Fprintf(out, "    %s: %s %s; last: %s\n", label, strings.Join(phases, ", "), plural(cf.MediaErrors+cf.FetchErrors, "error", "errors"), textutil.TruncateRunes(textutil.SanitizeTerminal(cf.LastError), 160))
-	}
-	if remaining := sum.Errors - total; remaining > 0 {
-		_, _ = fmt.Fprintf(out, "  %d other %s listed by chat; re-run to retry.\n", remaining, plural(remaining, "error isn't", "errors aren't"))
-	}
-	if total > 0 {
-		_, _ = fmt.Fprintln(out, "  Retry with the same global options (such as --local):")
-		if fetch > 0 && media > 0 && fetchCmd == mediaCmd {
-			_, _ = fmt.Fprintf(out, "    msgvault %s --account %s\n", fetchCmd, textutil.SanitizeTerminal(accountID))
-			return
-		}
-		if fetch > 0 {
-			_, _ = fmt.Fprintf(out, "    fetch errors: msgvault %s --account %s\n", fetchCmd, textutil.SanitizeTerminal(accountID))
-		}
-		if media > 0 {
-			_, _ = fmt.Fprintf(out, "    attachment errors: msgvault %s --account %s\n", mediaCmd, textutil.SanitizeTerminal(accountID))
+		if len(archIDs) > 0 {
+			_, _ = fmt.Fprintf(out, "    %s: live %s matched retired archived %s\n",
+				label, textutil.SanitizeTerminal(sk.LiveMessageID), strings.Join(archIDs, ", "))
+		} else {
+			_, _ = fmt.Fprintf(out, "    %s: live %s (overlap neighborhood scan truncated)\n",
+				label, textutil.SanitizeTerminal(sk.LiveMessageID))
 		}
 	}
+	_, _ = fmt.Fprintf(out, "    To preview and import skipped live messages alongside archived originals for a chat, run: msgvault sync-beeper reanchor --account %s --anchor '<chatID>=backfill' (add --yes to apply; keep any --local, --remote, --home, or --config flags used above)\n",
+		textutil.SanitizeTerminal(accountID))
 }
 
 func plural(n int64, one, many string) string {
@@ -202,8 +260,12 @@ func plural(n int64, one, many string) string {
 }
 
 func printBeeperSummary(out io.Writer, accountID string, sum *beeper.ImportSummary) {
-	_, _ = fmt.Fprintf(out, "  %s done in %s: %d chats, %d messages (%d added)",
+	_, _ = fmt.Fprintf(out, "  %s done in %s: %d chats, %d messages (%d added",
 		textutil.SanitizeTerminal(accountID), sum.Duration.Round(time.Second), sum.ChatsProcessed, sum.MessagesProcessed, sum.MessagesAdded)
+	if sum.MessagesUpdated > 0 {
+		_, _ = fmt.Fprintf(out, ", %d updated", sum.MessagesUpdated)
+	}
+	_, _ = fmt.Fprint(out, ")")
 	if sum.ReactionsRefreshed > 0 {
 		_, _ = fmt.Fprintf(out, ", %d reactions refreshed", sum.ReactionsRefreshed)
 	}
@@ -262,12 +324,12 @@ func writeBeeperMediaSkipSummary(out io.Writer, sum *beeper.ImportSummary) {
 // resolveBeeperSyncAccounts returns the Beeper accountIDs to sync: the
 // explicit flag values, or every registered beeper source that passes the
 // config include/exclude filters.
-func resolveBeeperSyncAccounts(s *store.Store, flagAccounts []string, cfg *config.Config) ([]string, error) {
-	return resolveBeeperAccounts(s, flagAccounts, cfg, false)
+func resolveBeeperSyncAccounts(ctx context.Context, s *store.Store, flagAccounts []string, cfg *config.Config) ([]string, error) {
+	return resolveBeeperAccounts(ctx, s, flagAccounts, cfg, false)
 }
 
-func resolveBeeperAccounts(s *store.Store, flagAccounts []string, cfg *config.Config, allowHistoryOnly bool) ([]string, error) {
-	sources, err := s.ListSources(sourceTypeBeeper)
+func resolveBeeperAccounts(ctx context.Context, s *store.Store, flagAccounts []string, cfg *config.Config, allowHistoryOnly bool) ([]string, error) {
+	sources, err := s.ListSourcesContext(ctx, sourceTypeBeeper)
 	if err != nil {
 		return nil, fmt.Errorf("list beeper sources: %w", err)
 	}
@@ -333,7 +395,7 @@ func filterBeeperReanchorMarkedAccounts(
 ) ([]string, error) {
 	eligible := make([]string, 0, len(accountIDs))
 	for _, accountID := range accountIDs {
-		source, err := s.GetSourceByTypeAndIdentifier(sourceTypeBeeper, accountID)
+		source, err := s.GetSourceByTypeAndIdentifier(ctx, sourceTypeBeeper, accountID)
 		if err != nil {
 			return nil, fmt.Errorf("resolve beeper source %q for anchor marker: %w", accountID, err)
 		}
@@ -346,7 +408,10 @@ func filterBeeperReanchorMarkedAccounts(
 		}
 		if marked {
 			slog.Warn("skipping scheduled Beeper sync until manual anchor verification",
-				"account", accountID, "reason", reason)
+				"source_id", source.ID,
+				"account", accountID,
+				"hint", syncalert.ReanchorHint(source.ID, accountID),
+				"reason", reason)
 			continue
 		}
 		eligible = append(eligible, accountID)
@@ -369,12 +434,20 @@ func beeperImportOptions(accountID string, cfg *config.Config) beeper.ImportOpti
 // openBeeperImporter performs the shared beeper-command prologue: open the
 // store, load the token, resolve the target accounts, and build the importer.
 // The returned cleanup closes the store.
-func openBeeperImporter(flagAccounts []string, state *invocation, allowHistoryOnly bool) (imp *beeper.Importer, s *store.Store, accountIDs []string, dbPath string, cleanup func(), err error) {
+func openBeeperImporter(ctx context.Context, flagAccounts []string, state *invocation, allowHistoryOnly bool) (imp *beeper.Importer, s *store.Store, accountIDs []string, dbPath string, cleanup func(), err error) {
+	return openBeeperImporterWithMode(ctx, flagAccounts, state, allowHistoryOnly, true)
+}
+
+func openBeeperImporterWithMode(ctx context.Context, flagAccounts []string, state *invocation, allowHistoryOnly, writable bool) (imp *beeper.Importer, s *store.Store, accountIDs []string, dbPath string, cleanup func(), err error) {
 	if state == nil {
 		return nil, nil, nil, "", nil, errors.New("configuration is unavailable")
 	}
 	cfg := state.cfg
-	s, cleanup, err = openWritableStoreAndInitForIngestInvocation(state)
+	if writable {
+		s, cleanup, err = openWritableStoreAndInitForIngestInvocation(ctx, state)
+	} else {
+		s, cleanup, err = openInitializedStoreForInvocation(ctx, state)
+	}
 	if err != nil {
 		return nil, nil, nil, "", nil, err
 	}
@@ -383,7 +456,7 @@ func openBeeperImporter(flagAccounts []string, state *invocation, allowHistoryOn
 		cleanup()
 		return nil, nil, nil, "", nil, err
 	}
-	accountIDs, err = resolveBeeperAccounts(s, flagAccounts, cfg, allowHistoryOnly)
+	accountIDs, err = resolveBeeperAccounts(ctx, s, flagAccounts, cfg, allowHistoryOnly)
 	if err != nil {
 		cleanup()
 		return nil, nil, nil, "", nil, err
@@ -422,7 +495,10 @@ func runConfiguredBeeperSync(ctx context.Context, s *store.Store) error {
 		return errors.New("configuration is unavailable")
 	}
 	cfg := state.cfg
-	accountIDs, err := resolveBeeperSyncAccounts(s, nil, cfg)
+	if err := refreshConversationPolicyForSync(ctx, s, currentConversationPolicySettingsSource(state), time.Now()); err != nil {
+		return err
+	}
+	accountIDs, err := resolveBeeperSyncAccounts(ctx, s, nil, cfg)
 	if err != nil {
 		return err
 	}
@@ -464,15 +540,23 @@ func runConfiguredBeeperSync(ctx context.Context, s *store.Store) error {
 // for bounded checkpoint and terminal sync writes after imports stop.
 const scheduledBeeperBudget = 3 * time.Minute
 
-// scheduledBeeperRotation remembers where the last budget-limited scheduled
-// run stopped, so accounts late in store order are not starved.
+// scheduledBeeperRotation remembers where the last scheduled run stopped and
+// which accounts a yielding pass has already visited, so accounts late in store
+// order are not starved and yield follow-ups resume the pass instead of
+// restarting it.
 var scheduledBeeperRotation = &beeperAccountRotation{}
 
 // beeperAccountRotation orders scheduled Beeper accounts starting from the
-// account after the previous run's last attempt.
+// account after the previous run's last attempt. While follow-ups resume runs
+// that yielded to queued work, it also holds the accounts the current pass has
+// visited. Like the rotation, this lives only in the daemon; a restart begins
+// a new pass.
 type beeperAccountRotation struct {
-	mu   sync.Mutex
-	next string
+	mu      sync.Mutex
+	next    string
+	visited map[string]bool
+	// passOpen reports that a pass has started and not yet completed.
+	passOpen bool
 }
 
 func (r *beeperAccountRotation) order(accountIDs []string) []string {
@@ -492,12 +576,66 @@ func (r *beeperAccountRotation) resumeAt(accountID string) {
 	r.mu.Unlock()
 }
 
+// remaining returns the accounts in rotation order that the current pass has
+// not visited. A run that is not a continuation, such as a scheduled tick or a
+// manual sync, starts a new pass over every account, as does a pass with none
+// left. A continuation gets no accounts once its pass has completed: the run
+// it resumes may finish the pass just as the scheduler asks it to yield.
+func (r *beeperAccountRotation) remaining(accountIDs []string, continuation bool) []string {
+	ordered := r.order(accountIDs)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if continuation && !r.passOpen {
+		return nil
+	}
+	if !continuation {
+		r.visited = nil
+	}
+	r.passOpen = true
+	left := slices.DeleteFunc(slices.Clone(ordered), func(id string) bool { return r.visited[id] })
+	if len(left) == 0 {
+		r.visited = nil
+		return ordered
+	}
+	return left
+}
+
+func (r *beeperAccountRotation) visit(accountID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.visited == nil {
+		r.visited = make(map[string]bool)
+	}
+	r.visited[accountID] = true
+}
+
+// completePass reports whether every account has had its turn in the current
+// pass, and if so clears the progress so the next run starts a new pass.
+func (r *beeperAccountRotation) completePass(accountIDs []string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if slices.ContainsFunc(accountIDs, func(id string) bool { return !r.visited[id] }) {
+		return false
+	}
+	r.visited = nil
+	r.passOpen = false
+	return true
+}
+
 // runScheduledBeeperAttempts keeps per-account failures isolated while
 // rebuilding analytics after any import attempt, since even a failed or
 // canceled attempt may have committed messages from healthy chats. An
 // attempt that reports it stopped early, or a spent budget (shouldStop)
 // before the next account, ends the job; the rotation starts the next run
 // with the next account.
+//
+// A pass gives every account one turn, whether the account finishes, fails, or
+// stops at a boundary; stopped accounts resume from their own cursors on their
+// next turn. A run asked to yield gets a follow-up from the scheduler, which
+// visits only the accounts the pass has not reached; a scheduled tick or manual
+// sync merged into that follow-up starts a new pass instead. Once a yielded run
+// completes the pass, it defers until the next trigger, so queued work cannot
+// chain follow-ups indefinitely.
 func runScheduledBeeperAttempts(
 	ctx context.Context,
 	accountIDs []string,
@@ -509,7 +647,10 @@ func runScheduledBeeperAttempts(
 	var errs []error
 	attempted := 0
 	resumeAt := ""
-	ordered := rotation.order(accountIDs)
+	ordered := rotation.remaining(accountIDs, jobctx.Continuation(ctx))
+	if len(ordered) == 0 {
+		return scheduler.ErrDeferUntilNextTrigger
+	}
 	for idx, accountID := range ordered {
 		if ctx.Err() != nil {
 			// Cancelled between accounts (a yield or shutdown): start here next.
@@ -528,6 +669,9 @@ func runScheduledBeeperAttempts(
 		if err != nil {
 			errs = append(errs, fmt.Errorf("beeper %s: %w", accountID, err))
 		}
+		if ctx.Err() == nil {
+			rotation.visit(accountID)
+		}
 		if stopped || ctx.Err() != nil {
 			// A large account must not consume every tick. Its own cursors
 			// preserve progress while the next account gets a turn.
@@ -543,6 +687,10 @@ func runScheduledBeeperAttempts(
 	}
 	if ctx.Err() != nil {
 		errs = append(errs, ctx.Err())
+		return errors.Join(errs...)
+	}
+	if rotation.completePass(accountIDs) && jobctx.PreemptionRequested(ctx) {
+		return errors.Join(append([]error{scheduler.ErrDeferUntilNextTrigger}, errs...)...)
 	}
 	return errors.Join(errs...)
 }

@@ -39,7 +39,7 @@ const (
 )
 
 type ExploreFilter struct {
-	Dimension string   `json:"dimension" enum:"source,participant,domain,message_type,kind,mailing_list,after,before,deletion,identity,inbox_state,read_state,row_unit,handling_state,account"`
+	Dimension string   `json:"dimension" enum:"source,participant,domain,message_type,kind,mailing_list,after,before,deletion,identity,account,inbox_state,read_state,row_unit,handling_state"`
 	Values    []string `json:"values" minItems:"1"`
 }
 
@@ -75,7 +75,24 @@ type exploreIdentityFilter struct {
 
 type ExploreSort struct {
 	Field     string `json:"field" enum:"occurred_at"`
-	Direction string `json:"direction" enum:"desc"`
+	Direction string `json:"direction" enum:"desc,asc" doc:"Semantic and hybrid search rank by relevance and accept only desc"`
+}
+
+// validateExploreEntrySort defaults an empty sort to newest first and checks
+// the one supported entry sort. Semantic and hybrid search order rows by
+// relevance and keep the newest candidates, so they accept only the default.
+func validateExploreEntrySort(request *ExploreHTTPRequest) error {
+	if len(request.Sort) == 0 {
+		request.Sort = []ExploreSort{{Field: explorecatalog.EntrySortField, Direction: explorecatalog.EntrySortDirectionDesc}}
+	}
+	if len(request.Sort) != 1 || !explorecatalog.IsEntrySort(request.Sort[0].Field, request.Sort[0].Direction) {
+		return errors.New("entry exploration sorts only by occurred_at, desc or asc")
+	}
+	if request.Sort[0].Direction != explorecatalog.EntrySortDirectionDesc &&
+		(request.SearchMode == exploreSearchModeSemantic || request.SearchMode == exploreSearchModeHybrid) {
+		return errors.New("semantic and hybrid search rank by relevance and support only occurred_at desc")
+	}
+	return nil
 }
 
 type ExploreGroupDimension string
@@ -106,7 +123,7 @@ type ExploreHTTPRequest struct {
 	Query               string                  `json:"query,omitempty" doc:"Search query; full_text accepts standalone pipe-separated OR alternatives; other modes read pipes as text"`
 	SearchMode          string                  `json:"search_mode,omitempty" enum:"full_text,semantic,hybrid" doc:"Search mode; pipe OR is full_text only"`
 	Grouping            []ExploreGroupDimension `json:"grouping,omitempty"`
-	Presentation        string                  `json:"presentation,omitempty" enum:"table,timeline,files"`
+	Presentation        string                  `json:"presentation,omitempty" enum:"table,timeline,files,conversations"`
 	Sort                []ExploreSort           `json:"sort,omitempty"`
 	Cursor              string                  `json:"cursor,omitempty"`
 	Limit               int                     `json:"limit,omitzero" minimum:"0" maximum:"500"`
@@ -135,13 +152,13 @@ type ExploreGroupSort struct {
 }
 
 type ExploreGroupsHTTPRequest struct {
-	Timezone     string                  `json:"timezone,omitempty" doc:"IANA timezone for day grouping; defaults to UTC"`
+	Timezone     string                  `json:"timezone,omitempty" doc:"IANA timezone for day, month, and year grouping; defaults to UTC"`
 	SentOnly     bool                    `json:"sent_only,omitempty" doc:"Count sent messages only, excluding drafts and unsent items"`
 	Filters      []ExploreFilter         `json:"filters,omitempty"`
 	Query        string                  `json:"query,omitempty" doc:"Search query; full_text accepts standalone pipe-separated OR alternatives; other modes read pipes as text"`
 	SearchMode   string                  `json:"search_mode,omitempty" enum:"full_text,semantic,hybrid" doc:"Search mode; pipe OR is full_text only"`
 	Grouping     []ExploreGroupDimension `json:"grouping" minItems:"1" maxItems:"1" doc:"Day counts individual messages; other dimensions count entries, with chats collapsed into conversations"`
-	Presentation string                  `json:"presentation,omitempty" enum:"table"`
+	Presentation string                  `json:"presentation,omitempty" enum:"table,conversations"`
 	Sort         []ExploreGroupSort      `json:"sort,omitempty" maxItems:"1"`
 	Cursor       string                  `json:"cursor,omitempty"`
 	Limit        int                     `json:"limit,omitzero" minimum:"0" maximum:"500"`
@@ -152,14 +169,15 @@ type ExploreGroupsHTTPRequest struct {
 }
 
 type ExploreGroupsHTTPResponse struct {
-	Warnings            []string                `json:"warnings,omitempty"`
-	Rows                []query.ExploreGroupRow `json:"rows"`
-	TotalCount          int64                   `json:"total_count"`
-	CacheRevision       string                  `json:"cache_revision"`
-	SearchProvenance    query.SearchProvenance  `json:"search_provenance"`
-	NextCursor          string                  `json:"next_cursor,omitempty"`
-	CandidateSnapshotID string                  `json:"candidate_snapshot_id,omitempty"`
-	SearchDeletionScope string                  `json:"search_deletion_scope,omitempty"`
+	Overview            *query.ExploreGroupOverview `json:"overview,omitempty"`
+	Warnings            []string                    `json:"warnings,omitempty"`
+	Rows                []query.ExploreGroupRow     `json:"rows"`
+	TotalCount          int64                       `json:"total_count"`
+	CacheRevision       string                      `json:"cache_revision"`
+	SearchProvenance    query.SearchProvenance      `json:"search_provenance"`
+	NextCursor          string                      `json:"next_cursor,omitempty"`
+	CandidateSnapshotID string                      `json:"candidate_snapshot_id,omitempty"`
+	SearchDeletionScope string                      `json:"search_deletion_scope,omitempty"`
 }
 
 type ExploreSelection struct {
@@ -234,6 +252,11 @@ type exploreCursor struct {
 	// duplicate or skip rows without any cursor revision changing.
 	DecayDate string `json:"decay_date,omitempty"`
 
+	// CadenceEvaluatedAt pins Directory cadence hydration to the first
+	// relationship page so status and due filters remain stable across pages.
+	CadenceEvaluatedAt string `json:"cadence_evaluated_at,omitempty"`
+	CadenceFingerprint string `json:"cadence_fingerprint,omitempty"`
+
 	// Timezone and CanonicalID pin a relationship timeline cursor (see
 	// handleRelationshipTimeline) to the request that produced it. Unlike
 	// every other explore-style cursor, a mismatch on any field here —
@@ -286,8 +309,56 @@ func (s *Server) handleExplore(w http.ResponseWriter, r *http.Request) {
 	s.handleExploreWithScope(w, r, nil)
 }
 
+// Upgrade work changes SQLite's data version without changing unsearched page keys.
+// The gate's hold time identifies one attempt; writes can resume between attempts.
+func (s *Server) archiveUpgradeExploreRevision(ctx context.Context) string {
+	label, since, held := s.operationGateHolder()
+	if !held || label != "archive upgrade" || !s.archiveUpgradePending() {
+		return ""
+	}
+	policyStore, ok := s.store.(interface {
+		ConversationPolicyRevision(ctx context.Context) (int64, error)
+	})
+	if !ok {
+		return ""
+	}
+	revision, err := policyStore.ConversationPolicyRevision(ctx)
+	if err != nil {
+		return ""
+	}
+	return "upgrade-" + since.UTC().Format(time.RFC3339Nano) + "-p" + strconv.FormatInt(revision, 10)
+}
+
 func (s *Server) handleExploreWithScope(w http.ResponseWriter, r *http.Request, scope *ExploreFilter) {
-	prepared, ok := s.prepareExploreRequest(w, r, scope)
+	var request ExploreHTTPRequest
+	if !decodeExploreJSON(w, r, &request) {
+		return
+	}
+	canonicalizeExploreRequest(&request)
+	engine := s.queryEngineForContext(r.Context())
+	explorer, _ := engine.(query.Explorer)
+	var entries query.EntryExplorer = explorer
+	reader, live := engine.(*query.LiveExploreEngine)
+	upgradeRevision := s.archiveUpgradeExploreRevision(r.Context())
+	if live && (request.SearchMode == exploreSearchModeSemantic || request.SearchMode == exploreSearchModeHybrid) {
+		s.writeExploreUnavailable(r.Context(), w, query.CacheAbsent)
+		return
+	}
+	var releaseSnapshot func()
+	if live {
+		started := time.Now()
+		ctx, release, _, err := reader.BeginExploreSnapshot(r.Context())
+		addExploreTiming(w, "snapshot", time.Since(started))
+		if err != nil {
+			s.writeExploreError(r.Context(), w, err)
+			return
+		}
+		defer release()
+		releaseSnapshot = release
+		r = r.WithContext(ctx)
+		entries = reader
+	}
+	prepared, ok := s.prepareExploreRequest(w, r, request, scope)
 	if !ok {
 		return
 	}
@@ -325,17 +396,22 @@ func (s *Server) handleExploreWithScope(w http.ResponseWriter, r *http.Request, 
 	if semanticPage {
 		prepared.query.Page = query.PageSpec{Limit: exploreMaxLimit}
 	}
-	explorer, ok := s.queryEngineForContext(r.Context()).(query.Explorer)
-	if !ok {
+	if live && s.archiveUpgradePending() && prepared.request.Cursor == "" {
+		prepared.query.Page.Limit = min(prepared.query.Page.Limit, 50)
+	}
+	if entries == nil {
 		s.writeExploreUnavailable(r.Context(), w, query.CacheAbsent)
 		return
 	}
 	projectionStarted := time.Now()
-	result, err := explorer.Explore(r.Context(), prepared.query)
+	result, err := entries.Explore(r.Context(), prepared.query)
 	addExploreTiming(w, "projection", time.Since(projectionStarted))
 	if err != nil {
 		s.writeExploreError(r.Context(), w, err)
 		return
+	}
+	if live && searchSpec.Mode == query.SearchNone && upgradeRevision != "" && upgradeRevision == s.archiveUpgradeExploreRevision(r.Context()) {
+		result.CacheRevision = upgradeRevision
 	}
 	if snapshotID != "" {
 		s.enrichExploreSemanticRows(result.Rows, prepared.request, snapshotID)
@@ -349,7 +425,7 @@ func (s *Server) handleExploreWithScope(w http.ResponseWriter, r *http.Request, 
 	if prepared.offset > 0 {
 		cursor, err := s.decodeExploreCursor(prepared.request.Cursor)
 		if err != nil || cursor.Revision != result.CacheRevision {
-			writeError(w, http.StatusConflict, "archive_revision_changed", "The committed analytical cache changed; restart pagination")
+			writeError(w, http.StatusConflict, "archive_revision_changed", "Results changed; restart pagination")
 			return
 		}
 	}
@@ -363,6 +439,18 @@ func (s *Server) handleExploreWithScope(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusServiceUnavailable, "identity_matches_unavailable", "Message identity matches could not be resolved")
 		return
 	}
+	// An empty archive has nothing the analytical cache would add, so a
+	// rebuild or cache warning would only distract from adding a first source.
+	archiveEmpty := false
+	if live && result.TotalCount == 0 && !s.archiveUpgradePending() {
+		// A failed check keeps the warning.
+		if empty, emptyErr := reader.ArchiveEmpty(r.Context()); emptyErr == nil {
+			archiveEmpty = empty
+		}
+	}
+	if releaseSnapshot != nil {
+		releaseSnapshot()
+	}
 	response := ExploreHTTPResponse{
 		Rows: result.Rows, CacheRevision: result.CacheRevision,
 		SearchProvenance: result.SearchProvenance, CandidateSnapshotID: snapshotID,
@@ -370,6 +458,22 @@ func (s *Server) handleExploreWithScope(w http.ResponseWriter, r *http.Request, 
 	}
 	if prepared.request.SearchMode == exploreSearchModeFullText {
 		response.Warnings = search.LiteralORWarnings(prepared.request.Query)
+	}
+	if live && !archiveEmpty {
+		warning := ""
+		if s.archiveUpgradePending() {
+			warning = "Showing saved results while the archive upgrade finishes. Grouping, person filters, semantic search, and bulk actions are unavailable during the upgrade."
+			if s.archiveUpgradeFailedFunc != nil && s.archiveUpgradeFailedFunc() {
+				warning = "Archive upgrade failed. The daemon will retry after one minute. Saved results may be out of date. Check the daemon log and resolve the cause."
+			}
+		} else if s.analyticsCacheInitializingForContext(r.Context()) {
+			warning = "Showing live archive data while the analytical cache rebuilds. Grouping, person filters, semantic search, and bulk actions return when it finishes."
+		} else if s.analyticsModeForContext(r.Context()) != AnalyticsModeSQL {
+			warning = "Showing live archive data because the analytical cache is unavailable. Grouping, person filters, semantic search, and bulk actions need it: run msgvault build-cache --full-rebuild, then restart msgvault."
+		}
+		if warning != "" {
+			response.Warnings = append(response.Warnings, warning)
+		}
 	}
 	response.CandidatePoolSaturated = searchSpec.CandidatePoolSaturated
 	if snapshotID != "" && s.exploreState != nil {
@@ -457,11 +561,9 @@ func (s *Server) handleExploreGroups(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_search", err.Error())
 		return
 	}
-	if request.Presentation == "" {
-		request.Presentation = "table"
-	}
+	request.Presentation = exploreQueryPresentation(request.Presentation)
 	if request.Presentation != "table" {
-		writeError(w, http.StatusBadRequest, "invalid_presentation", "Grouped exploration supports presentation=table")
+		writeError(w, http.StatusBadRequest, "invalid_presentation", "Grouped exploration supports presentation=table or conversations")
 		return
 	}
 	if len(request.Grouping) != 1 {
@@ -541,7 +643,7 @@ func (s *Server) handleExploreGroups(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	response := ExploreGroupsHTTPResponse{Rows: result.Rows, TotalCount: result.TotalCount, CacheRevision: result.CacheRevision, SearchProvenance: result.SearchProvenance, CandidateSnapshotID: snapshotID, SearchDeletionScope: searchDeletionScope}
+	response := ExploreGroupsHTTPResponse{Overview: result.Overview, Rows: result.Rows, TotalCount: result.TotalCount, CacheRevision: result.CacheRevision, SearchProvenance: result.SearchProvenance, CandidateSnapshotID: snapshotID, SearchDeletionScope: searchDeletionScope}
 	if request.SearchMode == exploreSearchModeFullText {
 		response.Warnings = search.LiteralORWarnings(request.Query)
 	}
@@ -595,7 +697,7 @@ func (s *Server) handleExplorePreflight(w http.ResponseWriter, r *http.Request) 
 	}
 	engine := s.queryEngineForContext(r.Context())
 	analyzer, ok := engine.(query.Explorer)
-	if !ok {
+	if !ok || s.analyticsProvisionalForContext(r.Context()) {
 		s.writeExploreUnavailable(r.Context(), w, query.CacheAbsent)
 		return
 	}
@@ -769,12 +871,14 @@ func exploreCanonicalQueryHash(queryText, mode string) string {
 	return hashCanonicalValue(canonicalParsedExploreQuery(parsed), false)
 }
 
-func (s *Server) prepareExploreRequest(w http.ResponseWriter, r *http.Request, scope *ExploreFilter) (explorePrepared, bool) {
-	var request ExploreHTTPRequest
-	if !decodeExploreJSON(w, r, &request) {
-		return explorePrepared{}, false
+func exploreQueryPresentation(presentation string) string {
+	if presentation == "" || presentation == "conversations" {
+		return "table"
 	}
-	canonicalizeExploreRequest(&request)
+	return presentation
+}
+
+func (s *Server) prepareExploreRequest(w http.ResponseWriter, r *http.Request, request ExploreHTTPRequest, scope *ExploreFilter) (explorePrepared, bool) {
 	if request.Limit == 0 {
 		request.Limit = exploreDefaultLimit
 	}
@@ -790,18 +894,13 @@ func (s *Server) prepareExploreRequest(w http.ResponseWriter, r *http.Request, s
 		writeError(w, http.StatusBadRequest, "invalid_grouping", "Grouping is available through /api/v1/explore/groups")
 		return explorePrepared{}, false
 	}
-	if request.Presentation == "" {
-		request.Presentation = "table"
-	}
+	request.Presentation = exploreQueryPresentation(request.Presentation)
 	if request.Presentation != "table" {
-		writeError(w, http.StatusBadRequest, "invalid_presentation", "Entry exploration supports presentation=table")
+		writeError(w, http.StatusBadRequest, "invalid_presentation", "Entry exploration supports presentation=table or conversations")
 		return explorePrepared{}, false
 	}
-	if len(request.Sort) == 0 {
-		request.Sort = []ExploreSort{{Field: "occurred_at", Direction: apiSortDirectionDesc}}
-	}
-	if len(request.Sort) != 1 || request.Sort[0].Field != "occurred_at" || request.Sort[0].Direction != apiSortDirectionDesc {
-		writeError(w, http.StatusBadRequest, "invalid_sort", "Entry exploration supports only occurred_at descending")
+	if err := validateExploreEntrySort(&request); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_sort", err.Error())
 		return explorePrepared{}, false
 	}
 	ctx, err := exploreContext(request.Filters)
@@ -832,7 +931,7 @@ func (s *Server) prepareExploreRequest(w http.ResponseWriter, r *http.Request, s
 		searchDeletionScope: searchDeletionScope,
 		query: query.ExploreRequest{
 			Context: ctx, Presentation: query.PresentationTable,
-			Sort: []query.SortSpec{{Field: "sent_at", Direction: apiSortDirectionDesc}},
+			Sort: []query.SortSpec{{Field: "sent_at", Direction: request.Sort[0].Direction}},
 			Page: query.PageSpec{Limit: request.Limit, Offset: offset},
 		},
 	}, true
@@ -1043,17 +1142,11 @@ func exploreContext(filters []ExploreFilter) (query.Context, error) {
 				return result, errors.New("row_unit accepts email_work_item")
 			}
 			result.RowUnit = query.RowUnitEmailWork
-		case exploreFilterInboxState, exploreFilterReadState:
-			allowed := []string{"inbox", "outside", "unknown"}
-			if filter.Dimension == exploreFilterReadState {
-				allowed = []string{"read", "unread", "unknown"}
+		case explorecatalog.FilterInboxState, explorecatalog.FilterReadState:
+			if err := explorecatalog.ValidateMailboxStates(filter.Dimension, filter.Values); err != nil {
+				return result, err
 			}
-			for _, value := range filter.Values {
-				if !slices.Contains(allowed, value) {
-					return result, fmt.Errorf("filter %s accepts %s", filter.Dimension, strings.Join(allowed, ", "))
-				}
-			}
-			if filter.Dimension == exploreFilterInboxState {
+			if filter.Dimension == explorecatalog.FilterInboxState {
 				result.InboxStates = append([]string(nil), filter.Values...)
 			} else {
 				result.ReadStates = append([]string(nil), filter.Values...)
@@ -1218,6 +1311,15 @@ type exploreSearchDefinitionError struct {
 
 func (e *exploreSearchDefinitionError) Error() string { return e.message }
 
+// errExploreIncludeColdUnsupported refuses include:cold in every Explore mode.
+// Explore reads analytical views that hold Full conversations only, so Cold
+// candidates could never appear in its results; they would only consume the
+// candidate cap.
+var errExploreIncludeColdUnsupported = &exploreSearchDefinitionError{
+	code:    "include_cold_unsupported",
+	message: "include:cold is not available in Explore, which covers full conversations only; use message search to find cold text",
+}
+
 // validateExploreSearchDefinition applies the search rules that depend only on
 // the request and not on the daemon's environment: query syntax, and for the
 // semantic and hybrid modes an active-only deletion scope and free text to
@@ -1233,6 +1335,9 @@ func validateExploreSearchDefinition(
 	parsed := search.ParseWithOR(request.Query, request.SearchMode == exploreSearchModeFullText)
 	if err := parsed.Err(); err != nil {
 		return nil, &exploreSearchDefinitionError{code: "invalid_query", message: err.Error()}
+	}
+	if parsed.IncludeCold {
+		return nil, errExploreIncludeColdUnsupported
 	}
 	if request.SearchMode == exploreSearchModeFullText {
 		return parsed, nil
@@ -1368,14 +1473,11 @@ func prepareExplorePredicate(request ExploreHTTPRequest) (explorePrepared, error
 	if request.Presentation == "" {
 		request.Presentation = "table"
 	}
-	if !slices.Contains([]string{"table", "timeline", "files"}, request.Presentation) {
+	if !explorecatalog.IsPresentation(request.Presentation) {
 		return explorePrepared{}, fmt.Errorf("unknown presentation %q", request.Presentation)
 	}
-	if len(request.Sort) == 0 {
-		request.Sort = []ExploreSort{{Field: "occurred_at", Direction: apiSortDirectionDesc}}
-	}
-	if len(request.Sort) != 1 || request.Sort[0].Field != "occurred_at" || request.Sort[0].Direction != apiSortDirectionDesc {
-		return explorePrepared{}, errors.New("selection predicate supports only occurred_at descending")
+	if err := validateExploreEntrySort(&request); err != nil {
+		return explorePrepared{}, err
 	}
 	ctx, err := exploreContext(request.Filters)
 	if err != nil {
@@ -1433,6 +1535,11 @@ func (s *Server) resolvePagedExploreSearch(
 func (s *Server) resolveExploreSearch(ctx context.Context, w http.ResponseWriter, request ExploreHTTPRequest) (query.SearchSpec, string, bool) {
 	if request.SearchMode == "" {
 		return query.SearchSpec{}, "", true
+	}
+	// Refuse before vector preflight and cached snapshots answer instead.
+	if search.Parse(request.Query).IncludeCold {
+		writeError(w, http.StatusBadRequest, errExploreIncludeColdUnsupported.code, errExploreIncludeColdUnsupported.message)
+		return query.SearchSpec{}, "", false
 	}
 	if request.SearchMode == exploreSearchModeSemantic || request.SearchMode == exploreSearchModeHybrid {
 		return s.resolveExploreVectorSearch(ctx, w, request)
@@ -1897,6 +2004,23 @@ func canonicalizeParsedExploreQuery(parsed *search.Query) *search.Query {
 	}
 	slices.SortFunc(canonical.ListIDExactGroups, slices.Compare)
 	canonical.MessageTypes = canonicalStrings(parsed.MessageTypes)
+	canonical.Exclude = parsed.Exclude.Clone()
+	canonical.Exclude.TextTerms = canonicalStrings(parsed.Exclude.TextTerms)
+	canonical.Exclude.FromAddrs = canonicalStrings(parsed.Exclude.FromAddrs)
+	canonical.Exclude.ToAddrs = canonicalStrings(parsed.Exclude.ToAddrs)
+	canonical.Exclude.CcAddrs = canonicalStrings(parsed.Exclude.CcAddrs)
+	canonical.Exclude.BccAddrs = canonicalStrings(parsed.Exclude.BccAddrs)
+	canonical.Exclude.SubjectTerms = canonicalStrings(parsed.Exclude.SubjectTerms)
+	canonical.Exclude.Labels = canonicalStrings(parsed.Exclude.Labels)
+	canonical.Exclude.Filenames = canonicalStrings(parsed.Exclude.Filenames)
+	canonical.Exclude.ListIDs = canonicalStrings(parsed.Exclude.ListIDs)
+	canonical.Exclude.AccountAddrs = canonicalStrings(parsed.Exclude.AccountAddrs)
+	canonical.Exclude.ReceivedAddrs = canonicalStrings(parsed.Exclude.ReceivedAddrs)
+	canonical.Exclude.MessageTypes = canonicalStrings(parsed.Exclude.MessageTypes)
+	slices.Sort(canonical.Exclude.ConversationIDs)
+	canonical.Exclude.ConversationIDs = slices.Compact(canonical.Exclude.ConversationIDs)
+	canonical.Exclude.BeforeDate = nil
+	canonical.Exclude.AfterDate = nil
 	canonical.Alternatives = slices.Clone(parsed.Alternatives)
 	for i, alternative := range parsed.Alternatives {
 		canonical.Alternatives[i] = canonicalizeParsedExploreQuery(alternative)

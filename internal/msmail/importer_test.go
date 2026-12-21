@@ -2,7 +2,9 @@ package msmail
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -39,17 +41,22 @@ type fakeGraph struct {
 	gone       map[string]bool     // folder IDs whose every delta answers 410
 	version    map[string]int      // message ID -> content version
 	categories map[string][]string // present entries are authoritative category snapshots
+	read       map[string]bool     // present entries are the message's isRead
+	// omitReadInDelta answers delta pages without isRead, as cursors created
+	// before isRead was selected do.
+	omitReadInDelta bool
 
-	withAttachment map[string]bool   // message IDs whose MIME carries a file
-	shifted        map[string]bool   // message IDs whose file moves to another part
-	attachmentBody map[string]string // message ID -> base64 file content
-	broken         map[string]bool   // message IDs whose MIME does not parse
-	goneOnValue    map[string]bool   // message IDs deleted just before their $value
-	badLookup      map[string]bool   // message IDs whose metadata lookup answers 400
-	badValue       map[string]bool   // message IDs whose $value answers 400
-	attachDir      string            // attachments directory; a fresh one when empty
-	throttle       bool              // answer the next $value with 429 once
-	denied         bool              // answer move and permanentDelete with 403
+	withAttachment map[string]bool      // message IDs whose MIME carries a file
+	shifted        map[string]bool      // message IDs whose file moves to another part
+	attachmentBody map[string]string    // message ID -> base64 file content
+	broken         map[string]bool      // message IDs whose MIME does not parse
+	goneOnValue    map[string]bool      // message IDs deleted just before their $value
+	badLookup      map[string]bool      // message IDs whose metadata lookup answers 400
+	lookupErr      map[string]httpError // message IDs whose metadata lookup returns a custom error
+	badValue       map[string]bool      // message IDs whose $value answers 400
+	attachDir      string               // attachments directory; a fresh one when empty
+	throttle       bool                 // answer the next $value with 429 once
+	denied         bool                 // answer move and permanentDelete with 403
 	pageSize       int
 	stopAt         int    // fail the delta page at this skip offset, when non-zero
 	stopStatus     int    // HTTP status returned by stopAt
@@ -63,6 +70,11 @@ type fakeGraph struct {
 
 // change records a message and the folder it was in before the change.
 type change struct{ id, from string }
+
+type httpError struct {
+	status int
+	body   string
+}
 
 func newFakeGraph(t *testing.T) *fakeGraph {
 	t.Helper()
@@ -182,6 +194,11 @@ func (f *fakeGraph) serve(w http.ResponseWriter, r *http.Request) {
 		f.write(w, r)
 	case strings.HasPrefix(p, "/me/messages/"):
 		id := strings.TrimPrefix(p, "/me/messages/")
+		if herr, ok := f.lookupErr[id]; ok {
+			w.WriteHeader(herr.status)
+			_, _ = w.Write([]byte(herr.body))
+			return
+		}
 		if f.badLookup[id] {
 			http.Error(w, "bad lookup", http.StatusBadRequest)
 			return
@@ -195,8 +212,14 @@ func (f *fakeGraph) serve(w http.ResponseWriter, r *http.Request) {
 		if f.categories != nil {
 			assert.Contains(f.t, strings.Split(q.Get("$select"), ","), "categories")
 		}
+		if f.read != nil {
+			assert.Contains(f.t, strings.Split(q.Get("$select"), ","), "isRead")
+		}
 		if categories, ok := f.categories[id]; ok {
 			item["categories"] = categories
+		}
+		if read, ok := f.read[id]; ok {
+			item["isRead"] = read
 		}
 		f.writeJSON(w, item)
 	default:
@@ -245,6 +268,10 @@ func (f *fakeGraph) delta(w http.ResponseWriter, folder string, q map[string][]s
 	if f.categories != nil && get("token") == "" && get("skip") == "" {
 		assert.Contains(f.t, strings.Split(get("$select"), ","), "categories")
 	}
+	// Rounds follow opaque links, which carry the fields their walk selected.
+	if f.read != nil && get("token") == "" && get("skip") == "" {
+		assert.Contains(f.t, strings.Split(get("$select"), ","), "isRead")
+	}
 	if id := f.changeOnWalk; id != "" && get("token") == "" && get("skip") == "" {
 		f.changeOnWalk = ""
 		f.version[id]++
@@ -288,6 +315,9 @@ func (f *fakeGraph) delta(w http.ResponseWriter, folder string, q map[string][]s
 				if categories, ok := f.categories[id]; ok {
 					item["categories"] = categories
 				}
+				if read, ok := f.read[id]; ok && !f.omitReadInDelta {
+					item["isRead"] = read
+				}
 				out = append(out, item)
 			} else {
 				out = append(out, map[string]any{"id": id, "@removed": map[string]any{"reason": "deleted"}})
@@ -321,6 +351,9 @@ func (f *fakeGraph) delta(w http.ResponseWriter, folder string, q map[string][]s
 		if categories, ok := f.categories[id]; ok {
 			item["categories"] = categories
 		}
+		if read, ok := f.read[id]; ok {
+			item["isRead"] = read
+		}
 		out = append(out, item)
 	}
 	resp := map[string]any{"value": out}
@@ -339,13 +372,13 @@ func (f *fakeGraph) sync(t *testing.T, st *store.Store) (*Summary, error) {
 	if dir == "" {
 		dir = f.t.TempDir()
 	}
-	return Import(context.Background(), st, c, Options{Email: "me@example.com", AttachmentsDir: dir}, slog.Default())
+	return Import(t.Context(), st, c, Options{Email: "me@example.com", AttachmentsDir: dir}, slog.Default())
 }
 
 // state returns message ID -> "folder label name" or "deleted".
 func state(t *testing.T, st *store.Store) map[string]string {
 	t.Helper()
-	rows, err := st.DB().Query(`
+	rows, err := st.DB().QueryContext(t.Context(), `
 		SELECT m.source_message_id, COALESCE(l.name, ''), m.deleted_from_source_at IS NOT NULL
 		FROM messages m
 		LEFT JOIN message_labels ml ON ml.message_id = m.id
@@ -386,11 +419,11 @@ func TestImportFirstSyncThenNoChange(t *testing.T) {
 	assert.EqualValues(5, f.mimeCalls.Load(), "four downloads plus one 429")
 
 	var labelType string
-	require.NoError(st.DB().QueryRow(`SELECT label_type FROM labels WHERE source_label_id = 'inbox'`).Scan(&labelType))
+	require.NoError(st.DB().QueryRowContext(t.Context(), `SELECT label_type FROM labels WHERE source_label_id = 'inbox'`).Scan(&labelType))
 	assert.Equal("system", labelType)
 
 	var synced bool
-	require.NoError(st.DB().QueryRow(`SELECT last_sync_at IS NOT NULL FROM sources`).Scan(&synced))
+	require.NoError(st.DB().QueryRowContext(t.Context(), `SELECT last_sync_at IS NOT NULL FROM sources`).Scan(&synced))
 	assert.True(synced, "a completed sync sets last_sync_at")
 
 	f.mimeCalls.Store(0)
@@ -474,7 +507,7 @@ func TestImportExpiredTokenWalksAgain(t *testing.T) {
 // snippets returns message ID -> snippet, the stored body start.
 func snippets(t *testing.T, st *store.Store) map[string]string {
 	t.Helper()
-	rows, err := st.DB().Query(`SELECT source_message_id, COALESCE(snippet, '') FROM messages`)
+	rows, err := st.DB().QueryContext(t.Context(), `SELECT source_message_id, COALESCE(snippet, '') FROM messages`)
 	require.NoError(t, err)
 	defer func() { _ = rows.Close() }()
 	out := map[string]string{}
@@ -509,7 +542,7 @@ func TestImportRefreshesChangedMessages(t *testing.T) {
 	require.NoError(err)
 	assert.Equal(2, sum.Updated)
 	var runUpdated int64
-	require.NoError(st.DB().QueryRow(`SELECT messages_updated FROM sync_runs ORDER BY id DESC LIMIT 1`).Scan(&runUpdated))
+	require.NoError(st.DB().QueryRowContext(t.Context(), `SELECT messages_updated FROM sync_runs ORDER BY id DESC LIMIT 1`).Scan(&runUpdated))
 	assert.EqualValues(2, runUpdated)
 	assert.EqualValues(2, f.mimeCalls.Load())
 	assert.Equal(map[string]string{"d1": "body d1 v1", "m1": "body m1 v1"}, snippets(t, st))
@@ -546,7 +579,7 @@ func TestImportRefreshReplacesAttachments(t *testing.T) {
 func attachments(t *testing.T, st *store.Store) [2]int {
 	t.Helper()
 	var rows, count int
-	require.NoError(t, st.DB().QueryRow(st.Rebind(`
+	require.NoError(t, st.DB().QueryRowContext(t.Context(), st.Rebind(`
 		SELECT (SELECT COUNT(*) FROM attachments a WHERE a.message_id = m.id), m.attachment_count
 		FROM messages m WHERE m.source_message_id = 'm1'`)).Scan(&rows, &count))
 	return [2]int{rows, count}
@@ -621,18 +654,39 @@ func TestImportStoreFailureDoesNotAdvanceCursor(t *testing.T) {
 	f := newFakeGraph(t)
 	f.put("m1", "inbox")
 	f.put("m2", "inbox")
-	_, err := st.DB().Exec(`CREATE TRIGGER fail_m2 BEFORE INSERT ON messages
+	_, err := st.DB().ExecContext(t.Context(), `CREATE TRIGGER fail_m2 BEFORE INSERT ON messages
 		WHEN NEW.source_message_id = 'm2' BEGIN SELECT RAISE(ABORT, 'boom'); END`)
 	require.NoError(err)
 
 	_, err = f.sync(t, st)
 	require.Error(err)
+	assert.Equal(int64(1), unresolvedTotal(t, st))
 
-	_, err = st.DB().Exec(`DROP TRIGGER fail_m2`)
+	_, err = st.DB().ExecContext(t.Context(), `DROP TRIGGER fail_m2`)
 	require.NoError(err)
 	_, err = f.sync(t, st)
 	require.NoError(err)
 	assert.Equal(map[string]string{"m1": "Inbox", "m2": "Inbox"}, state(t, st))
+	assert.Zero(unresolvedTotal(t, st))
+}
+
+func TestImportStoreFailureThenMessageDisappears(t *testing.T) {
+	testutil.SkipIfPostgres(t, "uses a SQLite trigger to fail one insert")
+	st := testutil.NewTestStore(t)
+	f := newFakeGraph(t)
+	f.put("m1", "inbox")
+	_, err := st.DB().ExecContext(t.Context(), `CREATE TRIGGER fail_m1 BEFORE INSERT ON messages
+		WHEN NEW.source_message_id = 'm1' BEGIN SELECT RAISE(ABORT, 'boom'); END`)
+	require.NoError(t, err)
+	_, err = f.sync(t, st)
+	require.Error(t, err)
+	require.Equal(t, int64(1), unresolvedTotal(t, st))
+	_, err = st.DB().ExecContext(t.Context(), `DROP TRIGGER fail_m1`)
+	require.NoError(t, err)
+	f.remove("m1")
+	_, err = f.sync(t, st)
+	require.NoError(t, err)
+	assert.Zero(t, unresolvedTotal(t, st))
 }
 
 // A walk after an expired cursor that is interrupted starts over on the next
@@ -722,7 +776,7 @@ func TestImportRefreshRetriesChangedPartNotWritten(t *testing.T) {
 func attachmentKey(t *testing.T, st *store.Store) string {
 	t.Helper()
 	var key string
-	require.NoError(t, st.DB().QueryRow(st.Rebind(`
+	require.NoError(t, st.DB().QueryRowContext(t.Context(), st.Rebind(`
 		SELECT a.source_part_key FROM attachments a JOIN messages m ON m.id = a.message_id
 		WHERE m.source_message_id = 'm1'`)).Scan(&key))
 	return key
@@ -731,10 +785,108 @@ func attachmentKey(t *testing.T, st *store.Store) string {
 func attachmentHash(t *testing.T, st *store.Store) string {
 	t.Helper()
 	var hash string
-	require.NoError(t, st.DB().QueryRow(st.Rebind(`
+	require.NoError(t, st.DB().QueryRowContext(t.Context(), st.Rebind(`
 		SELECT a.content_hash FROM attachments a JOIN messages m ON m.id = a.message_id
 		WHERE m.source_message_id = 'm1'`)).Scan(&hash))
 	return hash
+}
+
+// Storing a message's content settles its earlier failure without a retry marker.
+func TestImportStoredMessageSettlesFailureWithoutRetryMarker(t *testing.T) {
+	st := testutil.NewTestStore(t)
+	f := newFakeGraph(t)
+	_, err := f.sync(t, st)
+	require.NoError(t, err)
+	var sourceID int64
+	require.NoError(t, st.DB().QueryRowContext(t.Context(), `SELECT id FROM sources`).Scan(&sourceID))
+	run, err := st.StartSync(sourceID, "incremental")
+	require.NoError(t, err)
+	require.NoError(t, st.RecordSyncRunItemContext(t.Context(), store.SyncRunItem{SyncRunID: run, SourceMessageID: "m1", Phase: "fetch", Status: store.SyncRunItemStatusError, ErrorKind: "msmail_attachment"}))
+	// m2 failed to download, then the server deleted it.
+	require.NoError(t, st.RecordSyncRunItemContext(t.Context(), store.SyncRunItem{SyncRunID: run, SourceMessageID: "m2", Phase: "fetch", Status: store.SyncRunItemStatusError, ErrorKind: "msmail_download"}))
+	require.NoError(t, st.CompleteSync(run, ""))
+	require.Equal(t, int64(2), unresolvedTotal(t, st))
+	f.put("m1", "inbox")
+	_, err = f.sync(t, st)
+	require.NoError(t, err)
+	assert.Zero(t, unresolvedTotal(t, st))
+}
+
+// A file import's failure on the same source stays listed through Microsoft syncs.
+func TestImportLeavesFileImportFailures(t *testing.T) {
+	st := testutil.NewTestStore(t)
+	f := newFakeGraph(t)
+	_, err := f.sync(t, st)
+	require.NoError(t, err)
+	var sourceID int64
+	require.NoError(t, st.DB().QueryRowContext(t.Context(), `SELECT id FROM sources`).Scan(&sourceID))
+	run, err := st.StartSync(sourceID, "import-mbox")
+	require.NoError(t, err)
+	require.NoError(t, st.RecordSyncRunItemContext(t.Context(), store.SyncRunItem{SyncRunID: run, SourceMessageID: `mbox:"/mail/export.mbox"#1`, Phase: "ingest", Status: store.SyncRunItemStatusError, ErrorKind: "mbox_too_large"}))
+	require.NoError(t, st.FailSync(run, "completed with 1 errors"))
+	sum, err := f.sync(t, st)
+	require.NoError(t, err)
+	assert.Zero(t, sum.Errors)
+	assert.Equal(t, int64(1), unresolvedTotal(t, st))
+}
+
+// A download failure without a retry marker settles when the download finds the message gone.
+func TestImportMarkerlessFailureSettlesWhenDownloadFindsMessageGone(t *testing.T) {
+	st := testutil.NewTestStore(t)
+	f := newFakeGraph(t)
+	_, err := f.sync(t, st)
+	require.NoError(t, err)
+	var sourceID int64
+	require.NoError(t, st.DB().QueryRowContext(t.Context(), `SELECT id FROM sources`).Scan(&sourceID))
+	run, err := st.StartSync(sourceID, "incremental")
+	require.NoError(t, err)
+	require.NoError(t, st.RecordSyncRunItemContext(t.Context(), store.SyncRunItem{SyncRunID: run, SourceMessageID: "m1", Phase: "fetch", Status: store.SyncRunItemStatusError, ErrorKind: "msmail_download"}))
+	require.NoError(t, st.CompleteSync(run, ""))
+	f.put("m1", "inbox")
+	f.goneOnValue["m1"] = true
+	_, err = f.sync(t, st)
+	require.NoError(t, err)
+	assert.Zero(t, unresolvedTotal(t, st))
+}
+
+// An archived message keeps its attachment failure after the provider removes it.
+func TestImportAttachmentFailureOutlivesRemovedMessage(t *testing.T) {
+	st := testutil.NewTestStore(t)
+	f := newFakeGraph(t)
+	blocker := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(blocker, nil, 0o600))
+	f.attachDir = filepath.Join(blocker, "attachments") // cannot be created
+	f.withAttachment["m1"] = true
+	f.put("m1", "inbox")
+	_, err := f.sync(t, st)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), unresolvedTotal(t, st))
+	f.remove("m1")
+	_, err = f.sync(t, st)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), unresolvedTotal(t, st))
+}
+
+// A failure for a message removed from the archive settles once the provider removes it too.
+func TestImportAttachmentFailureSettlesWhenLocallyRemovedMessageIsGone(t *testing.T) {
+	st := testutil.NewTestStore(t)
+	f := newFakeGraph(t)
+	blocker := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(blocker, nil, 0o600))
+	f.attachDir = filepath.Join(blocker, "attachments") // cannot be created
+	f.withAttachment["m1"] = true
+	f.put("m1", "inbox")
+	_, err := f.sync(t, st)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), unresolvedTotal(t, st))
+	_, err = st.DB().ExecContext(t.Context(), `DELETE FROM messages WHERE source_message_id = 'm1'`)
+	require.NoError(t, err)
+	f.remove("m1")
+	for range 2 {
+		_, err = f.sync(t, st)
+		require.NoError(t, err)
+		assert.Zero(t, unresolvedTotal(t, st))
+	}
 }
 
 // A new message whose attachment cannot be written is downloaded again on the
@@ -753,14 +905,21 @@ func TestImportNewMessageAttachmentWriteFails(t *testing.T) {
 	require.NoError(err)
 	assert.Equal(1, sum.Errors)
 	assert.Equal([2]int{0, 0}, attachments(t, st))
+	assert.Equal(int64(1), unresolvedTotal(t, st))
+	f.badValue["m1"] = true
+	_, err = f.sync(t, st)
+	require.NoError(err)
+	assert.Equal(int64(1), unresolvedTotal(t, st), "a failed download keeps the attachment failure")
+	f.badValue["m1"] = false
 
 	f.attachDir = ""
 	f.expired["inbox"] = true // the next sync walks, and a walk skips known messages
 	_, err = f.sync(t, st)
 	require.NoError(err)
 	assert.Equal([2]int{1, 1}, attachments(t, st))
+	assert.Zero(unresolvedTotal(t, st))
 	var hasDate bool
-	require.NoError(st.DB().QueryRow(`SELECT internal_date IS NOT NULL FROM messages WHERE source_message_id = 'm1'`).Scan(&hasDate))
+	require.NoError(st.DB().QueryRowContext(t.Context(), `SELECT internal_date IS NOT NULL FROM messages WHERE source_message_id = 'm1'`).Scan(&hasDate))
 	assert.True(hasDate, "the retry keeps the receipt time")
 }
 
@@ -845,7 +1004,7 @@ func TestImportRecreatedFolderReconcilesOldMessages(t *testing.T) {
 	require.NoError(err)
 	assert.Equal(map[string]string{"m1": "deleted", "m2": "Inbox", "m3": "Projects"}, state(t, st))
 	var sourceLabelID string
-	require.NoError(st.DB().QueryRow(`SELECT source_label_id FROM labels WHERE name = 'Projects'`).Scan(&sourceLabelID))
+	require.NoError(st.DB().QueryRowContext(t.Context(), `SELECT source_label_id FROM labels WHERE name = 'Projects'`).Scan(&sourceLabelID))
 	assert.Equal("new", sourceLabelID, "the new folder took over the old label")
 }
 
@@ -939,6 +1098,11 @@ func TestImportDownloadFailureDoesNotBlockAccount(t *testing.T) {
 			sum, err := f.sync(t, st)
 			require.NoError(err)
 			assert.Equal(1, sum.Errors)
+			wantUnresolved := int64(1)
+			if archived {
+				wantUnresolved = 0
+			}
+			assert.Equal(wantUnresolved, unresolvedTotal(t, st), "an older copy of the message is archived")
 			assert.Equal("Archive", state(t, st)["good2"])
 			assert.Equal("Inbox", state(t, st)["good1"])
 
@@ -961,6 +1125,7 @@ func TestImportDownloadFailureDoesNotBlockAccount(t *testing.T) {
 			sum, err = f.sync(t, st)
 			require.NoError(err)
 			assert.Zero(sum.Errors)
+			assert.Zero(unresolvedTotal(t, st))
 			assert.Equal("Archive", state(t, st)["bad"])
 			want := "body bad v0"
 			if archived {
@@ -968,7 +1133,7 @@ func TestImportDownloadFailureDoesNotBlockAccount(t *testing.T) {
 			}
 			assert.Equal(want, snippets(t, st)["bad"])
 			var hasDate bool
-			require.NoError(st.DB().QueryRow(`SELECT internal_date IS NOT NULL FROM messages WHERE source_message_id = 'bad'`).Scan(&hasDate))
+			require.NoError(st.DB().QueryRowContext(t.Context(), `SELECT internal_date IS NOT NULL FROM messages WHERE source_message_id = 'bad'`).Scan(&hasDate))
 			assert.True(hasDate)
 
 			f.mimeCalls.Store(0)
@@ -1022,7 +1187,7 @@ func TestImportRetryDeletionErrorKeepsMarker(t *testing.T) {
 	require.Error(err)
 
 	f.goneOnValue["m1"] = true
-	_, err = st.DB().Exec(`CREATE TRIGGER reject_delete BEFORE UPDATE OF deleted_from_source_at ON messages
+	_, err = st.DB().ExecContext(t.Context(), `CREATE TRIGGER reject_delete BEFORE UPDATE OF deleted_from_source_at ON messages
  WHEN NEW.source_message_id = 'm1' BEGIN SELECT RAISE(ABORT, 'deletion failed'); END`)
 	require.NoError(err)
 	sum, err := f.sync(t, st)
@@ -1033,4 +1198,365 @@ func TestImportRetryDeletionErrorKeepsMarker(t *testing.T) {
 	var cursors map[string]string
 	require.NoError(json.Unmarshal([]byte(run.CursorBefore.String), &cursors))
 	assert.Equal(t, "inbox", cursors["retry:m1"])
+}
+
+func TestImportObservesProviderMailboxState(t *testing.T) {
+	requirements := require.New(t)
+	assertions := assert.New(t)
+
+	st := testutil.NewTestStore(t)
+	f := newFakeGraph(t)
+	f.read = map[string]bool{"mail-unread": false, "mail-read": true}
+	f.put("mail-unread", "inbox")
+	f.put("mail-read", "archive")
+	f.put("mail-unknown", "inbox")
+	_, err := f.sync(t, st)
+	requirements.NoError(err)
+	var sourceID int64
+	requirements.NoError(st.DB().QueryRowContext(t.Context(), "SELECT id FROM sources WHERE source_type='msmail'").Scan(&sourceID))
+	ids, err := st.MessageExistsBatch(sourceID, []string{"mail-unread", "mail-read", "mail-unknown"})
+	requirements.NoError(err)
+	for _, tc := range []struct{ id, inbox, read string }{{"mail-unread", "inbox", "unread"}, {"mail-read", "outside", "read"}, {"mail-unknown", "inbox", "unknown"}} {
+		gotInbox, gotRead := providerMailboxState(t, st, ids[tc.id])
+		assertions.Equal(tc.inbox, gotInbox)
+		assertions.Equal(tc.read, gotRead)
+	}
+	f.read["mail-unread"] = true
+	f.put("mail-unread", "inbox")
+	_, err = f.sync(t, st)
+	requirements.NoError(err)
+	_, gotRead := providerMailboxState(t, st, ids["mail-unread"])
+	assertions.Equal("read", gotRead)
+}
+
+func TestProviderMailboxUpgradeCategoryCursors(t *testing.T) {
+	requirements := require.New(t)
+	assertions := assert.New(t)
+
+	st := testutil.NewTestStore(t)
+	f := newFakeGraph(t)
+	f.read = map[string]bool{"old-mail": false}
+	f.put("old-mail", "inbox")
+	initial, err := f.sync(t, st)
+	requirements.NoError(err)
+	run, err := st.GetLastSuccessfulSync(initial.SourceID)
+	requirements.NoError(err)
+	legacy := strings.ReplaceAll(run.CursorAfter.String, categoryDeltaPrefix, "categories-v1:")
+	syncID, err := st.StartSync(initial.SourceID, SourceType)
+	requirements.NoError(err)
+	requirements.NoError(st.ScopedToSync(initial.SourceID, syncID).CompleteSyncAndPreserveSourceCursorContext(t.Context(), syncID, initial.SourceID, legacy))
+	_, err = st.DB().ExecContext(t.Context(), "DELETE FROM provider_mailbox_observations")
+	requirements.NoError(err)
+	f.read["old-mail"] = true
+	f.put("old-mail", "inbox") // pending on the legacy cursor after the replacement walk
+	f.omitReadInDelta = true
+	downloads := f.mimeCalls.Load()
+	_, err = f.sync(t, st)
+	requirements.NoError(err)
+	assertions.Equal(downloads+1, f.mimeCalls.Load(), "only the pending legacy delta refreshes MIME")
+	ids, err := st.MessageExistsBatch(initial.SourceID, []string{"old-mail"})
+	requirements.NoError(err)
+	gotInbox, gotRead := providerMailboxState(t, st, ids["old-mail"])
+	assertions.Equal("inbox", gotInbox)
+	assertions.Equal("read", gotRead, "the legacy response must not erase isRead from the replacement walk")
+}
+
+// providerMailboxState reads a message's provider state the way the Explore
+// cache projects it, reporting a missing row as unknown.
+func providerMailboxState(t *testing.T, st *store.Store, id int64) (inbox, read string) {
+	t.Helper()
+	err := st.DB().QueryRowContext(t.Context(), st.Rebind(
+		"SELECT inbox_state, read_state FROM ("+store.MailboxStateSelectSQL("")+") state WHERE message_id = ?"), id,
+	).Scan(&inbox, &read)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "unknown", "unknown"
+	}
+	require.NoError(t, err)
+	return inbox, read
+}
+
+func TestImportSavesObservationsFromTheLastWalkEnd(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewTestStore(t)
+	f := newFakeGraph(t)
+	f.read = map[string]bool{"moved-mail": false}
+	f.put("moved-mail", "archive")
+	initial, err := f.sync(t, st)
+	require.NoError(err)
+	ids, err := st.MessageExistsBatchContext(t.Context(), initial.SourceID, []string{"moved-mail"})
+	require.NoError(err)
+	_, read := providerMailboxState(t, st, ids["moved-mail"])
+	require.Equal("unread", read)
+
+	// Only the walk-end lookup of the last folder sees this move: the message
+	// leaves for a folder the sync does not list.
+	f.read["moved-mail"] = true
+	f.put("moved-mail", "elsewhere")
+	f.expired["archive"] = true
+	_, err = f.sync(t, st)
+	require.NoError(err)
+	inbox, read := providerMailboxState(t, st, ids["moved-mail"])
+	assert.Equal("outside", inbox)
+	assert.Equal("read", read)
+}
+
+// A retried message's marker stays until its observation is saved, so a sync
+// that fails after the retry stores it still replays the retry.
+func TestImportRetryKeepsMarkerUntilObservationSaved(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewTestStore(t)
+	f := newFakeGraph(t)
+	f.folders = append(f.folders, "old")
+	f.read = map[string]bool{"retried": false, "stale": true}
+	f.put("stale", "old")
+	initial, err := f.sync(t, st)
+	require.NoError(err)
+
+	// The marker exists only in this interrupted run's checkpoint. The Inbox
+	// cursor moves past the message before the archive round fails.
+	f.badValue["retried"] = true
+	f.put("retried", "inbox")
+	f.put("a", "archive")
+	f.put("b", "archive")
+	f.put("c", "archive")
+	f.stopAt, f.stopInDelta = 2, true
+	_, err = f.sync(t, st)
+	require.Error(err)
+
+	// The retry stores the message, then retiring "old" fails.
+	f.badValue["retried"] = false
+	f.folders = []string{"inbox", "archive"}
+	f.badLookup = map[string]bool{"stale": true}
+	_, err = f.sync(t, st)
+	require.ErrorContains(err, "retire removed folder")
+	run, err := st.GetLatestCheckpointedSync(initial.SourceID)
+	require.NoError(err)
+	require.NotNil(run)
+	var cursors map[string]string
+	require.NoError(json.Unmarshal([]byte(run.CursorBefore.String), &cursors))
+	assert.Equal("inbox", cursors["retry:retried"])
+
+	f.badLookup = nil
+	_, err = f.sync(t, st)
+	require.NoError(err)
+	ids, err := st.MessageExistsBatchContext(t.Context(), initial.SourceID, []string{"retried"})
+	require.NoError(err)
+	require.NotZero(ids["retried"])
+	inbox, read := providerMailboxState(t, st, ids["retried"])
+	assert.Equal("inbox", inbox)
+	assert.Equal("unread", read)
+}
+
+// A removed folder's cursor stays until the observations its retirement
+// queued are saved. Otherwise a failed save loses the only replay of where
+// its messages went.
+func TestImportRetiredFolderKeepsCursorUntilObservationSaved(t *testing.T) {
+	testutil.SkipIfPostgres(t, "uses a SQLite trigger to fail an observation write")
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewTestStore(t)
+	f := newFakeGraph(t)
+	initial, err := f.sync(t, st)
+	require.NoError(err)
+
+	// The "old" cursor exists only in this interrupted run's checkpoint.
+	f.read = map[string]bool{"moved": false}
+	f.folders = append(f.folders, "old", "later")
+	f.put("moved", "old")
+	for _, id := range []string{"l1", "l2", "l3"} {
+		f.put(id, "later")
+	}
+	f.stopAt = 2
+	_, err = f.sync(t, st)
+	require.Error(err)
+	ids, err := st.MessageExistsBatchContext(t.Context(), initial.SourceID, []string{"moved"})
+	require.NoError(err)
+	require.NotZero(ids["moved"])
+	_, read := providerMailboxState(t, st, ids["moved"])
+	require.Equal("unread", read)
+
+	// "old" is removed; its message was read and moved to an unlisted folder.
+	// Saving that observation fails once.
+	f.folders = []string{"inbox", "archive", "later"}
+	f.read["moved"] = true
+	f.folder["moved"] = "elsewhere"
+	_, err = st.DB().ExecContext(t.Context(), fmt.Sprintf(`CREATE TRIGGER reject_observation BEFORE UPDATE ON provider_mailbox_observations
+ WHEN NEW.message_id = %d BEGIN SELECT RAISE(ABORT, 'observation failed'); END`, ids["moved"]))
+	require.NoError(err)
+	_, err = f.sync(t, st)
+	require.ErrorContains(err, "observation failed")
+	run, err := st.GetLatestCheckpointedSync(initial.SourceID)
+	require.NoError(err)
+	require.NotNil(run)
+	var cursors map[string]string
+	require.NoError(json.Unmarshal([]byte(run.CursorBefore.String), &cursors))
+	assert.Contains(cursors, "old")
+
+	_, err = st.DB().ExecContext(t.Context(), `DROP TRIGGER reject_observation`)
+	require.NoError(err)
+	_, err = f.sync(t, st)
+	require.NoError(err)
+	inbox, read := providerMailboxState(t, st, ids["moved"])
+	assert.Equal("outside", inbox)
+	assert.Equal("read", read)
+}
+
+func unresolvedTotal(t *testing.T, st *store.Store) int64 {
+	t.Helper()
+	var sourceID, total int64
+	require.NoError(t, st.DB().QueryRowContext(t.Context(), `SELECT id FROM sources`).Scan(&sourceID))
+	unresolvedSummary, err := st.SummarizeUnresolved(t.Context(), sourceID)
+	require.NoError(t, err)
+	groups := unresolvedSummary.Groups
+	for _, group := range groups {
+		total += group.Count
+	}
+	return total
+}
+
+const hiddenRecoverableItem403Body = `{"error":{"code":"ErrorAccessDenied","message":"Access is denied. Check credentials and try again., The store ID provided isn't an ID of an item.","innerError":{"type":"Microsoft.Mapi.MapiExceptionNoAccess"}}}`
+
+// When Outlook purges a message into a hidden Recoverable Items folder that
+// delegated Mail.Read cannot open, Graph returns 403 ErrorAccessDenied with
+// "The store ID provided isn't an ID of an item." during reconcileWalk. The
+// message must be marked deleted, the folder's delta link saved, and later
+// folders synced.
+func TestImportReconcileWalkTreatsHiddenRecoverableItem403AsDeleted(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewTestStore(t)
+	f := newFakeGraph(t)
+	f.folders = []string{"inbox", "deleteditems", "sentitems"}
+	f.put("m1", "deleteditems")
+	f.put("m2", "deleteditems")
+	f.put("s1", "sentitems")
+	_, err := f.sync(t, st)
+	require.NoError(err)
+
+	// m2 leaves Deleted Items for a hidden Recoverable Items folder while the
+	// folder's delta token expires, and a new message arrives in Sent Items.
+	f.remove("m2")
+	f.lookupErr = map[string]httpError{
+		"m2": {status: http.StatusForbidden, body: hiddenRecoverableItem403Body},
+	}
+	f.expired["deleteditems"] = true
+	f.put("s2", "sentitems")
+
+	sum, err := f.sync(t, st)
+	require.NoError(err)
+	assert.Equal(1, sum.Deleted)
+	assert.Equal(1, sum.Added)
+	assert.Equal(map[string]string{
+		"m1": "Deleteditems",
+		"m2": "deleted",
+		"s1": "Sentitems",
+		"s2": "Sentitems",
+	}, state(t, st))
+
+	// Deleted Items must have saved its new delta link instead of walking again.
+	f.walkStarts.Store(0)
+	_, err = f.sync(t, st)
+	require.NoError(err)
+	assert.Zero(f.walkStarts.Load())
+}
+
+// Incremental @removed lookups and retryMessages treat a hidden Recoverable
+// Items 403 the same way as a 404.
+func TestImportHiddenRecoverableItem403InDeltaAndRetry(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewTestStore(t)
+	f := newFakeGraph(t)
+	f.put("m1", "inbox")
+	f.put("retry1", "inbox")
+	f.badValue["retry1"] = true
+	sum, err := f.sync(t, st)
+	require.NoError(err)
+	require.Equal(1, sum.Errors)
+	require.Equal(int64(1), unresolvedTotal(t, st))
+
+	f.remove("m1")
+	f.remove("retry1")
+	f.lookupErr = map[string]httpError{
+		"m1":     {status: http.StatusForbidden, body: hiddenRecoverableItem403Body},
+		"retry1": {status: http.StatusForbidden, body: hiddenRecoverableItem403Body},
+	}
+	sum, err = f.sync(t, st)
+	require.NoError(err)
+	assert.Zero(sum.Errors)
+	assert.Equal(1, sum.Deleted)
+	assert.Zero(unresolvedTotal(t, st))
+	assert.Equal(map[string]string{"m1": "deleted"}, state(t, st))
+}
+
+// Genuine permission 403s (such as a revoked Mail.Read scope or mailbox-wide
+// access denial) and non-403 errors must still abort sync and leave the
+// message unmarked.
+func TestImportGenuinePermission403FailsSync(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    int
+		body      string
+		wantError error
+	}{
+		{
+			name:      "revoked_mail_read",
+			status:    http.StatusForbidden,
+			body:      `{"error":{"code":"ErrorAccessDenied","message":"Access is denied. Check credentials and try again."}}`,
+			wantError: msgraph.ErrForbidden,
+		},
+		{
+			name:      "mailbox_mapi_no_access",
+			status:    http.StatusForbidden,
+			body:      `{"error":{"code":"ErrorAccessDenied","message":"Access is denied. Check credentials and try again., Unable to open message store.","innerError":{"type":"Microsoft.Mapi.MapiExceptionNoAccess"}}}`,
+			wantError: msgraph.ErrForbidden,
+		},
+		{
+			name:      "authorization_request_denied",
+			status:    http.StatusForbidden,
+			body:      `{"error":{"code":"Authorization_RequestDenied","message":"Insufficient privileges to complete the operation."}}`,
+			wantError: msgraph.ErrForbidden,
+		},
+		{
+			name:      "empty_403",
+			status:    http.StatusForbidden,
+			body:      "",
+			wantError: msgraph.ErrForbidden,
+		},
+		{
+			name:   "store_id_message_on_400",
+			status: http.StatusBadRequest,
+			body:   hiddenRecoverableItem403Body,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require := require.New(t)
+			assert := assert.New(t)
+			st := testutil.NewTestStore(t)
+			f := newFakeGraph(t)
+			f.folders = []string{"inbox", "sentitems"}
+			f.put("m1", "inbox")
+			f.put("m2", "inbox")
+			_, err := f.sync(t, st)
+			require.NoError(err)
+
+			f.remove("m2")
+			f.expired["inbox"] = true
+			f.lookupErr = map[string]httpError{
+				"m2": {status: tc.status, body: tc.body},
+			}
+			f.put("s1", "sentitems")
+
+			_, err = f.sync(t, st)
+			require.Error(err)
+			if tc.wantError != nil {
+				require.ErrorIs(err, tc.wantError)
+			}
+			got := state(t, st)
+			assert.Equal("Inbox", got["m2"], "message must not be marked deleted on a permission failure")
+			assert.NotContains(got, "s1", "sync must abort before advancing to later folders")
+		})
+	}
 }

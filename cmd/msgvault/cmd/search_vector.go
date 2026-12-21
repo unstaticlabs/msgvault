@@ -24,6 +24,11 @@ func runHybridSearch(cmd *cobra.Command, queryStr, mode string, explain bool) (r
 		return errors.New("invocation state is unavailable")
 	}
 	logger := state.logger
+	if isRemoteModeFor(state) && len(state.cfg.Remote.CredentialProvider) > 0 {
+		// The helper's bearer covers credentialprovider.ReadOperations, and a
+		// source-scoped archive serves keyword search only.
+		return fmt.Errorf("--mode=%s is not available through a remote with credential_provider; use --mode=fts", mode)
+	}
 	s, _, err := OpenHTTPStore(cmd.Context())
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
@@ -94,6 +99,11 @@ func runHybridSearch(cmd *cobra.Command, queryStr, mode string, explain bool) (r
 	if searchJSON {
 		return outputHybridResultsJSON(resp, explain)
 	}
+	defer func() {
+		for _, hint := range semanticMoreResultsHints(resp) {
+			_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "Hint: "+hint["message"])
+		}
+	}()
 	return outputHybridResultsTable(resp, explain)
 }
 
@@ -124,11 +134,15 @@ func writeHybridResultsTableWidth(out io.Writer, results []daemonclient.CLIHybri
 	if explain {
 		headers = append(headers, "RRF", "BM25", "VEC")
 	}
+	states := searchTableStates(len(results), func(i int) []string { return results[i].Message.Labels })
+	if states != nil {
+		headers = append(headers, "STATE")
+	}
 	if searchShowSnippet {
 		headers = append(headers, "SNIPPET")
 	}
 	rows := make([][]searchTableCell, 0, len(results))
-	for _, r := range results {
+	for i, r := range results {
 		from := r.FromEmail
 		if strings.TrimSpace(from) == "" {
 			from = summaryFromDisplay(r.Message)
@@ -149,6 +163,9 @@ func writeHybridResultsTableWidth(out io.Writer, results []daemonclient.CLIHybri
 				searchTableCell{text: formatOptionalScorePtr(r.BM25Score)},
 				searchTableCell{text: formatOptionalScorePtr(r.VectorScore)},
 			)
+		}
+		if states != nil {
+			row = append(row, searchTableCell{text: states[i]})
 		}
 		if searchShowSnippet {
 			row = append(row, searchTableCell{text: searchSnippetText(r.Message.Snippet)})
@@ -219,6 +236,9 @@ func outputHybridResultsJSON(resp *daemonclient.CLIHybridSearch, explain bool) e
 	if resp.Accelerator != "" {
 		output["accelerator"] = resp.Accelerator
 	}
+	if hints := semanticMoreResultsHints(resp); len(hints) > 0 {
+		output["hints"] = hints
+	}
 	return printJSON(output)
 }
 
@@ -242,4 +262,25 @@ func sortSemanticResultsByDate(results []daemonclient.CLIHybridSearchResult) {
 		}
 		return 0
 	})
+}
+
+func semanticMoreResultsHints(resp *daemonclient.CLIHybridSearch) []map[string]string {
+	if resp.HasMore {
+		return []map[string]string{{"code": "more_available", "message": "more messages match; raise --limit"}}
+	}
+	if resp.RankingLimitReached > 0 {
+		message := fmt.Sprintf("semantic result limit reached; raise vector.search.max_page_size_hybrid above %d", resp.RankingLimitReached)
+		if resp.CandidateLimitReached > 0 {
+			message += fmt.Sprintf(" and vector.search.k_per_signal above %d", resp.CandidateLimitReached)
+		}
+		message += " on the server and restart it, then raise --limit"
+		return []map[string]string{{
+			"code":    "ranking_limit_reached",
+			"message": message,
+		}}
+	}
+	if resp.CandidateLimitReached > 0 {
+		return []map[string]string{{"code": "candidate_limit_reached", "message": fmt.Sprintf("more messages match; raise vector.search.k_per_signal above %d on the server and restart it, then raise --limit", resp.CandidateLimitReached)}}
+	}
+	return nil
 }

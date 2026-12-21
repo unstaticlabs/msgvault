@@ -6,6 +6,7 @@ import type { VirtualAccount } from "./virtualAccount";
 
 export interface CliAccountResponse {
   alias: string;
+  auth_method?: string;
   calendar_coverage?: CalendarCoverage;
   display_name: string;
   email: string;

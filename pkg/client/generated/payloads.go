@@ -34,6 +34,12 @@ type BeginGoogleCardDAVAuthorizationBody = CardDAVGoogleAuthorizeRequest
 
 type CompleteGoogleCardDAVAuthorizationBody = CardDAVGoogleCallbackRequest
 
+type StartGoogleCardDAVSignInBody = CardDAVGoogleSignInRequest
+
+type BeginMicrosoftCardDAVAuthorizationBody = CardDAVMicrosoftAuthorizeRequest
+
+type ReconcileCardDAVParticipantBindingsBody = CardDAVParticipantBindingOptions
+
 type ApproveCardDAVPublicationBody = CardDAVPublicationApprovalRequest
 
 type SyncCardDAVBody = CardDAVSyncRequest
@@ -59,6 +65,10 @@ type PlanCLIDeleteDedupedBody = CliDeleteDedupedPlanRequest
 type PlanCLIDeleteStagedBody = CLIDeleteStagedPlanRequest
 
 type CreateCLIDeletionManifestBody = Manifest
+
+type ExecuteCLIDeletionPurgeBody = CliDeletionPurgeExecuteRequest
+
+type PlanCLIDeletionPurgeBody = CliDeletionPurgePlanRequest
 
 type PlanCLIEmbeddingsBody = CLIEmbeddingsPlanRequest
 
@@ -136,7 +146,13 @@ type RunPersonMatchScoringBody = PersonMatchScoringRequest
 
 type UnlinkIdentityParticipantsBody = IdentityLinkRequest
 
+type ImportHexBody = HexRemoteRequest
+
+type ImportHexRecordingBody = runtime.File
+
 type ImportMeetingBody = MeetingImportRequest
+
+type ImportMessageBody = MessageImportRequest
 
 type ImportMuesliBody = MuesliRemoteRequest
 
@@ -154,11 +170,23 @@ type CreateKataIssueBody = KataIssueCreateRequest
 
 type LinkKataEvidenceBody = KataEvidenceLinkRequest
 
+type SnoozeLoopBody = SnoozeLoopRequest
+
+type StartMailSignInBody = MailSignInRequest
+
+type McpEventsSubscribeBody = MCPEventsSubscribeRequest
+
+type McpEventsUnsubscribeBody = MCPEventsUnsubscribeRequest
+
 type ListMeetingActionItemsBody = MeetingActionsRequest
 
 type GetMeetingContextBody = MeetingContextRequest
 
+type DecideMeetingLinkBody = MeetingDecisionRequest
+
 type GetMeetingMetricsBody = MeetingMetricsRequest
+
+type ArchiveMessageBody = ArchiveChange
 
 type UpdateMessageTagsBody = MessageTagChange
 
@@ -187,6 +215,12 @@ type GetParticipantContextSummaryBody = ExploreHTTPRequest
 type GetParticipantTimelineBody = ExploreHTTPRequest
 
 type CreatePersonBody = CreatePersonRequest
+
+type CreateStandalonePersonBody = PersonCreateInput
+
+type GetDeliveryPolicyBody = DeliveryPolicyQuery
+
+type WriteDeliveryPolicyBody = DeliveryPolicyWrite
 
 type SearchPeopleBody = PersonSearchRequest
 
@@ -267,6 +301,8 @@ type SelectSettingsPeopleInferenceBody = PeopleInferenceSelectionRequest
 type PutSettingsPersonEnrichmentProviderBody = PersonEnrichmentProviderUpdate
 
 type PutSettingsProviderCredentialBody = ProviderCredentialWriteRequest
+
+type PutSourceSyncSettingsBody = MailSyncUpdate
 
 type CaptureTelemetryEventBody = TelemetryEventRequest
 

@@ -1,3 +1,4 @@
+import { Setting } from '@kenn-io/kit-ui';
 import type { ExploreSearchMode } from '../explore/models';
 import type { SearchCoverageResponse as GeneratedSearchCoverageResponse } from '../api/generated/models';
 
@@ -41,45 +42,24 @@ export function parseSearchCoverage(value: unknown): SearchCoverageValue | undef
   return candidate as SearchCoverageValue;
 }
 
-export type SearchModeStorage = Pick<Storage, 'getItem' | 'setItem'>;
-
 export const SEARCH_MODE_PREFERENCE_KEY = 'msgvault-search-mode';
 export const SEARCH_MODES: readonly ExploreSearchMode[] = ['full_text', 'semantic', 'hybrid'];
-
-export function availableSearchModeStorage(): SearchModeStorage | null {
-  try {
-    return typeof localStorage === 'undefined' ? null : localStorage;
-  } catch {
-    return null;
-  }
-}
 
 export function parseSearchMode(value: unknown): ExploreSearchMode | undefined {
   return SEARCH_MODES.includes(value as ExploreSearchMode) ? (value as ExploreSearchMode) : undefined;
 }
 
-export function loadRememberedSearchMode(storage: SearchModeStorage | null): ExploreSearchMode | undefined {
-  try {
-    return parseSearchMode(storage?.getItem(SEARCH_MODE_PREFERENCE_KEY));
-  } catch {
-    return undefined;
-  }
-}
+export const searchModePreference = new Setting<ExploreSearchMode | undefined>(SEARCH_MODE_PREFERENCE_KEY, undefined, { parse: parseSearchMode });
 
-export function rememberSearchMode(mode: ExploreSearchMode, storage: SearchModeStorage | null): void {
-  try {
-    storage?.setItem(SEARCH_MODE_PREFERENCE_KEY, mode);
-  } catch {
-    // Storage may be disabled. URL state remains authoritative for this view.
-  }
+export function rememberSearchMode(mode: ExploreSearchMode): void {
+  searchModePreference.set(mode);
 }
 
 export function resolveInitialSearchMode(
   explicitURLMode: ExploreSearchMode | undefined,
-  storage: SearchModeStorage | null,
   configuredDefault?: ExploreSearchMode,
 ): ExploreSearchMode {
-  return explicitURLMode ?? loadRememberedSearchMode(storage) ?? configuredDefault ?? 'full_text';
+  return explicitURLMode ?? searchModePreference.value ?? configuredDefault ?? 'full_text';
 }
 
 export function explicitSearchModeFromURL(search: string, parameter = 'explore'): ExploreSearchMode | undefined {
@@ -162,4 +142,14 @@ export class VisibleLexicalCountCache {
       if (entry.revision !== revision) this.entries.delete(key);
     }
   }
+}
+
+export function staleSearchMessage(detail: string | undefined): string {
+  if (detail?.endsWith('retry in a moment for the recovery step')) return 'Search recovery is still being checked. Retry in a moment.';
+  if (detail?.endsWith('fix [vector.embed.scope] accounts and restart the daemon')) return 'Check the embedding account scope in Settings and restart.';
+  if (detail?.includes('the configured embedding scope now resolves to ')) return 'The embedding account scope changed. Restart, then rebuild the search index if the new scope is intended.';
+  if (detail?.includes('if this is a one-off account-scoped generation')) return 'Check the embedding account scope in Settings and restart, or rebuild the search index.';
+  return detail?.endsWith('to search with them')
+    ? 'Search by meaning needs a restart to use your saved settings.'
+    : 'The search index needs rebuilding.';
 }

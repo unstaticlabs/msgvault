@@ -83,6 +83,13 @@ var ErrDocbankAttachmentCursorChanged = errors.New("attachment mirror cursor cha
 // docbankAttachmentPageSize bounds the attachment IDs one discovery page examines.
 const docbankAttachmentPageSize = 500
 
+func (s *Store) docbankAttachmentPageLimit() int {
+	if s.docbankAttachmentPageSizeOverride > 0 {
+		return s.docbankAttachmentPageSizeOverride
+	}
+	return docbankAttachmentPageSize
+}
+
 // docbankReceiptChunk bounds the hashes in one receipt query below backend variable limits.
 const docbankReceiptChunk = 512
 
@@ -158,7 +165,7 @@ func (r docbankAttachmentPackResolver) Resolve(ctx context.Context, hash packsto
 	if err != nil || !exists {
 		return packstore.Location{}, err
 	}
-	entry, err := r.store.GetAttachmentPackEntry(hash.String())
+	entry, err := r.store.GetAttachmentPackEntry(ctx, hash.String())
 	if err != nil || entry == nil {
 		return packstore.Location{}, err
 	}
@@ -362,7 +369,7 @@ func (s *Store) SendingDocbankAttachments(ctx context.Context, destination strin
 		WHERE destination_key = ? AND state = 'sending'
 		  AND (next_action_at IS NULL OR next_action_at <= ?)
 		ORDER BY attempts, content_hash
-		LIMIT ?`), destination, s.timestampValue(time.Now().UTC()), docbankAttachmentPageSize)
+		LIMIT ?`), destination, s.timestampValue(time.Now().UTC()), s.docbankAttachmentPageLimit())
 	if err != nil {
 		return nil, fmt.Errorf("read attachment mirror intents: %w", err)
 	}
@@ -460,6 +467,9 @@ func (s *Store) RecordDocbankAttachment(
 	return nil
 }
 
+// docbankRequeueOutcomes are cleared by backfill so processing can be requested again.
+var docbankRequeueOutcomes = []string{"consent", "stale_authority", "pdf_password_required", "rendition_operator_required", "operator_required", "invalid_receipt"}
+
 // RetryDocbankAttachments requeues failures and restarts discovery in one transaction.
 func (s *Store) RetryDocbankAttachments(ctx context.Context, destination string) error {
 	return s.withTxContext(ctx, func(tx *loggedTx) error {
@@ -469,6 +479,12 @@ func (s *Store) RetryDocbankAttachments(ctx context.Context, destination string)
 			SET state = 'sending', reason = '', attempts = 0, next_action_at = NULL
 			WHERE destination_key = ? AND state = 'failed'`, destination); err != nil {
 			return fmt.Errorf("requeue failed attachment mirror deliveries: %w", err)
+		}
+		if _, err := q.Exec(`
+			DELETE FROM docbank_attachment_processing
+			WHERE destination_key = ? AND next_action_at IS NULL
+			  AND outcome IN ('`+strings.Join(docbankRequeueOutcomes, "','")+`')`, destination); err != nil {
+			return fmt.Errorf("requeue recoverable attachment processing outcomes: %w", err)
 		}
 		if _, err := q.Exec(`DELETE FROM archive_metadata WHERE key = ?`, beeperMediaScanKey(destination)); err != nil {
 			return fmt.Errorf("reset attachment mirror discovery: %w", err)
@@ -484,7 +500,7 @@ func (s *Store) RecordDocbankAttachmentRetry(
 	_, err := s.db.ExecContext(ctx, s.Rebind(`
 		UPDATE docbank_attachment_deliveries SET reason = ?, next_action_at = ?
 		WHERE destination_key = ? AND content_hash = ? AND state = 'sending'`),
-		reason, s.timestampValue(time.Now().UTC().Add(beeperMediaRetryDelay)), destination, d.ContentHash)
+		reason, s.timestampValue(time.Now().UTC().Add(BeeperMediaRetryDelay)), destination, d.ContentHash)
 	if err != nil {
 		return fmt.Errorf("record attachment mirror retry: %w", err)
 	}

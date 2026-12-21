@@ -27,6 +27,10 @@ func (nativePermissions) prepareDirectory(path string) error {
 		return err
 	}
 	defer windows.CloseHandle(handle) //nolint:errcheck // ownership check is authoritative
+	return verifyHandleOwner(handle)
+}
+
+func verifyHandleOwner(handle windows.Handle) error {
 	descriptor, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
 	if err != nil {
 		return fmt.Errorf("read credential directory owner: %w", err)
@@ -70,10 +74,14 @@ func (nativePermissions) secureFile(file *os.File) error {
 	if err := file.Chmod(0o600); err != nil {
 		return err
 	}
+	return secureFileACL(file.Name())
+}
+
+func secureFileACL(path string) error {
 	// os.OpenFile and os.CreateTemp do not request WRITE_DAC on Windows, so
 	// their handles cannot publish the owner-only ACL. Reopen the file through
 	// the already secured token directory with the exact security rights needed.
-	handle, err := openSecurityHandle(file.Name(), false, windows.READ_CONTROL|windows.WRITE_DAC)
+	handle, err := openSecurityHandle(path, false, windows.READ_CONTROL|windows.WRITE_DAC)
 	if err != nil {
 		return err
 	}
@@ -129,6 +137,23 @@ func secureOwnerOnlyHandle(handle windows.Handle) error {
 	if err != nil {
 		return fmt.Errorf("get current user SID: %w", err)
 	}
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+		return fmt.Errorf("inspect provider credential handle: %w", err)
+	}
+	access := windows.ACCESS_MASK(windows.GENERIC_ALL)
+	inheritance := uint32(windows.NO_INHERITANCE)
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		// Other stores share the token directory, and their lock files rely on
+		// inheriting owner-only access from the directory. FileAllAccess avoids
+		// Windows splitting an inheritable GENERIC_ALL ACE into two entries.
+		access = fileutil.FileAllAccess
+		inheritance = windows.OBJECT_INHERIT_ACE | windows.CONTAINER_INHERIT_ACE
+	}
+	// Windows stores the SID as an integer address until it builds the ACL.
+	var pinner runtime.Pinner
+	pinner.Pin(user.User.Sid)
+	defer pinner.Unpin()
 	entries := []windows.EXPLICIT_ACCESS{{
 		AccessPermissions: access,
 		AccessMode:        windows.SET_ACCESS,
@@ -192,7 +217,7 @@ func verifyOwnerOnlyHandleForUser(handle windows.Handle, user *windows.SID, allo
 	fullControl := ace.Mask == windows.GENERIC_ALL || ace.Mask == fileutil.FileAllAccess
 	readOnly := allowReadOnly && (ace.Mask == windows.GENERIC_READ || ace.Mask == windows.FILE_GENERIC_READ)
 	if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE || (!fullControl && !readOnly) ||
-		ace.Header.AceFlags&windows.INHERITED_ACE != 0 {
+		ace.Header.AceFlags&(windows.INHERITED_ACE|windows.INHERIT_ONLY_ACE) != 0 {
 		return errors.New("provider credential DACL does not grant the required owner access")
 	}
 	// #nosec G103 -- GetAce supplies an access-allowed ACE whose SidStart is the first word of its contiguous SID.
@@ -326,7 +351,7 @@ func secureExistingCredentialLock(tokenDir string) error {
 	return nil
 }
 
-func withStoreLock(tokenDir string, fn func() error) error {
+func withDirectoryMutex(tokenDir string, fn func(windows.Handle) error) error {
 	// Directory ACL updates can propagate to a writer's unfinished candidate.
 	// Serialize repair and writes before opening the lock file, since creating
 	// that file may itself require repairing the directory's write access.
@@ -361,6 +386,16 @@ func withStoreLock(tokenDir string, fn func() error) error {
 		return fmt.Errorf("unexpected provider credential mutex wait result: %d", status)
 	}
 	defer windows.ReleaseMutex(mutex) //nolint:errcheck // lock result is authoritative
+	return fn(directory)
+}
+
+func withStoreLock(tokenDir string, fn func() error) error {
+	return withDirectoryMutex(tokenDir, func(directory windows.Handle) error {
+		return lockStore(tokenDir, directory, fn)
+	})
+}
+
+func lockStore(tokenDir string, directory windows.Handle, fn func() error) error {
 	// Restore owner inheritance first: a legacy unprotected lock can have
 	// already lost even the access needed to open its security handle.
 	if err := secureOwnerOnlyHandle(directory); err != nil {

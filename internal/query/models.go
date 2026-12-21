@@ -8,8 +8,10 @@ import (
 	"maps"
 	"time"
 
+	"go.kenn.io/msgvault/internal/mailrecords"
 	"go.kenn.io/msgvault/internal/search"
 	"go.kenn.io/msgvault/internal/senderauth"
+	"go.kenn.io/msgvault/internal/senderclass"
 	"go.kenn.io/msgvault/internal/store"
 )
 
@@ -72,12 +74,18 @@ type DeletionTarget struct {
 
 // MessageDetail represents a full message with body and attachments.
 type MessageDetail struct {
-	CalendarState     *store.CalendarEventState `json:"calendar_state,omitempty"`
-	InboxState        string                    `json:"inbox_state,omitempty" enum:"inbox,outside,unknown"`
-	ReadState         string                    `json:"read_state,omitempty" enum:"read,unread,unknown"`
+	CalendarState *store.CalendarEventState `json:"calendar_state,omitempty"`
+	InboxState    string                    `json:"inbox_state,omitempty" enum:"inbox,outside,unknown"`
+	ReadState     string                    `json:"read_state,omitempty" enum:"read,unread,unknown"`
+	senderclass.Readout
+
+	ImportedRecords  []mailrecords.ImportedRecord `json:"imported_records,omitempty"`
+	LinkedMessageIDs []int64                      `json:"linked_message_ids,omitempty"`
+
 	SenderAuth        *senderauth.Verdict       `json:"sender_auth,omitempty"`
 	RelatedMessageID  *int64                    `json:"related_message_id,omitempty"`
 	ConversationTitle string                    `json:"conversation_title,omitempty"`
+	ConversationType  string                    `json:"-"`
 	Calendar          *store.CalendarProjection `json:"calendar,omitempty"`
 	// WebURL is derived by the daemon client for browser navigation.
 	WebURL               string     `json:"web_url,omitempty"`
@@ -121,6 +129,7 @@ type Address struct {
 
 // AttachmentInfo represents attachment metadata.
 type AttachmentInfo struct {
+	MessageID   int64                        `json:"-"`
 	Docbank     []store.DocbankAttachmentRef `json:"docbank,omitempty"`
 	ID          int64
 	SourceID    int64 `json:"-"`
@@ -245,6 +254,8 @@ const (
 
 // MessageFilter specifies which messages to retrieve.
 type MessageFilter struct {
+	includeCold bool // set only by lexical builders from search.Query
+
 	AccountScopes []search.AccountScope // picker account selections; intersect with source filters
 
 	// Filter by aggregate key

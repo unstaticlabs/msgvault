@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -148,102 +149,89 @@ func startVectorInit(
 		h.vf = vf
 		h.mu.Unlock()
 		if cfg.Vector.Enabled {
-			status := embeddingStatusSource{st: s, backend: vf.Backend, cfg: vf.Cfg, coverage: newEmbeddingCoverageCache(ctx, nil)}
-			apiServer.SetEmbeddingStatus(status.read, vf.Cfg.Embeddings.ETAWindow)
-			apiServer.SetVectorFeatures(
-				vf.HybridEngine, vf.PersonSearchEngine, vf.Backend, vf.Cfg,
-			)
-			apiServer.SetDocumentSearchService(vf.DocumentSearch)
-			// Preflight drift detection: vector-search requests re-resolve the
-			// durable account scope (throttled) so drift latches index_stale
-			// even on daemons whose embed job never runs (empty cron,
-			// run_after_sync=false). The embed job's own per-run check remains
-			// the detection path for scheduled embeds.
-			apiServer.SetVectorScopeCheck(embedScopeDriftCheck(s, vf.Cfg.Embed.Scope.BuildScope(), state))
-			apiServer.SetVectorRestartFingerprint(restartVectorFingerprint(s, state))
-			checkVectorIndexFreshness(ctx, apiServer, vf, logger)
-			if err := registerEmbedJob(sched, vf, s, apiServer, cfg, logger); err != nil {
-				// Cron was validated in precheckVectorFeatures, so this is an
-				// invariant violation, not user error; vector search still works.
-				logger.Error("register embed job failed", "error", err)
+			if err := publishTextVectorFeatures(ctx, s, apiServer, sched, vf, state); err != nil {
+				logger.Error("register vector jobs failed", "error", err)
 			}
 		}
-		if vf.Visual != nil {
-			searchService, searchErr := visual.NewSearchService(s, vf.Visual.Provider, vf.Visual.Backend,
-				cfg.Vector.Multimodal.ImageQueriesEnabled())
-			if searchErr == nil {
-				searchService.ExpectFingerprint(vf.Visual.Generation.Fingerprint)
-				searchService.SetScopeCheck(vf.Visual.ScopeCheck)
-			}
-			if searchErr != nil {
-				logger.Error("configure multimodal search failed", "error", searchErr)
-			} else {
-				apiServer.SetVisualSearch(searchService)
-			}
-			build := func(runCtx context.Context, scope operations.PassScope) error {
-				return runVisualOperation(runCtx, vf.Visual, scope, func(ctx context.Context) (visual.WorkerResult, error) {
-					if err := vf.Visual.Archive.ConsentVisualGeneration(
-						ctx, vf.Visual.Generation.ID, vf.Visual.PolicyFingerprint); err != nil {
-						return visual.WorkerResult{}, err
-					}
-					return runVisualOnce(ctx, vf.Visual)
-				})
-			}
-			resume := func(runCtx context.Context, scope operations.PassScope) error {
-				return runVisualOperation(runCtx, vf.Visual, scope, func(ctx context.Context) (visual.WorkerResult, error) {
-					if err := requireVisualConsent(ctx, vf.Visual); err != nil {
-						return visual.WorkerResult{}, err
-					}
-					return runVisualOnce(ctx, vf.Visual)
-				})
-			}
-			apiServer.SetVisualOperations(build, resume, func(
-				runCtx context.Context, scope operations.PassScope, messageID int64, hash string,
-			) error {
-				return runVisualOperation(runCtx, vf.Visual, scope, func(ctx context.Context) (visual.WorkerResult, error) {
-					if err := requireVisualConsent(ctx, vf.Visual); err != nil {
-						return visual.WorkerResult{}, err
-					}
-					if vf.Visual.ScopeCheck != nil {
-						if err := vf.Visual.ScopeCheck(ctx); err != nil {
-							return visual.WorkerResult{}, err
-						}
-					}
-					result, err := vf.Visual.Reconciler.RetryOwner(ctx, messageID, hash)
-					if err != nil || len(result.Work) == 0 {
-						return visual.WorkerResult{}, err
-					}
-					return vf.Visual.Worker.Run(ctx, result.Work)
-				})
-			}, func(statusCtx context.Context, includeCoverage bool) (visual.Status, error) {
-				return vf.Visual.Reconciler.Status(statusCtx, visual.ProviderUsage{}, false, includeCoverage)
-			}, func(retireCtx context.Context) error {
-				// Retire FIRST: prepare and commit refuse retired
-				// generations, so no publisher can add a token after this
-				// point and the enumeration below is complete.
-				if err := vf.Visual.Reconciler.Retire(retireCtx); err != nil {
-					return err
-				}
-				tokens, err := vf.Visual.Reconciler.GenerationTokens(retireCtx)
-				if err != nil {
-					return err
-				}
-				visualTokens := make([]visual.VectorToken, len(tokens))
-				for i, token := range tokens {
-					visualTokens[i] = visual.VectorToken(token)
-				}
-				return vf.Visual.Backend.DeleteTokens(retireCtx, visualTokens)
-			})
-			if err := registerVisualJob(sched, vf.Visual, cfg); err != nil {
-				logger.Error("register multimodal job failed", "error", err)
-			}
-		}
-		if err := registerDocumentVectorJob(sched, vf, s, state); err != nil {
-			logger.Error("register document vector job failed", "error", err)
-		}
+		publishVisualVectorFeatures(s, apiServer, sched, vf, state)
 		logger.Info("daemon startup step complete", "step", "init_vector_backend")
 	}()
 	return h
+}
+
+func publishVisualVectorFeatures(s *store.Store, apiServer *api.Server, sched *scheduler.Scheduler, vf *vectorFeatures, state *invocation) {
+	if vf.Visual == nil {
+		return
+	}
+	cfg, logger := state.cfg, state.logger
+	searchService, searchErr := visual.NewSearchService(s, vf.Visual.Provider, vf.Visual.Backend,
+		cfg.Vector.Multimodal.ImageQueriesEnabled())
+	if searchErr == nil {
+		searchService.ExpectFingerprint(vf.Visual.Generation.Fingerprint)
+		searchService.SetScopeCheck(vf.Visual.ScopeCheck)
+	}
+	if searchErr != nil {
+		logger.Error("configure multimodal search failed", "error", searchErr)
+	} else {
+		apiServer.SetVisualSearch(searchService)
+	}
+	build := func(runCtx context.Context, scope operations.PassScope) error {
+		return runVisualOperation(runCtx, vf.Visual, scope, func(ctx context.Context) (visual.WorkerResult, error) {
+			if err := vf.Visual.Archive.ConsentVisualGeneration(
+				ctx, vf.Visual.Generation.ID, vf.Visual.PolicyFingerprint); err != nil {
+				return visual.WorkerResult{}, err
+			}
+			return runVisualOnce(ctx, vf.Visual)
+		})
+	}
+	resume := func(runCtx context.Context, scope operations.PassScope) error {
+		return runVisualOperation(runCtx, vf.Visual, scope, func(ctx context.Context) (visual.WorkerResult, error) {
+			if err := requireVisualConsent(ctx, vf.Visual); err != nil {
+				return visual.WorkerResult{}, err
+			}
+			return runVisualOnce(ctx, vf.Visual)
+		})
+	}
+	apiServer.SetVisualOperations(build, resume, func(
+		runCtx context.Context, scope operations.PassScope, messageID int64, hash string,
+	) error {
+		return runVisualOperation(runCtx, vf.Visual, scope, func(ctx context.Context) (visual.WorkerResult, error) {
+			if err := requireVisualConsent(ctx, vf.Visual); err != nil {
+				return visual.WorkerResult{}, err
+			}
+			if vf.Visual.ScopeCheck != nil {
+				if err := vf.Visual.ScopeCheck(ctx); err != nil {
+					return visual.WorkerResult{}, err
+				}
+			}
+			result, err := vf.Visual.Reconciler.RetryOwner(ctx, messageID, hash)
+			if err != nil || len(result.Work) == 0 {
+				return visual.WorkerResult{}, err
+			}
+			return vf.Visual.Worker.Run(ctx, result.Work)
+		})
+	}, func(statusCtx context.Context, includeCoverage bool) (visual.Status, error) {
+		return vf.Visual.Reconciler.Status(statusCtx, visual.ProviderUsage{}, false, includeCoverage)
+	}, func(retireCtx context.Context) error {
+		// Retire FIRST: prepare and commit refuse retired
+		// generations, so no publisher can add a token after this
+		// point and the enumeration below is complete.
+		if err := vf.Visual.Reconciler.Retire(retireCtx); err != nil {
+			return err
+		}
+		tokens, err := vf.Visual.Reconciler.GenerationTokens(retireCtx)
+		if err != nil {
+			return err
+		}
+		visualTokens := make([]visual.VectorToken, len(tokens))
+		for i, token := range tokens {
+			visualTokens[i] = visual.VectorToken(token)
+		}
+		return vf.Visual.Backend.DeleteTokens(retireCtx, visualTokens)
+	})
+	if err := registerVisualJob(sched, vf.Visual, cfg); err != nil {
+		logger.Error("register multimodal job failed", "error", err)
+	}
 }
 
 // requireVisualConsent verifies durable hosted-processing consent AND that it
@@ -341,7 +329,11 @@ func executeVisualPass(ctx context.Context, vf *visualFeatures) (visual.WorkerRe
 			return visual.WorkerResult{}, reconcileErr
 		}
 		if len(result.Work) > 0 {
-			return vf.Worker.Run(ctx, result.Work)
+			worked, err := vf.Worker.Run(ctx, result.Work)
+			if err == nil && worked.Retryable > 0 {
+				worked.PageLimitReached = true
+			}
+			return worked, err
 		}
 		// A page-bounded pass can find no work without reaching the end of
 		// the archive. Replay rejects consumers whose baseline is still
@@ -352,28 +344,45 @@ func executeVisualPass(ctx context.Context, vf *visualFeatures) (visual.WorkerRe
 			return visual.WorkerResult{}, err
 		}
 		if stillNeedsFull {
-			return visual.WorkerResult{}, nil
+			return visual.WorkerResult{PageLimitReached: result.PageLimitReached && result.ActiveClaims == 0}, nil
 		}
 	}
 	result, err := vf.Reconciler.Replay(ctx)
 	if err != nil {
 		return visual.WorkerResult{}, err
 	}
+	var worked visual.WorkerResult
 	if len(result.Work) > 0 {
-		return vf.Worker.Run(ctx, result.Work)
+		worked, err = vf.Worker.Run(ctx, result.Work)
+		if err != nil {
+			return worked, err
+		}
+	}
+	if result.PageLimitReached {
+		worked.PageLimitReached = result.ActiveClaims == 0
+		return worked, nil
 	}
 	status, err := vf.Reconciler.Status(ctx, visual.ProviderUsage{}, false, false)
 	if err != nil {
 		return visual.WorkerResult{}, err
 	}
+	_, builtin := vf.Provider.(*visual.BuiltinProvider)
+	converged := status.Retryable == 0 && status.Converged == status.ConvergenceTotal
+	if builtin && !converged {
+		active, activeErr := vf.Archive.ActiveVisualGeneration(ctx)
+		if activeErr != nil && !errors.Is(activeErr, sql.ErrNoRows) {
+			return visual.WorkerResult{}, activeErr
+		}
+		converged = (activeErr == nil && active.ID == vf.Generation.ID) || (errors.Is(activeErr, sql.ErrNoRows) && status.Current > 0)
+	}
 	if status.ReconciliationComplete && status.JournalLag == 0 && status.ActiveLeases == 0 &&
-		status.Stale == 0 && status.Retryable == 0 && status.Converged == status.ConvergenceTotal {
+		status.Stale == 0 && converged {
 		if _, err := vf.Reconciler.Activate(ctx); err != nil {
 			return visual.WorkerResult{}, err
 		}
-		return visual.WorkerResult{}, cleanupRetiredVisualGenerations(ctx, vf)
+		return worked, cleanupRetiredVisualGenerations(ctx, vf)
 	}
-	return visual.WorkerResult{}, nil
+	return worked, nil
 }
 
 // cleanupRetiredVisualGenerations deletes retired generations' backend
@@ -442,6 +451,28 @@ func cleanupObsoleteVisualVectors(ctx context.Context, vf *visualFeatures) error
 	}
 }
 
+func runBuiltinVisualJob(ctx context.Context, vf *visualFeatures, builtin *visual.BuiltinProvider) error {
+	if err := builtin.Connect(ctx); err != nil {
+		return err
+	}
+	return runVisualOperation(ctx, vf, newOperationPassScope("scheduled:visual", operations.TriggerScheduled), func(ctx context.Context) (visual.WorkerResult, error) {
+		if err := vf.Archive.ConsentVisualGeneration(ctx, vf.Generation.ID, vf.PolicyFingerprint); err != nil {
+			return visual.WorkerResult{}, err
+		}
+		var total visual.WorkerResult
+		for {
+			result, err := runVisualOnce(ctx, vf)
+			total.Attempted += result.Attempted
+			total.Succeeded += result.Succeeded
+			total.Failed += result.Failed
+			total.Skipped += result.Skipped
+			if err != nil || (result.Published == 0 && result.Terminal == 0 && !result.PageLimitReached) {
+				return total, err
+			}
+		}
+	})
+}
+
 func registerVisualJob(sched *scheduler.Scheduler, vf *visualFeatures, cfg *config.Config) error {
 	if cfg == nil {
 		return errors.New("configuration is unavailable")
@@ -451,6 +482,9 @@ func registerVisualJob(sched *scheduler.Scheduler, vf *visualFeatures, cfg *conf
 		if err != nil ||
 			(generation.State != store.VisualGenerationBuilding && generation.State != store.VisualGenerationActive) {
 			return err
+		}
+		if builtin, ok := vf.Provider.(*visual.BuiltinProvider); ok {
+			return runBuiltinVisualJob(ctx, vf, builtin)
 		}
 		// Consent (bound to the manifest in force) gates every scheduled
 		// pass; before it is recorded the schedule is a silent no-op.
@@ -467,7 +501,7 @@ func registerVisualJob(sched *scheduler.Scheduler, vf *visualFeatures, cfg *conf
 	if schedule == "" {
 		return nil
 	}
-	return sched.AddJob(scheduler.Job{Name: "multimodal-attachments", Schedule: schedule, Run: func(ctx context.Context) error {
+	return sched.AddJob(scheduler.Job{Name: "multimodal-attachments", Schedule: schedule, Preemptible: true, Run: func(ctx context.Context) error {
 		return runScheduled(ctx)
 	}})
 }
@@ -530,7 +564,7 @@ func embedScopeDriftDetail(resolved, initialized vector.BuildScope) string {
 // as errors so the preflight logs and retries them instead of latching.
 func embedScopeDriftCheck(s *store.Store, initialized vector.BuildScope, state *invocation) func(context.Context) (string, error) {
 	return func(ctx context.Context) (string, error) {
-		resolved, err := configuredEmbedBuildScope(s, state)
+		resolved, err := configuredEmbedBuildScope(ctx, s, state)
 		if errors.Is(err, vector.ErrScopeUnresolvable) {
 			return err.Error() + "; fix [vector.embed.scope] accounts and restart the daemon", nil
 		}
@@ -551,44 +585,14 @@ type embedJobRegistrar interface {
 	SetEmbedJob(job *scheduler.EmbedJob, schedule string, runAfterSync bool) error
 }
 
-type documentVectorJobRegistrar interface {
-	SetDocumentVectorJob(job func(context.Context) error, schedule string, runAfterSync bool) error
-}
-
-func registerDocumentVectorJob(sched documentVectorJobRegistrar, vf *vectorFeatures, st *store.Store, state *invocation) error {
-	if state == nil || state.cfg == nil {
-		return errors.New("configuration is unavailable")
-	}
-	cfg := state.cfg
-	if !cfg.Attachments.Documents.Index.Embeddings.Enabled || vf == nil || vf.DocumentBackend == nil {
-		return nil
-	}
-	limit := vf.Cfg.Embeddings.BatchSize
-	if limit < 1 {
-		limit = defaultDocumentVectorOperationLimit
-	}
-	if limit > 1000 {
-		limit = 1000
-	}
-	job := invocationBoundJobRun(state, func(ctx context.Context) error {
-		return runScheduledDocumentVectorGeneration(ctx, st, vf, limit)
-	})
-	if err := sched.SetDocumentVectorJob(job, cfg.Vector.Embed.Schedule.Cron, cfg.Vector.Embed.Schedule.RunAfterSync); err != nil {
-		return fmt.Errorf("register document vector job: %w", err)
-	}
-	repairLogger(state.logger).Info("document vectors scheduled", "cron", cfg.Vector.Embed.Schedule.Cron,
-		"run_after_sync", cfg.Vector.Embed.Schedule.RunAfterSync)
-	return nil
-}
-
 func registerEmbedJob(sched embedJobRegistrar, vf *vectorFeatures, s *store.Store, apiServer *api.Server, cfg *config.Config, logger *slog.Logger) error {
 	if cfg == nil {
 		return errors.New("configuration is unavailable")
 	}
 	embedJob := newSchedulerEmbedJob(vf, s, logger)
 	scopeState := &invocation{cfg: cfg}
-	embedJob.ResolveBuildScope = func() (vector.BuildScope, error) {
-		return configuredEmbedBuildScope(s, scopeState)
+	embedJob.ResolveBuildScope = func(ctx context.Context) (vector.BuildScope, error) {
+		return configuredEmbedBuildScope(ctx, s, scopeState)
 	}
 	// Scope drift also has to reach searchers, not just the log: the
 	// installed components still match the active generation's
@@ -618,8 +622,28 @@ func newSchedulerEmbedJob(vf *vectorFeatures, s *store.Store, logger *slog.Logge
 		SequenceBoundActivation: vf.Cfg.Embeddings.EffectiveAPIFormat() ==
 			vector.APIFormatVoyageContextual,
 		Fingerprint:      vf.Cfg.GenerationFingerprint(),
+		RequestTimeout:   vf.Cfg.Embeddings.Timeout,
+		BatchSize:        vf.Cfg.Embeddings.BatchSize,
 		BackstopInterval: vf.Cfg.Embed.BackstopInterval,
 		BuildScope:       vf.Cfg.Embed.Scope.BuildScope(),
 		Log:              repairLogger(logger),
 	}
+}
+
+func publishTextVectorFeatures(ctx context.Context, s *store.Store, apiServer *api.Server, sched *scheduler.Scheduler, vf *vectorFeatures, state *invocation) error {
+	logger := state.logger
+	status := embeddingStatusSource{st: s, backend: vf.Backend, cfg: vf.Cfg, coverage: newEmbeddingCoverageCache(ctx, nil)}
+	apiServer.SetEmbeddingStatus(status.read, vf.Cfg.Embeddings.ETAWindow)
+	apiServer.SetVectorFeatures(
+		vf.HybridEngine, vf.PersonSearchEngine, vf.Backend, vf.Cfg,
+	)
+	// Preflight drift detection: vector-search requests re-resolve the
+	// durable account scope (throttled) so drift latches index_stale
+	// even on daemons whose embed job never runs (empty cron,
+	// run_after_sync=false). The embed job's own per-run check remains
+	// the detection path for scheduled embeds.
+	apiServer.SetVectorScopeCheck(embedScopeDriftCheck(s, vf.Cfg.Embed.Scope.BuildScope(), state))
+	apiServer.SetVectorRestartFingerprint(restartVectorFingerprint(s, state))
+	checkVectorIndexFreshness(ctx, apiServer, vf, logger)
+	return registerEmbedJob(sched, vf, s, apiServer, state.cfg, logger)
 }

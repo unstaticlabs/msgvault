@@ -29,7 +29,7 @@ func pathOperations(item *huma.PathItem) map[string]*huma.Operation {
 // TestEveryAPIV1OperationIsClassified pins the authorization policy to the
 // routes the daemon actually registers: a new /api/v1 operation must be given
 // a role, and a stale policy entry must be removed.
-func TestEveryAPIV1OperationIsClassified(t *testing.T) {
+func TestEveryAPIV1OperationHasARole(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
 	doc := OpenAPIDocument()

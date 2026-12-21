@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Button, DateRangePicker, SelectDropdown, resolveRange, type RangeSelection } from '@kenn-io/kit-ui';
+  import { Button, DateRangePicker, overlayScrollbars, SelectDropdown, resolveRange, type RangeSelection } from '@kenn-io/kit-ui';
   import { tick, untrack } from 'svelte';
   import type { APIClient } from '../../api/client';
   import type { OperationsController } from '../../operations/controller.svelte';
@@ -25,7 +25,7 @@
   let invokingRow: HTMLButtonElement | undefined;
   let relatedFocus: string | undefined;
   const current = $derived(controller.snapshot);
-  const kindOptions = [{ value: '', label: 'All kinds' }, { value: 'lane:messages', label: 'All messages' }, { value: 'lane:person_facts', label: 'All people' }, { value: 'lane:contacts', label: 'All contacts' }, { value: 'lane:documents', label: 'All documents' }, { value: 'lane:visual_attachments', label: 'All visual attachments' }, ...Object.entries(OPERATION_KIND_LABELS).map(([value, label]) => ({ value, label }))];
+  const kindOptions = [{ value: '', label: 'All kinds' }, { value: 'lane:messages', label: 'All messages' }, { value: 'lane:person_facts', label: 'All people' }, { value: 'lane:contacts', label: 'All contacts' }, { value: 'lane:visual_attachments', label: 'All visual attachments' }, ...Object.entries(OPERATION_KIND_LABELS).map(([value, label]) => ({ value, label }))];
   const stateOptions = [{ value: '', label: 'All states' }, ...['queued', 'running', 'succeeded', 'partial', 'paused', 'failed', 'cancelled'].map(value => ({ value, label: value[0]!.toUpperCase() + value.slice(1) }))];
   const dates = $derived<RangeSelection>({ mode: 'custom', from: local.operationStartedFrom.slice(0, 10), to: local.operationStartedBefore ? dayOffset(local.operationStartedBefore.slice(0, 10), -1).slice(0, 10) : '' });
   const configured = $derived(current.statusLanes.flatMap(lane => lane.kinds).find(lane => lane.related_status === local.operationStatus)?.configured);
@@ -130,7 +130,7 @@
       </div>
       {#if current.initialLoading || current.backgroundLoading}<p class="muted" role="status">Loading…</p>{/if}
       {#if current.historyReadable && current.rows.length === 0 && current.unavailableKinds.length === 0 && !current.runsError && !current.conflict}<p class="muted">No runs match.</p>{/if}
-      <div class="runs"><OperationRunTable rows={current.rows} onSelect={selectRun} /></div>
+      <div class="runs" {@attach overlayScrollbars()}><OperationRunTable rows={current.rows} onSelect={selectRun} /></div>
       {#if current.nextCursor}<Button size="sm" surface="soft" label={current.paging ? 'Loading…' : 'Show more'} disabled={current.paging} onclick={() => void controller.loadMore()} />{/if}
     {/if}
     {#if !local.operationStatus}<Button size="sm" surface="soft" label="Refresh" disabled={current.initialLoading || current.backgroundLoading || current.detailLoading} onclick={(event) => void refresh(event)} />{/if}

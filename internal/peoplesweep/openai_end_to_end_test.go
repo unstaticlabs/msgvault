@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/msgvault/internal/conversationpolicy"
 	"go.kenn.io/msgvault/internal/peoplesweep"
 	"go.kenn.io/msgvault/internal/personfacts"
 	"go.kenn.io/msgvault/internal/store"
@@ -162,6 +163,8 @@ func newOpenAISweepFixture(
 	conversationID, err := st.EnsureConversationWithType(
 		source.ID, "openai-compatible-chat", "direct_chat", "Synthetic chat")
 	require.NoError(t, err)
+	require.NoError(t, st.SetConversationPolicyOverride(
+		t.Context(), source.ID, "openai-compatible-chat", conversationpolicy.Full))
 	participantID, err := st.EnsureParticipant("alice@example.test", "Alice", "example.test")
 	require.NoError(t, err)
 	person, _, err := st.CreatePersonFromParticipant(participantID)
@@ -521,6 +524,8 @@ func inspectOpenAISweepFactState(
 		return fmt.Errorf("outbound packet has %d unresolved claims, want 1", len(packet.UnresolvedClaims))
 	}
 	got := packet.UnresolvedClaims[0]
+	// Freshness is read metadata and is omitted from inference packets.
+	wantClaim.Freshness = personfacts.Freshness{}
 	if !reflect.DeepEqual(got, wantClaim) || got.ClaimKey != wantClaim.ClaimKey || got.PersonID != wantClaim.PersonID ||
 		got.GenerationID != wantClaim.GenerationID || got.Generation.ID != wantClaim.Generation.ID ||
 		got.Generation.PersonID != wantClaim.Generation.PersonID || got.Target != wantClaim.Target ||

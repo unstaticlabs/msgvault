@@ -67,6 +67,10 @@ type DuckDBEngine struct {
 
 	liveSQLWhenCacheUnavailable bool
 
+	policyStore                *store.Store
+	conversationPolicyRevision func(context.Context) (int64, error)
+	cacheReadLock              func(context.Context, string) (func(), error) // test seam for lock-order coverage
+
 	// querySem bounds concurrent heavy query execution (see
 	// duckDBQueryConcurrency). Acquired at the top of each expensive public
 	// method via acquireQuerySlot; cheap PK/detail lookups are not gated so
@@ -122,6 +126,8 @@ type DuckDBEngine struct {
 	sourceRollupFastPathDisabled bool
 	// identityCandidateFastPathDisabled is a test-only equivalence hook.
 	identityCandidateFastPathDisabled bool
+	// maxExploreCandidateMessageIDs overrides MaxExploreCandidateMessageIDs in tests when > 0.
+	maxExploreCandidateMessageIDs int
 }
 
 // DuckDBOptions configures optional DuckDB engine behavior.
@@ -129,6 +135,10 @@ type DuckDBOptions struct {
 	// LiveSQLWhenCacheUnavailable serves message analytics from live SQL when
 	// the cache is unusable and a SQLite engine is available.
 	LiveSQLWhenCacheUnavailable bool
+	// PolicyStore supplies the shared SQLite policy fence for live archive reads.
+	PolicyStore *store.Store
+	// ConversationPolicyRevision reads live authority on every analytical query.
+	ConversationPolicyRevision func(context.Context) (int64, error)
 	// DisableSQLiteScanner prevents loading the sqlite_scanner extension even
 	// on platforms where it would normally be available. This forces all SQLite
 	// queries to route through sqliteEngine, matching the Windows code path.
@@ -140,9 +150,10 @@ type DuckDBOptions struct {
 	// OwnTempDirectory removes TempDirectory after DuckDB closes.
 	OwnTempDirectory bool
 	// MemoryLimit, Threads and MaxTempDirectorySize override the interactive
-	// DuckDB policy. Empty and zero values keep its defaults, which are sized
-	// for a laptop; a large archive must raise them or heavy queries fail with
-	// a DuckDB out-of-memory error once they spill past the cap.
+	// DuckDB policy. Empty and zero values keep its defaults. The memory
+	// default scales with available memory; the temp limit is sized for a
+	// laptop, and a large archive must raise it or heavy queries fail with a
+	// DuckDB out-of-memory error once they spill past the cap.
 	MemoryLimit          string
 	Threads              int
 	MaxTempDirectorySize string
@@ -196,14 +207,25 @@ func NewArchiveDuckDBEngine(ctx context.Context, analyticsDir string, opts ...Du
 // If sqlitePath is empty, only aggregate queries and GetTotalStats will work.
 // If sqliteDB is nil, Search will fall back to LIKE queries and body extraction
 // from raw MIME may be slower.
-func NewDuckDBEngine(analyticsDir string, sqlitePath string, sqliteDB *sql.DB, opts ...DuckDBOptions) (*DuckDBEngine, error) {
-	return newDuckDBEngine(context.Background(), analyticsDir, sqlitePath, sqliteDB, false, opts...)
+func NewDuckDBEngine(ctx context.Context, analyticsDir string, sqlitePath string, sqliteDB *sql.DB, opts ...DuckDBOptions) (*DuckDBEngine, error) {
+	return newDuckDBEngine(ctx, analyticsDir, sqlitePath, sqliteDB, false, opts...)
 }
 
 func newDuckDBEngine(ctx context.Context, analyticsDir string, sqlitePath string, sqliteDB *sql.DB, archiveOnly bool, opts ...DuckDBOptions) (*DuckDBEngine, error) {
 	var opt DuckDBOptions
 	if len(opts) > 0 {
 		opt = opts[0]
+	}
+	if opt.PolicyStore != nil {
+		if opt.PolicyStore.IsPostgreSQL() {
+			return nil, errors.New("DuckDB policy authority requires a SQLite archive")
+		}
+		if opt.ConversationPolicyRevision == nil {
+			opt.ConversationPolicyRevision = opt.PolicyStore.ConversationPolicyRevision
+		}
+	}
+	if opt.ConversationPolicyRevision != nil && opt.PolicyStore == nil {
+		return nil, errors.New("live DuckDB policy authority requires a policy fence")
 	}
 	tempDirectory := opt.TempDirectory
 	ownTempDirectory := opt.OwnTempDirectory
@@ -235,9 +257,11 @@ func newDuckDBEngine(ctx context.Context, analyticsDir string, sqlitePath string
 	// On Windows, the sqlite_scanner extension is not available for MinGW
 	// builds — all detail queries route through sqliteEngine instead.
 	// DisableSQLiteScanner forces the same fallback on any platform (for testing).
+	// CPUs that cannot run the downloaded extension use the fallback too.
 	// On other platforms, try to load but fall back gracefully (e.g. no internet).
 	var hasSQLiteScanner bool
-	if sqlitePath != "" && runtime.GOOS != "windows" && !opt.DisableSQLiteScanner {
+	if sqlitePath != "" && runtime.GOOS != "windows" && !opt.DisableSQLiteScanner &&
+		duckdbutil.DownloadedExtensionsSupported() {
 		if _, err := db.ExecContext(ctx, "INSTALL sqlite; LOAD sqlite;"); err != nil {
 			log.Printf("[warn] sqlite_scanner extension unavailable, falling back to direct SQLite: %v", err)
 		} else {
@@ -257,9 +281,14 @@ func newDuckDBEngine(ctx context.Context, analyticsDir string, sqlitePath string
 	var sqliteEngine *SQLiteEngine
 	if sqliteDB != nil {
 		sqliteEngine = NewSQLiteEngine(sqliteDB)
+		if opt.PolicyStore != nil {
+			sqliteEngine.SetFTSSearchReady(opt.PolicyStore.FTSSearchReady)
+		}
 	}
 
 	engine := &DuckDBEngine{
+		policyStore:                  opt.PolicyStore,
+		conversationPolicyRevision:   opt.ConversationPolicyRevision,
 		db:                           db,
 		analyticsDir:                 analyticsDir,
 		sqlitePath:                   sqlitePath,
@@ -275,7 +304,7 @@ func newDuckDBEngine(ctx context.Context, analyticsDir string, sqlitePath string
 	}
 	var releaseInitialCacheRead func()
 	if analyticsDir != "" {
-		releaseInitialCacheRead, err = AcquireCacheReadLock(ctx, analyticsDir)
+		releaseInitialCacheRead, err = engine.acquirePolicyCacheRead(ctx)
 		if err != nil {
 			_ = engine.Close()
 			return nil, err
@@ -288,6 +317,10 @@ func newDuckDBEngine(ctx context.Context, analyticsDir string, sqlitePath string
 			_ = engine.Close()
 			return nil, err
 		}
+	}
+
+	if err := engine.validateLiveConversationPolicy(ctx); err != nil {
+		return nil, errors.Join(err, engine.Close())
 	}
 
 	// Probe Parquet schemas for optional columns added in PR #160 (WhatsApp import).
@@ -469,7 +502,7 @@ func (e *DuckDBEngine) useLiveSQL(err error) bool {
 	return e.liveSQLWhenCacheUnavailable && e.sqliteEngine != nil && errors.Is(err, ErrCacheUnavailable)
 }
 
-// acquireCacheRead holds the shared cache lock for the duration of one query
+// acquireCacheRead holds the policy fence and shared cache lock for one query
 // so a concurrent cache publication (which holds it exclusively) cannot
 // delete or replace Parquet files mid-read. Shared holders never conflict
 // with each other; a reader blocks only during the brief rename+marker
@@ -490,7 +523,7 @@ func (e *DuckDBEngine) acquireCacheRead(ctx context.Context) (func(), error) {
 	if e.analyticsDir == "" {
 		return func() {}, nil
 	}
-	release, err := AcquireCacheReadLock(ctx, e.analyticsDir)
+	release, err := e.acquirePolicyCacheRead(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -499,11 +532,58 @@ func (e *DuckDBEngine) acquireCacheRead(ctx context.Context) (func(), error) {
 		release()
 		return nil, err
 	}
+	if err := e.validateLiveConversationPolicy(ctx); err != nil {
+		release()
+		return nil, err
+	}
 	if err := e.ensureFreshOptionalCols(ctx, statSig); err != nil {
 		release()
 		return nil, err
 	}
 	return release, nil
+}
+
+// acquirePolicyCacheRead keeps policy authority stable before taking the cache
+// lock. Transitions never acquire cache locks, and release runs in reverse order.
+func (e *DuckDBEngine) acquirePolicyCacheRead(ctx context.Context) (func(), error) {
+	releasePolicy := func() {}
+	if e.policyStore != nil {
+		var err error
+		releasePolicy, err = e.policyStore.AcquireSQLiteConversationPolicyFence(ctx, store.ConversationPolicyShared)
+		if err != nil {
+			return nil, err
+		}
+	}
+	cacheReadLock := e.cacheReadLock
+	if cacheReadLock == nil {
+		cacheReadLock = AcquireCacheReadLock
+	}
+	releaseCache, err := cacheReadLock(ctx, e.analyticsDir)
+	if err != nil {
+		releasePolicy()
+		return nil, err
+	}
+	return func() { releaseCache(); releasePolicy() }, nil
+}
+
+// A marker/stat memo hit cannot establish live policy freshness. The caller
+// holds both fences while reading authority and while using the cache.
+func (e *DuckDBEngine) validateLiveConversationPolicy(ctx context.Context) error {
+	if e.conversationPolicyRevision == nil || e.analyticsDir == "" {
+		return nil
+	}
+	live, err := e.conversationPolicyRevision(ctx)
+	if err != nil {
+		return fmt.Errorf("read live conversation policy: %w", err)
+	}
+	state, err := ReadCacheSyncState(e.analyticsDir)
+	if err != nil {
+		return err
+	}
+	if state.ConversationPolicyRevision != live {
+		return &CacheUnavailableError{Readiness: CacheDrifted}
+	}
+	return nil
 }
 
 // validateCommittedCache confirms the analytics cache is a fully committed
@@ -621,7 +701,10 @@ func (e *DuckDBEngine) cacheFingerprint() string {
 }
 
 func (e *DuckDBEngine) cacheFingerprintGlobs() []string {
-	globs := make([]string, 0, len(RequiredParquetDirs)+2)
+	globs := make([]string, 0, len(RequiredParquetDirs)+len(OptionalParquetDirs)+2)
+	for _, dir := range OptionalParquetDirs {
+		globs = append(globs, filepath.Join(e.analyticsDir, dir, "*.parquet"))
+	}
 	for _, dir := range RequiredParquetDirs {
 		if dir == datasetMessages {
 			globs = append(globs, filepath.Join(e.analyticsDir, dir, "*", "*.parquet"))
@@ -754,6 +837,23 @@ func (e *DuckDBEngine) currentCacheFingerprint() string {
 // acquireCacheRead), whose acquisition already re-probed the schema, so the
 // REPLACE list below never references a column the current Parquet lacks.
 func (e *DuckDBEngine) parquetCTEs() string {
+	return e.parquetCTEsWithCold(false)
+}
+
+// Lexical discovery admits only Full, or persisted Full and Cold when requested.
+func (e *DuckDBEngine) parquetCTEsWithCold(includeCold bool) string {
+	if includeCold {
+		return e.parquetCTEsWithTierFilter("conversation_tier IN ('full','cold')")
+	}
+	return e.parquetCTEsWithTierFilter("conversation_tier='full'")
+}
+
+// Explicit archival details/IDs retain every physical row, including excluded tiers.
+func (e *DuckDBEngine) archivalParquetCTEs() string {
+	return e.parquetCTEsWithTierFilter("")
+}
+
+func (e *DuckDBEngine) parquetCTEsWithTierFilter(tierFilter string) string {
 	// --- messages CTE ---
 	msgReplace := []string{
 		"CAST(id AS BIGINT) AS id",
@@ -816,6 +916,9 @@ func (e *DuckDBEngine) parquetCTEs() string {
 		msgCTE += ", " + strings.Join(msgExtra, ", ")
 	}
 	msgCTE += fmt.Sprintf(" FROM read_parquet('%s', hive_partitioning=true, union_by_name=true)", e.parquetGlob())
+	if tierFilter != "" && e.hasCol(datasetMessages, "conversation_tier") {
+		msgCTE += " WHERE " + tierFilter
+	}
 
 	// --- participants CTE ---
 	pReplace := []string{
@@ -994,7 +1097,7 @@ func aggregateTextSearchParts(termPattern string) ([]string, []any) {
 			JOIN p p_search ON p_search.id = mr_search.participant_id
 			WHERE mr_search.message_id = msg.id
 			  AND mr_search.recipient_type = 'from'
-			  AND (p_search.email_address ILIKE ? ESCAPE '\' OR COALESCE(p_search.display_name, '') ILIKE ? ESCAPE '\')
+			  AND (` + identityindex.SenderAddressExpr("mr_search", "p_search") + ` ILIKE ? ESCAPE '\' OR COALESCE(p_search.display_name, '') ILIKE ? ESCAPE '\')
 		)`,
 	}, []any{termPattern, termPattern, termPattern, termPattern}
 }
@@ -1027,10 +1130,20 @@ func (e *DuckDBEngine) buildAggregateSearchConditions(q *search.Query, keyColumn
 		termPattern := "%" + escapeILIKE(term) + "%"
 		parts, termArgs := aggregateTextSearchParts(termPattern)
 		for _, col := range keyColumns {
-			parts = append(parts, col+` ILIKE ? ESCAPE '\'`)
+			parts = append(parts, "COALESCE("+col+`, '') ILIKE ? ESCAPE '\'`)
 			termArgs = append(termArgs, termPattern)
 		}
 		conditions = append(conditions, "("+strings.Join(parts, " OR ")+")")
+		args = append(args, termArgs...)
+	}
+	for _, term := range q.Exclude.TextTerms {
+		termPattern := "%" + escapeILIKE(term) + "%"
+		parts, termArgs := aggregateTextSearchParts(termPattern)
+		for _, col := range keyColumns {
+			parts = append(parts, "COALESCE("+col+`, '') ILIKE ? ESCAPE '\'`)
+			termArgs = append(termArgs, termPattern)
+		}
+		conditions = append(conditions, "NOT COALESCE("+strings.Join(parts, " OR ")+", FALSE)")
 		args = append(args, termArgs...)
 	}
 
@@ -1063,18 +1176,7 @@ func (e *DuckDBEngine) buildNonTextSearchConditions(q *search.Query, keyColumns 
 		conditions, args, "msg.conversation_id", q.ConversationIDs,
 	)
 
-	// from: filter - match sender email
-	for _, from := range q.FromAddrs {
-		fromPattern := "%" + escapeILIKE(from) + "%"
-		conditions = append(conditions, `EXISTS (
-			SELECT 1 FROM mr mr_from
-			JOIN p p_from ON p_from.id = mr_from.participant_id
-			WHERE mr_from.message_id = msg.id
-			  AND mr_from.recipient_type = 'from'
-			  AND p_from.email_address ILIKE ? ESCAPE '\'
-		)`)
-		args = append(args, fromPattern)
-	}
+	conditions, args = appendDuckDBSenderConditions(conditions, args, q.FromAddrs)
 
 	conditions, args = appendDuckDBRecipientSearchCondition(conditions, args, q.ToAddrs, "to")
 	conditions, args = appendDuckDBRecipientSearchCondition(conditions, args, q.CcAddrs, "cc")
@@ -1173,6 +1275,86 @@ func (e *DuckDBEngine) buildNonTextSearchConditions(q *search.Query, keyColumns 
 		}
 	}
 
+	conditions, args = e.appendDuckDBExclusionConditions(conditions, args, q)
+
+	return conditions, args
+}
+
+func (e *DuckDBEngine) appendDuckDBExclusionConditions(conditions []string, args []any, q *search.Query) ([]string, []any) {
+	excl := q.Exclude
+	if excl.IsEmpty() {
+		return conditions, args
+	}
+
+	if len(excl.MessageTypes) > 0 {
+		condition, conditionArgs := duckDBMessageTypeCondition("msg", excl.MessageTypes)
+		if condition != "" {
+			conditions = append(conditions, "NOT COALESCE("+condition+", FALSE)")
+			args = append(args, conditionArgs...)
+		}
+	}
+	if len(excl.ConversationIDs) > 0 {
+		placeholders := make([]string, len(excl.ConversationIDs))
+		for i, id := range excl.ConversationIDs {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		conditions = append(conditions, "(msg.conversation_id IS NULL OR msg.conversation_id NOT IN ("+strings.Join(placeholders, ",")+"))")
+	}
+
+	conditions, args = appendDuckDBExcludeSenderConditions(conditions, args, excl.FromAddrs)
+	conditions, args = appendDuckDBExcludeRecipientSearchCondition(conditions, args, excl.ToAddrs, "to")
+	conditions, args = appendDuckDBExcludeRecipientSearchCondition(conditions, args, excl.CcAddrs, "cc")
+	conditions, args = appendDuckDBExcludeRecipientSearchCondition(conditions, args, excl.BccAddrs, "bcc")
+
+	for _, subj := range excl.SubjectTerms {
+		conditions = append(conditions, `NOT (COALESCE(msg.subject, '') ILIKE ? ESCAPE '\')`)
+		args = append(args, "%"+escapeILIKE(subj)+"%")
+	}
+	for _, listID := range excl.ListIDs {
+		if strings.TrimSpace(listID) == "" {
+			continue
+		}
+		conditions = append(conditions, `NOT (COALESCE(msg.list_id, '') ILIKE ? ESCAPE '\')`)
+		args = append(args, "%"+escapeILIKE(listID)+"%")
+	}
+	if exclAccountConds, exclAccountArgs := search.ExcludedAccountConditions(q, "msg"); len(exclAccountConds) > 0 {
+		conditions = append(conditions, exclAccountConds...)
+		args = append(args, exclAccountArgs...)
+	}
+	for _, filename := range excl.Filenames {
+		conditions = append(conditions, "NOT ("+e.filenameCondition()+")")
+		args = append(args, "%"+escapeILIKE(filename)+"%")
+	}
+	for _, label := range excl.Labels {
+		conditions = append(conditions, `NOT EXISTS (
+			SELECT 1 FROM ml ml_label
+			JOIN lbl l_label ON l_label.id = ml_label.label_id
+			WHERE ml_label.message_id = msg.id
+			  AND l_label.name ILIKE ? ESCAPE '\'
+		)`)
+		args = append(args, "%"+escapeILIKE(label)+"%")
+	}
+	if excl.HasAttachment != nil && *excl.HasAttachment {
+		conditions = append(conditions, "COALESCE(TRY_CAST(msg.has_attachments AS BOOLEAN), false) = false")
+	}
+	if excl.AfterDate != nil {
+		conditions = append(conditions, "(msg.sent_at IS NULL OR msg.sent_at < CAST(? AS TIMESTAMP))")
+		args = append(args, duckDBDateParam(*excl.AfterDate))
+	}
+	if excl.BeforeDate != nil {
+		conditions = append(conditions, "(msg.sent_at IS NULL OR msg.sent_at >= CAST(? AS TIMESTAMP))")
+		args = append(args, duckDBDateParam(*excl.BeforeDate))
+	}
+	if excl.LargerThan != nil {
+		conditions = append(conditions, "(msg.size_estimate IS NULL OR msg.size_estimate <= ?)")
+		args = append(args, *excl.LargerThan)
+	}
+	if excl.SmallerThan != nil {
+		conditions = append(conditions, "(msg.size_estimate IS NULL OR msg.size_estimate >= ?)")
+		args = append(args, *excl.SmallerThan)
+	}
+
 	return conditions, args
 }
 
@@ -1192,7 +1374,7 @@ func (e *DuckDBEngine) buildStatsSearchConditions(q *search.Query, groupBy ViewT
 
 	var conditions []string
 	var args []any
-	if groupBy == ViewLabels && (len(q.Labels) > 0 || len(q.TextTerms) > 0) {
+	if groupBy == ViewLabels && (len(q.Labels) > 0 || len(q.TextTerms) > 0 || len(q.Exclude.TextTerms) > 0) {
 		var labelRowConditions []string
 		var labelRowArgs []any
 		if len(q.Labels) > 0 {
@@ -1208,61 +1390,101 @@ func (e *DuckDBEngine) buildStatsSearchConditions(q *search.Query, groupBy ViewT
 		for _, term := range q.TextTerms {
 			termPattern := "%" + escapeILIKE(term) + "%"
 			parts, termArgs := aggregateTextSearchParts(termPattern)
-			parts = append(parts, `lbl_rs.name ILIKE ? ESCAPE '\'`)
+			parts = append(parts, `COALESCE(lbl_rs.name, '') ILIKE ? ESCAPE '\'`)
 			termArgs = append(termArgs, termPattern)
 			labelRowConditions = append(labelRowConditions,
 				"("+strings.Join(parts, " OR ")+")")
 			labelRowArgs = append(labelRowArgs, termArgs...)
 		}
+		for _, term := range q.Exclude.TextTerms {
+			termPattern := "%" + escapeILIKE(term) + "%"
+			parts, termArgs := aggregateTextSearchParts(termPattern)
+			parts = append(parts, `COALESCE(lbl_rs.name, '') ILIKE ? ESCAPE '\'`)
+			termArgs = append(termArgs, termPattern)
+			labelRowConditions = append(labelRowConditions,
+				"NOT COALESCE("+strings.Join(parts, " OR ")+", FALSE)")
+			labelRowArgs = append(labelRowArgs, termArgs...)
+		}
 		q.TextTerms = nil
+		q.Exclude.TextTerms = nil
 		conditions = append(conditions, `EXISTS (
 			SELECT 1 FROM ml ml_rs
 			JOIN lbl lbl_rs ON lbl_rs.id = ml_rs.label_id
 			WHERE ml_rs.message_id = msg.id
+			  AND lbl_rs.name IS NOT NULL
 			  AND (`+strings.Join(labelRowConditions, " AND ")+`)
 		)`)
 		args = append(args, labelRowArgs...)
 	}
 
-	// Text terms always search subject, snippet, and sender. For 1:N views,
-	// also use EXISTS for the grouping key because the stats query has no
-	// participant/label joins.
-	for _, term := range q.TextTerms {
-		termPattern := "%" + escapeILIKE(term) + "%"
-		parts, termArgs := aggregateTextSearchParts(termPattern)
-		switch groupBy {
-		case ViewSenderNames, ViewRecipientNames:
-			recipientTypeCondition := "mr_rs.recipient_type = 'from'"
-			if groupBy == ViewRecipientNames {
-				recipientTypeCondition = "mr_rs.recipient_type IN ('to', 'cc', 'bcc')"
-			}
-			var keyParts []string
-			for _, col := range aggregateNameKeyColumns("mr_rs", "p_rs") {
-				keyParts = append(keyParts, "COALESCE("+col+", '') ILIKE ? ESCAPE '\\'")
-				termArgs = append(termArgs, termPattern)
-			}
-			parts = append(parts, fmt.Sprintf(`EXISTS (
-				SELECT 1 FROM mr mr_rs
-				JOIN p p_rs ON p_rs.id = mr_rs.participant_id
-				WHERE mr_rs.message_id = msg.id
-				  AND %s
-				  AND (%s)
-			)`, recipientTypeCondition, strings.Join(keyParts, " OR ")))
-		case ViewRecipients:
-			parts = append(parts, `EXISTS (
-				SELECT 1 FROM mr mr_rs
-				JOIN p p_rs ON p_rs.id = mr_rs.participant_id
-				WHERE mr_rs.message_id = msg.id
-				  AND mr_rs.recipient_type IN ('to', 'cc', 'bcc')
-				  AND (p_rs.email_address ILIKE ? ESCAPE '\' OR p_rs.display_name ILIKE ? ESCAPE '\')
-			)`)
-			termArgs = append(termArgs, termPattern, termPattern)
-		default:
-			// Other views use only the shared message and sender predicates.
+	// For participant 1:N views (Recipients, RecipientNames, SenderNames),
+	// evaluate all positive and excluded text terms together against a single
+	// grouping row via EXISTS so GetTotalStats matches the rows Aggregate shows
+	// (e.g. searching "-alice" on a message addressed to both Alice and Bob
+	// keeps Bob's row and counts that message once).
+	if (groupBy == ViewRecipients || groupBy == ViewRecipientNames || groupBy == ViewSenderNames) &&
+		(len(q.TextTerms) > 0 || len(q.Exclude.TextTerms) > 0) {
+		recipientTypeCondition := "mr_rs.recipient_type IN ('to', 'cc', 'bcc')"
+		if groupBy == ViewSenderNames {
+			recipientTypeCondition = "mr_rs.recipient_type = 'from'"
 		}
-		conditions = append(conditions, "("+strings.Join(parts, " OR ")+")")
-		args = append(args, termArgs...)
+		var nullGuard string
+		var keyColumns []string
+		if groupBy == ViewRecipients {
+			nullGuard = "p_rs.email_address IS NOT NULL"
+			keyColumns = []string{"p_rs.email_address", "p_rs.display_name"}
+		} else {
+			nullGuard = recipientNameExpr("mr_rs", "p_rs") + " != ''"
+			keyColumns = aggregateNameKeyColumns("mr_rs", "p_rs")
+		}
+		var rowConditions []string
+		var rowArgs []any
+		appendRowTerms := func(terms []string, negate bool) {
+			for _, term := range terms {
+				termPattern := "%" + escapeILIKE(term) + "%"
+				parts, termArgs := aggregateTextSearchParts(termPattern)
+				for _, col := range keyColumns {
+					parts = append(parts, "COALESCE("+col+`, '') ILIKE ? ESCAPE '\'`)
+					termArgs = append(termArgs, termPattern)
+				}
+				cond := "(" + strings.Join(parts, " OR ") + ")"
+				if negate {
+					cond = "NOT COALESCE(" + cond + ", FALSE)"
+				}
+				rowConditions = append(rowConditions, cond)
+				rowArgs = append(rowArgs, termArgs...)
+			}
+		}
+		appendRowTerms(q.TextTerms, false)
+		appendRowTerms(q.Exclude.TextTerms, true)
+		q.TextTerms = nil
+		q.Exclude.TextTerms = nil
+		conditions = append(conditions, fmt.Sprintf(`EXISTS (
+			SELECT 1 FROM mr mr_rs
+			JOIN p p_rs ON p_rs.id = mr_rs.participant_id
+			WHERE mr_rs.message_id = msg.id
+			  AND %s
+			  AND %s
+			  AND (%s)
+		)`, recipientTypeCondition, nullGuard, strings.Join(rowConditions, " AND ")))
+		args = append(args, rowArgs...)
 	}
+
+	// Remaining views search subject, snippet, and sender on the message itself.
+	appendStatsTextTerms := func(terms []string, negate bool) {
+		for _, term := range terms {
+			termPattern := "%" + escapeILIKE(term) + "%"
+			parts, termArgs := aggregateTextSearchParts(termPattern)
+			cond := "(" + strings.Join(parts, " OR ") + ")"
+			if negate {
+				cond = "NOT COALESCE(" + cond + ", FALSE)"
+			}
+			conditions = append(conditions, cond)
+			args = append(args, termArgs...)
+		}
+	}
+	appendStatsTextTerms(q.TextTerms, false)
+	appendStatsTextTerms(q.Exclude.TextTerms, true)
 
 	// Non-text filters (from:, to:, subject:, label:, etc.) are the same
 	// regardless of view — delegate to the non-text helper directly so we
@@ -1337,7 +1559,7 @@ type aggViewDef struct {
 func aggregateNameKeyColumns(mrAlias, pAlias string) []string {
 	return []string{
 		mrAlias + ".display_name",
-		pAlias + ".email_address",
+		identityindex.SenderAddressExpr(mrAlias, pAlias),
 		pAlias + ".display_name",
 		pAlias + ".phone_number",
 	}
@@ -1363,9 +1585,9 @@ func getViewDef(view ViewType, granularity TimeGranularity, tablePrefix string) 
 	switch view {
 	case ViewSenders:
 		return aggViewDef{
-			keyExpr:    pAlias + ".email_address",
+			keyExpr:    identityindex.SenderAddressExpr(mrAlias, pAlias),
 			joinClause: fmt.Sprintf("JOIN mr %s ON %s.message_id = msg.id AND %s.recipient_type = 'from'\n\t\t\t\tJOIN p %s ON %s.id = %s.participant_id", mrAlias, mrAlias, mrAlias, pAlias, pAlias, mrAlias),
-			nullGuard:  pAlias + ".email_address IS NOT NULL",
+			nullGuard:  identityindex.SenderAddressExpr(mrAlias, pAlias) + " IS NOT NULL",
 		}, nil
 	case ViewSenderNames:
 		nameExpr := recipientNameExpr(mrAlias, pAlias)
@@ -1392,9 +1614,9 @@ func getViewDef(view ViewType, granularity TimeGranularity, tablePrefix string) 
 		}, nil
 	case ViewDomains:
 		return aggViewDef{
-			keyExpr:    pAlias + ".domain",
+			keyExpr:    identityindex.SenderDomainExpr(mrAlias, pAlias),
 			joinClause: fmt.Sprintf("JOIN mr %s ON %s.message_id = msg.id AND %s.recipient_type = 'from'\n\t\t\t\tJOIN p %s ON %s.id = %s.participant_id", mrAlias, mrAlias, mrAlias, pAlias, pAlias, mrAlias),
-			nullGuard:  pAlias + ".domain IS NOT NULL AND " + pAlias + ".domain != ''",
+			nullGuard:  identityindex.SenderDomainExpr(mrAlias, pAlias) + " != ''",
 		}, nil
 	case ViewLabels:
 		return aggViewDef{
@@ -1559,34 +1781,23 @@ func (e *DuckDBEngine) buildFilterConditions(filter MessageFilter) (string, []an
 	// match the SAME from-row (or the SAME direct sender), not two
 	// independent EXISTS that a multi-author message could satisfy via
 	// different rows.
-	if filter.Sender != "" && filter.SenderName != "" {
-		conditions = append(conditions, fmt.Sprintf(`(EXISTS (
-			SELECT 1 FROM mr
-			JOIN p ON p.id = mr.participant_id
-			WHERE mr.message_id = msg.id
-			  AND mr.recipient_type = 'from'
-			  AND (p.email_address = ? OR p.phone_number = ?)
-			  AND %s = ?
-		) OR EXISTS (
-			SELECT 1 FROM p
-			WHERE p.id = msg.sender_id
-			  AND (p.email_address = ? OR p.phone_number = ?)
-			  AND %s = ?
-		))`, recipientNameExpr("mr", "p"), participantNameExpr("p")))
-		args = append(args, filter.Sender, filter.Sender, filter.SenderName, filter.Sender, filter.Sender, filter.SenderName)
-	} else if filter.Sender != "" {
-		conditions = append(conditions, `(EXISTS (
-			SELECT 1 FROM mr
-			JOIN p ON p.id = mr.participant_id
-			WHERE mr.message_id = msg.id
-			  AND mr.recipient_type = 'from'
-			  AND (p.email_address = ? OR p.phone_number = ?)
-		) OR EXISTS (
-			SELECT 1 FROM p
-			WHERE p.id = msg.sender_id
-			  AND (p.email_address = ? OR p.phone_number = ?)
-		))`)
-		args = append(args, filter.Sender, filter.Sender, filter.Sender, filter.Sender)
+	if filter.Sender != "" {
+		guard := identityindex.RelayAbsentExpr("msg.id", "mr")
+		fromName, directName := "", ""
+		senderArgs := []any{strings.ToLower(filter.Sender), filter.Sender, filter.Sender}
+		directArgs := []any{filter.Sender, filter.Sender}
+		if filter.SenderName != "" {
+			fromName = " AND " + recipientNameExpr("mr", "p") + " = ?"
+			directName = " AND " + participantNameExpr("p") + " = ?"
+			senderArgs = append(senderArgs, filter.SenderName)
+			directArgs = append(directArgs, filter.SenderName)
+		}
+		conditions = append(conditions, `(EXISTS (SELECT 1 FROM mr JOIN p ON p.id = mr.participant_id
+            WHERE mr.message_id = msg.id AND mr.recipient_type = 'from'
+            AND `+identityindex.SenderAddressMatchExpr("mr", "p")+fromName+`)
+            OR EXISTS (SELECT 1 FROM p WHERE p.id = msg.sender_id AND (p.email_address = ? OR p.phone_number = ?) AND `+guard+``+directName+`))`)
+		args = append(args, senderArgs...)
+		args = append(args, directArgs...)
 	} else if filter.MatchesEmpty(ViewSenders) {
 		// A message has an "empty sender" only if it has no from-recipient AND no direct sender_id.
 		conditions = append(conditions, `(NOT EXISTS (
@@ -1688,7 +1899,7 @@ func (e *DuckDBEngine) buildFilterConditions(filter MessageFilter) (string, []an
 			JOIN p ON p.id = mr.participant_id
 			WHERE mr.message_id = msg.id
 			  AND mr.recipient_type = 'from'
-			  AND LOWER(p.domain) = ?
+			  AND LOWER(`+identityindex.SenderDomainExpr("mr", "p")+`) = ?
 		)`)
 		args = append(args, strings.ToLower(filter.Domain))
 	} else if filter.MatchesEmpty(ViewDomains) {
@@ -1697,8 +1908,7 @@ func (e *DuckDBEngine) buildFilterConditions(filter MessageFilter) (string, []an
 			JOIN p ON p.id = mr.participant_id
 			WHERE mr.message_id = msg.id
 			  AND mr.recipient_type = 'from'
-			  AND p.domain IS NOT NULL
-			  AND p.domain != ''
+			  AND `+identityindex.SenderDomainExpr("mr", "p")+` != ''
 		)`)
 	}
 
@@ -2063,28 +2273,7 @@ func (e *DuckDBEngine) ListMessages(ctx context.Context, filter MessageFilter) (
 			ORDER BY %s
 			LIMIT ? OFFSET ?
 		),
-		msg_sender AS (
-			SELECT mr.message_id,
-				   FIRST(p.email_address) as from_email,
-				   FIRST(COALESCE(NULLIF(TRIM(mr.display_name), ''), NULLIF(TRIM(p.display_name), ''), NULLIF(p.phone_number, ''), p.email_address, '')) as from_name,
-				   FIRST(COALESCE(p.phone_number, '')) as from_phone
-			FROM mr
-			JOIN p ON p.id = mr.participant_id
-			WHERE mr.recipient_type = 'from'
-			  AND mr.message_id IN (SELECT id FROM filtered_msgs)
-			GROUP BY mr.message_id
-		),
-		direct_sender AS (
-			SELECT msg.id as message_id,
-				   COALESCE(p.email_address, '') as from_email,
-				   COALESCE(p.display_name, '') as from_name,
-				   COALESCE(p.phone_number, '') as from_phone
-			FROM msg
-			JOIN filtered_msgs fm ON fm.id = msg.id
-			JOIN p ON p.id = msg.sender_id
-			WHERE msg.sender_id IS NOT NULL
-			  AND msg.id NOT IN (SELECT message_id FROM msg_sender)
-		)
+		%s
 		SELECT
 			msg.id,
 			CAST(msg.source_id AS BIGINT) as source_id,
@@ -2110,7 +2299,7 @@ func (e *DuckDBEngine) ListMessages(ctx context.Context, filter MessageFilter) (
 		LEFT JOIN direct_sender ds ON ds.message_id = msg.id
 		LEFT JOIN conv c ON c.id = msg.conversation_id
 		ORDER BY %s
-	`, e.parquetCTEs(), where, orderBy, orderBy)
+	`, e.parquetCTEs(), where, orderBy, duckDBSenderCTEs("filtered_msgs"), orderBy)
 
 	args = append(args, limit, filter.Pagination.Offset)
 
@@ -2163,6 +2352,9 @@ func (e *DuckDBEngine) ListMessages(ctx context.Context, filter MessageFilter) (
 	if len(results) > 0 {
 		if err := e.fetchParticipantsForMessages(ctx, results); err != nil {
 			return nil, fmt.Errorf("fetch participants: %w", err)
+		}
+		if err := e.fetchLabelsForMessages(ctx, results); err != nil {
+			return nil, fmt.Errorf("fetch labels: %w", err)
 		}
 	}
 
@@ -2336,7 +2528,7 @@ func (e *DuckDBEngine) GetMessageRaw(ctx context.Context, id int64) ([]byte, err
 }
 
 func (e *DuckDBEngine) getMessageByQuery(ctx context.Context, whereClause string, args ...any) (*MessageDetail, error) {
-	message, err := getMessageByQueryShared(ctx, e.db, noopRebind, "sqlite_db.", whereClause, args...)
+	message, err := getMessageByQueryShared(ctx, e.db, noopRebind, func(expr string) string { return "LOWER(" + expr + ")" }, "sqlite_db.", whereClause, args...)
 	if err != nil || message == nil {
 		return message, err
 	}
@@ -2347,6 +2539,24 @@ func (e *DuckDBEngine) getMessageByQuery(ctx context.Context, whereClause string
 	message.InboxState = rows[0].InboxState
 	message.ReadState = rows[0].ReadState
 	return message, nil
+}
+
+// scannerPolicySQL qualifies the canonical archive predicates for DuckDB's
+// SQLite attachment. Keep predicates direct: sqlite_scanner cannot reliably
+// inline repeated policy CTEs when a source table is empty.
+func scannerPolicySQL(expression string) string {
+	tables := []string{
+		"conversations", "conversation_policy", "sources", "conversation_participants",
+		"participant_identifiers", "participant_contact_observations", "messages",
+		"message_recipients", "person_participants", "person_contact_points",
+		"participant_contact_observation_conversations", "communication_services",
+	}
+	replacements := make([]string, 0, len(tables)*4)
+	for _, table := range tables {
+		replacements = append(replacements, "FROM "+table+" ", "FROM sqlite_db."+table+" ",
+			"JOIN "+table+" ", "JOIN sqlite_db."+table+" ")
+	}
+	return strings.NewReplacer(replacements...).Replace(expression)
 }
 
 // Search performs a Gmail-style search query.
@@ -2377,20 +2587,17 @@ func (e *DuckDBEngine) Search(ctx context.Context, q *search.Query, limit, offse
 	var args []any
 	var joins []string
 
-	conditions = append(conditions, searchMessageVisibilityWhere("m", q))
+	policyWhere := scannerPolicySQL(store.LexicalMessageWhere("m", q.IncludeCold))
+	conditions = append(conditions, searchMessageVisibilityWhere("m", q), policyWhere)
 
-	// From filter
-	if len(q.FromAddrs) > 0 {
-		joins = append(joins, `
-			JOIN sqlite_db.message_recipients mr_from ON mr_from.message_id = m.id AND mr_from.recipient_type = 'from'
-			JOIN sqlite_db.participants p_from ON p_from.id = mr_from.participant_id
-		`)
-		placeholders := make([]string, len(q.FromAddrs))
-		for i, addr := range q.FromAddrs {
-			placeholders[i] = "?"
-			args = append(args, addr)
-		}
-		conditions = append(conditions, fmt.Sprintf("LOWER(p_from.email_address) IN (%s)", strings.Join(placeholders, ",")))
+	// Live scanner reads apply the same value eligibility as the SQLite store.
+	scannerEligibility := func(participant, value, kind string) string {
+		return scannerPolicySQL(store.SenderEligibility(participant, value, kind))
+	}
+	for _, address := range q.FromAddrs {
+		condition, _, senderArgs := search.SenderLookup(address, func(column string) string { return "LOWER(" + column + ")" }, "sqlite_db.messages", "sqlite_db.message_recipients", "sqlite_db.participants", "m", scannerEligibility)
+		conditions = append(conditions, condition)
+		args = append(args, senderArgs...)
 	}
 
 	// To filter
@@ -2404,7 +2611,8 @@ func (e *DuckDBEngine) Search(ctx context.Context, q *search.Query, limit, offse
 			placeholders[i] = "?"
 			args = append(args, addr)
 		}
-		conditions = append(conditions, fmt.Sprintf("LOWER(p_to.email_address) IN (%s)", strings.Join(placeholders, ",")))
+		conditions = append(conditions, fmt.Sprintf("LOWER(p_to.email_address) IN (%s)", strings.Join(placeholders, ",")),
+			scannerPolicySQL(store.FullParticipantValueWhere("p_to.id", "'email'", "p_to.email_address")))
 	}
 
 	// Label filter
@@ -2498,6 +2706,110 @@ func (e *DuckDBEngine) Search(ctx context.Context, q *search.Query, limit, offse
 		conditions, args, "m.conversation_id", q.ConversationIDs,
 	)
 
+	// Excluded criteria (-word, -op:value) for sqlite_scan fallback.
+	if !q.Exclude.IsEmpty() {
+		excl := q.Exclude
+		for _, address := range excl.FromAddrs {
+			condition, _, senderArgs := search.SenderLookup(address, func(column string) string { return "LOWER(" + column + ")" }, "sqlite_db.messages", "sqlite_db.message_recipients", "sqlite_db.participants", "m", scannerEligibility)
+			conditions = append(conditions, "NOT ("+condition+")")
+			args = append(args, senderArgs...)
+		}
+		for _, group := range []struct {
+			role  string
+			addrs []string
+		}{{"to", excl.ToAddrs}, {"cc", excl.CcAddrs}, {"bcc", excl.BccAddrs}} {
+			for _, addr := range group.addrs {
+				lower := strings.ToLower(addr)
+				if strings.HasPrefix(lower, "@") {
+					conditions = append(conditions, fmt.Sprintf(`NOT EXISTS (
+						SELECT 1 FROM sqlite_db.message_recipients mr_ex
+						JOIN sqlite_db.participants p_ex ON p_ex.id = mr_ex.participant_id
+						WHERE mr_ex.message_id = m.id
+						  AND mr_ex.recipient_type = '%s'
+						  AND LOWER(p_ex.email_address) LIKE ? ESCAPE '\'
+						  AND %s
+					)`, group.role, scannerPolicySQL(store.FullParticipantValueWhere("p_ex.id", "'email'", "p_ex.email_address"))))
+					args = append(args, "%"+escapeILIKE(lower))
+				} else {
+					conditions = append(conditions, fmt.Sprintf(`NOT EXISTS (
+						SELECT 1 FROM sqlite_db.message_recipients mr_ex
+						JOIN sqlite_db.participants p_ex ON p_ex.id = mr_ex.participant_id
+						WHERE mr_ex.message_id = m.id
+						  AND mr_ex.recipient_type = '%s'
+						  AND ((LOWER(p_ex.email_address) = ? AND %s) OR (p_ex.phone_number = ? AND %s))
+					)`, group.role, scannerPolicySQL(store.FullParticipantValueWhere("p_ex.id", "'email'", "p_ex.email_address")), scannerPolicySQL(store.FullParticipantValueWhere("p_ex.id", "'phone'", "p_ex.phone_number"))))
+					args = append(args, lower, lower)
+				}
+			}
+		}
+		for _, label := range excl.Labels {
+			conditions = append(conditions, `NOT EXISTS (
+				SELECT 1 FROM sqlite_db.message_labels ml_ex
+				JOIN sqlite_db.labels l_ex ON l_ex.id = ml_ex.label_id
+				WHERE ml_ex.message_id = m.id AND l_ex.name ILIKE ? ESCAPE '\'
+			)`)
+			args = append(args, "%"+escapeILIKE(label)+"%")
+		}
+		for _, term := range excl.SubjectTerms {
+			conditions = append(conditions, `NOT (COALESCE(m.subject, '') ILIKE ? ESCAPE '\')`)
+			args = append(args, "%"+escapeILIKE(term)+"%")
+		}
+		for _, listID := range excl.ListIDs {
+			if strings.TrimSpace(listID) == "" {
+				continue
+			}
+			conditions = append(conditions, `NOT (COALESCE(m.list_id, '') ILIKE ? ESCAPE '\')`)
+			args = append(args, "%"+escapeILIKE(listID)+"%")
+		}
+		if exclAccountConds, exclAccountArgs := search.ExcludedAccountConditions(q, "m"); len(exclAccountConds) > 0 {
+			conditions = append(conditions, exclAccountConds...)
+			args = append(args, exclAccountArgs...)
+		}
+		for _, filename := range excl.Filenames {
+			conditions = append(conditions, `NOT EXISTS (SELECT 1 FROM sqlite_db.attachments fa WHERE fa.message_id = m.id AND fa.filename ILIKE ? ESCAPE '\')`)
+			args = append(args, "%"+escapeILIKE(filename)+"%")
+		}
+		if len(excl.MessageTypes) > 0 {
+			condition, conditionArgs := duckDBMessageTypeCondition("m", excl.MessageTypes)
+			if condition != "" {
+				conditions = append(conditions, "NOT COALESCE("+condition+", FALSE)")
+				args = append(args, conditionArgs...)
+			}
+		}
+		if excl.HasAttachment != nil && *excl.HasAttachment {
+			conditions = append(conditions, "COALESCE(TRY_CAST(m.has_attachments AS BOOLEAN), false) = false")
+		}
+		if excl.AfterDate != nil {
+			conditions = append(conditions, "(m.sent_at IS NULL OR m.sent_at < CAST(? AS TIMESTAMP))")
+			args = append(args, duckDBDateParam(*excl.AfterDate))
+		}
+		if excl.BeforeDate != nil {
+			conditions = append(conditions, "(m.sent_at IS NULL OR m.sent_at >= CAST(? AS TIMESTAMP))")
+			args = append(args, duckDBDateParam(*excl.BeforeDate))
+		}
+		if excl.LargerThan != nil {
+			conditions = append(conditions, "(m.size_estimate IS NULL OR m.size_estimate <= ?)")
+			args = append(args, *excl.LargerThan)
+		}
+		if excl.SmallerThan != nil {
+			conditions = append(conditions, "(m.size_estimate IS NULL OR m.size_estimate >= ?)")
+			args = append(args, *excl.SmallerThan)
+		}
+		if len(excl.ConversationIDs) > 0 {
+			placeholders := make([]string, len(excl.ConversationIDs))
+			for i, id := range excl.ConversationIDs {
+				placeholders[i] = "?"
+				args = append(args, id)
+			}
+			conditions = append(conditions, "(m.conversation_id IS NULL OR m.conversation_id NOT IN ("+strings.Join(placeholders, ",")+"))")
+		}
+		for _, term := range excl.TextTerms {
+			likeTerm := "%" + escapeILIKE(term) + "%"
+			conditions = append(conditions, `NOT (COALESCE(m.subject, '') ILIKE ? ESCAPE '\' OR COALESCE(m.snippet, '') ILIKE ? ESCAPE '\')`)
+			args = append(args, likeTerm, likeTerm)
+		}
+	}
+
 	if limit == 0 {
 		limit = 100
 	}
@@ -2511,8 +2823,8 @@ func (e *DuckDBEngine) Search(ctx context.Context, q *search.Query, limit, offse
 			COALESCE(conv.source_conversation_id, ''),
 			COALESCE(m.subject, ''),
 			COALESCE(m.snippet, ''),
-			COALESCE(p_sender.email_address, ''),
-			COALESCE(p_sender.display_name, ''),
+			%s,
+			%s,
 			m.sent_at,
 			COALESCE(m.size_estimate, 0),
 			m.has_attachments,
@@ -2528,7 +2840,9 @@ func (e *DuckDBEngine) Search(ctx context.Context, q *search.Query, limit, offse
 		WHERE %s
 		ORDER BY m.sent_at DESC
 		LIMIT ? OFFSET ?
-	`, strings.Join(joins, "\n"), strings.Join(conditions, " AND "))
+	`, "COALESCE(CASE WHEN mr_sender.is_relayed THEN NULLIF(mr_sender.email_address, '') END, NULLIF("+scannerPolicySQL(eligibleParticipantEmailExpr("p_sender"))+", ''), '')",
+		scannerPolicySQL(eligibleRecipientNameExpr("mr_sender", "p_sender")),
+		strings.Join(joins, "\n"), strings.Join(conditions, " AND "))
 
 	args = append(args, limit, offset)
 
@@ -2757,7 +3071,7 @@ func (e *DuckDBEngine) deletionTargetsForMessageIDChunk(ctx context.Context, ids
 		FROM msg
 		JOIN src ON src.id = msg.source_id AND COALESCE(src.source_type, 'gmail') IN `+deletableSourceTypesSQL+`
 		       WHERE %s AND %s AND NOT msg.archive_only AND COALESCE(msg.source_message_id, '') <> '' AND msg.id IN (%s)
-	`, e.parquetCTEs(), store.LiveMessagesWhere("msg", true), emailOnlyFilterMsg, strings.Join(placeholders, ","))
+	`, e.archivalParquetCTEs(), store.LiveMessagesWhere("msg", true), emailOnlyFilterMsg, strings.Join(placeholders, ","))
 	rows, err := e.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("get deletion targets by message ids: %w", err)
@@ -2770,6 +3084,7 @@ func (e *DuckDBEngine) deletionTargetsForMessageIDChunk(ctx context.Context, ids
 // Shared between the cache builder, TUI, and MCP startup paths.
 var RequiredParquetDirs = []string{
 	DatasetEmailWorkFacts, DatasetEmailWorkSeeds, DatasetEmailWorkIdentities, DatasetEmailWorkDelivery, DatasetEmailWorkActions,
+	"mailbox_state",
 	datasetMessages,
 	"sources",
 	datasetParticipants,
@@ -2786,15 +3101,56 @@ var RequiredParquetDirs = []string{
 	identityindex.DatasetActivity,
 	identityindex.DatasetPeople,
 	identityindex.DatasetDomains,
+	identityindex.DatasetExploreGroupTotals,
+	identityindex.DatasetDomainMembers,
 	identityindex.DatasetRelationshipDaily,
 	identityindex.DatasetLogicalContributions,
 	identityindex.DatasetTemperatureContributions,
+	identityindex.DatasetMeetingGroups,
+}
+
+// OptionalParquetDirs are published by current builders but may be absent
+// from older caches and fixtures; their views fall back to an empty schema.
+var OptionalParquetDirs = []string{datasetMessageRecords}
+
+// duckDBSenderCTEs reconstructs sender fields, optionally for a set of message IDs.
+func duckDBSenderCTEs(scope string) string {
+	recipientScope, directScope := "", ""
+	if scope != "" {
+		recipientScope = " AND mr.message_id IN (SELECT id FROM " + scope + ")"
+		directScope = " AND msg.id IN (SELECT id FROM " + scope + ")"
+	}
+	return `msg_sender AS (
+			SELECT mr.message_id,
+				   FIRST(` + identityindex.SenderAddressExpr("mr", "p") + `) as from_email,
+				   FIRST(` + recipientNameExpr("mr", "p") + `) as from_name,
+				   FIRST(COALESCE(p.phone_number, '')) as from_phone
+			FROM mr
+			JOIN p ON p.id = mr.participant_id
+			WHERE mr.recipient_type = 'from'` + recipientScope + `
+			GROUP BY mr.message_id
+		),
+		direct_sender AS (
+			SELECT msg.id as message_id,
+				   COALESCE(p.email_address, '') as from_email,
+				   ` + directSenderNameExpr() + ` as from_name,
+				   COALESCE(p.phone_number, '') as from_phone
+			FROM msg
+			JOIN p ON p.id = msg.sender_id
+			WHERE msg.sender_id IS NOT NULL` + directScope + `
+			  AND msg.id NOT IN (SELECT message_id FROM msg_sender)
+		)`
 }
 
 // SearchFast searches message metadata in Parquet files (no body text).
 // This is much faster than FTS search for large archives.
 // Searches subject, snippet, and sender/recipient metadata (case-insensitive).
 func (e *DuckDBEngine) SearchFast(ctx context.Context, q *search.Query, filter MessageFilter, limit, offset int) ([]MessageSummary, error) {
+	// Explicit cold lexical access uses authoritative transactional rows, before cache admission.
+	if q.IncludeCold && e.sqliteEngine != nil {
+		return e.sqliteEngine.SearchFast(ctx, q, filter, limit, offset)
+	}
+
 	release, err := e.acquireQuerySlot(ctx)
 	if err != nil {
 		return nil, err
@@ -2818,8 +3174,8 @@ func (e *DuckDBEngine) SearchFast(ctx context.Context, q *search.Query, filter M
 		),
 		msg_sender AS (
 			SELECT mr.message_id,
-				   FIRST(p.email_address) as from_email,
-				   FIRST(COALESCE(NULLIF(TRIM(mr.display_name), ''), NULLIF(TRIM(p.display_name), ''), NULLIF(p.phone_number, ''), p.email_address, '')) as from_name,
+				   FIRST(`+identityindex.SenderAddressExpr("mr", "p")+`) as from_email,
+				   FIRST(`+recipientNameExpr("mr", "p")+`) as from_name,
 				   FIRST(COALESCE(p.phone_number, '')) as from_phone
 			FROM mr
 			JOIN p ON p.id = mr.participant_id
@@ -2829,7 +3185,7 @@ func (e *DuckDBEngine) SearchFast(ctx context.Context, q *search.Query, filter M
 		direct_sender AS (
 			SELECT msg.id as message_id,
 				   COALESCE(p.email_address, '') as from_email,
-				   COALESCE(p.display_name, '') as from_name,
+				   `+directSenderNameExpr()+` as from_name,
 				   COALESCE(p.phone_number, '') as from_phone
 			FROM msg
 			JOIN p ON p.id = msg.sender_id
@@ -2865,7 +3221,7 @@ func (e *DuckDBEngine) SearchFast(ctx context.Context, q *search.Query, filter M
 		WHERE %s
 		ORDER BY msg.sent_at DESC, msg.id DESC
 		LIMIT ? OFFSET ?
-	`, e.parquetCTEs(), strings.Join(conditions, " AND "))
+	`, e.parquetCTEsWithCold(q.IncludeCold), strings.Join(conditions, " AND "))
 
 	args = append(args, limit, offset)
 
@@ -2925,6 +3281,11 @@ func (e *DuckDBEngine) SearchFast(ctx context.Context, q *search.Query, filter M
 // SearchFastCount returns the total count of messages matching a search query.
 // This is used for pagination UI to show "N of M results".
 func (e *DuckDBEngine) SearchFastCount(ctx context.Context, q *search.Query, filter MessageFilter) (int64, error) {
+	// Explicit cold lexical access uses authoritative transactional rows, before cache admission.
+	if q.IncludeCold && e.sqliteEngine != nil {
+		return e.sqliteEngine.SearchFastCount(ctx, q, filter)
+	}
+
 	release, err := e.acquireQuerySlot(ctx)
 	if err != nil {
 		return 0, err
@@ -2938,8 +3299,8 @@ func (e *DuckDBEngine) SearchFastCount(ctx context.Context, q *search.Query, fil
 		WITH %s,
 		msg_sender AS (
 			SELECT mr.message_id,
-				   FIRST(p.email_address) as from_email,
-				   FIRST(COALESCE(NULLIF(TRIM(mr.display_name), ''), NULLIF(TRIM(p.display_name), ''), NULLIF(p.phone_number, ''), p.email_address, '')) as from_name,
+				   FIRST(`+identityindex.SenderAddressExpr("mr", "p")+`) as from_email,
+				   FIRST(`+recipientNameExpr("mr", "p")+`) as from_name,
 				   FIRST(COALESCE(p.phone_number, '')) as from_phone
 			FROM mr
 			JOIN p ON p.id = mr.participant_id
@@ -2949,7 +3310,7 @@ func (e *DuckDBEngine) SearchFastCount(ctx context.Context, q *search.Query, fil
 		direct_sender AS (
 			SELECT msg.id as message_id,
 				   COALESCE(p.email_address, '') as from_email,
-				   COALESCE(p.display_name, '') as from_name,
+				   `+directSenderNameExpr()+` as from_name,
 				   COALESCE(p.phone_number, '') as from_phone
 			FROM msg
 			JOIN p ON p.id = msg.sender_id
@@ -2961,7 +3322,7 @@ func (e *DuckDBEngine) SearchFastCount(ctx context.Context, q *search.Query, fil
 		LEFT JOIN msg_sender ms ON ms.message_id = msg.id
 		LEFT JOIN direct_sender ds ON ds.message_id = msg.id
 		WHERE %s
-	`, e.parquetCTEs(), strings.Join(conditions, " AND "))
+	`, e.parquetCTEsWithCold(q.IncludeCold), strings.Join(conditions, " AND "))
 
 	var count int64
 	if err := e.db.QueryRowContext(ctx, query, args...).Scan(&count); err != nil {
@@ -3006,7 +3367,7 @@ func (e *DuckDBEngine) dropSearchCache() {
 
 // searchPageFromCache executes Phase 3 (paginated results) from the cached temp table.
 // Returns a SearchFastResult with cached count and stats.
-func (e *DuckDBEngine) searchPageFromCache(ctx context.Context, limit, offset int, includeStats bool) (*SearchFastResult, error) {
+func (e *DuckDBEngine) searchPageFromCache(ctx context.Context, limit, offset int, includeStats, includeCold bool) (*SearchFastResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -3031,7 +3392,8 @@ func (e *DuckDBEngine) searchPageFromCache(ctx context.Context, limit, offset in
 			JOIN lbl ON lbl.id = ml.label_id
 			WHERE ml.message_id IN (SELECT id FROM page)
 			GROUP BY ml.message_id
-		)
+		),
+		%s
 		SELECT
 			sm.id,
 			CAST(sm.source_id AS BIGINT) as source_id,
@@ -3040,9 +3402,9 @@ func (e *DuckDBEngine) searchPageFromCache(ctx context.Context, limit, offset in
 			COALESCE(c.source_conversation_id, '') as source_conversation_id,
 			sm.subject,
 			sm.snippet,
-			sm.from_email,
-			sm.from_name,
-			COALESCE(sm.from_phone, '') as from_phone,
+			COALESCE(ms.from_email, ds.from_email, ''),
+			COALESCE(ms.from_name, ds.from_name, ''),
+			COALESCE(ms.from_phone, ds.from_phone, ''),
 			sm.sent_at,
 			sm.size_estimate,
 			sm.has_attachments,
@@ -3054,11 +3416,13 @@ func (e *DuckDBEngine) searchPageFromCache(ctx context.Context, limit, offset in
 			COALESCE(c.title, '') as conv_title
 		FROM %s sm
 		JOIN page p ON p.id = sm.id
+		LEFT JOIN msg_sender ms ON ms.message_id = sm.id
+		LEFT JOIN direct_sender ds ON ds.message_id = sm.id
 		LEFT JOIN att ON att.message_id = sm.id
 		LEFT JOIN msg_labels mlbl ON mlbl.message_id = sm.id
 		LEFT JOIN conv c ON c.id = sm.conversation_id
 		ORDER BY sm.sent_at DESC, sm.id DESC
-	`, e.parquetCTEs(), e.searchCacheTable, e.searchCacheTable)
+	`, e.parquetCTEsWithCold(includeCold), e.searchCacheTable, duckDBSenderCTEs("page"), e.searchCacheTable)
 
 	rows, err := e.db.QueryContext(ctx, pageQuery, limit, offset)
 	if err != nil {
@@ -3175,10 +3539,10 @@ func (e *DuckDBEngine) computeSearchStats(ctx context.Context) *TotalStats {
 }
 
 // SearchFastWithStats performs a single-scan fast search with temp table materialization.
-// It denormalizes matching messages (with sender info) into a temp table using one
+// It denormalizes matching messages into a temp table using one
 // Parquet scan, then reuses the in-memory temp table for count, pagination, and stats
-// — eliminating all subsequent msg Parquet reads. Only small page-scoped lookups
-// into label/attachment Parquet tables remain.
+// — avoiding repeated scans for matching messages. Labels and sender fields
+// are loaded for the returned page.
 //
 // The temp table is cached internally: if the same search conditions+args are
 // requested again (e.g. pagination), the Parquet scan is skipped and the page
@@ -3186,6 +3550,11 @@ func (e *DuckDBEngine) computeSearchStats(ctx context.Context) *TotalStats {
 // old cache.
 func (e *DuckDBEngine) SearchFastWithStats(ctx context.Context, q *search.Query, queryStr string,
 	filter MessageFilter, statsGroupBy ViewType, limit, offset int) (*SearchFastResult, error) {
+	// Explicit cold lexical access uses authoritative transactional rows, before cache admission.
+	if q.IncludeCold && e.sqliteEngine != nil {
+		return e.sqliteEngine.SearchFastWithStats(ctx, q, queryStr, filter, statsGroupBy, limit, offset)
+	}
+
 	release, err := e.acquireQuerySlot(ctx)
 	if err != nil {
 		if e.useLiveSQL(err) {
@@ -3210,7 +3579,14 @@ func (e *DuckDBEngine) SearchFastWithStats(ctx context.Context, q *search.Query,
 	// slot acquired the cache read lock, and the lock is held until release,
 	// so it decides whether the already materialized temp table still
 	// represents the current Parquet data.
-	cacheKey := searchCacheKeyFor(conditions, args, e.currentCacheFingerprint())
+	state, err := ReadCacheSyncState(e.analyticsDir)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, errInvalidCacheState) {
+		return nil, &CacheUnavailableError{Readiness: CacheInterrupted}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read search cache revision: %w", err)
+	}
+	cacheKey := searchCacheKeyFor(conditions, args, e.currentCacheFingerprint()+"|"+state.Revision())
 	if cacheKey == e.searchCacheKey && e.searchCacheTable != "" {
 		// Retry stats if a previous attempt failed (transient error).
 		if includeStats && e.searchCacheStats == nil {
@@ -3223,7 +3599,7 @@ func (e *DuckDBEngine) SearchFastWithStats(ctx context.Context, q *search.Query,
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		return e.searchPageFromCache(ctx, limit, offset, includeStats)
+		return e.searchPageFromCache(ctx, limit, offset, includeStats, q.IncludeCold)
 	}
 
 	// Cache miss — drop old cache and materialize fresh.
@@ -3233,41 +3609,23 @@ func (e *DuckDBEngine) SearchFastWithStats(ctx context.Context, q *search.Query,
 	seq := e.tempTableSeq.Add(1)
 	tempTable := fmt.Sprintf("_search_matches_%d", seq)
 
+	senderCTEs, senderJoins := "", ""
+	if q.HasAnyTextTerms() {
+		senderCTEs = "," + duckDBSenderCTEs("")
+		senderJoins = "LEFT JOIN msg_sender ms ON ms.message_id = msg.id LEFT JOIN direct_sender ds ON ds.message_id = msg.id"
+	}
+
 	// Phase 1: Materialize matching messages into temp table (single Parquet scan).
-	// Stores all columns needed by later phases so they never re-read msg Parquet.
-	// The msg_sender CTE is required because buildSearchConditions references ms.from_email.
+	// Text searches join sender fields only to evaluate their conditions.
 	materializeQuery := fmt.Sprintf(`
 		CREATE TEMP TABLE %s AS
-		WITH %s,
-		msg_sender AS (
-			SELECT mr.message_id,
-				   FIRST(p.email_address) as from_email,
-				   FIRST(COALESCE(NULLIF(TRIM(mr.display_name), ''), NULLIF(TRIM(p.display_name), ''), NULLIF(p.phone_number, ''), p.email_address, '')) as from_name,
-				   FIRST(COALESCE(p.phone_number, '')) as from_phone
-			FROM mr
-			JOIN p ON p.id = mr.participant_id
-			WHERE mr.recipient_type = 'from'
-			GROUP BY mr.message_id
-		),
-		direct_sender AS (
-			SELECT msg.id as message_id,
-				   COALESCE(p.email_address, '') as from_email,
-				   COALESCE(p.display_name, '') as from_name,
-				   COALESCE(p.phone_number, '') as from_phone
-			FROM msg
-			JOIN p ON p.id = msg.sender_id
-			WHERE msg.sender_id IS NOT NULL
-			  AND msg.id NOT IN (SELECT message_id FROM msg_sender)
-		)
+		WITH %s%s
 		SELECT
 			msg.id,
 			COALESCE(msg.source_message_id, '') as source_message_id,
 			COALESCE(msg.conversation_id, 0) as conversation_id,
 			COALESCE(msg.subject, '') as subject,
 			COALESCE(msg.snippet, '') as snippet,
-			COALESCE(ms.from_email, ds.from_email, '') as from_email,
-			COALESCE(ms.from_name, ds.from_name, '') as from_name,
-			COALESCE(ms.from_phone, ds.from_phone, '') as from_phone,
 			msg.sent_at,
 			COALESCE(CAST(msg.size_estimate AS BIGINT), 0) as size_estimate,
 			COALESCE(msg.has_attachments, false) as has_attachments,
@@ -3276,10 +3634,9 @@ func (e *DuckDBEngine) SearchFastWithStats(ctx context.Context, q *search.Query,
 			CAST(msg.source_id AS BIGINT) as source_id,
 			COALESCE(msg.message_type, '') as message_type
 		FROM msg
-		LEFT JOIN msg_sender ms ON ms.message_id = msg.id
-		LEFT JOIN direct_sender ds ON ds.message_id = msg.id
+		%s
 		WHERE %s
-	`, tempTable, e.parquetCTEs(), strings.Join(conditions, " AND "))
+	`, tempTable, e.parquetCTEsWithCold(q.IncludeCold), senderCTEs, senderJoins, strings.Join(conditions, " AND "))
 
 	if _, err := e.db.ExecContext(ctx, materializeQuery, args...); err != nil {
 		return nil, fmt.Errorf("materialize search matches: %w", err)
@@ -3316,7 +3673,7 @@ func (e *DuckDBEngine) SearchFastWithStats(ctx context.Context, q *search.Query,
 	e.searchCacheKey = cacheKey
 
 	// Phase 3: Paginated results from cached temp table.
-	return e.searchPageFromCache(ctx, limit, offset, includeStats)
+	return e.searchPageFromCache(ctx, limit, offset, includeStats, q.IncludeCold)
 }
 
 // buildSearchConditions builds WHERE conditions for search queries.
@@ -3325,6 +3682,13 @@ func (e *DuckDBEngine) SearchFastWithStats(ctx context.Context, q *search.Query,
 func (e *DuckDBEngine) buildSearchConditions(q *search.Query, filter MessageFilter) ([]string, []any) {
 	filterWhere, filterArgs := e.buildFilterConditions(filter)
 	conditions, args := e.buildSearchCriteria(q)
+	if e.hasCol(datasetMessages, "conversation_tier") {
+		if q.IncludeCold {
+			conditions = append(conditions, "msg.conversation_tier IN ('full','cold')")
+		} else {
+			conditions = append(conditions, "msg.conversation_tier='full'")
+		}
+	}
 	return append([]string{filterWhere}, conditions...), append(filterArgs, args...)
 }
 
@@ -3340,10 +3704,9 @@ func (e *DuckDBEngine) buildSearchCriteria(q *search.Query) ([]string, []any) {
 	// all from rows as well as recipients because msg_sender retains only one
 	// display sender for result hydration.
 	// Uses ILIKE for performance on Parquet scans.
-	if len(q.TextTerms) > 0 {
-		for _, term := range q.TextTerms {
-			termPattern := "%" + escapeILIKE(term) + "%"
-			conditions = append(conditions, `(
+	duckDBMetadataTextCond := func(term string) (string, []any) {
+		termPattern := "%" + escapeILIKE(term) + "%"
+		cond := `(
 				msg.subject ILIKE ? ESCAPE '\' OR
 				COALESCE(msg.snippet, '') ILIKE ? ESCAPE '\' OR
 				COALESCE(ms.from_email, ds.from_email, '') ILIKE ? ESCAPE '\' OR
@@ -3361,31 +3724,25 @@ func (e *DuckDBEngine) buildSearchCriteria(q *search.Query) ([]string, []any) {
 						COALESCE(mr_meta.display_name, '') ILIKE ? ESCAPE '\'
 					  )
 				)
-			)`)
-			for range 9 {
-				args = append(args, termPattern)
-			}
+			)`
+		termArgs := make([]any, 9)
+		for i := range termArgs {
+			termArgs[i] = termPattern
 		}
+		return cond, termArgs
+	}
+	for _, term := range q.TextTerms {
+		cond, termArgs := duckDBMetadataTextCond(term)
+		conditions = append(conditions, cond)
+		args = append(args, termArgs...)
+	}
+	for _, term := range q.Exclude.TextTerms {
+		cond, termArgs := duckDBMetadataTextCond(term)
+		conditions = append(conditions, "NOT COALESCE("+cond+", FALSE)")
+		args = append(args, termArgs...)
 	}
 
-	// From filter - check email, phone, display name via message_recipients and direct sender_id
-	if len(q.FromAddrs) > 0 {
-		for _, addr := range q.FromAddrs {
-			pattern := "%" + escapeILIKE(addr) + "%"
-			conditions = append(conditions, `(EXISTS (
-				SELECT 1 FROM mr
-				JOIN p ON p.id = mr.participant_id
-				WHERE mr.message_id = msg.id
-				  AND mr.recipient_type = 'from'
-				  AND (p.email_address ILIKE ? ESCAPE '\' OR p.phone_number ILIKE ? ESCAPE '\' OR p.display_name ILIKE ? ESCAPE '\')
-			) OR EXISTS (
-				SELECT 1 FROM p
-				WHERE p.id = msg.sender_id
-				  AND (p.email_address ILIKE ? ESCAPE '\' OR p.phone_number ILIKE ? ESCAPE '\' OR p.display_name ILIKE ? ESCAPE '\')
-			))`)
-			args = append(args, pattern, pattern, pattern, pattern, pattern, pattern)
-		}
-	}
+	conditions, args = appendDuckDBSenderConditions(conditions, args, q.FromAddrs)
 
 	conditions, args = appendDuckDBRecipientSearchCondition(conditions, args, q.ToAddrs, "to")
 	conditions, args = appendDuckDBRecipientSearchCondition(conditions, args, q.CcAddrs, "cc")
@@ -3469,6 +3826,8 @@ func (e *DuckDBEngine) buildSearchCriteria(q *search.Query) ([]string, []any) {
 		conditions, args, "msg.conversation_id", q.ConversationIDs,
 	)
 
+	conditions, args = e.appendDuckDBExclusionConditions(conditions, args, q)
+
 	// Default conditions if none specified
 	if len(conditions) == 0 {
 		conditions = append(conditions, "1=1")
@@ -3542,4 +3901,56 @@ func (e *DuckDBEngine) ReadOriginalMessageForSources(ctx context.Context, ref Me
 		return nil, errOriginalMessageNeedsSQLite
 	}
 	return e.sqliteEngine.ReadOriginalMessageForSources(ctx, ref, maxBytes, sourceIDs)
+}
+
+func appendDuckDBExcludeRecipientSearchCondition(
+	conditions []string,
+	args []any,
+	addresses []string,
+	recipientType string,
+) ([]string, []any) {
+	if len(addresses) == 0 {
+		return conditions, args
+	}
+
+	addressParts := make([]string, 0, len(addresses))
+	recipientArgs := []any{recipientType}
+	for _, address := range addresses {
+		address = strings.ToLower(address)
+		if strings.HasPrefix(address, "@") {
+			addressParts = append(addressParts, `LOWER(p_recipient.email_address) LIKE ? ESCAPE '\'`)
+			recipientArgs = append(recipientArgs, "%"+escapeILIKE(address))
+		} else {
+			addressParts = append(addressParts,
+				"(LOWER(p_recipient.email_address) = ? OR p_recipient.phone_number = ?)")
+			recipientArgs = append(recipientArgs, address, address)
+		}
+	}
+	conditions = append(conditions, fmt.Sprintf(`NOT EXISTS (
+		SELECT 1 FROM mr mr_recipient
+		JOIN p p_recipient ON p_recipient.id = mr_recipient.participant_id
+		WHERE mr_recipient.message_id = msg.id
+		  AND mr_recipient.recipient_type = ?
+		  AND (%s)
+	)`, strings.Join(addressParts, " OR ")))
+	args = append(args, recipientArgs...)
+	return conditions, args
+}
+
+func appendDuckDBSenderConditions(conditions []string, args []any, addresses []string) ([]string, []any) {
+	for _, address := range addresses {
+		condition, _, senderArgs := search.SenderLookup(address, func(column string) string { return "LOWER(" + column + ")" }, "msg", "mr", "p", "msg", nil)
+		conditions = append(conditions, condition)
+		args = append(args, senderArgs...)
+	}
+	return conditions, args
+}
+
+func appendDuckDBExcludeSenderConditions(conditions []string, args []any, addresses []string) ([]string, []any) {
+	for _, address := range addresses {
+		condition, _, senderArgs := search.SenderLookup(address, func(column string) string { return "LOWER(" + column + ")" }, "msg", "mr", "p", "msg", nil)
+		conditions = append(conditions, "NOT ("+condition+")")
+		args = append(args, senderArgs...)
+	}
+	return conditions, args
 }

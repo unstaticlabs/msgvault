@@ -60,7 +60,7 @@ func MessagesTableColumns(s *Store) ([]string, error) {
 // to exercise the guarantee that RebuildFTS works even when FTS5 looks
 // unavailable — the symptom that motivates a rebuild in the first place.
 func SetFTS5AvailableForTest(s *Store, v bool) {
-	s.fts5Available = v
+	s.setFTS5Available(v)
 }
 
 // SetSenderRepairMessageLockHookForTest pauses sender repair immediately after
@@ -110,6 +110,31 @@ func (s *Store) SetContentChangedBackfillBatchHookForTest(fn func(fromID, toID i
 	return func() { s.contentChangedBackfillBatchHook = nil }
 }
 
+// SetActivityContactLockChunkForTest overrides the per-query person lock chunk
+// size for RecomputeContactStateContext in tests.
+func (s *Store) SetActivityContactLockChunkForTest(size int) {
+	s.activityContactLockChunkOverride = size
+}
+
+// SetDocbankAttachmentPageSizeForTest overrides the page size for
+// SendingDocbankAttachments in tests.
+func (s *Store) SetDocbankAttachmentPageSizeForTest(size int) {
+	s.docbankAttachmentPageSizeOverride = size
+}
+
+// SetPersonNetworkBoundsForTest overrides the node and edge limits for
+// GetPersonNetworkContext in tests.
+func (s *Store) SetPersonNetworkBoundsForTest(maxNodes, maxEdges int) {
+	s.personNetworkMaxNodesOverride = maxNodes
+	s.personNetworkMaxEdgesOverride = maxEdges
+}
+
+// SetMaxSenderRelationshipMessagesForTest overrides the outbound candidate
+// inspection budget for SenderRelationships in tests.
+func (s *Store) SetMaxSenderRelationshipMessagesForTest(limit int) {
+	s.maxSenderRelationshipMessagesOverride = limit
+}
+
 // SetContentChangedBackfillBatchSizeForTest shrinks how many rows one backfill
 // batch stamps, so a test can span several batches over a handful of rows.
 // Returns a restore func that puts the production value back, so callers can
@@ -120,6 +145,22 @@ func (s *Store) SetContentChangedBackfillBatchSizeForTest(n int64) func() {
 	prev := s.contentChangedBackfillBatchSizeOverride
 	s.contentChangedBackfillBatchSizeOverride = n
 	return func() { s.contentChangedBackfillBatchSizeOverride = prev }
+}
+
+// SetGmailSnippetUnescapeBatchHookForTest installs a per-Store hook consulted
+// before each Gmail snippet unescape batch updates rows, with that batch's
+// first and last candidate ID (inclusive).
+func (s *Store) SetGmailSnippetUnescapeBatchHookForTest(fn func(fromID, toID int64) error) func() {
+	s.gmailSnippetUnescapeBatchHook = fn
+	return func() { s.gmailSnippetUnescapeBatchHook = nil }
+}
+
+// SetGmailSnippetUnescapeBatchSizeForTest overrides the per-batch candidate
+// limit for the Gmail snippet unescape migration on this Store.
+func (s *Store) SetGmailSnippetUnescapeBatchSizeForTest(n int) func() {
+	prev := s.gmailSnippetUnescapeBatchSizeOverride
+	s.gmailSnippetUnescapeBatchSizeOverride = n
+	return func() { s.gmailSnippetUnescapeBatchSizeOverride = prev }
 }
 
 // SetInitSchemaWindowHookForTest installs (or, with nil, clears) the test-only
@@ -144,6 +185,15 @@ func (s *Store) SetInitSchemaWindowHookForTest(fn func()) func() {
 func (s *Store) SetAttributeSeedReadHookForTest(fn func(slug string)) func() {
 	s.attributeSeedReadHook = fn
 	return func() { s.attributeSeedReadHook = nil }
+}
+
+// SetRelationshipSeedReadHookForTest installs a hook after a seeded
+// relationship type has been read but before reconciliation starts. Tests use
+// it to make two real callers enter the same missing-seed race. Returns a
+// restore func that clears the hook.
+func (s *Store) SetRelationshipSeedReadHookForTest(fn func(slug string)) func() {
+	s.relationshipSeedReadHook = fn
+	return func() { s.relationshipSeedReadHook = nil }
 }
 
 // SetOrganizationProfileRootReadHookForTest installs a hook between the profile
@@ -221,7 +271,7 @@ func (s *Store) SetIMAPLabelRepairPerMessageHookForTest(fn func(messageID int64)
 func ReconcileMessageLabelsTxContextForTest(
 	ctx context.Context, s *Store, messageID int64, labelIDs []int64, replace bool,
 ) error {
-	return s.withTx(func(tx *loggedTx) error {
+	return s.withTxContext(ctx, func(tx *loggedTx) error {
 		_, err := s.reconcileMessageLabelsTxContext(ctx, tx, messageID, labelIDs, replace)
 		return err
 	})
@@ -269,11 +319,6 @@ func (s *Store) SetPersonMergeAfterSnapshotHookForTest(fn func()) func() {
 	return func() { s.personMergeAfterSnapshotHook = nil }
 }
 
-// SetPersonEnrichmentClockForTest installs a deterministic clock on one Store.
-func SetPersonEnrichmentClockForTest(s *Store, clock func() time.Time) {
-	s.personEnrichmentClock = clock
-}
-
 // SetPersonEnrichmentBudgetBarrierForTest coordinates real concurrent budget
 // reservations after counter creation and before their fixed-order locks.
 func SetPersonEnrichmentBudgetBarrierForTest(s *Store, barrier func()) {
@@ -283,6 +328,19 @@ func SetPersonEnrichmentBudgetBarrierForTest(s *Store, barrier func()) {
 // SetPersonEnrichmentRunBarrierForTest coordinates run-lock interleavings.
 func SetPersonEnrichmentRunBarrierForTest(s *Store, barrier func(phase string)) {
 	s.personEnrichmentRunBarrier = barrier
+}
+
+// SetEnsureConversationFastPathHookForTest runs hook between the existing
+// conversation fast path's read and its write.
+func SetEnsureConversationFastPathHookForTest(s *Store, hook func()) {
+	s.ensureConversationFastPathHook = hook
+}
+
+// SetConversationPolicyBeforeClaimHookForTest runs hook inside a policy
+// refresh's exclusive commit, after it read rooms and hints and before it
+// claims the hints.
+func SetConversationPolicyBeforeClaimHookForTest(s *Store, hook func()) {
+	s.policyCommitBeforeClaimHook = hook
 }
 
 // SetPersonEnrichmentTxBarrierForTest coordinates person/work/attempt lock order.
@@ -308,7 +366,7 @@ func ReservePersonEnrichmentBudgetForTest(
 		if err != nil {
 			return err
 		}
-		return s.reservePersonEnrichmentBudgetTx(ctx, tx, policy, start)
+		return s.reservePersonEnrichmentBudgetTx(ctx, tx, policy, start, s.personEnrichmentTime())
 	})
 }
 
@@ -388,4 +446,19 @@ func SetPersonTierRowPage(n int) func() {
 	old := personTierRowPage
 	personTierRowPage = n
 	return func() { personTierRowPage = old }
+}
+
+// LastSuccessfulSyncQueryForTest is the newest-completed-run lookup each
+// incremental sync runs.
+func LastSuccessfulSyncQueryForTest(filterByType bool) string {
+	if filterByType {
+		return lastSuccessfulSyncQuery("=")
+	}
+	return lastSuccessfulSyncQuery("")
+}
+
+// ApplyAcceptedIdentityMatchSnapshotForTest applies a previously read candidate.
+func (s *Store) ApplyAcceptedIdentityMatchSnapshotForTest(ctx context.Context, candidate *IdentityMatchCandidate, actor string) error {
+	_, _, _, err := s.applyAcceptedIdentityMatchCandidateContext(ctx, candidate, actor) //nolint:dogsled // This helper exposes only the error.
+	return err
 }

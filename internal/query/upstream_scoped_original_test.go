@@ -15,7 +15,7 @@ func TestScopedNativeOriginalAndThreadKeepSourceAuthority(t *testing.T) {
 	f := storetest.New(t)
 	other, err := f.Store.GetOrCreateSource("gmail", "excluded@example.test")
 	requirements.NoError(err)
-	otherConv, err := f.Store.EnsureConversation(other.ID, "excluded-thread", "[QA]")
+	otherConv, err := f.Store.EnsureConversation(t.Context(), other.ID, "excluded-thread", "[QA]")
 	requirements.NoError(err)
 	own := f.NewMessage().WithSourceMessageID("same-provider-id").Create(t, f.Store)
 	hidden := storetest.NewMessage(other.ID, otherConv).WithSourceMessageID("same-provider-id").Create(t, f.Store)

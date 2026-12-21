@@ -16,18 +16,21 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
+	"uuid"
 
 	"github.com/BurntSushi/toml"
 	"go.kenn.io/msgvault/internal/attachmentpolicy"
 	"go.kenn.io/msgvault/internal/conversationpolicy"
 	"go.kenn.io/msgvault/internal/cronexpr"
-	"go.kenn.io/msgvault/internal/documentindex"
 	"go.kenn.io/msgvault/internal/duckdbutil"
 	"go.kenn.io/msgvault/internal/fileutil"
 	"go.kenn.io/msgvault/internal/identityops"
+	"go.kenn.io/msgvault/internal/meetingimport"
+	"go.kenn.io/msgvault/internal/mime"
 	"go.kenn.io/msgvault/internal/netguard"
 	"go.kenn.io/msgvault/internal/omi"
 	"go.kenn.io/msgvault/internal/peoplesweep"
@@ -35,12 +38,15 @@ import (
 	"go.kenn.io/msgvault/internal/personmatch"
 	"go.kenn.io/msgvault/internal/persontiers"
 	"go.kenn.io/msgvault/internal/recordingref"
+	"go.kenn.io/msgvault/internal/search"
 	"go.kenn.io/msgvault/internal/sqliteutil"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/taskclient"
 	"go.kenn.io/msgvault/internal/twenty"
 	"go.kenn.io/msgvault/internal/vector"
 )
+
+var warnedRemovedDocuments atomic.Bool
 
 const (
 	AnalyticsEngineAuto   = "auto"
@@ -67,7 +73,7 @@ type AnalyticsConfig struct {
 	BuilderMemoryLimit string        `toml:"builder_memory_limit"` // Empty: quarter of available memory, 256MiB–16GiB; 2GB fallback
 	BuilderThreads     int           `toml:"builder_threads"`      // Optional DuckDB cache-builder threads; zero uses the default
 	BuilderTempLimit   string        `toml:"builder_temp_limit"`   // Optional DuckDB cache-builder temp-directory limit
-	QueryMemoryLimit   string        `toml:"query_memory_limit"`   // Optional DuckDB daemon-query memory limit; empty uses the default
+	QueryMemoryLimit   string        `toml:"query_memory_limit"`   // Empty: quarter of available memory, 512MB–16GiB; 2GB fallback
 	QueryThreads       int           `toml:"query_threads"`        // Optional DuckDB daemon-query threads; zero uses the default
 	QueryTempLimit     string        `toml:"query_temp_limit"`     // Optional DuckDB daemon-query temp-directory limit; empty uses the default
 }
@@ -119,6 +125,28 @@ func (w *WebConfig) Validate() error {
 	return nil
 }
 
+// SearchConfig stores defaults for the msgvault search command. They do not
+// affect the web UI, TUI, or MCP tools, which have their own deletion controls.
+type SearchConfig struct {
+	// DefaultDeletionScope is the source-deletion scope msgvault search uses
+	// in full-text mode when --deletion-scope is not passed.
+	DefaultDeletionScope string `toml:"default_deletion_scope"`
+}
+
+func (s *SearchConfig) ApplyDefaults() {
+	s.DefaultDeletionScope = strings.ToLower(strings.TrimSpace(s.DefaultDeletionScope))
+	if s.DefaultDeletionScope == "" {
+		s.DefaultDeletionScope = string(search.DeletionScopeActive)
+	}
+}
+
+func (s *SearchConfig) Validate() error {
+	if _, err := search.ParseDeletionScope(s.DefaultDeletionScope); err != nil {
+		return fmt.Errorf("invalid [search] default_deletion_scope %q (want active, deleted, or any)", s.DefaultDeletionScope)
+	}
+	return nil
+}
+
 // IntegrationsConfig groups optional, server-side integrations.
 type IntegrationsConfig struct {
 	Tasks   TaskIntegrationConfig    `toml:"tasks"`
@@ -129,17 +157,22 @@ type IntegrationsConfig struct {
 // DocbankIntegrationConfig configures the optional stored-media destination.
 // The selected API key source is read when a request runs.
 type DocbankIntegrationConfig struct {
+	TrustPrivateNetwork     bool     `toml:"trust_private_network"`
 	Enabled                 bool     `toml:"enabled"`
 	URL                     string   `toml:"url"`
 	APIKeyEnv               string   `toml:"api_key_env"`
 	APIKey                  string   `toml:"api_key"`
 	APIKeyFile              string   `toml:"api_key_file"`
 	AllSourcesUploadConsent bool     `toml:"all_sources_upload_consent"`
+	DocumentProfile         string   `toml:"document_profile"`
+	VoiceTranscriptSearch   bool     `toml:"voice_transcript_search"`
 	ASRProfile              string   `toml:"asr_profile"`
 	ReferenceConsent        bool     `toml:"reference_consent"`
 	ReferenceOrigins        []string `toml:"reference_origins"`
 	AttachmentUploadConsent bool     `toml:"attachment_upload_consent"`
 	AttachmentFolder        string   `toml:"attachment_folder"`
+	AttachmentSearchProfile string   `toml:"attachment_search_profile"`
+	RecordingSearchProfile  string   `toml:"recording_search_profile"`
 }
 
 // MirrorFolder returns the destination virtual directory.
@@ -168,10 +201,11 @@ func (d DocbankIntegrationConfig) validate() error {
 
 // TaskIntegrationConfig configures a task service connection.
 type TaskIntegrationConfig struct {
-	Enabled        bool   `toml:"enabled"`
-	Endpoint       string `toml:"endpoint"`
-	APIKey         string `toml:"api_key"`
-	DefaultProject string `toml:"default_project"`
+	TrustPrivateNetwork bool   `toml:"trust_private_network"`
+	Enabled             bool   `toml:"enabled"`
+	Endpoint            string `toml:"endpoint"`
+	APIKey              string `toml:"api_key"`
+	DefaultProject      string `toml:"default_project"`
 }
 
 func (t *TaskIntegrationConfig) ApplyDefaults() {
@@ -186,14 +220,14 @@ func (t *TaskIntegrationConfig) ApplyDefaults() {
 // (authentication, socket existence and ownership) still happen when the
 // client connects.
 func (t *TaskIntegrationConfig) Validate(section string) error {
+	if section != "kata" && t.TrustPrivateNetwork {
+		return fmt.Errorf("trust_private_network is only supported in [integrations.kata], not [integrations.%s]", section)
+	}
 	endpoint := strings.TrimSpace(t.Endpoint)
 	if endpoint == "" {
-		if section == "kata" && t.Enabled {
-			return errors.New("[integrations.kata] endpoint is required when enabled")
-		}
 		return nil
 	}
-	if err := taskclient.ValidateEndpoint(endpoint); err != nil {
+	if err := taskclient.ValidateEndpoint(endpoint, section == "kata" && t.TrustPrivateNetwork); err != nil {
 		return fmt.Errorf("invalid [integrations.%s] endpoint %q: %w "+
 			"(valid forms: https://tasks.example.com, http://localhost:8080, unix:///path/to/socket.sock)",
 			section, t.Endpoint, err)
@@ -247,26 +281,74 @@ func (a *AnalyticsConfig) Validate() error {
 
 // ServerConfig holds HTTP API server configuration.
 type ServerConfig struct {
-	// MuesliRecordingMaxBytes bounds authenticated recording streams; 0 = 4 GiB.
+	// Recording stream caps default to 4 GiB per file.
+	HexRecordingMaxBytes    int64         `toml:"hex_recording_max_bytes"`
 	MuesliRecordingMaxBytes int64         `toml:"muesli_recording_max_bytes"`
 	APIPort                 int           `toml:"api_port"`  // HTTP server port; 0 (the default) auto-selects an open port at daemon startup and clients discover it via the daemon runtime record. Set api_port explicitly for a stable port (e.g. remote/NAS deployments).
 	BindAddr                string        `toml:"bind_addr"` // Bind address (default: 127.0.0.1)
 	APIKey                  string        `toml:"api_key"`   // API authentication key
 	APIKeyFile              string        `toml:"api_key_file"`
 	APIKeyEnv               string        `toml:"api_key_env"`
-	AllowInsecure           bool          `toml:"allow_insecure"`      // Allow unauthenticated non-loopback access
-	AgentAccess             bool          `toml:"agent_access"`        // Enable restricted agent grant tokens (requires an effective API key)
-	CORSOrigins             []string      `toml:"cors_origins"`        // Allowed CORS origins (empty = disabled)
-	CORSCredentials         bool          `toml:"cors_credentials"`    // Allow credentials in CORS
-	CORSMaxAge              int           `toml:"cors_max_age"`        // Preflight cache duration in seconds
-	TrustedProxies          []string      `toml:"trusted_proxies"`     // Reverse proxy IP/CIDR allowlist for forwarded scheme and host
-	DaemonIdleTimeout       time.Duration `toml:"daemon_idle_timeout"` // Background daemon idle timeout (0 disables)
-	DaemonAutoRestart       string        `toml:"daemon_auto_restart"` // never, newer, or always
-	DaemonAutoStart         *bool         `toml:"daemon_auto_start"`   // Let CLI commands start a local daemon when none is running; unset means true
+	AllowInsecure           bool          `toml:"allow_insecure"`            // Allow unauthenticated non-loopback access
+	AgentAccess             bool          `toml:"agent_access"`              // Enable restricted agent grant tokens (requires an effective API key)
+	CORSOrigins             []string      `toml:"cors_origins"`              // Allowed CORS origins (empty = disabled)
+	CORSCredentials         bool          `toml:"cors_credentials"`          // Allow credentials in CORS
+	CORSMaxAge              int           `toml:"cors_max_age"`              // Preflight cache duration in seconds
+	TrustedProxies          []string      `toml:"trusted_proxies"`           // Reverse proxy IP/CIDR allowlist for forwarded scheme and host
+	DaemonIdleTimeout       time.Duration `toml:"daemon_idle_timeout"`       // Automatically started daemon idle timeout (0 disables)
+	DaemonAutoRestart       string        `toml:"daemon_auto_restart"`       // never, newer, or always
+	DaemonAutoStart         *bool         `toml:"daemon_auto_start"`         // Let CLI commands start a local daemon when none is running; unset means true
+	RateLimitRPS            float64       `toml:"rate_limit_rps,omitzero"`   // Per-IP requests/sec for unauthenticated, failed-auth, and session-login requests; 0 uses default (10)
+	RateLimitBurst          int           `toml:"rate_limit_burst,omitzero"` // Per-IP burst for unauthenticated, failed-auth, and session-login requests; 0 uses default (20 or 2x rate_limit_rps)
+	AuthRateLimitRPS        *float64      `toml:"auth_rate_limit_rps"`       // Per-credential requests/sec for authenticated requests; unset uses default (100), 0 disables authenticated rate limiting
+	AuthRateLimitBurst      *int          `toml:"auth_rate_limit_burst"`     // Per-credential burst for authenticated requests; unset uses default (200 or 2x auth_rate_limit_rps)
 
 	credential runtimeCredential
 
 	RemoteClients []RemoteClientConfig `toml:"remote_clients,omitzero"` // Read-only API keys for remote CLIs (requires an effective API key)
+}
+
+const (
+	DefaultServerRateLimitRPS       = 10.0
+	DefaultServerRateLimitBurst     = 20
+	DefaultServerAuthRateLimitRPS   = 100.0
+	DefaultServerAuthRateLimitBurst = 200
+)
+
+func derivedRateLimitBurst(rps float64) int {
+	if doubled := math.Ceil(rps * 2); doubled < float64(math.MaxInt32) {
+		return max(int(doubled), 1)
+	}
+	return math.MaxInt32
+}
+
+// EffectiveRateLimit returns the per-IP requests/second and burst applied to
+// unauthenticated, failed-auth, and session-login requests.
+func (s *ServerConfig) EffectiveRateLimit() (float64, int) {
+	rps := s.RateLimitRPS
+	if rps == 0 {
+		rps = DefaultServerRateLimitRPS
+	}
+	if s.RateLimitBurst > 0 {
+		return rps, s.RateLimitBurst
+	}
+	return rps, derivedRateLimitBurst(rps)
+}
+
+// EffectiveAuthRateLimit returns the per-credential requests/second, burst,
+// and whether authenticated rate limiting is enabled (auth_rate_limit_rps = 0 disables it).
+func (s *ServerConfig) EffectiveAuthRateLimit() (float64, int, bool) {
+	if s.AuthRateLimitRPS != nil && *s.AuthRateLimitRPS == 0 {
+		return 0, 0, false
+	}
+	rps := DefaultServerAuthRateLimitRPS
+	if s.AuthRateLimitRPS != nil {
+		rps = *s.AuthRateLimitRPS
+	}
+	if s.AuthRateLimitBurst != nil {
+		return rps, *s.AuthRateLimitBurst, true
+	}
+	return rps, derivedRateLimitBurst(rps), true
 }
 
 // RemoteClientConfig grants a remote CLI read-only API access with its own key.
@@ -291,16 +373,6 @@ func (s *ServerConfig) DaemonAutoStartEnabled() bool {
 	return s.DaemonAutoStart == nil || *s.DaemonAutoStart
 }
 
-// TelemetryConfig controls the daemon's anonymous usage telemetry.
-type TelemetryConfig struct {
-	Enabled *bool `toml:"enabled"` // unset means true; MSGVAULT_TELEMETRY_ENABLED overrides it
-}
-
-// EnabledOrDefault reports the configured telemetry setting, true when unset.
-func (t TelemetryConfig) EnabledOrDefault() bool {
-	return t.Enabled == nil || *t.Enabled
-}
-
 func (s *ServerConfig) Validate() error {
 	if err := s.validateDaemonAutoRestart(); err != nil {
 		return err
@@ -312,6 +384,23 @@ func (s *ServerConfig) Validate() error {
 func (s *ServerConfig) validateDaemonSettings() error {
 	if s.APIPort < 0 || s.APIPort > 65535 {
 		return fmt.Errorf("invalid [server] api_port %d: must be between 0 and 65535 (0 auto-selects an open port)", s.APIPort)
+	}
+	if s.RateLimitRPS < 0 || math.IsNaN(s.RateLimitRPS) || math.IsInf(s.RateLimitRPS, 0) {
+		return fmt.Errorf("invalid [server] rate_limit_rps %v: must be zero or a finite positive number", s.RateLimitRPS)
+	}
+	if s.RateLimitBurst < 0 {
+		return fmt.Errorf("invalid [server] rate_limit_burst %d: must be zero or positive", s.RateLimitBurst)
+	}
+	if s.AuthRateLimitRPS != nil && (*s.AuthRateLimitRPS < 0 || math.IsNaN(*s.AuthRateLimitRPS) || math.IsInf(*s.AuthRateLimitRPS, 0)) {
+		return fmt.Errorf("invalid [server] auth_rate_limit_rps %v: must be zero or a finite positive number", *s.AuthRateLimitRPS)
+	}
+	if s.AuthRateLimitBurst != nil {
+		if *s.AuthRateLimitBurst < 0 {
+			return fmt.Errorf("invalid [server] auth_rate_limit_burst %d: must be zero or positive", *s.AuthRateLimitBurst)
+		}
+		if *s.AuthRateLimitBurst == 0 && (s.AuthRateLimitRPS == nil || *s.AuthRateLimitRPS > 0) {
+			return errors.New("invalid [server] auth_rate_limit_burst 0: must be positive when authenticated rate limiting is enabled")
+		}
 	}
 	clientIDs := make(map[string]bool, len(s.RemoteClients))
 	for _, client := range s.RemoteClients {
@@ -369,11 +458,13 @@ func (s *ServerConfig) ValidateSecure() error {
 	return nil
 }
 
-// AccountSchedule defines sync schedule for a single account.
+// AccountSchedule defines sync settings for a single account.
 type AccountSchedule struct {
-	Email    string `toml:"email"`    // Gmail account email
-	Schedule string `toml:"schedule"` // Cron expression (e.g., "0 2 * * *" for 2am daily)
-	Enabled  bool   `toml:"enabled"`  // Whether scheduled sync is active
+	Email                     string `toml:"email"`    // Account identifier, display name, or alias
+	Schedule                  string `toml:"schedule"` // Cron expression (e.g., "0 2 * * *" for 2am daily)
+	Enabled                   bool   `toml:"enabled"`  // Whether scheduled sync is active
+	GmailSkipSpamTrash        bool   `toml:"gmail_skip_spam_trash"`
+	GmailStopOnExpiredHistory bool   `toml:"gmail_stop_on_expired_history"`
 }
 
 // CardDAVConfig contains non-secret connection settings for the external
@@ -414,6 +505,16 @@ func (c CardDAVConfig) TrustedDestination() (*url.URL, []netip.Addr, error) {
 	return origin, addresses, nil
 }
 
+// WhatsAppAppleSource schedules imports from a native macOS WhatsApp store.
+type WhatsAppAppleSource struct {
+	Name        string `toml:"name"`
+	Enabled     bool   `toml:"enabled"`
+	Path        string `toml:"path"`
+	Phone       string `toml:"phone"`
+	DisplayName string `toml:"display_name"`
+	Schedule    string `toml:"schedule"`
+}
+
 type SynctechSMSConfig struct {
 	Sources []SynctechSMSSource `toml:"sources"`
 }
@@ -436,7 +537,8 @@ type SynctechSMSSource struct {
 }
 
 // RemoteConfig holds configuration for a remote msgvault server.
-// Remote-capable commands use this destination unless --local is selected.
+// Remote-capable commands use [remote] unless --local is selected, or
+// --remote selects one of the named [remotes.<name>] tables instead.
 type RemoteConfig struct {
 	URL           string `toml:"url"`     // Remote server URL (e.g., http://nas:8080)
 	APIKey        string `toml:"api_key"` // API key for authentication
@@ -444,6 +546,20 @@ type RemoteConfig struct {
 	APIKeyEnv     string `toml:"api_key_env"`
 	credential    runtimeCredential
 	AllowInsecure bool `toml:"allow_insecure"` // Allow HTTP (insecure) for trusted networks
+	// CredentialProvider runs a trusted local helper, as a command and its
+	// arguments, for a short-lived bearer instead of using an API key. It
+	// needs Delegation and excludes every api_key setting.
+	CredentialProvider []string          `toml:"credential_provider,omitempty"`
+	Delegation         *RemoteDelegation `toml:"delegation,omitempty"`
+}
+
+// RemoteDelegation names the access a hosting service approved for this
+// client. The credential helper is asked for exactly this access.
+type RemoteDelegation struct {
+	ArchiveID    string    `toml:"archive_id"`
+	ClientID     uuid.UUID `toml:"client_id"`
+	DelegationID uuid.UUID `toml:"delegation_id"`
+	SourceIDs    []int64   `toml:"source_ids"`
 }
 
 // IdentityConfig holds the user's curated identity addresses.
@@ -498,10 +614,10 @@ const (
 	DefaultDiscordEditRescanWindow time.Duration = 7 * 24 * time.Hour
 
 	// DefaultMediaMaxParticipants is the participant cap applied to Beeper,
-	// Inline, Slack, Discord, Teams, and iMessage media collection when a
+	// Inline, Slack, Discord, Teams, iMessage, and Matrix media collection when a
 	// config file omits media_max_participants. Media from rooms above this
 	// size is skipped with a typed participant_threshold marker; direct chats
-	// and small groups keep theirs. NewDefaultConfig pre-fills the six provider
+	// and small groups keep theirs. NewDefaultConfig pre-fills the seven provider
 	// fields so a file that omits the key inherits the cap, while an explicit
 	// media_max_participants = 0 still means "no cap" because TOML decoding
 	// overwrites the pre-filled value with the operator's zero.
@@ -583,54 +699,73 @@ func (c SenderAuthConfig) Pins() map[int64][]string {
 }
 
 type Config struct {
-	Auth               AuthConfig                      `toml:"auth"`
-	InboxArchive       InboxArchiveConfig              `toml:"inbox_archive"`
-	SenderAuth         SenderAuthConfig                `toml:"sender_auth"`
-	ConversationPolicy ConversationPolicyConfig        `toml:"conversation_policy"`
-	Data               DataConfig                      `toml:"data"`
-	Log                LogConfig                       `toml:"log"`
-	OAuth              OAuthConfig                     `toml:"oauth"`
-	Microsoft          MicrosoftConfig                 `toml:"microsoft"`
-	Sync               SyncConfig                      `toml:"sync"`
-	Chat               ChatConfig                      `toml:"chat"`
-	Server             ServerConfig                    `toml:"server"`
-	Analytics          AnalyticsConfig                 `toml:"analytics"`
-	Web                WebConfig                       `toml:"web"`
-	Integrations       IntegrationsConfig              `toml:"integrations"`
-	Remote             RemoteConfig                    `toml:"remote"`
-	Vector             vector.Config                   `toml:"vector"`
-	Identity           IdentityConfig                  `toml:"identity"`
-	Fastmail           []FastmailSource                `toml:"fastmail"`
-	CardDAV            CardDAVConfig                   `toml:"carddav"`
-	CardDAVConnections map[string]CardDAVConfig        `toml:"carddav_connections,omitempty"`
-	Accounts           []AccountSchedule               `toml:"accounts"`
-	SynctechSMS        SynctechSMSConfig               `toml:"synctech_sms"`
-	GCal               []GCalSource                    `toml:"gcal"`
-	Beeper             BeeperConfig                    `toml:"beeper"`
-	Chatwoot           []ChatwootSource                `toml:"chatwoot"`
-	Matrix             MatrixConfig                    `toml:"matrix"`
-	Slack              SlackConfig                     `toml:"slack"`
-	Inline             InlineConfig                    `toml:"inline"`
-	Omi                []OmiSource                     `toml:"omi"`
-	Granola            []GranolaSource                 `toml:"granola"`
-	Plaud              []PlaudSource                   `toml:"plaud"`
-	Circleback         []CirclebackSource              `toml:"circleback"`
-	Pocket             []PocketSource                  `toml:"pocket"`
-	NotionMeetings     []NotionMeetingsSource          `toml:"notion_meetings"`
-	Twilio             []TwilioSource                  `toml:"twilio"`
-	Muesli             []MuesliSource                  `toml:"muesli"`
-	Twenty             []TwentySource                  `toml:"twenty"`
-	Backup             BackupConfig                    `toml:"backup"`
-	Discord            DiscordConfig                   `toml:"discord"`
-	Attachments        documentindex.AttachmentsConfig `toml:"attachments"`
-	Activity           ActivityConfig                  `toml:"activity"`
-	People             PeopleConfig                    `toml:"people"`
-	Teams              TeamsConfig                     `toml:"teams"`
-	IMessage           IMessageConfig                  `toml:"imessage"`
-	Deletion           DeletionConfig                  `toml:"deletion"`
-	IMAP               IMAPConfig                      `toml:"imap"`
-	Gmail              GmailConfig                     `toml:"gmail"`
-	Telemetry          TelemetryConfig                 `toml:"telemetry"`
+	Auth               AuthConfig                `toml:"auth"`
+	InboxArchive       InboxArchiveConfig        `toml:"inbox_archive"`
+	RelayedSenders     []mime.RelayedSenderRule  `toml:"relayed_senders"`
+	SenderAuth         SenderAuthConfig          `toml:"sender_auth"`
+	ConversationPolicy ConversationPolicyConfig  `toml:"conversation_policy"`
+	Data               DataConfig                `toml:"data"`
+	Log                LogConfig                 `toml:"log"`
+	OAuth              OAuthConfig               `toml:"oauth"`
+	Microsoft          MicrosoftConfig           `toml:"microsoft"`
+	Sync               SyncConfig                `toml:"sync"`
+	Chat               ChatConfig                `toml:"chat"`
+	Server             ServerConfig              `toml:"server"`
+	Analytics          AnalyticsConfig           `toml:"analytics"`
+	Web                WebConfig                 `toml:"web"`
+	Search             SearchConfig              `toml:"search"`
+	Integrations       IntegrationsConfig        `toml:"integrations"`
+	Remote             RemoteConfig              `toml:"remote"`
+	Remotes            map[string]RemoteConfig   `toml:"remotes,omitempty"`
+	Vector             vector.Config             `toml:"vector"`
+	Identity           IdentityConfig            `toml:"identity"`
+	Fastmail           []FastmailSource          `toml:"fastmail"`
+	CardDAV            CardDAVConfig             `toml:"carddav"`
+	CardDAVConnections map[string]CardDAVConfig  `toml:"carddav_connections,omitempty"`
+	CalDAV             []CalDAVSource            `toml:"caldav"`
+	Accounts           []AccountSchedule         `toml:"accounts"`
+	EmailPush          EmailPushConfig           `toml:"email_push"`
+	WhatsAppApple      []WhatsAppAppleSource     `toml:"whatsapp_apple"`
+	SynctechSMS        SynctechSMSConfig         `toml:"synctech_sms"`
+	GCal               []GCalSource              `toml:"gcal"`
+	Beeper             BeeperConfig              `toml:"beeper"`
+	Chatwoot           []ChatwootSource          `toml:"chatwoot"`
+	MetaWebhooks       MetaWebhooksConfig        `toml:"meta_webhooks"`
+	FacebookComments   []FacebookCommentsSource  `toml:"facebook_comments"`
+	InstagramComments  []InstagramCommentsSource `toml:"instagram_comments"`
+	FacebookMessages   []FacebookCommentsSource  `toml:"facebook_messages"`
+	InstagramMessages  []InstagramCommentsSource `toml:"instagram_messages"`
+	Matrix             MatrixConfig              `toml:"matrix"`
+	Telegram           TelegramConfig            `toml:"telegram"`
+	Slack              SlackConfig               `toml:"slack"`
+	Inline             InlineConfig              `toml:"inline"`
+	Feeds              FeedsConfig               `toml:"feeds"`
+	Parcel             ParcelConfig              `toml:"parcel"`
+	GitHub             GitHubConfig              `toml:"github"`
+	Omi                []OmiSource               `toml:"omi"`
+	Granola            []GranolaSource           `toml:"granola"`
+	Plaud              []PlaudSource             `toml:"plaud"`
+	Circleback         []CirclebackSource        `toml:"circleback"`
+	Pocket             []PocketSource            `toml:"pocket"`
+	NotionMeetings     []NotionMeetingsSource    `toml:"notion_meetings"`
+	Twilio             []TwilioSource            `toml:"twilio"`
+	Hex                []HexSource               `toml:"hex"`
+	Bland              []BlandSource             `toml:"bland"`
+	Muesli             []MuesliSource            `toml:"muesli"`
+	Twenty             []TwentySource            `toml:"twenty"`
+	Backup             BackupConfig              `toml:"backup"`
+	Discord            DiscordConfig             `toml:"discord"`
+	Activity           ActivityConfig            `toml:"activity"`
+	People             PeopleConfig              `toml:"people"`
+	Teams              TeamsConfig               `toml:"teams"`
+	IMessage           IMessageConfig            `toml:"imessage"`
+	Deletion           DeletionConfig            `toml:"deletion"`
+	IMAP               IMAPConfig                `toml:"imap"`
+	Gmail              GmailConfig               `toml:"gmail"`
+	MCPEvents          MCPEventsConfig           `toml:"mcp_events"`
+
+	// MultimodalConfigured records whether the config file defines the visual section.
+	MultimodalConfigured bool `toml:"-"`
 
 	// Computed paths (not from config file)
 	HomeDir            string `toml:"-"`
@@ -865,9 +1000,29 @@ func (o *OAuthConfig) HasAnyConfig() bool {
 
 // MicrosoftConfig holds Microsoft 365 / Azure AD OAuth configuration.
 type MicrosoftConfig struct {
+	ClientID    string                  `toml:"client_id"`
+	TenantID    string                  `toml:"tenant_id"`
+	RedirectURI string                  `toml:"redirect_uri"`
+	Apps        map[string]MicrosoftApp `toml:"apps"`
+}
+
+// MicrosoftApp holds credentials for one Microsoft app.
+type MicrosoftApp struct {
 	ClientID    string `toml:"client_id"`
 	TenantID    string `toml:"tenant_id"`
 	RedirectURI string `toml:"redirect_uri"`
+}
+
+// App resolves a named app or the default Microsoft configuration.
+func (c *MicrosoftConfig) App(name string) (MicrosoftConfig, error) {
+	if name == "" {
+		return *c, nil
+	}
+	app, ok := c.Apps[name]
+	if !ok || app.ClientID == "" {
+		return MicrosoftConfig{}, fmt.Errorf("[microsoft.apps.%s] must specify client_id", name)
+	}
+	return MicrosoftConfig{ClientID: app.ClientID, TenantID: app.TenantID, RedirectURI: app.RedirectURI}, nil
 }
 
 // EffectiveRedirectURI returns the redirect URI, defaulting to the
@@ -909,6 +1064,9 @@ type SyncConfig struct {
 	// a missing entry leaves snapshot refresh authorized only by
 	// unambiguous advertised \Sent or \Drafts placement.
 	TrustedIMAPSentMailboxes map[string][]string `toml:"trusted_imap_sent_mailboxes"`
+	// AlertCommand is a program and its arguments the daemon runs when a
+	// source starts failing and when it stops. Empty disables alerts.
+	AlertCommand []string `toml:"alert_command"`
 }
 
 // Validate rejects invalid sync limits and blank saved IMAP folder names.
@@ -970,6 +1128,7 @@ func NewDefaultConfig() *Config {
 			Theme:             WebThemeSystem,
 			Density:           WebDensityCompact,
 		},
+		Search: SearchConfig{DefaultDeletionScope: string(search.DeletionScopeActive)},
 		Integrations: IntegrationsConfig{
 			Tasks: TaskIntegrationConfig{DefaultProject: "msgvault"},
 			Kata:  TaskIntegrationConfig{DefaultProject: "msgvault"},
@@ -986,13 +1145,13 @@ func NewDefaultConfig() *Config {
 		GCal:               []GCalSource{},
 		// Group-room media is capped by default; see DefaultMediaMaxParticipants.
 		Beeper:   BeeperConfig{MediaMaxParticipants: DefaultMediaMaxParticipants},
+		Matrix:   MatrixConfig{MediaMaxParticipants: DefaultMediaMaxParticipants},
 		Slack:    SlackConfig{MediaMaxParticipants: DefaultMediaMaxParticipants},
 		Inline:   InlineConfig{MediaMaxParticipants: DefaultMediaMaxParticipants},
 		Discord:  DiscordConfig{MediaMaxParticipants: DefaultMediaMaxParticipants},
 		Teams:    TeamsConfig{MediaMaxParticipants: DefaultMediaMaxParticipants},
 		IMessage: IMessageConfig{MediaMaxParticipants: DefaultMediaMaxParticipants},
 	}
-	cfg.Attachments.Documents = documentindex.DefaultDocumentsConfig()
 	cfg.Vector.ApplyDefaults()
 	cfg.resolveCredentialPaths()
 	cfg.Server.ApplyDefaults()
@@ -1146,6 +1305,9 @@ func decodeConfig(cfg *Config, path string, explicit, homeOverride bool, content
 	// the pre-filled section so changing endpoint cannot silently carry the
 	// default Voyage key environment name to another origin.
 	cfg.Vector.Multimodal = vector.MultimodalConfig{}
+	// Embedding transport defaults depend on the decoded endpoint selection.
+	cfg.Vector.Embeddings.BatchSize = 0
+	cfg.Vector.Embeddings.Timeout = 0
 	// People-sweep provider defaults include a generated profile. Decode into
 	// an empty section so ApplyDefaults only fills it when the file defines
 	// no profiles of its own.
@@ -1159,6 +1321,26 @@ func decodeConfig(cfg *Config, path string, explicit, homeOverride bool, content
 		}
 		return nil, fmt.Errorf("decode config: %w", err)
 	}
+	cfg.MultimodalConfigured = metadata.IsDefined("vector", "multimodal")
+	if cfg.Vector.Enabled && !metadata.IsDefined("vector", "multimodal", "provider") &&
+		!metadata.IsDefined("vector", "multimodal", "capabilities_file") &&
+		!metadata.IsDefined("vector", "multimodal", "endpoint") &&
+		!metadata.IsDefined("vector", "multimodal", "api_key_env") &&
+		!metadata.IsDefined("vector", "multimodal", "model") &&
+		cfg.Vector.Multimodal.ConfiguredImages() && !cfg.Vector.Multimodal.ConfiguredAnimatedGIFs() &&
+		(cfg.Vector.Multimodal.IncludeVideo == nil || !*cfg.Vector.Multimodal.IncludeVideo) {
+		cfg.Vector.Multimodal.Provider = "builtin"
+		if !metadata.IsDefined("vector", "multimodal", "enabled") {
+			cfg.Vector.Multimodal.Enabled = true
+		}
+	}
+	if cfg.Vector.Multimodal.Provider == "builtin" && cfg.Vector.Multimodal.Enabled && !metadata.IsDefined("vector", "multimodal", "schedule") {
+		cfg.Vector.Multimodal.Schedule = cfg.Vector.Embed.Schedule
+		if cfg.Vector.Multimodal.Schedule.Cron == "" && !cfg.Vector.Multimodal.Schedule.RunAfterSync {
+			cfg.Vector.Multimodal.Schedule.Cron = "*/15 * * * *"
+			cfg.Vector.Multimodal.Schedule.RunAfterSync = true
+		}
+	}
 	if metadata.IsDefined("server", "bind_addr") {
 		cfg.bindSource = path
 	}
@@ -1171,7 +1353,22 @@ func decodeConfig(cfg *Config, path string, explicit, homeOverride bool, content
 		cfg.deferDaemonError(errors.New("people.identity_scoring.batch_size must be between 1 and 100"))
 	}
 	cfg.People.Sweep.ApplyDefaults()
+	if metadata.IsDefined("attachments", "documents") && !warnedRemovedDocuments.Swap(true) {
+		slog.Warn("[attachments.documents] was removed; delete it and set [integrations.docbank] document_profile, see the Docbank section of docs/configuration.md; for Mistral run docbank processing probe --profile <name> --seeds <dir> (Docbank v0.17.0 or later)")
+	}
 	for _, key := range metadata.Undecoded() {
+		if len(key) > 0 && (key[0] == "facebook_messages" || key[0] == "instagram_messages") {
+			return nil, fmt.Errorf("unknown Meta inbox config key %q", key.String())
+		}
+		if len(key) > 0 && key[0] == "meta_webhooks" {
+			return nil, fmt.Errorf("unknown Meta webhooks config key %q", key.String())
+		}
+		if len(key) > 0 && key[0] == "instagram_comments" {
+			return nil, fmt.Errorf("unknown Instagram comments config key %q", key.String())
+		}
+		if len(key) > 0 && key[0] == "facebook_comments" {
+			return nil, fmt.Errorf("unknown Facebook comments config key %q", key.String())
+		}
 		if len(key) > 0 && key[0] == "chatwoot" {
 			return nil, fmt.Errorf("unknown Chatwoot config key %q", key.String())
 		}
@@ -1209,7 +1406,21 @@ func decodeConfig(cfg *Config, path string, explicit, homeOverride bool, content
 	cfg.OAuth.ServiceAccountKey = expandPath(cfg.OAuth.ServiceAccountKey)
 	cfg.Vector.DBPath = expandPath(cfg.Vector.DBPath)
 	cfg.Vector.Multimodal.CapabilitiesFile = expandPath(cfg.Vector.Multimodal.CapabilitiesFile)
+	cfg.IMessage.DBPath = expandPath(cfg.IMessage.DBPath)
+	cfg.Matrix.WhatsAppBridgeDB = expandPath(cfg.Matrix.WhatsAppBridgeDB)
+	for i := range cfg.WhatsAppApple {
+		cfg.WhatsAppApple[i].Path = expandPath(cfg.WhatsAppApple[i].Path)
+		if !cfg.WhatsAppApple[i].Enabled {
+			continue
+		}
+		if !strings.HasPrefix(cfg.WhatsAppApple[i].Phone, "+") {
+			cfg.deferDaemonError(fmt.Errorf("whatsapp_apple[%d].phone must start with +", i))
+		}
+	}
 	cfg.Backup.Repo = expandPath(cfg.Backup.Repo)
+	for i := range cfg.Hex {
+		cfg.Hex[i].MeetingsDir = expandPath(cfg.Hex[i].MeetingsDir)
+	}
 	for i := range cfg.Muesli {
 		cfg.Muesli[i].DBPath = expandPath(cfg.Muesli[i].DBPath)
 		cfg.Muesli[i].ContactsPath = expandPath(cfg.Muesli[i].ContactsPath)
@@ -1230,7 +1441,15 @@ func decodeConfig(cfg *Config, path string, explicit, homeOverride bool, content
 		cfg.OAuth.ServiceAccountKey = resolveRelative(cfg.OAuth.ServiceAccountKey, cfg.HomeDir)
 		cfg.Vector.DBPath = resolveRelative(cfg.Vector.DBPath, cfg.HomeDir)
 		cfg.Vector.Multimodal.CapabilitiesFile = resolveRelative(cfg.Vector.Multimodal.CapabilitiesFile, cfg.HomeDir)
+		cfg.IMessage.DBPath = resolveRelative(cfg.IMessage.DBPath, cfg.HomeDir)
+		cfg.Matrix.WhatsAppBridgeDB = resolveRelative(cfg.Matrix.WhatsAppBridgeDB, cfg.HomeDir)
+		for i := range cfg.WhatsAppApple {
+			cfg.WhatsAppApple[i].Path = resolveRelative(cfg.WhatsAppApple[i].Path, cfg.HomeDir)
+		}
 		cfg.Backup.Repo = resolveRelative(cfg.Backup.Repo, cfg.HomeDir)
+		for i := range cfg.Hex {
+			cfg.Hex[i].MeetingsDir = resolveRelative(cfg.Hex[i].MeetingsDir, cfg.HomeDir)
+		}
 		for i := range cfg.Muesli {
 			cfg.Muesli[i].DBPath = resolveRelative(cfg.Muesli[i].DBPath, cfg.HomeDir)
 			cfg.Muesli[i].ContactsPath = resolveRelative(cfg.Muesli[i].ContactsPath, cfg.HomeDir)
@@ -1250,16 +1469,6 @@ func decodeConfig(cfg *Config, path string, explicit, homeOverride bool, content
 		return nil, err
 	}
 	cfg.Vector.ApplyDefaults()
-	cfg.Attachments.Documents.ApplyConfiguredProviderDefaults(func(field string) bool {
-		return metadata.IsDefined("attachments", "documents", field)
-	})
-	cfg.Attachments.Documents.ApplyDefaults()
-	if err := cfg.Attachments.Documents.Validate(); err != nil {
-		return nil, err
-	}
-	if cfg.Attachments.Documents.Index.Embeddings.Enabled && !cfg.Vector.Enabled {
-		return nil, errors.New("attachments.documents.index.embeddings.enabled: requires [vector] enabled = true")
-	}
 	if cfg.Vector.AnyLaneEnabled() {
 		if err := cfg.Vector.Validate(); err != nil {
 			return nil, fmt.Errorf("vector config: %w", err)
@@ -1276,6 +1485,17 @@ func decodeConfig(cfg *Config, path string, explicit, homeOverride bool, content
 	}
 	cfg.Server.ApplyDefaults()
 	cfg.Discord.ApplyDefaults()
+	seen := make(map[string]int, len(cfg.RelayedSenders))
+	for i, rule := range cfg.RelayedSenders {
+		if !mime.ValidateRelayedSenderRule(rule) {
+			return nil, fmt.Errorf("relayed_senders[%d]: invalid address, header, or identifier type", i)
+		}
+		key := strings.ToLower(rule.Address)
+		if j, ok := seen[key]; ok {
+			return nil, fmt.Errorf("relayed_senders[%d]: address duplicates relayed_senders[%d]", i, j)
+		}
+		seen[key] = i
+	}
 	if err := cfg.OAuth.Validate(); err != nil {
 		return nil, fmt.Errorf("oauth: %w", err)
 	}
@@ -1294,16 +1514,23 @@ func decodeConfig(cfg *Config, path string, explicit, homeOverride bool, content
 	}
 	cfg.Web.ApplyDefaults()
 	cfg.deferDaemonError(cfg.Web.Validate())
+	cfg.Search.ApplyDefaults()
+	if err := cfg.Search.Validate(); err != nil {
+		return nil, err
+	}
 	if !ValidCardDAVProvider(cfg.CardDAV.Provider) {
 		cfg.deferDaemonError(errors.New("carddav.provider must be empty, \"google\" or \"microsoft\""))
 	}
 	_, _, err = cfg.CardDAV.TrustedDestination()
 	cfg.deferDaemonError(err)
 	cfg.deferDaemonError(cfg.validateCardDAVConnections())
+	cfg.deferDaemonError(cfg.validateCalDAV())
+	cfg.deferDaemonError(cfg.EmailPush.Validate())
 	cfg.Integrations.Tasks.ApplyDefaults()
 	cfg.deferDaemonError(cfg.Integrations.Tasks.Validate("tasks"))
 	cfg.Integrations.Kata.ApplyDefaults()
 	cfg.deferDaemonError(cfg.Integrations.Kata.Validate("kata"))
+	cfg.Integrations.Docbank.DocumentProfile = strings.TrimSpace(cfg.Integrations.Docbank.DocumentProfile)
 	cfg.deferDaemonError(cfg.Integrations.Docbank.validate())
 	cfg.Activity.ApplyDefaults()
 	if err := cfg.Activity.Validate(); err != nil {
@@ -1331,6 +1558,21 @@ func decodeConfig(cfg *Config, path string, explicit, homeOverride bool, content
 	cfg.applySynctechSMSDefaults()
 	cfg.applyGCalDefaults()
 	if err := cfg.validateChatwootSources(); err != nil {
+		return nil, err
+	}
+	if err := cfg.Parcel.normalize(); err != nil {
+		return nil, err
+	}
+	if err := cfg.GitHub.validate(); err != nil {
+		return nil, err
+	}
+	if err := cfg.validateMetaWebhooks(); err != nil {
+		return nil, err
+	}
+	if err := cfg.validateFacebookCommentsSources(); err != nil {
+		return nil, err
+	}
+	if err := cfg.validateInstagramCommentsSources(); err != nil {
 		return nil, err
 	}
 	cfg.applyMeetingSourceDefaults()
@@ -1780,6 +2022,8 @@ type BeeperConfig struct {
 	Enabled bool `toml:"enabled"`
 	// Schedule is a 5-field cron expression; empty = not daemon-scheduled.
 	Schedule string `toml:"schedule"`
+	// Events opts into live event hints for the successfully scheduled importer.
+	Events bool `toml:"events"`
 	// Accounts is an accountID include filter (empty = sync all accounts).
 	Accounts []string `toml:"accounts"`
 	// ExcludeAccounts skips specific accountIDs — e.g. ["whatsapp"] when the
@@ -1805,12 +2049,30 @@ type BeeperConfig struct {
 }
 
 // MatrixConfig configures native Matrix archive sources ([matrix] table).
-// Credentials live under the data directory, never here.
+// Credentials and encryption keys live under the data directory, never here.
 type MatrixConfig struct {
+	Enabled              bool                          `toml:"enabled"`
+	Schedule             string                        `toml:"schedule"`
+	Rooms                []string                      `toml:"rooms"`
+	ExcludeRooms         []string                      `toml:"exclude_rooms"`
+	Media                *bool                         `toml:"media"`
+	MaxMediaMB           int                           `toml:"max_media_mb"`
+	MediaScope           string                        `toml:"media_scope"`
+	MediaMaxParticipants int                           `toml:"media_max_participants"`
+	AccountsConfig       map[string]MediaAccountConfig `toml:"accounts_config"`
+	// WhatsAppBridgeDB is the SQLite database of a mautrix-whatsapp bridge
+	// that the Matrix account uses. Its portal rooms are archived into
+	// native whatsapp sources, one per bridge login, instead of as Matrix
+	// rooms. Empty disables it.
+	WhatsAppBridgeDB string `toml:"whatsapp_bridge_db"`
+}
+
+type TelegramConfig struct {
 	Enabled      bool     `toml:"enabled"`
 	Schedule     string   `toml:"schedule"`
-	Rooms        []string `toml:"rooms"`
-	ExcludeRooms []string `toml:"exclude_rooms"`
+	Chats        []string `toml:"chats"`
+	ExcludeChats []string `toml:"exclude_chats"`
+	Channels     bool     `toml:"channels"`
 }
 
 // SlackConfig configures Slack workspace archive sources ([slack] table).
@@ -1859,12 +2121,15 @@ type TeamsConfig struct {
 	AccountsConfig       map[string]MediaAccountConfig `toml:"accounts_config"`
 }
 
-// IMessageConfig configures media limits for import-imessage ([imessage]
-// table). MediaMaxParticipants follows the same omitted-versus-explicit-zero
-// rule as the other providers.
+// IMessageConfig configures scheduled imports and media limits for Messages.
+// MediaMaxParticipants distinguishes omitted values from explicit zero.
 type IMessageConfig struct {
-	MediaMaxParticipants int `toml:"media_max_participants"`
-	MaxMediaMB           int `toml:"max_media_mb"`
+	Enabled              bool   `toml:"enabled"`
+	Schedule             string `toml:"schedule"`
+	DBPath               string `toml:"db_path"`
+	Me                   string `toml:"me"`
+	MediaMaxParticipants int    `toml:"media_max_participants"`
+	MaxMediaMB           int    `toml:"max_media_mb"`
 }
 
 // MediaEnabled reports whether file download is on (default true).
@@ -1913,6 +2178,13 @@ func (b BeeperConfig) MediaPolicy(accountID string) attachmentpolicy.Policy {
 	account, ok := b.AccountsConfig[accountID]
 	return resolveMediaPolicy(b.Media, b.MediaScope, b.MediaMaxParticipants,
 		b.MaxMediaMB, DefaultChatMaxMediaBytes, account, ok)
+}
+
+// MediaPolicy resolves Matrix provider settings and a user-account override.
+func (m MatrixConfig) MediaPolicy(userID string) attachmentpolicy.Policy {
+	account, ok := m.AccountsConfig[userID]
+	return resolveMediaPolicy(m.Media, m.MediaScope, m.MediaMaxParticipants,
+		m.MaxMediaMB, DefaultChatMaxMediaBytes, account, ok)
 }
 
 // MediaPolicy resolves Slack provider settings and a workspace override.
@@ -1994,6 +2266,8 @@ func (c *Config) validateMediaPolicies() error {
 	}{
 		{name: "beeper", policy: c.Beeper.MediaPolicy(""), providerMaxMB: c.Beeper.MaxMediaMB,
 			accountMaxMedia: mediaAccountMaximums(c.Beeper.AccountsConfig)},
+		{name: "matrix", policy: c.Matrix.MediaPolicy(""), providerMaxMB: c.Matrix.MaxMediaMB,
+			accountMaxMedia: mediaAccountMaximums(c.Matrix.AccountsConfig)},
 		{name: "slack", policy: c.Slack.MediaPolicy(""), providerMaxMB: c.Slack.MaxMediaMB,
 			accountMaxMedia: mediaAccountMaximums(c.Slack.AccountsConfig)},
 		{name: "inline", policy: c.Inline.MediaPolicy(""), providerMaxMB: c.Inline.MaxMediaMB,
@@ -2044,16 +2318,72 @@ func discordGuildMaximums(guilds map[string]DiscordGuildConfig) map[string]int {
 	return maximums
 }
 
+// Source exclusion reasons returned by SourceFilterReason.
+const (
+	SourceFilterExcludedByConfig = "excluded_by_config"
+	SourceFilterNotInAllowlist   = "not_in_allowlist"
+)
+
+// AccountFilterReason reports why Beeper config excludes accountID from
+// scheduled syncing ("excluded_by_config" or "not_in_allowlist"), or ""
+// when accountID is included.
+func (b BeeperConfig) AccountFilterReason(accountID string) string {
+	if slices.Contains(b.ExcludeAccounts, accountID) {
+		return SourceFilterExcludedByConfig
+	}
+	if len(b.Accounts) > 0 && !slices.Contains(b.Accounts, accountID) {
+		return SourceFilterNotInAllowlist
+	}
+	return ""
+}
+
 // AccountIncluded reports whether a Beeper accountID passes the
 // include/exclude filters.
 func (b BeeperConfig) AccountIncluded(accountID string) bool {
-	if slices.Contains(b.ExcludeAccounts, accountID) {
-		return false
+	return b.AccountFilterReason(accountID) == ""
+}
+
+// SourceFilterReason reports why config excludes an active source from
+// scheduled syncing ("excluded_by_config" or "not_in_allowlist"), or ""
+// when config does not filter the source out.
+func (c *Config) SourceFilterReason(sourceType, identifier string) string {
+	if c == nil {
+		return ""
 	}
-	if len(b.Accounts) == 0 {
-		return true
+	switch sourceType {
+	case "beeper":
+		return c.Beeper.AccountFilterReason(identifier)
+	case "chatwoot":
+		return c.chatwootInboxFilterReason(identifier)
+	case "gcal":
+		return c.gcalCalendarFilterReason(identifier)
+	default:
+		return ""
 	}
-	return slices.Contains(b.Accounts, accountID)
+}
+
+func (c *Config) gcalCalendarFilterReason(identifier string) string {
+	email, calendarID, found := strings.Cut(identifier, "/")
+	if !found || email == "" || calendarID == "" {
+		return ""
+	}
+	var active *GCalSource
+	for i := range c.GCal {
+		src := &c.GCal[i]
+		if !src.Enabled || src.Schedule == "" {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(src.Email), email) {
+			active = src
+		}
+	}
+	if active == nil {
+		return ""
+	}
+	if len(active.Calendars) > 0 && !slices.Contains(active.Calendars, calendarID) {
+		return SourceFilterNotInAllowlist
+	}
+	return ""
 }
 
 // GCalSource is one configured Google Calendar sync target. Each entry is a
@@ -2170,6 +2500,7 @@ type PlaudSource struct {
 	AccountEmail string `toml:"account_email"`
 	Endpoint     string `toml:"endpoint"`
 	Schedule     string `toml:"schedule"`
+	Limit        int    `toml:"limit"` // max recordings checked per scheduled run; 0 = all
 	Enabled      bool   `toml:"enabled"`
 }
 
@@ -2228,14 +2559,14 @@ type MuesliSource struct {
 	PhoneCountryCode string `toml:"phone_country_code"`
 }
 
-// DefaultMuesliRecordingMaxBytes permits long WAV recordings without buffering them.
-const DefaultMuesliRecordingMaxBytes int64 = 4 << 30
+// DefaultMeetingRecordingMaxBytes permits long WAV recordings without buffering them.
+const DefaultMeetingRecordingMaxBytes int64 = 4 << 30
 
 func (s MuesliSource) EffectiveRecordingMaxBytes() int64 {
 	if s.RecordingMaxBytes > 0 {
 		return s.RecordingMaxBytes
 	}
-	return DefaultMuesliRecordingMaxBytes
+	return DefaultMeetingRecordingMaxBytes
 }
 
 // EffectiveAccountEmail returns the normalized primary identity configured
@@ -2342,12 +2673,32 @@ func (c *Config) applyMeetingSourceDefaults() {
 	if len(c.NotionMeetings) == 1 && c.NotionMeetings[0].Identifier == "" {
 		c.NotionMeetings[0].Identifier = defaultMeetingSourceIdentifier
 	}
+	if len(c.Hex) == 1 && c.Hex[0].Identifier == "" {
+		c.Hex[0].Identifier = defaultMeetingSourceIdentifier
+	}
 	if len(c.Muesli) == 1 && c.Muesli[0].Identifier == "" {
 		c.Muesli[0].Identifier = defaultMeetingSourceIdentifier
 	}
 	if len(c.Twilio) == 1 && c.Twilio[0].Identifier == "" {
 		c.Twilio[0].Identifier = defaultMeetingSourceIdentifier
 	}
+	if len(c.Bland) == 1 && c.Bland[0].Identifier == "" {
+		c.Bland[0].Identifier = defaultMeetingSourceIdentifier
+	}
+}
+
+// checkSafeIdentifier rejects identifiers that would key the source row,
+// receipts and remote identity differently once a request trims them.
+func checkSafeIdentifier(kind, id string) error {
+	if strings.TrimSpace(id) != id {
+		return fmt.Errorf("[[%s]]: unsafe identifier %q; use a label without surrounding whitespace", kind, id)
+	}
+	for _, r := range id {
+		if r < 32 || r == 127 {
+			return fmt.Errorf("[[%s]]: unsafe identifier %q", kind, id)
+		}
+	}
+	return nil
 }
 
 // validateMeetingSources rejects native meeting-source lists with empty
@@ -2469,13 +2820,11 @@ func (c *Config) validateMeetingSources() error {
 	}
 	for i := range c.Plaud {
 		id := c.Plaud[i].Identifier
-		if strings.TrimSpace(id) != id {
-			return fmt.Errorf("[[plaud]]: unsafe identifier %q; use a label without surrounding whitespace", id)
+		if err := checkSafeIdentifier("plaud", id); err != nil {
+			return err
 		}
-		for _, r := range id {
-			if r < 32 || r == 127 {
-				return fmt.Errorf("[[plaud]]: unsafe identifier %q", id)
-			}
+		if c.Plaud[i].Limit < 0 {
+			return fmt.Errorf("[[plaud]] %q: limit must be nonnegative", id)
 		}
 		email, err := c.Plaud[i].EffectiveAccountEmail()
 		if err != nil {
@@ -2498,6 +2847,33 @@ func (c *Config) validateMeetingSources() error {
 		if strings.TrimSpace(c.NotionMeetings[i].AccountEmail) != "" {
 			c.NotionMeetings[i].AccountEmail = email
 		}
+	}
+	hexIDs := make([]string, len(c.Hex))
+	for i, src := range c.Hex {
+		hexIDs[i] = src.Identifier
+	}
+	if err := check("hex", hexIDs); err != nil {
+		return err
+	}
+	if c.Server.HexRecordingMaxBytes < 0 || c.Server.HexRecordingMaxBytes == int64(^uint64(0)>>1) {
+		return errors.New("server.hex_recording_max_bytes must be nonnegative and below MaxInt64")
+	}
+	for i := range c.Hex {
+		if c.Hex[i].RecordingMaxBytes < 0 || c.Hex[i].RecordingMaxBytes == int64(^uint64(0)>>1) {
+			return errors.New("hex recording_max_bytes must be nonnegative and below MaxInt64")
+		}
+		email, err := c.Hex[i].EffectiveAccountEmail()
+		if err != nil {
+			return err
+		}
+		normalized, err := meetingimport.NormalizeRecorderSource(meetingimport.Source{Identifier: c.Hex[i].Identifier, AccountEmail: email})
+		if err != nil {
+			return fmt.Errorf("[[hex]] identifier %q: %w", c.Hex[i].Identifier, err)
+		}
+		if normalized.Identifier != c.Hex[i].Identifier {
+			return fmt.Errorf("[[hex]]: unsafe identifier %q; use a label without surrounding whitespace", c.Hex[i].Identifier)
+		}
+		c.Hex[i].AccountEmail = email
 	}
 	muesliIDs := make([]string, len(c.Muesli))
 	for i, s := range c.Muesli {
@@ -2544,8 +2920,27 @@ func (c *Config) validateMeetingSources() error {
 		if src.Region == "" {
 			src.Region = "us1"
 		}
-		if src.MaxMediaMB < 0 || int64(src.MaxMediaMB) > math.MaxInt64>>20 {
-			return fmt.Errorf("[[twilio]] identifier %q: max_media_mb must be zero or a positive representable MiB limit", src.Identifier)
+		if err := validateCallRecordingCap("twilio", src.Identifier, src.MaxMediaMB); err != nil {
+			return err
+		}
+	}
+	blandIDs := make([]string, len(c.Bland))
+	for i, s := range c.Bland {
+		blandIDs[i] = s.Identifier
+	}
+	if err := check("bland", blandIDs); err != nil {
+		return err
+	}
+	// Bland API keys are checked when the source is used.
+	for i := range c.Bland {
+		src := &c.Bland[i]
+		email, err := src.EffectiveAccountEmail()
+		if err != nil {
+			return err
+		}
+		src.AccountEmail = email
+		if err := validateCallRecordingCap("bland", src.Identifier, src.MaxMediaMB); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -2684,6 +3079,17 @@ func (c *Config) ScheduledSynctechSMSSources() []SynctechSMSSource {
 	return out
 }
 
+// ScheduledWhatsAppAppleSources returns enabled stores with a cron schedule.
+func (c *Config) ScheduledWhatsAppAppleSources() []WhatsAppAppleSource {
+	var out []WhatsAppAppleSource
+	for _, src := range c.WhatsAppApple {
+		if src.Enabled && src.Schedule != "" {
+			out = append(out, src)
+		}
+	}
+	return out
+}
+
 // MkTempDir creates a temporary directory with fallback logic for restricted
 // environments (e.g. Windows where %TEMP% may be inaccessible due to
 // permissions, antivirus, or group policy).
@@ -2746,6 +3152,22 @@ func resolveRelative(path, base string) string {
 	return filepath.Join(base, path)
 }
 
+// UnquoteWindowsPath strips one pair of surrounding double quotes from a path
+// on Windows, where Explorer's "Copy as path" passes them through literally.
+// Windows filenames can't contain a double quote, so the strip is exact.
+// Single quotes and Unix paths are returned unchanged because both are valid
+// in filenames.
+func UnquoteWindowsPath(path string) string {
+	return unquoteWindowsPath(path, runtime.GOOS)
+}
+
+func unquoteWindowsPath(path, goos string) string {
+	if goos == windowsOS && len(path) >= 2 && path[0] == '"' && path[len(path)-1] == '"' {
+		return path[1 : len(path)-1]
+	}
+	return path
+}
+
 // expandPath expands ~ to the user's home directory.
 // Only expands paths that are exactly "~" or start with "~/".
 // It also strips surrounding single or double quotes, which Windows CMD
@@ -2762,6 +3184,12 @@ func expandPath(path string) string {
 			(path[0] == '"' && path[len(path)-1] == '"')) {
 		path = path[1 : len(path)-1]
 	}
+	return ExpandTilde(path)
+}
+
+// ExpandTilde replaces a leading "~" with the user's home directory. Unlike
+// expandPath it keeps quotes, which can be part of a file name.
+func ExpandTilde(path string) string {
 	if path == "~" || strings.HasPrefix(path, "~"+string(os.PathSeparator)) || strings.HasPrefix(path, "~/") {
 		home, err := os.UserHomeDir()
 		if err != nil {

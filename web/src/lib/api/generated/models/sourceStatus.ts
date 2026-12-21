@@ -3,13 +3,16 @@
  */
 import type { CalendarCoverage } from "./calendarCoverage";
 import type { SyncRunStatus } from "./syncRunStatus";
+import type { UnresolvedSummary } from "./unresolvedSummary";
 
 export interface SourceStatus {
   active_sync: SyncRunStatus | null;
   calendar_coverage?: CalendarCoverage;
   can_sync: boolean;
+  consecutive_failures?: number;
   /** @nullable */
   display_name: string | null;
+  failing_since?: string;
   id: number;
   identifier: string;
   last_successful_sync: SyncRunStatus | null;
@@ -26,7 +29,9 @@ export interface SourceStatus {
   scheduler_queued_at?: string;
   scheduler_started_at?: string;
   source_type: string;
+  sync_unavailable_hint?: string;
   sync_unavailable_reason?: string;
+  unresolved?: UnresolvedSummary;
   updated_at: string;
   [key: string]: unknown;
 }

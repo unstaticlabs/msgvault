@@ -108,7 +108,7 @@ func TestNativeMCPKeepsNamedKeyRoleAndSources(t *testing.T) {
 					assertions.Equal(engine.Messages[int64(id)].ReadState, message.ReadState)
 					assertions.Equal(engine.Messages[int64(id)].CalendarState, message.CalendarState)
 					assertions.Equal(engine.Messages[int64(id)].BodyText, message.BodyText)
-					assertions.Equal("seg-v1", message.SegmentsVersion)
+					assertions.Equal("seg-v3", message.SegmentsVersion)
 					requirements.Len(message.Segments, 2)
 					assertions.Equal("authored", string(message.Segments[0].Kind))
 					assertions.Equal("quoted", string(message.Segments[1].Kind))

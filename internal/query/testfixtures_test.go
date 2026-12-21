@@ -1,7 +1,6 @@
 package query
 
 import (
-	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
@@ -40,6 +39,7 @@ type MessageFixture struct {
 	SizeEstimate        int64
 	HasAttachments      bool
 	HiddenTextPresent   bool
+	ArchiveOnly         bool
 	AttachmentCount     int
 	DeletedAt           *time.Time // nil = NULL
 	InternalDeletedAt   *time.Time // nil = omitted from legacy fixtures / NULL in opted-in fixtures
@@ -104,6 +104,7 @@ type RecipientFixture struct {
 	// participant's current address in email_address, matching what the
 	// exporter writes for cache schema v26.
 	EmailAddress string
+	IsRelayed    bool
 }
 
 // LabelFixture defines a label row for Parquet test data.
@@ -162,6 +163,7 @@ type ParticipantClusterFixture struct {
 
 // TestDataBuilder accumulates typed fixture data and generates Parquet files.
 type TestDataBuilder struct {
+	mailboxStates      []string
 	personDisplayNames []string
 	t                  testing.TB
 	nextMsgID          int64
@@ -184,6 +186,7 @@ type TestDataBuilder struct {
 	ownerParticipants        []OwnerParticipantFixture
 	participantClusters      []ParticipantClusterFixture
 	unsentMessages           string
+	meetingGroups            string
 
 	emptyAttachments bool // if true, write empty attachments file
 	// legacyRecipientSchema writes message_recipients without the
@@ -258,6 +261,7 @@ type MessageOpt struct {
 	SizeEstimate        int64
 	HasAttachments      bool
 	HiddenTextPresent   bool
+	ArchiveOnly         bool
 	DeletedAt           *time.Time
 	InternalDeletedAt   *time.Time
 	DeletedFromSourceAt *time.Time
@@ -310,6 +314,7 @@ func (b *TestDataBuilder) AddMessage(opt MessageOpt) int64 {
 		SizeEstimate:           opt.SizeEstimate,
 		HasAttachments:         opt.HasAttachments,
 		HiddenTextPresent:      opt.HiddenTextPresent,
+		ArchiveOnly:            opt.ArchiveOnly,
 		DeletedAt:              opt.DeletedAt,
 		InternalDeletedAt:      opt.InternalDeletedAt,
 		DeletedFromSourceAt:    opt.DeletedFromSourceAt,
@@ -508,7 +513,7 @@ func (m MessageFixture) sqlValues() []string {
 		fmt.Sprintf("%d::BIGINT", m.ConversationID),
 		sqlStr(m.Subject),
 		sqlStr(m.Snippet),
-		fmt.Sprintf("TIMESTAMP '%s'", m.SentAt.Format("2006-01-02 15:04:05")),
+		fmt.Sprintf("TIMESTAMP '%s'", m.SentAt.Format("2006-01-02 15:04:05.999999")),
 		fmt.Sprintf("%d::BIGINT", m.SizeEstimate),
 		strconv.FormatBool(m.HasAttachments),
 		strconv.FormatBool(m.HiddenTextPresent),
@@ -557,7 +562,7 @@ func (m MessageFixture) sqlValuesWithInternalDeletion() []string {
 		fmt.Sprintf("%d::BIGINT", m.ConversationID),
 		sqlStr(m.Subject),
 		sqlStr(m.Snippet),
-		fmt.Sprintf("TIMESTAMP '%s'", m.SentAt.Format("2006-01-02 15:04:05")),
+		fmt.Sprintf("TIMESTAMP '%s'", m.SentAt.Format("2006-01-02 15:04:05.999999")),
 		fmt.Sprintf("%d::BIGINT", m.SizeEstimate),
 		strconv.FormatBool(m.HasAttachments),
 		strconv.FormatBool(m.HiddenTextPresent),
@@ -618,9 +623,9 @@ func (b *TestDataBuilder) recipientsSQL() string {
 		} else if email := b.participantEmail(r.ParticipantID); email != "" {
 			resolved = sqlStr(email)
 		}
-		return fmt.Sprintf("(%d::BIGINT, %d::BIGINT, %s, %s, %s, %s)",
+		return fmt.Sprintf("(%d::BIGINT, %d::BIGINT, %s, %s, %s, %s, %t)",
 			r.MessageID, r.ParticipantID, sqlStr(r.Type), sqlStr(r.DisplayName),
-			resolved, envelope)
+			resolved, envelope, r.IsRelayed)
 	})
 }
 
@@ -694,7 +699,7 @@ const (
 	// messageRecipientsColsWithEnvelope adds the resolved recipient address
 	// and the raw header address (cache schema v26). messageRecipientsCols
 	// stays for fixtures that model pre-v17 caches without either column.
-	messageRecipientsColsWithEnvelope = "message_id, participant_id, recipient_type, display_name, email_address, envelope_address"
+	messageRecipientsColsWithEnvelope = "message_id, participant_id, recipient_type, display_name, email_address, envelope_address, is_relayed"
 	labelsCols                        = "id, name"
 	messageLabelsCols                 = "message_id, label_id"
 	attachmentsCols                   = "attachment_id, message_id, size, filename, mime_type"
@@ -724,6 +729,8 @@ func (b *TestDataBuilder) Build() (string, func()) {
 
 	pb := newParquetBuilder(b.t)
 	pb.unsentMessages = b.unsentMessages
+	pb.meetingGroups = b.meetingGroups
+	pb.legacyRecipientSchema = b.legacyRecipientSchema
 	b.addMessageTables(pb)
 	b.addAuxiliaryTables(pb)
 	b.addAttachmentsTable(pb)
@@ -755,6 +762,13 @@ func (b *TestDataBuilder) addMessageTables(pb *parquetBuilder) {
 				return formatMessageFixture(b.t, columns, message.sqlValuesWithInternalDeletion())
 			}
 		}
+		if slices.ContainsFunc(msgs, func(message MessageFixture) bool { return message.ArchiveOnly }) {
+			baseFormatter := rowFormatter
+			cols += ", archive_only"
+			rowFormatter = func(message MessageFixture) string {
+				return strings.TrimSuffix(baseFormatter(message), ")") + ", " + strconv.FormatBool(message.ArchiveOnly) + ")"
+			}
+		}
 		rows := joinRows(msgs, rowFormatter)
 		pb.addTable("messages",
 			fmt.Sprintf("messages/year=%d", year), "data.parquet",
@@ -776,7 +790,7 @@ func (b *TestDataBuilder) recipientDummyRow() string {
 	if b.legacyRecipientSchema {
 		return "(0::BIGINT, 0::BIGINT, '', '')"
 	}
-	return "(0::BIGINT, 0::BIGINT, '', '', '', '')"
+	return "(0::BIGINT, 0::BIGINT, '', '', '', '', false)"
 }
 
 func emailWorkFixtureSpecs() []struct{ name, cols, dummy string } {
@@ -795,6 +809,7 @@ func (b *TestDataBuilder) addAuxiliaryTables(pb *parquetBuilder) {
 		name, subdir, file, cols, dummy, sql string
 		empty                                bool
 	}{
+		{"mailbox_state", "mailbox_state", "state.parquet", "message_id, inbox_state, read_state", "(0::BIGINT, 'unknown', 'unknown')", strings.Join(b.mailboxStates, ","), len(b.mailboxStates) == 0},
 		{"sources", "sources", "sources.parquet", sourcesCols, "(0::BIGINT, '', 'gmail')", b.sourcesSQL(), len(b.sources) == 0},
 		{datasetPersonDisplayNames, datasetPersonDisplayNames, "person_display_names.parquet", "participant_id, person_id, display_name", "(0::BIGINT, 0::BIGINT, NULL::VARCHAR)", strings.Join(b.personDisplayNames, ","), len(b.personDisplayNames) == 0},
 		{"participants", "participants", "participants.parquet", participantsCols, "(0::BIGINT, '', '', '', '')", b.participantsSQL(), len(b.participants) == 0},
@@ -832,7 +847,7 @@ func (b *TestDataBuilder) BuildEngine() *DuckDBEngine {
 	b.t.Helper()
 	analyticsDir, cleanup := b.Build()
 	b.t.Cleanup(cleanup)
-	engine, err := NewDuckDBEngine(analyticsDir, "", nil)
+	engine, err := NewDuckDBEngine(b.t.Context(), analyticsDir, "", nil)
 	require.NoError(b.t, err, "NewDuckDBEngine")
 	b.t.Cleanup(func() { _ = engine.Close() })
 	return engine
@@ -854,9 +869,11 @@ type parquetTable struct {
 
 // parquetBuilder creates a temp directory with Parquet test data files.
 type parquetBuilder struct {
-	t              testing.TB
-	tables         []parquetTable
-	unsentMessages string
+	t                     testing.TB
+	tables                []parquetTable
+	unsentMessages        string
+	meetingGroups         string
+	legacyRecipientSchema bool
 }
 
 // Like dbtest.schemaTemplates and testutil.sqliteTemplate, retain templates in
@@ -881,7 +898,8 @@ func (b *parquetBuilder) contentKey() [sha256.Size]byte {
 			_, _ = fmt.Fprintf(h, "%d:%s", len(field), field)
 		}
 	}
-	_, _ = fmt.Fprintf(h, "%d:%s", len(b.unsentMessages), b.unsentMessages)
+	_, _ = fmt.Fprintf(h, "%d:%s:%t", len(b.unsentMessages), b.unsentMessages, b.legacyRecipientSchema)
+	_, _ = fmt.Fprintf(h, "%d:%s", len(b.meetingGroups), b.meetingGroups)
 	return [sha256.Size]byte(h.Sum(nil))
 }
 
@@ -922,6 +940,7 @@ func (b *parquetBuilder) addEmptyTable(name, subdir, file, columns, dummyValues 
 func (b *parquetBuilder) build() (string, func()) {
 	b.t.Helper()
 	b.ensureConversationParticipantsTable()
+	b.ensureMailboxStateTable()
 	b.ensureParticipantIdentifiersTable()
 	b.ensureOwnerParticipantsTable()
 	b.ensureParticipantClustersTable()
@@ -970,13 +989,28 @@ func (b *parquetBuilder) buildTemplate() (fstest.MapFS, identityindex.BuildResul
 	require.NoError(b.t, err, "open duckdb")
 	defer func() { _ = db.Close() }()
 	b.writeParquetFiles(db, tmpDir)
-	derived, err := identityindex.Build(context.Background(), db, identityindex.BuildOptions{
+	var legacyRecipients []byte
+	var recipientPath string
+	if b.legacyRecipientSchema {
+		recipientPath = filepath.Join(tmpDir, "message_recipients", "message_recipients.parquet")
+		legacyRecipients, err = os.ReadFile(recipientPath)
+		require.NoError(b.t, err)
+		currentPath := recipientPath + ".current"
+		_, err = db.ExecContext(b.t.Context(), "COPY (SELECT *, NULL::VARCHAR AS email_address, NULL::VARCHAR AS envelope_address FROM read_parquet('"+escapePath(recipientPath)+"')) TO '"+escapePath(currentPath)+"' (FORMAT PARQUET)")
+		require.NoError(b.t, err)
+		require.NoError(b.t, os.Rename(currentPath, recipientPath))
+	}
+	derived, err := identityindex.Build(b.t.Context(), db, identityindex.BuildOptions{
 		Mode:           identityindex.ModeFull,
 		StagedBaseRoot: tmpDir,
 		OutputRoot:     tmpDir,
 		UnsentMessages: b.unsentMessages,
+		MeetingGroups:  b.meetingGroups,
 	})
 	require.NoError(b.t, err, "derive identity fixture datasets")
+	if b.legacyRecipientSchema {
+		require.NoError(b.t, os.WriteFile(recipientPath, legacyRecipients, 0o600))
+	}
 	files := fstest.MapFS{}
 	err = fs.WalkDir(os.DirFS(tmpDir), ".", func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -1096,6 +1130,17 @@ func (b *parquetBuilder) writeParquetFiles(db *sql.DB, tmpDir string) {
 	for _, tbl := range b.tables {
 		path := escapePath(filepath.Join(tmpDir, tbl.subdir, tbl.file))
 		writeTableParquet(b.t, db, path, tbl.columns, tbl.values, tbl.empty)
+		if tbl.name == "message_recipients" && tbl.columns == messageRecipientsCols {
+			// Every cache v36 shard has is_relayed. Only legacy TestDataBuilder
+			// fixtures omit the envelope columns.
+			current := "SELECT *, false AS is_relayed"
+			if !b.legacyRecipientSchema {
+				current = "SELECT *, NULL::VARCHAR AS email_address, NULL::VARCHAR AS envelope_address, false AS is_relayed"
+			}
+			_, err := db.ExecContext(b.t.Context(), "COPY ("+current+" FROM read_parquet('"+path+"')) TO '"+path+".v36' (FORMAT PARQUET)")
+			require.NoError(b.t, err)
+			require.NoError(b.t, os.Rename(filepath.FromSlash(path+".v36"), filepath.FromSlash(path)))
+		}
 	}
 }
 
@@ -1107,19 +1152,14 @@ func escapePath(p string) string {
 // writeTableParquet writes a single table's data to a Parquet file using DuckDB.
 func writeTableParquet(tb testing.TB, db *sql.DB, path, columns, values string, empty bool) {
 	tb.Helper()
-	_, err := db.Exec("CREATE TABLE fixture_values AS SELECT * FROM (VALUES " + values + ")")
+	_, err := db.ExecContext(tb.Context(), "CREATE TABLE fixture_values AS SELECT * FROM (VALUES "+values+")")
 	require.NoError(tb, err, "parse fixture values for %s", path)
-	// Finish the schema-only read before COPY requests the builder's sole connection.
-	valueColumns := func() []string {
-		valueRows, err := db.Query("SELECT * FROM fixture_values LIMIT 0")
-		require.NoError(tb, err, "read fixture values for %s", path)
-		defer func() { require.NoError(tb, valueRows.Close(), "close fixture values for %s", path) }()
-		columns, err := valueRows.Columns()
-		require.NoError(tb, err, "read fixture value arity for %s", path)
-		require.NoError(tb, valueRows.Err(), "inspect fixture values for %s", path)
-		return columns
-	}()
-
+	valueRows, err := db.QueryContext(tb.Context(), "SELECT * FROM fixture_values LIMIT 0")
+	require.NoError(tb, err, "read fixture values for %s", path)
+	defer func() { _ = valueRows.Close() }()
+	valueColumns, err := valueRows.Columns()
+	require.NoError(tb, err, "read fixture value arity for %s", path)
+	require.NoError(tb, valueRows.Err(), "inspect fixture values for %s", path)
 	expectedColumns := strings.Split(columns, ", ")
 	require.Lenf(tb, valueColumns, len(expectedColumns),
 		"fixture values for %s have %d columns but %d are declared; update its messages row",
@@ -1140,9 +1180,9 @@ func writeTableParquet(tb testing.TB, db *sql.DB, path, columns, values string, 
 			) TO '%s' (FORMAT PARQUET)
 		`, projection, columns, whereClause, path)
 
-	_, err = db.Exec(query)
+	_, err = db.ExecContext(tb.Context(), query)
 	require.NoError(tb, err, "create parquet %s", path)
-	_, err = db.Exec("DROP TABLE fixture_values")
+	_, err = db.ExecContext(tb.Context(), "DROP TABLE fixture_values")
 	require.NoError(tb, err, "drop fixture values for %s", path)
 }
 
@@ -1156,7 +1196,7 @@ func createEngineFromBuilder(tb testing.TB, pb *parquetBuilder) *DuckDBEngine {
 	tb.Helper()
 	analyticsDir, cleanup := pb.build()
 	tb.Cleanup(cleanup)
-	engine, err := NewDuckDBEngine(analyticsDir, "", nil)
+	engine, err := NewDuckDBEngine(tb.Context(), analyticsDir, "", nil)
 	require.NoError(tb, err, "NewDuckDBEngine")
 	tb.Cleanup(func() { _ = engine.Close() })
 	return engine
@@ -1198,4 +1238,13 @@ func assertDescendingOrder(tb testing.TB, got []AggregateRow) {
 // makeDate creates a time.Time for the given month, day in 2024, UTC, zero time.
 func makeDate(month, day int) time.Time {
 	return time.Date(2024, time.Month(month), day, 0, 0, 0, 0, time.UTC)
+}
+
+func (b *parquetBuilder) ensureMailboxStateTable() {
+	for _, table := range b.tables {
+		if table.name == "mailbox_state" {
+			return
+		}
+	}
+	b.addEmptyTable("mailbox_state", "mailbox_state", "state.parquet", "message_id, inbox_state, read_state", "(0::BIGINT, 'unknown', 'unknown')")
 }

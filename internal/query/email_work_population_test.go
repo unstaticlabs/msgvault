@@ -133,7 +133,7 @@ func emailWorkPopulationFixture(t *testing.T, unavailable ...bool) *DuckDBEngine
 			raw += fmt.Sprintf("In-Reply-To: <message-%d@example.test>\r\n", i-1)
 		}
 		raw += "\r\n[QA] body"
-		encoded, err := json.Marshal(mime.ExtractEmailLinkage([]byte(raw)))
+		encoded, err := json.Marshal(mime.ExtractEmailWorkLinkage([]byte(raw)))
 		requirements.NoError(err)
 		if len(unavailable) > 0 && unavailable[0] && i == 1 {
 			encoded = []byte("{broken")
@@ -158,7 +158,7 @@ func emailWorkPopulationFixture(t *testing.T, unavailable ...bool) *DuckDBEngine
 	}
 	root, cleanup := pb.build()
 	t.Cleanup(cleanup)
-	engine, err := NewDuckDBEngine(root, "", nil)
+	engine, err := NewDuckDBEngine(t.Context(), root, "", nil)
 	requirements.NoError(err)
 	t.Cleanup(func() { requirements.NoError(engine.Close()) })
 	return engine

@@ -53,7 +53,7 @@ func (s *Syncer) refreshOccurrences(ctx context.Context, src *store.Source, cal 
 	cfg.Coverage = coverage
 	publishStatus := func(status string) error {
 		coverage.Status = status
-		return s.store.UpdateSourceSyncConfig(src.ID, buildSourceConfigJSON(cfg))
+		return s.store.UpdateSourceSyncConfig(ctx, src.ID, buildSourceConfigJSON(cfg))
 	}
 	if err := publishStatus("refreshing"); err != nil {
 		return err
@@ -110,12 +110,12 @@ func (s *Syncer) refreshOccurrences(ctx context.Context, src *store.Source, cal 
 		if expanded[deriveSourceMessageID(event)] {
 			continue
 		}
-		if _, _, err := s.persistOne(src.ID, cal, event, result); err != nil {
+		if _, _, err := s.persistOne(ctx, src.ID, cal, event, result); err != nil {
 			return fail(fmt.Errorf("persist deferred exception: %w", err))
 		}
 	}
 	for _, event := range events {
-		if _, _, err := s.persistOne(src.ID, cal, event, result); err != nil {
+		if _, _, err := s.persistOne(ctx, src.ID, cal, event, result); err != nil {
 			return fail(fmt.Errorf("persist expanded occurrence: %w", err))
 		}
 	}
@@ -130,7 +130,7 @@ func (s *Syncer) refreshOccurrences(ctx context.Context, src *store.Source, cal 
 }
 
 // A failed or partial master traversal also invalidates availability claims.
-func (s *Syncer) markCalendarIncomplete(sourceID int64) error {
+func (s *Syncer) markCalendarIncomplete(ctx context.Context, sourceID int64) error {
 	src, err := s.store.GetSourceByID(sourceID)
 	if err != nil {
 		return err
@@ -142,7 +142,7 @@ func (s *Syncer) markCalendarIncomplete(sourceID int64) error {
 	cfg.Coverage.Complete = false
 	cfg.Coverage.Status = "incomplete"
 	cfg.Coverage.AttemptedAt = time.Now().UTC().Format(time.RFC3339)
-	return s.store.UpdateSourceSyncConfig(sourceID, buildSourceConfigJSON(cfg))
+	return s.store.UpdateSourceSyncConfig(ctx, sourceID, buildSourceConfigJSON(cfg))
 }
 
 // supersedeMissingOccurrences records disappearance as archive history, not a

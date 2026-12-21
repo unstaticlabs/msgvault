@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/inbucket/html2text"
 	"github.com/jhillyerd/enmime/v2"
 	"github.com/jhillyerd/enmime/v2/mediatype"
 )
@@ -23,6 +24,10 @@ const (
 	malformedContentType   = "application/x-msgvault-malformed"
 	maxRecoveryHeaderBytes = 256 * 1024
 )
+
+// DecoderVersion invalidates saved inconclusive attachment repair outcomes.
+// Bump it on any msgvault parser change or enmime upgrade; older builds ignore higher versions.
+const DecoderVersion = 1
 
 var envelopeParser = enmime.NewParser(
 	enmime.SetCustomParseMediaType(parseMediaTypeLenient),
@@ -53,8 +58,16 @@ type Message struct {
 	BodyText        string
 	BodyHTML        string
 	TextFromHTML    bool `json:"-"` // The MIME parser synthesized BodyText from an HTML-only message.
+	CalendarParts   []CalendarPart
 	Attachments     []Attachment
 	Errors          []string // Non-fatal parsing errors
+	Incomplete      bool     // The parser reports that some message content was lost.
+}
+
+// CalendarPart is decoded calendar evidence from a physical MIME part.
+type CalendarPart struct {
+	Content []byte
+	Method  string
 }
 
 // Address represents an email address with optional display name.
@@ -163,12 +176,15 @@ func parse(raw []byte, inspect func(*enmime.Part)) (*Message, error) {
 	// Preserve physical occurrences so parsed evidence matches keyed storage.
 	msg.Attachments = DistinctAttachments(msg.Attachments)
 
+	msg.CalendarParts = calendarParts(root)
+
 	// Collect any parsing errors
 	for _, e := range env.Errors {
 		if e.Name == enmime.ErrorPlainTextFromHTML {
 			msg.TextFromHTML = true
 		}
 		msg.Errors = append(msg.Errors, e.Error())
+		msg.Incomplete = msg.Incomplete || e.Severe
 	}
 
 	if inspect != nil {
@@ -179,8 +195,8 @@ func parse(raw []byte, inspect func(*enmime.Part)) (*Message, error) {
 }
 
 // ParseWithRecovery parses a message and salvages its top-level headers when
-// malformed MIME structure prevents full envelope parsing. Body content and
-// attachments remain unavailable after a fatal parse error.
+// malformed MIME structure prevents full envelope parsing. A narrowly recognized
+// legacy CSV framing defect is retried on a copy before falling back to headers.
 func ParseWithRecovery(raw []byte, fallbackSubject string) (*Message, error) {
 	return parseWithRecovery(raw, fallbackSubject, nil)
 }
@@ -191,7 +207,13 @@ func parseWithRecovery(raw []byte, fallbackSubject string, inspect func(*enmime.
 		return msg, nil
 	}
 
+	if recovered := recoverLegacyCSV(raw); recovered != nil {
+		// Repaired framing must not be exposed as original raw-part evidence.
+		return recovered, nil
+	}
+
 	msg = salvageHeaders(raw)
+	msg.Incomplete = true
 	if msg.Subject == "" {
 		msg.Subject = fallbackSubject
 	}
@@ -349,6 +371,12 @@ func parseMediaTypeLenient(value string) (
 ) {
 	mediaType, params, invalidParams, err = mediatype.Parse(value)
 	if err == nil {
+		// Text is a leaf even with a stray boundary parameter. enmime decodes
+		// it as such but otherwise reports content loss on its parent. Ignore
+		// only this unused parsed parameter; RAW and decoding errors are intact.
+		if mediaType == "text/html" || mediaType == "text/plain" {
+			delete(params, "boundary")
+		}
 		return mediaType, params, invalidParams, nil
 	}
 
@@ -784,14 +812,19 @@ func parseDate(s string) time.Time {
 	return time.Time{}
 }
 
+// tagRest matches the rest of a tag through its closing '>', skipping '>'
+// inside quoted attribute values. A quote that never closes falls back to
+// ending the tag at the first '>'.
+const tagRest = `(?:=\s*"[^"]*"|=\s*'[^']*'|[^>])*>`
+
 // Block tags that should create line breaks when stripped.
-var blockTagRe = regexp.MustCompile(`(?i)<(/?)(p|div|br|hr|h[1-6]|li|tr|td|th|blockquote|pre|table|ul|ol|dl|dt|dd)[^>]*>`)
+var blockTagRe = regexp.MustCompile(`(?i)<(/?)(p|div|br|hr|h[1-6]|li|tr|td|th|blockquote|pre|table|ul|ol|dl|dt|dd)` + tagRest)
 
 // Patterns for content-stripping tags (each needs separate pattern due to Go regex limitations).
 var scriptTagRe = regexp.MustCompile(`(?is)<script[^>]*>.*?</script>`)
 var styleTagRe = regexp.MustCompile(`(?is)<style[^>]*>.*?</style>`)
 var headTagRe = regexp.MustCompile(`(?is)<head[^>]*>.*?</head>`)
-var htmlTagRe = regexp.MustCompile(`<[^>]*>`)
+var htmlTagRe = regexp.MustCompile(`<` + tagRest)
 
 // StripHTML removes HTML tags, decodes entities, and normalizes whitespace.
 // Block elements are converted to line breaks for readable plain text output.
@@ -841,10 +874,20 @@ func StripHTML(rawHTML string) string {
 	return strings.TrimSpace(text)
 }
 
+// HTMLBodyText returns the text Parse and GetBodyText produce for a message
+// whose only body is rawHTML: enmime's html2text conversion, or StripHTML
+// when that conversion fails or yields nothing.
+func HTMLBodyText(rawHTML string) string {
+	if text, err := html2text.FromString(rawHTML); err == nil && text != "" {
+		return text
+	}
+	return StripHTML(rawHTML)
+}
+
 // GetBodyText returns the best available body text.
-// Prefers plain text, falls back to stripped HTML.
+// Prefers plain text; falls back to stripped HTML when the plain text is blank.
 func (m *Message) GetBodyText() string {
-	if m.BodyHTML != "" && strings.TrimSpace(m.BodyText) == "" {
+	if strings.TrimSpace(m.BodyText) == "" && m.BodyHTML != "" {
 		return StripHTML(m.BodyHTML)
 	}
 	return m.BodyText
@@ -856,4 +899,24 @@ func (m *Message) GetFirstFrom() Address {
 		return m.From[0]
 	}
 	return Address{}
+}
+
+// calendarParts visits physical parts, excluding attached forwarded messages.
+func calendarParts(root *enmime.Part) []CalendarPart {
+	var out []CalendarPart
+	var walk func(*enmime.Part)
+	walk = func(part *enmime.Part) {
+		if strings.EqualFold(part.ContentType, "message/rfc822") {
+			return
+		}
+		if strings.EqualFold(part.ContentType, "text/calendar") || strings.EqualFold(part.ContentType, "application/ics") || (strings.EqualFold(part.ContentType, "application/octet-stream") && strings.HasSuffix(strings.ToLower(part.FileName), ".ics")) {
+			_, params, _, _ := parseMediaTypeLenient(part.Header.Get("Content-Type"))
+			out = append(out, CalendarPart{Content: part.Content, Method: strings.ToUpper(params["method"])})
+		}
+		for child := part.FirstChild; child != nil; child = child.NextSibling {
+			walk(child)
+		}
+	}
+	walk(root)
+	return out
 }

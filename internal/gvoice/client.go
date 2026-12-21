@@ -147,20 +147,21 @@ func (c *Client) Import(
 	}
 
 	// Ensure labels
-	labelIDs, err := c.ensureLabels(s, sourceID)
+	labelIDs, err := c.ensureLabels(ctx, s, sourceID)
 	if err != nil {
 		return nil, err
 	}
 
 	// Caches
 	phoneCache := map[string]int64{} // phone → participantID
-	convCache := map[string]int64{}  // threadID → conversationID
+	nameEvidenceCache := map[string]struct{}{}
+	convCache := map[string]int64{} // threadID → conversationID
 	imported := 0
 
 	// Resolve owner participant once for all messages
 	ownerID, err := c.resolveParticipant(
-		s, c.owner.GoogleVoice, "",
-		phoneCache, summary,
+		ctx, s, sourceID, c.owner.GoogleVoice, "", false,
+		phoneCache, nameEvidenceCache, summary,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("resolve owner: %w", err)
@@ -178,7 +179,7 @@ func (c *Client) Import(
 		case fileTypeText, fileTypeGroup:
 			n, err := c.importTextEntry(
 				ctx, s, sourceID, &entry, ownerID,
-				labelIDs, phoneCache, convCache, summary,
+				labelIDs, phoneCache, nameEvidenceCache, convCache, summary,
 			)
 			if err != nil {
 				c.logger.Warn(
@@ -194,7 +195,7 @@ func (c *Client) Import(
 		default:
 			if err := c.importCallEntry(
 				ctx, s, sourceID, &entry, ownerID,
-				labelIDs, phoneCache, convCache, summary,
+				labelIDs, phoneCache, nameEvidenceCache, convCache, summary,
 				maxMessageID,
 			); err != nil {
 				c.logger.Warn(
@@ -209,7 +210,7 @@ func (c *Client) Import(
 		}
 	}
 
-	if err := s.RecomputeConversationStats(sourceID); err != nil {
+	if err := s.RecomputeConversationStatsContext(ctx, sourceID); err != nil {
 		return summary, fmt.Errorf("recompute stats: %w", err)
 	}
 
@@ -217,6 +218,7 @@ func (c *Client) Import(
 }
 
 func (c *Client) ensureLabels(
+	ctx context.Context,
 	s *store.Store, sourceID int64,
 ) (map[string]int64, error) {
 	labels := map[string]int64{}
@@ -224,7 +226,7 @@ func (c *Client) ensureLabels(
 		"sms", "mms", "call_received",
 		"call_placed", "call_missed", "voicemail",
 	} {
-		id, err := s.EnsureLabel(sourceID, name, name, "user")
+		id, err := s.EnsureLabel(ctx, sourceID, name, name, "user")
 		if err != nil {
 			return nil, fmt.Errorf("ensure label %q: %w", name, err)
 		}
@@ -241,6 +243,7 @@ func (c *Client) importTextEntry(
 	ownerID int64,
 	labelIDs map[string]int64,
 	phoneCache map[string]int64,
+	nameEvidenceCache map[string]struct{},
 	convCache map[string]int64,
 	summary *ImportSummary,
 ) (int, error) {
@@ -269,6 +272,7 @@ func (c *Client) importTextEntry(
 	}
 
 	convID, err := c.ensureConv(
+		ctx,
 		s, sourceID, entry.ThreadID, convType, title,
 		convCache, summary,
 	)
@@ -278,8 +282,8 @@ func (c *Client) importTextEntry(
 
 	// Resolve sender
 	senderID, err := c.resolveParticipant(
-		s, msg.SenderPhone, msg.SenderName,
-		phoneCache, summary,
+		ctx, s, sourceID, msg.SenderPhone, msg.SenderName, !msg.IsMe,
+		phoneCache, nameEvidenceCache, summary,
 	)
 	if err != nil {
 		return 0, fmt.Errorf("resolve sender: %w", err)
@@ -290,33 +294,38 @@ func (c *Client) importTextEntry(
 	// senderID == ownerID and cannot be used as the "to" recipient.
 	contactID := senderID
 	if entry.FileType == fileTypeText && msg.IsMe {
-		contactID = c.resolveContactID(
-			s, messages, phoneCache, summary,
+		contactID, err = c.resolveContactID(
+			ctx, s, sourceID, messages, phoneCache, nameEvidenceCache, summary,
 		)
+		if err != nil {
+			return 0, fmt.Errorf("resolve contact: %w", err)
+		}
 	}
 
 	// Ensure conversation participant
 	if senderID > 0 {
-		_ = s.EnsureConversationParticipant(convID, senderID, "member")
+		_ = s.EnsureConversationParticipantContext(ctx, convID, senderID, "member")
 	}
 
 	// Ensure the resolved contact is a conversation participant.
 	if contactID > 0 && contactID != senderID {
-		_ = s.EnsureConversationParticipant(convID, contactID, "member")
+		_ = s.EnsureConversationParticipantContext(ctx, convID, contactID, "member")
 	}
 
 	// Ensure owner as conversation participant
 	if ownerID > 0 {
-		_ = s.EnsureConversationParticipant(convID, ownerID, "member")
+		_ = s.EnsureConversationParticipantContext(ctx, convID, ownerID, "member")
 	}
 
 	// Ensure group participants
 	for _, phone := range groupParticipants {
 		pid, pErr := c.resolveParticipant(
-			s, phone, "", phoneCache, summary,
+			ctx, s, sourceID, phone, "", false,
+			phoneCache, nameEvidenceCache, summary,
 		)
 		if pErr == nil && pid > 0 {
-			_ = s.EnsureConversationParticipant(
+			_ = s.EnsureConversationParticipantContext(
+				ctx,
 				convID, pid, "member",
 			)
 		}
@@ -338,7 +347,7 @@ func (c *Client) importTextEntry(
 
 	hasAttachments := len(msg.Attachments) > 0
 
-	msgID, err := s.UpsertMessage(&store.Message{
+	msgID, err := s.UpsertMessageContext(ctx, &store.Message{
 		SourceID:        sourceID,
 		SourceMessageID: entry.ID,
 		ConversationID:  convID,
@@ -355,7 +364,8 @@ func (c *Client) importTextEntry(
 	}
 
 	// Store body
-	if err := s.UpsertMessageBody(
+	if err := s.UpsertMessageBodyContext(
+		ctx,
 		msgID,
 		sql.NullString{String: msg.Body, Valid: msg.Body != ""},
 		sql.NullString{},
@@ -366,15 +376,16 @@ func (c *Client) importTextEntry(
 	// Store raw HTML
 	rawData, rErr := os.ReadFile(entry.FilePath)
 	if rErr == nil {
-		_ = s.UpsertMessageRawWithFormat(
+		_ = s.UpsertMessageRawWithFormatContext(
+			ctx,
 			msgID, rawData, "gvoice_html",
 		)
 	}
 
 	// Write message_recipients
 	if err := c.writeTextRecipients(
-		s, msgID, msg, ownerID, senderID, contactID, entry.FileType,
-		groupParticipants, phoneCache, summary,
+		ctx, s, sourceID, msgID, msg, ownerID, senderID, contactID, entry.FileType,
+		groupParticipants, phoneCache, nameEvidenceCache, summary,
 	); err != nil {
 		return 0, fmt.Errorf("write message recipients: %w", err)
 	}
@@ -385,13 +396,13 @@ func (c *Client) importTextEntry(
 	// Link labels
 	for _, labelName := range entry.Labels {
 		if lid, ok := labelIDs[labelName]; ok {
-			_ = s.LinkMessageLabel(msgID, lid)
+			_ = s.LinkMessageLabel(ctx, msgID, lid)
 		}
 	}
 	// Add mms label if has attachments
 	if hasAttachments {
 		if lid, ok := labelIDs["mms"]; ok {
-			_ = s.LinkMessageLabel(msgID, lid)
+			_ = s.LinkMessageLabel(ctx, msgID, lid)
 		}
 	}
 
@@ -407,6 +418,7 @@ func (c *Client) importCallEntry(
 	ownerID int64,
 	labelIDs map[string]int64,
 	phoneCache map[string]int64,
+	nameEvidenceCache map[string]struct{},
 	convCache map[string]int64,
 	summary *ImportSummary,
 	maxMessageID int64,
@@ -424,6 +436,7 @@ func (c *Client) importCallEntry(
 
 	// Resolve conversation
 	convID, err := c.ensureConv(
+		ctx,
 		s, sourceID, entry.ThreadID, "direct_chat", "",
 		convCache, summary,
 	)
@@ -433,21 +446,23 @@ func (c *Client) importCallEntry(
 
 	// Resolve contact
 	contactID, err := c.resolveParticipant(
-		s, record.Phone, record.Name,
-		phoneCache, summary,
+		ctx, s, sourceID, record.Phone, record.Name, true,
+		phoneCache, nameEvidenceCache, summary,
 	)
 	if err != nil {
 		return fmt.Errorf("resolve contact: %w", err)
 	}
 	if contactID > 0 {
-		_ = s.EnsureConversationParticipant(
+		_ = s.EnsureConversationParticipantContext(
+			ctx,
 			convID, contactID, "member",
 		)
 	}
 
 	// Ensure owner as conversation participant
 	if ownerID > 0 {
-		_ = s.EnsureConversationParticipant(
+		_ = s.EnsureConversationParticipantContext(
+			ctx,
 			convID, ownerID, "member",
 		)
 	}
@@ -498,7 +513,7 @@ func (c *Client) importCallEntry(
 	}
 
 	bodyStr := body.String()
-	msgID, err := s.UpsertMessage(&store.Message{
+	msgID, err := s.UpsertMessageContext(ctx, &store.Message{
 		SourceID:                sourceID,
 		SourceMessageID:         entry.ID,
 		ConversationID:          convID,
@@ -525,7 +540,8 @@ func (c *Client) importCallEntry(
 	}
 
 	// Store body
-	if err := s.UpsertMessageBody(
+	if err := s.UpsertMessageBodyContext(
+		ctx,
 		msgID,
 		sql.NullString{String: bodyStr, Valid: bodyStr != ""},
 		sql.NullString{},
@@ -536,13 +552,15 @@ func (c *Client) importCallEntry(
 	// Store raw HTML
 	rawData, rErr := os.ReadFile(entry.FilePath)
 	if rErr == nil {
-		_ = s.UpsertMessageRawWithFormat(
+		_ = s.UpsertMessageRawWithFormatContext(
+			ctx,
 			msgID, rawData, "gvoice_html",
 		)
 	}
 
 	// Write message_recipients
 	if err := writeCallRecipients(
+		ctx,
 		s, msgID, ownerID, contactID, record.CallType,
 	); err != nil {
 		return fmt.Errorf("write message recipients: %w", err)
@@ -554,7 +572,7 @@ func (c *Client) importCallEntry(
 	// Link labels
 	for _, labelName := range entry.Labels {
 		if lid, ok := labelIDs[labelName]; ok {
-			_ = s.LinkMessageLabel(msgID, lid)
+			_ = s.LinkMessageLabel(ctx, msgID, lid)
 		}
 	}
 
@@ -628,6 +646,7 @@ func (c *Client) storeVoicemailAudio(
 		write.MIMEType = "audio/mpeg"
 		srcPath := filepath.Join(filepath.Dir(entry.FilePath), name)
 		relPath, contentHash, size, err := export.StoreAttachmentFromPath(
+			ctx,
 			c.attachmentsDir, srcPath, 0,
 		)
 		if err == nil {
@@ -661,19 +680,23 @@ func (c *Client) storeVoicemailAudio(
 // contactID is the other party in a direct chat (may differ from senderID
 // for outbound messages where senderID == ownerID).
 func (c *Client) writeTextRecipients(
+	ctx context.Context,
 	s *store.Store,
+	sourceID int64,
 	msgID int64,
 	msg textMessage,
 	ownerID, senderID, contactID int64,
 	ft fileType,
 	groupParticipants []string,
 	phoneCache map[string]int64,
+	nameEvidenceCache map[string]struct{},
 	summary *ImportSummary,
 ) error {
 	if msg.IsMe {
 		// From: owner
 		if ownerID > 0 {
-			if err := s.ReplaceMessageRecipients(
+			if err := s.ReplaceMessageRecipientsContext(
+				ctx,
 				msgID, "from", []int64{ownerID}, nil,
 			); err != nil {
 				return err
@@ -683,10 +706,11 @@ func (c *Client) writeTextRecipients(
 		// the owner for outbound messages).
 		// Always call Replace even with an empty slice to clear stale rows.
 		toIDs := c.collectRecipientIDs(
-			s, ft, contactID, groupParticipants,
-			phoneCache, summary,
+			ctx, s, sourceID, ft, contactID, groupParticipants,
+			phoneCache, nameEvidenceCache, summary,
 		)
-		if err := s.ReplaceMessageRecipients(
+		if err := s.ReplaceMessageRecipientsContext(
+			ctx,
 			msgID, "to", toIDs, nil,
 		); err != nil {
 			return err
@@ -694,7 +718,8 @@ func (c *Client) writeTextRecipients(
 	} else {
 		// From: external sender
 		if senderID > 0 {
-			if err := s.ReplaceMessageRecipients(
+			if err := s.ReplaceMessageRecipientsContext(
+				ctx,
 				msgID, "from", []int64{senderID}, nil,
 			); err != nil {
 				return err
@@ -705,7 +730,8 @@ func (c *Client) writeTextRecipients(
 		if ownerID > 0 {
 			toIDs = []int64{ownerID}
 		}
-		if err := s.ReplaceMessageRecipients(
+		if err := s.ReplaceMessageRecipientsContext(
+			ctx,
 			msgID, "to", toIDs, nil,
 		); err != nil {
 			return err
@@ -718,18 +744,22 @@ func (c *Client) writeTextRecipients(
 // outgoing text message. For group chats, all group participants
 // (excluding the owner). For direct chats, the contact sender ID.
 func (c *Client) collectRecipientIDs(
+	ctx context.Context,
 	s *store.Store,
+	sourceID int64,
 	ft fileType,
 	contactID int64,
 	groupParticipants []string,
 	phoneCache map[string]int64,
+	nameEvidenceCache map[string]struct{},
 	summary *ImportSummary,
 ) []int64 {
 	if ft == fileTypeGroup && len(groupParticipants) > 0 {
 		var ids []int64
 		for _, phone := range groupParticipants {
 			pid, err := c.resolveParticipant(
-				s, phone, "", phoneCache, summary,
+				ctx, s, sourceID, phone, "", false,
+				phoneCache, nameEvidenceCache, summary,
 			)
 			if err == nil && pid > 0 {
 				ids = append(ids, pid)
@@ -747,29 +777,36 @@ func (c *Client) collectRecipientIDs(
 // list and returns their participant ID. Returns 0 if no non-Me sender is
 // found (e.g., a file containing only outbound messages with no replies).
 func (c *Client) resolveContactID(
+	ctx context.Context,
 	s *store.Store,
+	sourceID int64,
 	messages []textMessage,
 	phoneCache map[string]int64,
+	nameEvidenceCache map[string]struct{},
 	summary *ImportSummary,
-) int64 {
+) (int64, error) {
 	for _, m := range messages {
 		if !m.IsMe && m.SenderPhone != "" {
 			pid, err := c.resolveParticipant(
-				s, m.SenderPhone, m.SenderName,
-				phoneCache, summary,
+				ctx, s, sourceID, m.SenderPhone, m.SenderName, true,
+				phoneCache, nameEvidenceCache, summary,
 			)
-			if err == nil && pid > 0 {
-				return pid
+			if err != nil {
+				return 0, err
+			}
+			if pid > 0 {
+				return pid, nil
 			}
 		}
 	}
-	return 0
+	return 0, nil
 }
 
 // writeCallRecipients writes from/to rows for a call record.
 // Placed calls: from=owner, to=contact.
 // Received/missed/voicemail: from=contact, to=owner.
 func writeCallRecipients(
+	ctx context.Context,
 	s *store.Store,
 	msgID, ownerID, contactID int64,
 	callType fileType,
@@ -784,14 +821,16 @@ func writeCallRecipients(
 		toID = ownerID
 	}
 	if fromID > 0 {
-		if err := s.ReplaceMessageRecipients(
+		if err := s.ReplaceMessageRecipientsContext(
+			ctx,
 			msgID, "from", []int64{fromID}, nil,
 		); err != nil {
 			return err
 		}
 	}
 	if toID > 0 {
-		if err := s.ReplaceMessageRecipients(
+		if err := s.ReplaceMessageRecipientsContext(
+			ctx,
 			msgID, "to", []int64{toID}, nil,
 		); err != nil {
 			return err
@@ -801,6 +840,7 @@ func writeCallRecipients(
 }
 
 func (c *Client) ensureConv(
+	ctx context.Context,
 	s *store.Store,
 	sourceID int64,
 	threadID, convType, title string,
@@ -810,7 +850,8 @@ func (c *Client) ensureConv(
 	if id, ok := cache[threadID]; ok {
 		return id, nil
 	}
-	id, err := s.EnsureConversationWithType(
+	id, err := s.EnsureConversationWithTypeContext(
+		ctx,
 		sourceID, threadID, convType, title,
 	)
 	if err != nil {
@@ -822,9 +863,13 @@ func (c *Client) ensureConv(
 }
 
 func (c *Client) resolveParticipant(
+	ctx context.Context,
 	s *store.Store,
+	sourceID int64,
 	phone, displayName string,
+	recordNativeName bool,
 	cache map[string]int64,
+	nameEvidenceCache map[string]struct{},
 	summary *ImportSummary,
 ) (int64, error) {
 	if phone == "" {
@@ -834,17 +879,33 @@ func (c *Client) resolveParticipant(
 	if err != nil {
 		return 0, nil //nolint:nilerr // non-normalizable phones are skipped silently
 	}
-	if id, ok := cache[normalized]; ok {
-		return id, nil
+	id, ok := cache[normalized]
+	if !ok {
+		id, err = s.EnsureParticipantByPhone(
+			ctx,
+			normalized, displayName, "google_voice",
+		)
+		if err != nil {
+			return 0, err
+		}
+		cache[normalized] = id
+		summary.ParticipantsResolved++
 	}
-	id, err := s.EnsureParticipantByPhone(
-		normalized, displayName, "google_voice",
-	)
-	if err != nil {
-		return 0, err
+	name := strings.TrimSpace(displayName)
+	if recordNativeName && id > 0 && name != "" {
+		key := fmt.Sprintf("%d\x00%s", id, name)
+		if _, recorded := nameEvidenceCache[key]; !recorded {
+			_, err := s.RecordContactObservationContext(ctx, id, store.ParticipantContactObservationInput{
+				SourceID: &sourceID, AddressKind: store.ContactAddressDisplayName,
+				OriginalValue: name,
+				Envelope:      store.ValueEnvelopeInput{Source: store.ProvenanceArchiveObservation, SourceRef: new("google_voice_takeout")},
+			})
+			if err != nil {
+				return 0, fmt.Errorf("record Google Voice participant name: %w", err)
+			}
+			nameEvidenceCache[key] = struct{}{}
+		}
 	}
-	cache[normalized] = id
-	summary.ParticipantsResolved++
 	return id, nil
 }
 

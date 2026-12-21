@@ -20,6 +20,8 @@ import (
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/providercredentials"
 	"go.kenn.io/msgvault/internal/scheduler"
+	"go.kenn.io/msgvault/internal/taskclient"
+	"go.kenn.io/msgvault/internal/vector"
 )
 
 const (
@@ -27,6 +29,7 @@ const (
 	settingsGroupSources         = "sources"
 	settingsGroupAttachments     = "attachments"
 	settingsGroupEnrichment      = "enrichment"
+	settingsGroupDeletion        = "deletion"
 	settingsCredentialETagHeader = "Credential-Etag" // #nosec G101 -- concurrency header, not a credential.
 	settingsCredentialETagSchema = "Credential-ETag" // #nosec G101 -- schema header name, not a credential.
 )
@@ -165,6 +168,7 @@ type SettingGroup struct {
 }
 
 type SettingsResponse struct {
+	InstanceID                string                            `json:"instance_id"`
 	Groups                    []SettingGroup                    `json:"groups"`
 	Settings                  []Setting                         `json:"settings"`
 	PersonEnrichmentProviders []PersonEnrichmentProviderSetting `json:"person_enrichment_providers,omitempty"`
@@ -231,6 +235,7 @@ var settingsCatalog = []settingDefinition{
 	intSetting("analytics.builder_threads", "archive", func(c *config.Config) int { return c.Analytics.BuilderThreads }),
 	stringSetting("analytics.builder_temp_limit", "archive", nil, func(c *config.Config) string { return c.Analytics.BuilderTempLimit }),
 	intSetting("sync.rate_limit_qps", settingsGroupSources, func(c *config.Config) int { return c.Sync.RateLimitQPS }),
+	boolSetting("sync.archive_remote_images", settingsGroupSources, func(c *config.Config) bool { return c.Sync.ArchiveRemoteImages }),
 	boolSetting("log.enabled", "server", func(c *config.Config) bool { return c.Log.Enabled }),
 	stringSetting("log.level", "server", []string{"", "debug", "info", "warn", "error"}, func(c *config.Config) string { return c.Log.Level }),
 	int64Setting("log.sql_slow_ms", "server", func(c *config.Config) int64 { return c.Log.SQLSlowMs }),
@@ -239,7 +244,7 @@ var settingsCatalog = []settingDefinition{
 	readOnlyStringSettingWithOptions("vector.backend", "search", []string{"sqlite-vec", "pgvector"}, func(c *config.Config) string { return c.Vector.Backend }),
 	readOnlyStringSetting("vector.db_path", "search", func(c *config.Config) string { return c.Vector.DBPath }),
 	readOnlyBoolSetting("vector.skip_extension_create", "search", func(c *config.Config) bool { return c.Vector.SkipExtensionCreate }),
-	stringSetting("vector.embeddings.api_format", "search", []string{"openai", "voyage-contextual"}, func(c *config.Config) string {
+	stringSetting("vector.embeddings.api_format", "search", []string{"openai", "kit", "voyage-contextual"}, func(c *config.Config) string {
 		return string(c.Vector.Embeddings.EffectiveAPIFormat())
 	}),
 	stringSetting("vector.embeddings.endpoint", "search", nil, func(c *config.Config) string { return c.Vector.Embeddings.Endpoint }),
@@ -269,14 +274,14 @@ var settingsCatalog = []settingDefinition{
 	stringArraySetting("vector.embed.scope.accounts", "search", func(c *config.Config) []string { return c.Vector.Embed.Scope.Accounts }),
 	stringSetting("vector.embed.backstop_interval", "search", nil, func(c *config.Config) string { return c.Vector.Embed.BackstopInterval.String() }),
 	boolSetting("vector.multimodal.enabled", "search", func(c *config.Config) bool { return c.Vector.Multimodal.Enabled }),
-	stringSetting("vector.multimodal.provider", "search", []string{"voyage"}, func(c *config.Config) string { return c.Vector.Multimodal.Provider }),
+	stringSetting("vector.multimodal.provider", "search", []string{"builtin", "voyage", "kit", "vertex"}, func(c *config.Config) string { return c.Vector.Multimodal.Provider }),
 	stringSetting("vector.multimodal.endpoint", "search", nil, func(c *config.Config) string { return c.Vector.Multimodal.Endpoint }),
 	localOnlyStringSetting("vector.multimodal.api_key_env", "search", func(c *config.Config) string { return c.Vector.Multimodal.APIKeyEnv }),
 	providerCredentialSetting("vector.multimodal.api_key", "search", providercredentials.VectorMultimodalID,
 		func(c *config.Config) string { return c.Vector.Multimodal.Endpoint },
 		func(c *config.Config) string { return c.Vector.Multimodal.APIKeyEnv }),
 	localOnlyStringSetting("vector.multimodal.capabilities_file", "search", func(c *config.Config) string { return c.Vector.Multimodal.CapabilitiesFile }),
-	stringSetting("vector.multimodal.model", "search", []string{"voyage-multimodal-3.5"}, func(c *config.Config) string { return c.Vector.Multimodal.Model }),
+	stringSetting("vector.multimodal.model", "search", nil, func(c *config.Config) string { return c.Vector.Multimodal.Model }),
 	intSetting("vector.multimodal.dimension", "search", func(c *config.Config) int { return c.Vector.Multimodal.Dimension }),
 	intSetting("vector.multimodal.max_context_chars", "search", func(c *config.Config) int { return c.Vector.Multimodal.MaxContextChars }),
 	// Configured (default-resolved) values, NOT the runtime-gated helpers:
@@ -311,6 +316,17 @@ var settingsCatalog = []settingDefinition{
 	numberSetting("beeper.rate_limit_qps", settingsGroupSources, func(c *config.Config) float64 { return c.Beeper.RateLimitQPS }),
 	boolSetting("inline.enabled", settingsGroupSources, func(c *config.Config) bool { return c.Inline.Enabled }),
 	stringSetting("inline.schedule", settingsGroupSources, nil, func(c *config.Config) string { return c.Inline.Schedule }),
+	boolSetting("github.enabled", settingsGroupSources, func(c *config.Config) bool { return c.GitHub.Enabled }),
+	stringSetting("github.schedule", settingsGroupSources, nil, func(c *config.Config) string { return c.GitHub.Schedule }),
+	boolSetting("parcel.enabled", settingsGroupSources, func(c *config.Config) bool { return c.Parcel.Enabled }),
+	stringSetting("parcel.schedule", settingsGroupSources, nil, func(c *config.Config) string { return c.Parcel.Schedule }),
+	boolSetting("telegram.enabled", settingsGroupSources, func(c *config.Config) bool { return c.Telegram.Enabled }),
+	stringSetting("telegram.schedule", settingsGroupSources, nil, func(c *config.Config) string { return c.Telegram.Schedule }),
+	stringArraySetting("telegram.chats", settingsGroupSources, func(c *config.Config) []string { return c.Telegram.Chats }),
+	stringArraySetting("telegram.exclude_chats", settingsGroupSources, func(c *config.Config) []string { return c.Telegram.ExcludeChats }),
+	boolSetting("telegram.channels", settingsGroupSources, func(c *config.Config) bool { return c.Telegram.Channels }),
+	boolSetting("feeds.enabled", settingsGroupSources, func(c *config.Config) bool { return c.Feeds.Enabled }),
+	stringSetting("feeds.schedule", settingsGroupSources, nil, func(c *config.Config) string { return c.Feeds.Schedule }),
 	configuredBoolSetting("inline.media", settingsGroupAttachments, func(c *config.Config) bool { return c.Inline.Media == nil || *c.Inline.Media }, func(c *config.Config) bool { return c.Inline.Media == nil }),
 	stringSetting("inline.media_scope", settingsGroupAttachments, []string{string(attachmentpolicy.ScopeAll), string(attachmentpolicy.ScopeDirect), string(attachmentpolicy.ScopeNone)}, func(c *config.Config) string { return effectiveMediaScope(c.Inline.MediaScope) }),
 	intSetting("inline.media_max_participants", settingsGroupAttachments, func(c *config.Config) int { return c.Inline.MediaMaxParticipants }),
@@ -359,7 +375,9 @@ var settingsCatalog = []settingDefinition{
 	stringSetting("integrations.tasks.endpoint", "integrations", nil, func(c *config.Config) string { return c.Integrations.Tasks.Endpoint }),
 	secretSetting("integrations.tasks.api_key", "integrations", func(_ *Server, c *config.Config) string { return c.Integrations.Tasks.APIKey }),
 	stringSetting("integrations.tasks.default_project", "integrations", nil, func(c *config.Config) string { return c.Integrations.Tasks.DefaultProject }),
+	liveBoolSetting("deletion.remote_enabled", settingsGroupDeletion, func(c *config.Config) bool { return c.Deletion.RemoteEnabled }),
 	boolSetting("integrations.kata.enabled", "integrations", func(c *config.Config) bool { return c.Integrations.Kata.Enabled }),
+	boolSetting("integrations.kata.trust_private_network", "integrations", func(c *config.Config) bool { return c.Integrations.Kata.TrustPrivateNetwork }),
 	stringSetting("integrations.kata.endpoint", "integrations", nil, func(c *config.Config) string { return c.Integrations.Kata.Endpoint }),
 	secretSetting("integrations.kata.api_key", "integrations", func(_ *Server, c *config.Config) string { return c.Integrations.Kata.APIKey }),
 	stringSetting("integrations.kata.default_project", "integrations", nil, func(c *config.Config) string { return c.Integrations.Kata.DefaultProject }),
@@ -494,6 +512,14 @@ func boolSetting(key, group string, read func(*config.Config) bool) settingDefin
 	return settingDefinition{key: key, group: group, kind: "boolean", restartRequired: true, read: func(c *config.Config) any { return read(c) }}
 }
 
+// liveBoolSetting is a boolean the daemon never reads at startup, such as
+// consent the CLI reads from config.toml on each command.
+func liveBoolSetting(key, group string, read func(*config.Config) bool) settingDefinition {
+	definition := boolSetting(key, group, read)
+	definition.restartRequired = false
+	return definition
+}
+
 func configuredBoolSetting(
 	key, group string,
 	read func(*config.Config) bool,
@@ -589,6 +615,14 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "settings_read_failed", "Could not read settings")
 		return
 	}
+	if s.sharedTextProvider(r.Context(), current) {
+		for _, update := range request.Updates {
+			if sharedTextProviderSetting(update.Key) {
+				writeError(w, http.StatusPreconditionFailed, "settings_conflict", "Search provider changed; reload settings and retry")
+				return
+			}
+		}
+	}
 	credentials, err := providercredentials.Read(current.TokensDir())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "settings_read_failed", "Could not read settings")
@@ -596,12 +630,33 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	edits, restartRequired, err := settingsEdits(current, request.Updates)
 	if err != nil {
+		if fieldErr, ok := errors.AsType[*vector.FieldError](err); ok {
+			writeError(w, http.StatusUnprocessableEntity, "validation_failed", metadataForSetting(fieldErr.Key).label+" is required.")
+			return
+		}
 		if errors.Is(err, errInvalidSettingUpdate) {
 			writeError(w, http.StatusUnprocessableEntity, "validation_failed", "One or more settings are invalid")
 			return
 		}
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
+	}
+	enabled, endpoint, touched := current.Integrations.Kata.Enabled, current.Integrations.Kata.Endpoint, false
+	for _, edit := range edits {
+		switch edit.Key {
+		case "integrations.kata.enabled":
+			enabled = edit.Value.(bool) //nolint:forcetypeassert // settingsEdits validates and converts the value.
+			touched = true
+		case "integrations.kata.endpoint":
+			endpoint = edit.Value.(string) //nolint:forcetypeassert // settingsEdits validates and converts the value.
+			touched = true
+		}
+	}
+	if touched && enabled && strings.TrimSpace(endpoint) == "" {
+		if _, err := taskclient.DiscoverLocalKata(r.Context()); err != nil {
+			writeError(w, http.StatusUnprocessableEntity, "validation_failed", taskclient.LocalKataMessage())
+			return
+		}
 	}
 	suppressionEdits, updatedCredentials, generatedSuppression, err :=
 		prepareFirstEnrichmentEnable(current, request.Updates, credentials)
@@ -700,6 +755,13 @@ func (s *Server) writeSettingsConfigError(w http.ResponseWriter, err error) {
 	case errors.Is(err, config.ErrAmbiguousConfigTarget), errors.Is(err, config.ErrUnsafeConfigTarget):
 		writeError(w, http.StatusConflict, "settings_edit_rejected", "Settings could not be edited safely")
 	case errors.Is(err, config.ErrInvalidConfigCandidate):
+		var fieldErr *vector.FieldError
+		if errors.As(err, &fieldErr) && errors.Is(fieldErr, vector.ErrRequired) {
+			if _, ok := settingsDefinitionByKey()[fieldErr.Key]; ok {
+				writeError(w, http.StatusUnprocessableEntity, "validation_failed", metadataForSetting(fieldErr.Key).label+" is required.")
+				return
+			}
+		}
 		writeError(w, http.StatusUnprocessableEntity, "validation_failed", "One or more settings are invalid")
 	default:
 		writeError(w, http.StatusInternalServerError, "settings_write_failed", "Could not write settings")
@@ -718,12 +780,50 @@ func (s *Server) readPersistedSettings() (config.ConfigFile, *config.Config, err
 	return snapshot, loaded, nil
 }
 
+// sharedTextProvider reports whether the runtime follows a shared embedding
+// server, named or built in, that the saved settings don't configure.
+func (s *Server) sharedTextProvider(ctx context.Context, saved *config.Config) bool {
+	s.importMu.Lock()
+	controller := s.localEmbeddings
+	s.importMu.Unlock()
+	if controller == nil {
+		return false
+	}
+	status, err := controller.Inspect(ctx)
+	if err != nil {
+		return false
+	}
+	return status.Provider == "server" || (status.Provider == "builtin" && !saved.Vector.TextProviderConfigured())
+}
+
+// sharedTextProviderSettings are the settings the shared server supplies.
+// Tuning settings such as timeout and batch size stay editable.
+var sharedTextProviderSettings = map[string]struct{}{
+	"vector.enabled":                    {},
+	"vector.embeddings.api_format":      {},
+	"vector.embeddings.endpoint":        {},
+	"vector.embeddings.api_key_env":     {},
+	"vector.embeddings.api_key":         {},
+	"vector.embeddings.model":           {},
+	"vector.embeddings.document_prefix": {},
+	"vector.embeddings.query_prefix":    {},
+	"vector.embeddings.dimension":       {},
+	"vector.embeddings.max_input_chars": {},
+}
+
+func sharedTextProviderSetting(key string) bool {
+	_, ok := sharedTextProviderSettings[key]
+	return ok
+}
+
 func (s *Server) buildSettingsResponse(
 	ctx context.Context,
 	cfg *config.Config,
 	credentials providercredentials.Snapshot,
 	pendingRestart bool,
 ) (SettingsResponse, error) {
+	_, _, runtimeConfig := s.vectorComponents()
+	shared := s.sharedTextProvider(ctx, cfg)
 	settings := make([]Setting, 0, len(settingsCatalog))
 	for _, definition := range settingsCatalog {
 		metadata := metadataForSetting(definition.key)
@@ -768,6 +868,12 @@ func (s *Server) buildSettingsResponse(
 		} else {
 			setting.Value = settingValue(definition.kind, definition.read(cfg))
 		}
+		if shared && sharedTextProviderSetting(definition.key) {
+			setting.Inherited = true
+			if setting.Secret == nil {
+				setting.Value = settingValue(definition.kind, definition.read(&config.Config{Vector: runtimeConfig}))
+			}
+		}
 		settings = append(settings, setting)
 	}
 	providers, err := personEnrichmentProviderSettings(cfg, credentials)
@@ -777,7 +883,7 @@ func (s *Server) buildSettingsResponse(
 	return SettingsResponse{
 		Groups: append([]SettingGroup(nil), settingsGroups...), Settings: settings,
 		PersonEnrichmentProviders: providers, CredentialETag: credentials.ETag,
-		PendingRestart: pendingRestart,
+		PendingRestart: pendingRestart, InstanceID: s.instanceID,
 	}, nil
 }
 
@@ -890,7 +996,13 @@ func endpointOrigin(endpoint string) string {
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	if parsed.Host != "" {
-		return scheme + "://" + strings.ToLower(parsed.Host)
+		// IPv6 interface zones are case-sensitive destination identities.
+		host, zone, zoned := strings.Cut(parsed.Host, "%")
+		origin := scheme + "://" + strings.ToLower(host)
+		if zoned {
+			origin += "%" + zone
+		}
+		return origin
 	}
 	return scheme + "://" + parsed.Opaque + parsed.Path
 }
@@ -974,6 +1086,9 @@ func settingsEdits(current *config.Config, updates []SettingUpdate) ([]config.Ed
 			value = normalizeSettingValue(update.Key, converted)
 		}
 		if err := validateSettingUpdate(update.Key, value, definition.options); err != nil {
+			if text, ok := value.(string); ok && text == "" {
+				return nil, false, &vector.FieldError{Key: update.Key, Err: vector.ErrRequired}
+			}
 			return nil, false, fmt.Errorf("%w: %s", errInvalidSettingUpdate, update.Key)
 		}
 		edits = append(edits, config.Edit{Key: update.Key, Value: value})

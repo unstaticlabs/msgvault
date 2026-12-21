@@ -25,16 +25,51 @@ func (operationalTestBackend) OperationDisclosure(context.Context, string, map[s
 
 func TestOperationalCatalogUsesFixedNamesAndWriteGates(t *testing.T) {
 	assertions := assert.New(t)
-	opts := ServeOptions{Operations: operationalTestBackend{}, OperationCapabilities: []string{"get_source_scheduler_status", "sync_source", "arbitrary_command"}}
+	opts := ServeOptions{Operations: operationalTestBackend{}, OperationCapabilities: []string{"get_source_scheduler_status", "sync_source", "get_import_job", "create_import_job", "arbitrary_command"}}
 	tools := toolsByName(t, rawListTools(t, opts, true))
 	assertions.Contains(tools, "get_source_scheduler_status")
 	assertions.NotContains(tools, "sync_source")
+	assertions.Contains(tools, "get_import_job")
+	assertions.NotContains(tools, "create_import_job")
 	assertions.NotContains(tools, "arbitrary_command")
-	opts.OperationWriteFamilies = []OperationFamily{OperationFamilySources}
+	opts.OperationWriteFamilies = []OperationFamily{OperationFamilySources, OperationFamilyImports}
 	assertions.Contains(toolsByName(t, rawListTools(t, opts, true)), "sync_source")
 	assertions.NotContains(toolsByName(t, rawListTools(t, opts, false)), "sync_source")
+	assertions.Contains(toolsByName(t, rawListTools(t, opts, true)), "create_import_job")
+	readOnly := toolsByName(t, rawListTools(t, opts, false))
+	assertions.Contains(readOnly, "get_import_job")
+	assertions.NotContains(readOnly, "create_import_job")
+	opts = ServeOptions{Operations: operationalTestBackend{}, OperationCapabilities: []string{"get_enrichment_policy", "update_enrichment_policy"}}
+	assertions.Contains(toolsByName(t, rawListTools(t, opts, true)), "get_enrichment_policy")
+	assertions.NotContains(toolsByName(t, rawListTools(t, opts, true)), "update_enrichment_policy")
+	opts.OperationWriteFamilies = []OperationFamily{OperationFamilySources}
+	assertions.NotContains(toolsByName(t, rawListTools(t, opts, true)), "update_enrichment_policy")
+	opts.OperationWriteFamilies = []OperationFamily{OperationFamilyEnrichmentSettings}
+	assertions.Contains(toolsByName(t, rawListTools(t, opts, true)), "update_enrichment_policy")
+	assertions.NotContains(toolsByName(t, rawListTools(t, opts, false)), "update_enrichment_policy")
+	sweepOpts := opts
+	sweepNames := []string{"get_people_sweep_status", "list_people_sweep_history", "run_people_sweep"}
+	sweepOpts.OperationCapabilities = sweepNames
+	sweepOpts.OperationWriteFamilies = nil
+	sweep := operationalCatalog(sweepOpts, true)
+	for _, definition := range sweep {
+		assertions.Contains(sweepNames[:2], definition.definition.name)
+		assertions.False(*definition.definition.annotations.OpenWorldHint)
+	}
+	assertions.Len(sweep, 2)
+	sweepOpts.OperationWriteFamilies = []OperationFamily{OperationFamilySweep}
+	sweep = operationalCatalog(sweepOpts, true)
+	assertions.Len(sweep, 3)
+	for _, definition := range sweep {
+		if definition.definition.name == "run_people_sweep" {
+			assertions.True(*definition.definition.annotations.OpenWorldHint)
+		}
+	}
 	opts.DelegatedOnly = true
-	assertions.Empty(rawListTools(t, opts, true))
+	delegatedTools := toolsByName(t, rawListTools(t, opts, true))
+	assertions.Len(delegatedTools, 2)
+	assertions.Contains(delegatedTools, ToolSearchTools)
+	assertions.Contains(delegatedTools, ToolSkills)
 }
 
 func TestOperationalCatalogSchemaRootsAreStable(t *testing.T) {
@@ -125,4 +160,68 @@ func TestOperationalWriteConfirmsCurrentDisclosureBeforeExecution(t *testing.T) 
 	assertions.Equal(int32(1), backend.calls.Load())
 	assertions.True(call(fresh.RequestState, true).IsError)
 	assertions.Equal(int32(1), backend.calls.Load())
+}
+
+func TestLoopCatalogGatesSchemasAndAnnotations(t *testing.T) {
+	requirements := require.New(t)
+	assertions := assert.New(t)
+	names := []string{"list_open_loops", "close_open_loop", "snooze_open_loop", "reopen_open_loop"}
+	opts := ServeOptions{Operations: operationalTestBackend{}, OperationCapabilities: append(names, "sync_source")}
+	requirements.Len(operationalCatalog(opts, true), 1)
+	opts.OperationWriteFamilies = []OperationFamily{OperationFamilyLoops}
+	first := operationalCatalog(opts, true)
+	requirements.Len(first, 4)
+	second := operationalCatalog(opts, true)
+	for i, definition := range first {
+		assertions.Equal(names[i], definition.definition.name)
+		assertions.Same(definition.definition.inputSchema, second[i].definition.inputSchema)
+		assertions.Same(definition.definition.outputSchema, second[i].definition.outputSchema)
+		requirements.NotNil(definition.definition.annotations.OpenWorldHint)
+		assertions.False(*definition.definition.annotations.OpenWorldHint)
+	}
+	requirements.Len(operationalCatalog(opts, false), 1)
+	opts.OperationWriteFamilies = append(opts.OperationWriteFamilies, OperationFamilySources)
+	for _, definition := range operationalCatalog(opts, true) {
+		if definition.definition.name == "sync_source" {
+			assertions.True(*definition.definition.annotations.OpenWorldHint)
+		}
+	}
+	opts.DelegatedOnly = true
+	assertions.Empty(operationalCatalog(opts, true))
+}
+
+func TestPersonRecordCatalogRequiresCuratedWriteOptIn(t *testing.T) {
+	opts := ServeOptions{Operations: operationalTestBackend{}, OperationCapabilities: []string{"get_person_record", "get_person_record_history", "get_person_record_media", "patch_person_record"}}
+	names := func(opts ServeOptions, allowWrites bool) []string {
+		var result []string
+		for _, definition := range operationalCatalog(opts, allowWrites) {
+			result = append(result, definition.definition.name)
+		}
+		return result
+	}
+	assert.ElementsMatch(t, []string{"get_person_record", "get_person_record_history", "get_person_record_media"}, names(opts, true))
+	opts.OperationWriteFamilies = []OperationFamily{OperationFamilyCurated}
+	assert.Contains(t, names(opts, true), "patch_person_record")
+}
+
+func TestBriefCatalogIsOwnerOnlyAndIndependentlyGated(t *testing.T) {
+	names := []string{"list_person_brief_versions", "set_person_brief_enrollment"}
+	opts := ServeOptions{Operations: operationalTestBackend{}, OperationCapabilities: names}
+	for _, family := range []OperationFamily{OperationFamilyLoops, OperationFamilyRecords, OperationFamilySources} {
+		opts.OperationWriteFamilies = []OperationFamily{family}
+		tools := toolsByName(t, rawListTools(t, opts, true))
+		assert.Contains(t, tools, names[0])
+		assert.NotContains(t, tools, names[1])
+	}
+	opts.OperationWriteFamilies = []OperationFamily{OperationFamilyBriefs}
+	tools := toolsByName(t, rawListTools(t, opts, true))
+	for _, name := range names {
+		assert.Contains(t, tools, name)
+	}
+	assert.NotContains(t, toolsByName(t, rawListTools(t, opts, false)), names[1])
+	assert.ElementsMatch(t, []string{"person_id", "enrolled"}, toolRequiredPropertyNames(t, tools["set_person_brief_enrollment"]))
+	for _, definition := range operationalCatalog(opts, true) {
+		require.NotNil(t, definition.definition.annotations.OpenWorldHint)
+		assert.False(t, *definition.definition.annotations.OpenWorldHint)
+	}
 }

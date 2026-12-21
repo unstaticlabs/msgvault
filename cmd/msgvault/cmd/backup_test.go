@@ -4,15 +4,18 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"io"
 	"net"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -21,11 +24,15 @@ import (
 	"go.kenn.io/kit/backup"
 	"go.kenn.io/kit/daemon"
 	"go.kenn.io/kit/packstore"
+	"go.kenn.io/msgvault/internal/api"
 	"go.kenn.io/msgvault/internal/attachmentstore"
 	"go.kenn.io/msgvault/internal/backupapp"
 	"go.kenn.io/msgvault/internal/config"
+	"go.kenn.io/msgvault/internal/query"
+	"go.kenn.io/msgvault/internal/search"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/testutil"
+	"go.kenn.io/msgvault/internal/testutil/storetest"
 )
 
 func TestBackupRestorePackedTargetSelection(t *testing.T) {
@@ -72,17 +79,26 @@ func TestBackupRestoreTargetCoordinatorMatchesConfiguredDatabasePath(t *testing.
 	require.NoError(err, "acquire configured database restore coordination")
 	t.Cleanup(func() { require.NoError(lease.Release(), "release restore coordination") })
 
-	writer, writeErr := tryAcquireWriteOwnerLock(lockDir)
-	if writer != nil {
-		require.NoError(writer.Close(), "release unexpected configured archive writer")
+	for _, dir := range []string{lockDir, target} {
+		held, err := daemonOwnerLockHeld(dir)
+		require.NoError(err, "probe daemon ownership")
+		assert.True(held, "daemon ownership must be held in %s", dir)
+		writer, writeErr := tryAcquireWriteOwnerLock(dir)
+		if writer != nil {
+			require.NoError(writer.Close(), "release unexpected writer")
+		}
+		var heldErr writeOwnerLockHeldError
+		require.ErrorAs(writeErr, &heldErr, "writer must be excluded in %s", dir)
 	}
-	assert.Nil(writer, "configured archive writer must remain excluded")
-	var heldErr writeOwnerLockHeldError
-	require.ErrorAs(writeErr, &heldErr, "configured data-directory write lock is held")
-	assert.NoFileExists(daemonOwnerLockPath(target),
-		"separate database target must not receive the data-directory lock artifacts")
-	assert.NoFileExists(writeOwnerLockPath(target),
-		"separate database target must not receive the write lock artifact")
+	require.NoError(lease.Release(), "release restore coordination")
+	for _, dir := range []string{lockDir, target} {
+		held, err := daemonOwnerLockHeld(dir)
+		require.NoError(err)
+		assert.False(held, "daemon ownership must be released in %s", dir)
+		writer, err := tryAcquireWriteOwnerLock(dir)
+		require.NoError(err, "writer ownership must be released in %s", dir)
+		require.NoError(writer.Close())
+	}
 }
 
 func TestBackupRestoreTargetCoordinatorRejectsPrimaryDatabaseAsVectorBackend(t *testing.T) {
@@ -153,18 +169,146 @@ func TestBackupRestoreTargetCoordinatorDefersMissingCaseVariantMatch(t *testing.
 	require.ErrorAs(writeErr, &heldErr, "case-variant data-directory write lock is held")
 }
 
+func TestRestoreUnrelatedTargetLockArtifacts(t *testing.T) {
+	for _, name := range []string{daemonOwnerLockFile, writeOwnerLockFile} {
+		for _, kind := range []string{"nonempty", "symlink", "directory", "empty"} {
+			t.Run(name+"/"+kind, func(t *testing.T) {
+				target := t.TempDir()
+				path := filepath.Join(target, name)
+				switch kind {
+				case "nonempty":
+					require.NoError(t, os.WriteFile(path, []byte("user data"), 0o600))
+				case "symlink":
+					require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "missing"), path))
+				case "directory":
+					require.NoError(t, os.Mkdir(path, 0o700))
+				case "empty":
+					require.NoError(t, os.WriteFile(path, nil, 0o600))
+				}
+				cfg := &config.Config{Data: config.DataConfig{DataDir: t.TempDir()}}
+				coordinator, _, err := backupRestoreTargetCoordinator(target, false, cfg)
+				require.NoError(t, err)
+				root, err := os.OpenRoot(target)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, root.Close()) })
+				lease, err := coordinator.AcquireRestoreTarget(t.Context(), root)
+				if kind == "empty" {
+					require.NoError(t, err)
+					require.NoError(t, lease.Release())
+					return
+				}
+				require.ErrorContains(t, err, "not empty")
+				require.Nil(t, lease)
+				entries, err := os.ReadDir(target)
+				require.NoError(t, err)
+				require.Len(t, entries, 1, "rejection must precede lock creation")
+				if kind == "nonempty" {
+					content, err := os.ReadFile(path)
+					require.NoError(t, err)
+					assert.Equal(t, "user data", string(content))
+				}
+			})
+		}
+	}
+}
+
+func TestRefuseRestoreIntoLiveDaemonHomeBlocksConfiguredExternalDatabase(t *testing.T) {
+	dataDir := t.TempDir()
+	target := t.TempDir()
+	owner, err := tryAcquireDaemonOwnerLock(dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, owner.Close()) })
+	cfg := &config.Config{Data: config.DataConfig{
+		DataDir: dataDir, DatabaseURL: "file:" + filepath.Join(target, "msgvault.db"),
+	}}
+	require.ErrorContains(t, refuseRestoreIntoLiveDaemonHome(target, cfg), "running daemon")
+}
+
+func TestRestoreUnrelatedCaseSensitiveSibling(t *testing.T) {
+	require := require.New(t)
+	parent := t.TempDir()
+	configured := filepath.Join(parent, "Home")
+	target := filepath.Join(parent, "home")
+	require.NoError(os.Mkdir(configured, 0o700))
+	if _, err := os.Stat(target); err == nil {
+		t.Skip("filesystem is case-insensitive")
+	} else {
+		require.ErrorIs(err, os.ErrNotExist)
+	}
+
+	source := t.TempDir()
+	dbPath := filepath.Join(source, "msgvault.db")
+	st := testutil.NewSQLiteTestStoreAt(t, dbPath)
+	require.NoError(st.Close())
+	attachments := filepath.Join(source, "attachments")
+	require.NoError(os.Mkdir(attachments, 0o700))
+	repo, err := backup.Init(filepath.Join(t.TempDir(), "repo"))
+	require.NoError(err)
+	_, err = backup.Create(t.Context(), repo, backupapp.New("test"), backup.CreateOptions{
+		DBPath: dbPath, ContentDir: attachments, DataDir: source,
+	})
+	require.NoError(err)
+
+	cfg := &config.Config{Data: config.DataConfig{DataDir: configured}}
+	coordinator, coordinated, err := backupRestoreTargetCoordinator(target, false, cfg)
+	require.NoError(err)
+	require.True(coordinated)
+	require.NotNil(coordinator)
+	require.NoError(os.Mkdir(target, 0o700))
+	content := filepath.Join(target, "existing")
+	require.NoError(os.WriteFile(content, []byte("keep"), 0o600))
+	root, err := os.OpenRoot(target)
+	require.NoError(err)
+	t.Cleanup(func() { require.NoError(root.Close()) })
+	_, err = coordinator.AcquireRestoreTarget(t.Context(), root)
+	require.ErrorContains(err, "not empty")
+	require.NoFileExists(daemonOwnerLockPath(target))
+	require.NoFileExists(writeOwnerLockPath(target))
+	require.NoError(os.Remove(content))
+
+	// A failed attempt may leave lock files; the next attempt must accept them.
+	lease, err := coordinator.AcquireRestoreTarget(t.Context(), root)
+	require.NoError(err)
+	require.NoError(lease.Release())
+	checked := false
+	_, err = backup.Restore(t.Context(), repo, backupapp.New("test"), backup.RestoreOptions{
+		TargetDir: target, Overwrite: true, TargetCoordinator: coordinator,
+		Progress: func(event backup.ProgressEvent) {
+			if checked || event.Stage != backup.ProgressStageAttachments {
+				return
+			}
+			checked = true
+			owner, ownerErr := tryAcquireDaemonOwnerLock(target)
+			if owner != nil {
+				require.NoError(owner.Close())
+			}
+			var held daemonOwnerLockHeldError
+			require.ErrorAs(ownerErr, &held)
+			writer, writerErr := tryAcquireWriteOwnerLock(target)
+			if writer != nil {
+				require.NoError(writer.Close())
+			}
+			var writeHeld writeOwnerLockHeldError
+			require.ErrorAs(writerErr, &writeHeld)
+		},
+	})
+	require.NoError(err)
+	require.True(checked)
+	require.FileExists(filepath.Join(target, "msgvault.db"))
+}
+
 func TestRunBackupRestorePackedDefaultAndExplicitLooseCleanup(t *testing.T) {
 	cfg := testConfigValue()
 
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	dataDir := t.TempDir()
 	dbPath := filepath.Join(dataDir, "msgvault.db")
 	st := testutil.NewSQLiteTestStoreAt(t, dbPath)
 	source, err := st.GetOrCreateSource("gmail", "restore-cli@example.com")
 	require.NoError(err)
-	conversationID, err := st.EnsureConversation(source.ID, "restore-cli-thread", "Restore CLI")
+	conversationID, err := st.EnsureConversation(t.Context(), source.ID, "restore-cli-thread", "Restore CLI")
 	require.NoError(err)
 	messageID, err := st.UpsertMessage(&store.Message{
 		ConversationID: conversationID, SourceID: source.ID,
@@ -178,33 +322,8 @@ func TestRunBackupRestorePackedDefaultAndExplicitLooseCleanup(t *testing.T) {
 	loosePath := filepath.Join(attachmentsDir, hash[:2], hash)
 	require.NoError(os.MkdirAll(filepath.Dir(loosePath), 0o700))
 	require.NoError(os.WriteFile(loosePath, content, 0o600))
-	require.NoError(st.UpsertAttachment(messageID, "restore-cli.bin", "application/octet-stream",
+	require.NoError(st.UpsertAttachment(t.Context(), messageID, "restore-cli.bin", "application/octet-stream",
 		hash[:2]+"/"+hash, hash, len(content)))
-	profileFingerprint := strings.Repeat("d", 64)
-	profile := store.DocumentExtractionProfile{
-		ID: "profile-" + profileFingerprint, Fingerprint: profileFingerprint,
-		Provider: "synthetic", Endpoint: "https://documents.example.test/v1",
-		Region: localValue, Model: "extract-test", RetentionPosture: "standard",
-		TrainingPosture: "opted-out", AllowedMediaTypes: []string{"application/pdf"},
-		PolicyJSON: []byte(`{"policy":1}`),
-	}
-	_, err = st.EnsureDocumentExtractionProfile(t.Context(), profile)
-	require.NoError(err)
-	var vectorGenerationID int64
-	require.NoError(st.DB().QueryRow(st.Rebind(`
-		INSERT INTO document_vector_generations
-			(fingerprint, target_extraction_profile_id, embedding_profile, model, dimension, state)
-		VALUES (?, ?, 'vector.embeddings', 'embed-test', 3, 'active') RETURNING id`),
-		strings.Repeat("e", 64), profile.ID).Scan(&vectorGenerationID))
-	_, err = st.DB().Exec(st.Rebind(`
-		INSERT INTO document_vector_publications
-			(generation_id, extraction_id, extraction_profile_id, canonical_blob_hash,
-			 extraction_input_key, chunk_id, chunk_key, chunk_checksum, source_sequence,
-			 token, state, created_at, updated_at)
-		VALUES (?, 'extraction-restore', ?, ?, 'input-restore', 1, 'chunk-restore', ?, 1,
-		        'token-restore', 'ready', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`),
-		vectorGenerationID, profile.ID, strings.Repeat("f", 64), strings.Repeat("a", 64))
-	require.NoError(err)
 	layout, err := packstore.NewLayout(attachmentsDir, packstore.LayoutOptions{
 		Staging: packstore.StagingSameDirectory,
 	})
@@ -263,7 +382,6 @@ func TestRunBackupRestorePackedDefaultAndExplicitLooseCleanup(t *testing.T) {
 	assert.Contains(packedOutput.String(), "page and blob hashes verified; manifest stats match")
 	assert.NotContains(packedOutput.String(), "SQLite integrity_check")
 	assertRestoredCLIBlob(t, backupRestoreTarget, hash, content, true)
-	assertRestoredDocumentVectorsInvalidated(t, backupRestoreTarget)
 
 	backupRestoreTarget = filepath.Join(t.TempDir(), "loose-target")
 	require.NoError(os.MkdirAll(backupRestoreTarget, 0o700))
@@ -280,8 +398,108 @@ func TestRunBackupRestorePackedDefaultAndExplicitLooseCleanup(t *testing.T) {
 	assert.Contains(looseOutput.String(), "Pack metadata cleared")
 	assert.Contains(looseOutput.String(), "SQLite integrity_check ok")
 	assertRestoredCLIBlob(t, backupRestoreTarget, hash, content, false)
-	assertRestoredDocumentVectorsInvalidated(t, backupRestoreTarget)
 	assert.NoFileExists(staleVectorPath, "overwrite restore removes the excluded derived vector backend")
+}
+
+func TestRunBackupRestoreRejectsLiveDestinationFromDifferentHome(t *testing.T) {
+	require := require.New(t)
+	ctx := t.Context()
+	homeA := t.TempDir()
+	homeB := t.TempDir()
+
+	seedMessage := func(st *store.Store, subject string) {
+		source, err := st.GetOrCreateSource("gmail", "restore-guard@example.test")
+		require.NoError(err)
+		conversationID, err := st.EnsureConversation(ctx, source.ID, subject+" thread", subject)
+		require.NoError(err)
+		messageID, err := st.UpsertMessage(&store.Message{
+			ConversationID:  conversationID,
+			SourceID:        source.ID,
+			SourceMessageID: subject,
+			MessageType:     "email",
+			Subject:         sql.NullString{String: subject, Valid: true},
+		})
+		require.NoError(err)
+		require.NoError(st.UpsertMessageBody(messageID,
+			sql.NullString{String: "Notebook", Valid: true}, sql.NullString{}))
+	}
+
+	dbA := filepath.Join(homeA, "msgvault.db")
+	storeA := testutil.NewSQLiteTestStoreAt(t, dbA)
+	seedMessage(storeA, "Daylily 0")
+	require.NoError(storeA.Close(), "close source archive")
+	attachmentsA := filepath.Join(homeA, "attachments")
+	require.NoError(os.MkdirAll(attachmentsA, 0o700))
+
+	repoPath := filepath.Join(t.TempDir(), "repo")
+	repo, err := backup.Init(repoPath)
+	require.NoError(err)
+	_, err = backup.Create(ctx, repo, backupapp.New("test"), backup.CreateOptions{
+		DBPath: dbA, ContentDir: attachmentsA, DataDir: homeA,
+	})
+	require.NoError(err, "create source snapshot")
+
+	dbB := filepath.Join(homeB, "msgvault.db")
+	storeB := testutil.NewSQLiteTestStoreAt(t, dbB)
+	seedMessage(storeB, "Magnolia 0")
+	require.NoError(storeB.Close(), "close destination archive")
+	liveB, err := os.ReadFile(dbB)
+	require.NoError(err, "read destination archive")
+
+	owner, err := tryAcquireDaemonOwnerLock(homeB)
+	require.NoError(err, "claim destination daemon ownership")
+	t.Cleanup(func() {
+		if owner != nil {
+			require.NoError(owner.Close(), "release destination daemon ownership")
+		}
+	})
+
+	cfg := &config.Config{HomeDir: homeA, Data: config.DataConfig{DataDir: homeA}}
+	savedRepo := backupRestoreRepo
+	savedTarget := backupRestoreTarget
+	savedOverwrite := backupRestoreOverwrite
+	savedForceUnlock := backupRestoreForceUnlock
+	savedJobs := backupRestoreJobs
+	savedLoose := backupRestoreLooseAttachments
+	savedIntegrityCheck := backupRestoreIntegrityCheck
+	t.Cleanup(func() {
+		backupRestoreRepo = savedRepo
+		backupRestoreTarget = savedTarget
+		backupRestoreOverwrite = savedOverwrite
+		backupRestoreForceUnlock = savedForceUnlock
+		backupRestoreJobs = savedJobs
+		backupRestoreLooseAttachments = savedLoose
+		backupRestoreIntegrityCheck = savedIntegrityCheck
+	})
+	backupRestoreRepo = repoPath
+	backupRestoreTarget = homeB
+	backupRestoreOverwrite = true
+	backupRestoreForceUnlock = false
+	backupRestoreJobs = 1
+	backupRestoreLooseAttachments = false
+	backupRestoreIntegrityCheck = false
+	cmd := &cobra.Command{Use: "restore"}
+	cmd.SetContext(testInvocationContext(ctx, cfg, invocationOptions{}))
+	cmd.SetOut(io.Discard)
+
+	err = runBackupRestore(cmd, nil)
+	require.ErrorContains(err, "live archive home of a running daemon",
+		"a restore from home A must refuse a live destination home B")
+	got, err := os.ReadFile(dbB)
+	require.NoError(err, "read destination after refused restore")
+	require.Equal(liveB, got, "refused restore must preserve destination database")
+
+	require.NoError(owner.Close(), "stop destination daemon")
+	owner = nil
+	require.NoError(runBackupRestore(cmd, nil), "retry after stopping destination daemon")
+	restored, err := sql.Open("sqlite3", "file:"+dbB+"?mode=ro")
+	require.NoError(err, "open restored destination archive")
+	t.Cleanup(func() { require.NoError(restored.Close()) })
+	var count int
+	var subject string
+	require.NoError(restored.QueryRowContext(ctx, "SELECT COUNT(*), MIN(subject) FROM messages").Scan(&count, &subject))
+	require.Equal(1, count)
+	require.Equal("Daylily 0", subject, "retry must publish the source archive into destination home")
 }
 
 func TestRunBackupRestoreIntoNonexistentConfiguredDataDir(t *testing.T) {
@@ -289,7 +507,7 @@ func TestRunBackupRestoreIntoNonexistentConfiguredDataDir(t *testing.T) {
 
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	sourceDir := t.TempDir()
 	dbPath := filepath.Join(sourceDir, "msgvault.db")
 	st := testutil.NewSQLiteTestStoreAt(t, dbPath)
@@ -352,7 +570,7 @@ func TestRunBackupRestoreRejectsDaemonClaimAfterPreflight(t *testing.T) {
 
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	sourceDir := t.TempDir()
 	dbPath := filepath.Join(sourceDir, "msgvault.db")
 	st := testutil.NewSQLiteTestStoreAt(t, dbPath)
@@ -392,7 +610,10 @@ func TestRunBackupRestoreRejectsDaemonClaimAfterPreflight(t *testing.T) {
 	liveDatabase := []byte("live database must remain untouched")
 	require.NoError(os.WriteFile(filepath.Join(target, "msgvault.db"), liveDatabase, 0o600),
 		"seed live target database")
-	cfg = &config.Config{Data: config.DataConfig{DataDir: target}}
+	configuredDir := t.TempDir()
+	cfg = &config.Config{Data: config.DataConfig{
+		DataDir: configuredDir, DatabaseURL: "file:" + filepath.Join(target, "msgvault.db"),
+	}}
 	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
 	_ = testCtx
 	backupRestoreRepo = repoPath
@@ -422,6 +643,29 @@ func TestRunBackupRestoreRejectsDaemonClaimAfterPreflight(t *testing.T) {
 	got, readErr := os.ReadFile(filepath.Join(target, "msgvault.db"))
 	require.NoError(readErr, "read target database after rejected restore")
 	assert.Equal(liveDatabase, got, "rejected restore preserves the live target database")
+	for _, dir := range []string{configuredDir, target} {
+		writer, err := tryAcquireWriteOwnerLock(dir)
+		require.NoError(err, "failed restore releases writer ownership in %s", dir)
+		require.NoError(writer.Close())
+	}
+	held, err := daemonOwnerLockHeld(configuredDir)
+	require.NoError(err)
+	assert.False(held, "failed restore releases configured daemon ownership")
+	require.NoError(owner.Close(), "release raced daemon ownership")
+	owner = nil
+	backupRestoreAfterDaemonPreflight = nil
+	require.NoError(runBackupRestore(cmd, nil), "retry after daemon releases ownership")
+	got, err = os.ReadFile(filepath.Join(target, "msgvault.db"))
+	require.NoError(err)
+	assert.NotEqual(liveDatabase, got, "successful retry replaces target database")
+	for _, dir := range []string{configuredDir, target} {
+		held, err := daemonOwnerLockHeld(dir)
+		require.NoError(err)
+		assert.False(held, "successful restore releases daemon ownership in %s", dir)
+		writer, err := tryAcquireWriteOwnerLock(dir)
+		require.NoError(err, "successful restore releases writer ownership in %s", dir)
+		require.NoError(writer.Close())
+	}
 }
 
 func TestDaemonRestoreTargetCoordinatorHoldsDaemonAndWriteLeasesThroughoutRestore(t *testing.T) {
@@ -429,7 +673,7 @@ func TestDaemonRestoreTargetCoordinatorHoldsDaemonAndWriteLeasesThroughoutRestor
 
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	sourceDir := t.TempDir()
 	dbPath := filepath.Join(sourceDir, "msgvault.db")
 	st := testutil.NewSQLiteTestStoreAt(t, dbPath)
@@ -571,7 +815,7 @@ func TestDaemonRestoreTargetCoordinatorCanonicalizesMissingSymlinkedParent(t *te
 	cfg := testConfigValue()
 
 	require := require.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	sourceDir := t.TempDir()
 	dbPath := filepath.Join(sourceDir, "msgvault.db")
 	st := testutil.NewSQLiteTestStoreAt(t, dbPath)
@@ -640,7 +884,7 @@ func assertRestoredCLIBlob(t *testing.T, target, hash string, want []byte, packe
 	t.Helper()
 	require := require.New(t)
 	assert := assert.New(t)
-	restored, err := store.OpenForTest(filepath.Join(target, "msgvault.db"))
+	restored, err := store.OpenForTest(t.Context(), filepath.Join(target, "msgvault.db"))
 	require.NoError(err)
 	defer func() { require.NoError(restored.Close()) }()
 	records, err := restored.ListPackRecordsContext(t.Context())
@@ -658,7 +902,7 @@ func assertRestoredCLIBlob(t *testing.T, target, hash string, want []byte, packe
 	}
 	blobs, err := attachmentstore.New(store.NewPackCatalog(restored), filepath.Join(target, "attachments"))
 	require.NoError(err)
-	reader, size, err := blobs.Open(hash)
+	reader, size, err := blobs.Open(t.Context(), hash)
 	require.NoError(err)
 	got, err := io.ReadAll(reader)
 	require.NoError(err)
@@ -666,21 +910,6 @@ func assertRestoredCLIBlob(t *testing.T, target, hash string, want []byte, packe
 	require.NoError(blobs.Close())
 	assert.Equal(int64(len(want)), size)
 	assert.Equal(want, got)
-}
-
-func assertRestoredDocumentVectorsInvalidated(t *testing.T, target string) {
-	t.Helper()
-	require := require.New(t)
-	assert := assert.New(t)
-	restored, err := store.OpenForTest(filepath.Join(target, "msgvault.db"))
-	require.NoError(err)
-	defer func() { require.NoError(restored.Close()) }()
-	active, err := restored.GetActiveDocumentVectorGeneration(t.Context())
-	require.NoError(err)
-	assert.Nil(active)
-	var publications int64
-	require.NoError(restored.DB().QueryRow(`SELECT COUNT(*) FROM document_vector_publications`).Scan(&publications))
-	assert.Zero(publications)
 }
 
 func TestPrintBackupRestoreSummaryReportsPackedMixedAndLooseLayouts(t *testing.T) {
@@ -833,7 +1062,7 @@ func TestRefuseRestoreIntoLiveDaemonHomeBlocksIncompatibleDaemon(t *testing.T) {
 	})
 	require.NoError(err, "write runtime record")
 
-	require.Nil(findDaemonRuntime(dataDir),
+	require.Nil(findDaemonRuntime(t.Context(), dataDir),
 		"precondition: the daemon must read as incompatible to this client")
 	require.NotNil(findAnyDaemonRuntime(dataDir),
 		"the incompatible daemon still responds and must be discoverable")
@@ -923,4 +1152,244 @@ func TestResolveBackupRepoNilConfig(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, "/flag/repo", repo)
+}
+
+func TestBackupVerifyReportsBeforeFirstProgressEvent(t *testing.T) {
+	repoPath := filepath.Join(t.TempDir(), "repo")
+	_, err := backup.Init(repoPath)
+	require.NoError(t, err)
+	previousRepo := backupVerifyRepo
+	backupVerifyRepo = repoPath
+	t.Cleanup(func() { backupVerifyRepo = previousRepo })
+	var out bytes.Buffer
+	cmd := commandWithInvocation(t, &cobra.Command{}, lifecycleTestConfig(t.TempDir()), invocationOptions{})
+	cmd.SetOut(&out)
+	err = runBackupVerify(cmd, nil)
+	require.Error(t, err, "the synthetic repository has no snapshots")
+	require.Contains(t, out.String(), "verify: in progress")
+	require.NotContains(t, out.String(), "%")
+}
+
+func TestBackupRestoreRebuildsAnalyticsForReplacement(t *testing.T) {
+	seed := func(t *testing.T, dir, subject string) []int64 {
+		t.Helper()
+		st := testutil.NewSQLiteTestStoreAt(t, filepath.Join(dir, "msgvault.db"))
+		source, err := st.GetOrCreateSource("gmail", "reader@example.test")
+		require.NoError(t, err)
+		conv, err := st.EnsureConversation(t.Context(), source.ID, "thread", "Thread")
+		require.NoError(t, err)
+		var ids []int64
+		for i := range 2 {
+			id := storetest.NewMessage(source.ID, conv).WithSubject(subject+" "+strconv.Itoa(i)).
+				WithSentAt(time.Date(2026, 1, 1, 0, 0, i, 0, time.UTC)).Create(t, st)
+			ids = append(ids, id)
+		}
+		require.NoError(t, st.Close())
+		return ids
+	}
+
+	source := lifecycleTestConfig(t.TempDir())
+	ids := seed(t, source.Data.DataDir, "Daylily")
+	require.NoError(t, os.Mkdir(source.AttachmentsDir(), 0700))
+	repo, err := backup.Init(filepath.Join(t.TempDir(), "repo"))
+	require.NoError(t, err)
+	_, err = backup.Create(t.Context(), repo, backupapp.New("test"), backup.CreateOptions{
+		DBPath: source.DatabaseDSN(), ContentDir: source.AttachmentsDir(), DataDir: source.Data.DataDir,
+	})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name      string
+		overwrite bool
+	}{
+		{"overwrite", true},
+		{"separate empty database directory", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			target := t.TempDir()
+			cfg := lifecycleTestConfig(target)
+			require.Equal(t, ids, seed(t, target, "Marigold"))
+			_, err := buildCache(ctx, cfg.DatabaseDSN(), cfg.AnalyticsDir(), true)
+			require.NoError(t, err)
+			if !tc.overwrite {
+				target = t.TempDir()
+				cfg.Data.DatabaseURL = filepath.Join(target, "msgvault.db")
+			}
+			coordinator, coordinatedTarget, err := backupRestoreTargetCoordinator(target, tc.overwrite, cfg)
+			require.NoError(t, err)
+			_, err = backup.Restore(ctx, repo, backupapp.New("test"), backup.RestoreOptions{
+				TargetDir: target, Overwrite: tc.overwrite || coordinatedTarget, TargetCoordinator: coordinator,
+			})
+			require.NoError(t, err)
+			require.Equal(t, query.CacheInterrupted, mustInspectCacheReadiness(t, cfg.AnalyticsDir()))
+
+			st, err := store.OpenForTest(ctx, cfg.DatabaseDSN())
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, st.Close()) })
+			checkSearch := func(engine query.Engine) {
+				t.Helper()
+				defer func() { require.NoError(t, engine.Close()) }()
+				for term, want := range map[string][]int64{"Daylily": ids, "Marigold": {}} {
+					result, err := engine.SearchFastWithStats(ctx, search.ParseOR(term), term,
+						query.MessageFilter{}, query.ViewNoStats, 10, 0)
+					require.NoError(t, err)
+					assert.Equal(t, want, summaryIDs(result.Messages), term)
+				}
+			}
+			live, mode, _, _, err := prepareDaemonAnalyticsEngine(ctx, cfg, st, startupCacheBuildIntentNone)
+			require.NoError(t, err)
+			assert.Equal(t, api.AnalyticsModeSQLFallback, mode)
+			checkSearch(live)
+			stubBuildCacheSubprocess(t, func(ctx context.Context, full bool) error {
+				_, err := buildCache(ctx, cfg.DatabaseDSN(), cfg.AnalyticsDir(), full)
+				return err
+			})
+			cached, mode, _, err := openDaemonAnalyticsEngine(ctx, cfg, st, startupCacheBuildIntentNone)
+			require.NoError(t, err)
+			assert.Equal(t, api.AnalyticsModeDuckDB, mode)
+			checkSearch(cached)
+		})
+	}
+
+	t.Run("cancel before publication", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		target := t.TempDir()
+		cfg := lifecycleTestConfig(target)
+		writeSyncState(t, cfg.AnalyticsDir(), 2)
+		coordinator, _, err := backupRestoreTargetCoordinator(target, true, cfg)
+		require.NoError(t, err)
+		_, err = backup.Restore(ctx, repo, backupapp.New("test"), backup.RestoreOptions{
+			TargetDir: target, Overwrite: true, TargetCoordinator: coordinator,
+			Progress: func(event backup.ProgressEvent) {
+				if event.Stage == backup.ProgressStageRestoreDB {
+					assert.NoFileExists(t, query.CacheStatePath(cfg.AnalyticsDir()))
+					cancel()
+				}
+			},
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		assert.True(t, builderLockFree(t, cfg.AnalyticsDir()))
+	})
+}
+
+func restoreCacheTarget(t *testing.T, target string, cfg *config.Config) (backup.RestoreTargetCoordinator, *os.Root) {
+	t.Helper()
+	coordinator, _, err := backupRestoreTargetCoordinator(target, true, cfg)
+	require.NoError(t, err)
+	root, err := os.OpenRoot(target)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, root.Close()) })
+	return coordinator, root
+}
+
+func TestRestoreCacheWaitsForFirstPublication(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		target := t.TempDir()
+		analytics := filepath.Join(target, "analytics")
+		builder, err := acquireCacheBuildLock(t.Context(), analytics)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = builder.Unlock() })
+		require.NoDirExists(t, analytics)
+
+		coordinator, root := restoreCacheTarget(t, target, lifecycleTestConfig(target))
+		var lease backup.RestoreTargetLease
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			lease, err = coordinator.AcquireRestoreTarget(t.Context(), root)
+		}()
+		synctest.Wait()
+		select {
+		case <-done:
+			require.FailNow(t, "restore must wait for staging outside analytics")
+		default:
+		}
+
+		writeSyncState(t, analytics, 2)
+		require.NoError(t, builder.Unlock())
+		<-done
+		require.NoError(t, err)
+		require.NotNil(t, lease)
+		assert.NoFileExists(t, query.CacheStatePath(analytics))
+		assert.False(t, builderLockFree(t, analytics))
+		require.NoError(t, lease.Release())
+		assert.True(t, builderLockFree(t, analytics))
+	})
+}
+
+func TestRestoreCachePinnedPaths(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		separateDB, targetCache bool
+	}{
+		{"separate database and archive home", true, true},
+		{"unrelated overwrite", false, true},
+		{"unrelated empty target", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := t.TempDir()
+			analytics := filepath.Join(target, "analytics")
+			cfg := lifecycleTestConfig(t.TempDir())
+			writeSyncState(t, cfg.AnalyticsDir(), 2)
+			if tc.targetCache {
+				writeSyncState(t, analytics, 2)
+			}
+			if tc.separateDB {
+				cfg.Data.DatabaseURL = filepath.Join(target, "msgvault.db")
+			}
+			coordinator, root := restoreCacheTarget(t, target, cfg)
+			lease, err := coordinator.AcquireRestoreTarget(t.Context(), root)
+			require.NoError(t, err)
+			require.NoError(t, lease.Release())
+			assert.NoFileExists(t, query.CacheStatePath(analytics))
+			if tc.separateDB {
+				assert.NoFileExists(t, query.CacheStatePath(cfg.AnalyticsDir()))
+			} else {
+				assert.FileExists(t, query.CacheStatePath(cfg.AnalyticsDir()))
+			}
+			if !tc.targetCache {
+				assert.NoFileExists(t, cacheBuilderLockPath(analytics))
+				assert.NoFileExists(t, query.CacheBuildLockPath(analytics))
+			}
+		})
+	}
+}
+
+func TestRestoreCacheRejectsEscapingSymlink(t *testing.T) {
+	target, external := t.TempDir(), t.TempDir()
+	cfg := lifecycleTestConfig(t.TempDir())
+	cfg.Data.DatabaseURL = filepath.Join(target, "msgvault.db")
+	analytics := filepath.Join(target, "analytics")
+	writeSyncState(t, analytics, 2)
+	writeSyncState(t, external, 2)
+	if err := os.Symlink(external, cfg.AnalyticsDir()); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	coordinator, root := restoreCacheTarget(t, target, cfg)
+	lease, err := coordinator.AcquireRestoreTarget(t.Context(), root)
+	require.Error(t, err)
+	require.Nil(t, lease)
+	assert.FileExists(t, query.CacheStatePath(external))
+	assert.True(t, builderLockFree(t, analytics), "failure on the second cache releases the first")
+	assert.True(t, builderLockFree(t, cfg.AnalyticsDir()))
+}
+
+func TestRestoreCacheRejectsReplacedTargetPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows prevents renaming a directory held by os.OpenRoot")
+	}
+	parent := t.TempDir()
+	target, moved := filepath.Join(parent, "target"), filepath.Join(parent, "moved")
+	analytics := filepath.Join(target, "analytics")
+	writeSyncState(t, analytics, 2)
+	coordinator, root := restoreCacheTarget(t, target, lifecycleTestConfig(target))
+	require.NoError(t, os.Rename(target, moved))
+	writeSyncState(t, analytics, 1)
+	lease, err := coordinator.AcquireRestoreTarget(t.Context(), root)
+	require.ErrorContains(t, err, "restore lock directory changed")
+	require.Nil(t, lease)
+	assert.FileExists(t, query.CacheStatePath(analytics))
+	assert.FileExists(t, query.CacheStatePath(filepath.Join(moved, "analytics")))
 }

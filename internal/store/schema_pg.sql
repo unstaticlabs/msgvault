@@ -143,6 +143,7 @@ CREATE TABLE IF NOT EXISTS carddav_sync_runs (
     created       BIGINT NOT NULL DEFAULT 0 CHECK (created >= 0),
     updated       BIGINT NOT NULL DEFAULT 0 CHECK (updated >= 0),
     removed       BIGINT NOT NULL DEFAULT 0 CHECK (removed >= 0),
+    binding_conflicts BIGINT CHECK (binding_conflicts IS NULL OR binding_conflicts >= 0),
     error_code    TEXT NOT NULL DEFAULT '' CHECK (
         error_code = '' OR error_code ~ '^[a-z][a-z0-9_]{0,63}$'
     ),
@@ -197,36 +198,6 @@ CREATE TABLE IF NOT EXISTS person_embedding_runs (
 CREATE INDEX IF NOT EXISTS idx_person_embedding_runs_operations_order ON person_embedding_runs(started_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_person_embedding_runs_active ON person_embedding_runs(state, id) WHERE state = 'running';
 
-CREATE TABLE IF NOT EXISTS document_extraction_runs (
-    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    invocation_key TEXT NOT NULL UNIQUE CHECK (octet_length(invocation_key) BETWEEN 1 AND 128 AND btrim(invocation_key) = invocation_key),
-    trigger TEXT NOT NULL CHECK (trigger IN ('manual', 'scheduled')),
-    state TEXT NOT NULL DEFAULT 'running' CHECK (state IN ('running', 'succeeded', 'partial', 'failed', 'cancelled')),
-    started_at TIMESTAMPTZ NOT NULL, finished_at TIMESTAMPTZ,
-    error_code TEXT CHECK (error_code IS NULL OR error_code IN ('invocation_cancelled', 'invocation_timeout', 'invocation_rate_limited', 'invocation_authentication_failed', 'invocation_upstream_failed', 'invocation_invalid_output', 'invocation_safety_limit', 'invocation_archive_drift', 'invocation_daemon_restarted', 'invocation_internal', 'invocation_unsafe_error_redacted')),
-    attempted BIGINT NOT NULL DEFAULT 0 CHECK (attempted >= 0),
-    succeeded BIGINT NOT NULL DEFAULT 0 CHECK (succeeded >= 0),
-    failed BIGINT NOT NULL DEFAULT 0 CHECK (failed >= 0),
-    CHECK ((state = 'running' AND finished_at IS NULL AND error_code IS NULL) OR (state <> 'running' AND finished_at IS NOT NULL))
-);
-CREATE INDEX IF NOT EXISTS idx_document_extraction_runs_operations_order ON document_extraction_runs(started_at DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_document_extraction_runs_active ON document_extraction_runs(state, id) WHERE state = 'running';
-
-CREATE TABLE IF NOT EXISTS document_embedding_runs (
-    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    invocation_key TEXT NOT NULL UNIQUE CHECK (octet_length(invocation_key) BETWEEN 1 AND 128 AND btrim(invocation_key) = invocation_key),
-    trigger TEXT NOT NULL CHECK (trigger IN ('manual', 'scheduled')),
-    state TEXT NOT NULL DEFAULT 'running' CHECK (state IN ('running', 'succeeded', 'partial', 'failed', 'cancelled')),
-    started_at TIMESTAMPTZ NOT NULL, finished_at TIMESTAMPTZ,
-    error_code TEXT CHECK (error_code IS NULL OR error_code IN ('invocation_cancelled', 'invocation_timeout', 'invocation_rate_limited', 'invocation_authentication_failed', 'invocation_upstream_failed', 'invocation_invalid_output', 'invocation_safety_limit', 'invocation_archive_drift', 'invocation_daemon_restarted', 'invocation_internal', 'invocation_unsafe_error_redacted')),
-    attempted BIGINT NOT NULL DEFAULT 0 CHECK (attempted >= 0),
-    succeeded BIGINT NOT NULL DEFAULT 0 CHECK (succeeded >= 0),
-    failed BIGINT NOT NULL DEFAULT 0 CHECK (failed >= 0),
-    CHECK ((state = 'running' AND finished_at IS NULL AND error_code IS NULL) OR (state <> 'running' AND finished_at IS NOT NULL))
-);
-CREATE INDEX IF NOT EXISTS idx_document_embedding_runs_operations_order ON document_embedding_runs(started_at DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_document_embedding_runs_active ON document_embedding_runs(state, id) WHERE state = 'running';
-
 CREATE TABLE IF NOT EXISTS visual_embedding_runs (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     invocation_key TEXT NOT NULL UNIQUE CHECK (octet_length(invocation_key) BETWEEN 1 AND 128 AND btrim(invocation_key) = invocation_key),
@@ -256,10 +227,6 @@ DROP TRIGGER IF EXISTS trg_message_embedding_runs_terminal_immutable ON message_
 CREATE TRIGGER trg_message_embedding_runs_terminal_immutable BEFORE UPDATE ON message_embedding_runs FOR EACH ROW EXECUTE FUNCTION reject_terminal_operation_invocation_update();
 DROP TRIGGER IF EXISTS trg_person_embedding_runs_terminal_immutable ON person_embedding_runs;
 CREATE TRIGGER trg_person_embedding_runs_terminal_immutable BEFORE UPDATE ON person_embedding_runs FOR EACH ROW EXECUTE FUNCTION reject_terminal_operation_invocation_update();
-DROP TRIGGER IF EXISTS trg_document_extraction_runs_terminal_immutable ON document_extraction_runs;
-CREATE TRIGGER trg_document_extraction_runs_terminal_immutable BEFORE UPDATE ON document_extraction_runs FOR EACH ROW EXECUTE FUNCTION reject_terminal_operation_invocation_update();
-DROP TRIGGER IF EXISTS trg_document_embedding_runs_terminal_immutable ON document_embedding_runs;
-CREATE TRIGGER trg_document_embedding_runs_terminal_immutable BEFORE UPDATE ON document_embedding_runs FOR EACH ROW EXECUTE FUNCTION reject_terminal_operation_invocation_update();
 DROP TRIGGER IF EXISTS trg_visual_embedding_runs_terminal_immutable ON visual_embedding_runs;
 CREATE TRIGGER trg_visual_embedding_runs_terminal_immutable BEFORE UPDATE ON visual_embedding_runs FOR EACH ROW EXECUTE FUNCTION reject_terminal_operation_invocation_update();
 
@@ -385,8 +352,12 @@ CREATE TABLE IF NOT EXISTS persons (
     id                        BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     vcard_uid                 TEXT NOT NULL UNIQUE,
     display_name              TEXT,
+    display_name_source_name_id BIGINT,
     revision                  BIGINT NOT NULL DEFAULT 1,
     vcard_projection_revision BIGINT NOT NULL DEFAULT 1,
+    -- Moves only on delivery policy writes so enrichments and CardDAV baselines stay intact;
+    -- clients compare revision + delivery_revision.
+    delivery_revision         BIGINT NOT NULL DEFAULT 0,
     created_at                TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at                TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -411,6 +382,7 @@ CREATE TABLE IF NOT EXISTS person_carddav_inference_state (
 CREATE TABLE IF NOT EXISTS person_participants (
     person_id      BIGINT NOT NULL REFERENCES persons(id) ON DELETE CASCADE,
     participant_id BIGINT NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
+    carddav_owned BOOLEAN NOT NULL DEFAULT FALSE,
     PRIMARY KEY (person_id, participant_id),
     UNIQUE(participant_id)
 );
@@ -492,14 +464,11 @@ CREATE TABLE IF NOT EXISTS person_sweep_cursors (
     program_fingerprint         TEXT NOT NULL,
     catalog_fingerprint         TEXT NOT NULL,
     optimistic_sequence         BIGINT NOT NULL CHECK (optimistic_sequence >= 0),
-    optimistic_document_key     TEXT NOT NULL DEFAULT '',
     reconcile_upper_key         TEXT NOT NULL,
     reconcile_after_key         TEXT NOT NULL,
-    reconcile_document_key      TEXT NOT NULL DEFAULT '',
     reconciliation_complete     BOOLEAN NOT NULL,
     backstop_upper_key           TEXT NOT NULL DEFAULT '',
     backstop_after_key           TEXT NOT NULL DEFAULT '',
-    backstop_document_key        TEXT NOT NULL DEFAULT '',
     last_backstop_at            TIMESTAMPTZ,
     created_at                  TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at                  TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -1081,6 +1050,7 @@ CREATE TABLE IF NOT EXISTS person_fact_decisions (
                            'competing-tie', 'explicit-contradiction', 'explicit-supersession',
                            'organization-ambiguous', 'applied-projection', 'evidence-unsupported',
                            'outside-validity')),
+    outcome            TEXT,
     score_json         JSONB NOT NULL,
     competing_claim_id BIGINT REFERENCES person_fact_claims(id) ON DELETE SET NULL,
     projection_kind    TEXT,
@@ -1377,6 +1347,7 @@ CREATE TABLE IF NOT EXISTS messages (
     identity_is_from_me BOOLEAN NOT NULL DEFAULT FALSE,
     account_address TEXT,
     account_path TEXT,
+    email_linkage_outcome TEXT,
     draft_authored BOOLEAN NOT NULL DEFAULT FALSE,
 
     subject TEXT,
@@ -1412,11 +1383,16 @@ CREATE TABLE IF NOT EXISTS messages (
 
     -- Full-text search column
     search_fts TSVECTOR,
+    search_fts_fields TEXT[],
 
     -- Vector-embedding watermark: the index generation this message's
     -- embeddings were last written for. NULL means "needs embedding"
     -- (new rows default to NULL). See schema.sql for the full contract.
     embed_gen BIGINT,
+
+    -- Per-message input revision stored independently from embed_gen so a
+    -- rebuild in another generation does not hide a current active vector.
+    embedding_revision BIGINT NOT NULL DEFAULT 0,
 
     -- Content-change watermark; see content_columns.go and schema.sql for the
     -- rationale. Stamped by the triggers EnsureTriggers creates, never by
@@ -1438,7 +1414,8 @@ CREATE TABLE IF NOT EXISTS message_recipients (
     -- identity discovery reads it so merges cannot rewrite evidence.
     -- NULL on rows from writers without envelope addresses (non-email
     -- importers, legacy rows).
-    email_address TEXT
+    email_address TEXT,
+    is_relayed BOOLEAN NOT NULL DEFAULT FALSE
 
     -- Uniqueness spans the normalized envelope address so one participant
     -- can carry several alias snapshots on the same message (two aliases of
@@ -1491,6 +1468,8 @@ CREATE TABLE IF NOT EXISTS matrix_encrypted_events (
 );
 CREATE INDEX IF NOT EXISTS idx_matrix_encrypted_events_pending
     ON matrix_encrypted_events(conversation_id, message_id) WHERE NOT recovered;
+CREATE INDEX IF NOT EXISTS idx_matrix_encrypted_events_pending_session
+    ON matrix_encrypted_events(conversation_id, session_id, message_id) WHERE NOT recovered;
 
 -- The first event to use each Megolm message index in a room. Later events
 -- with the same index are replays and stay encrypted.
@@ -1596,6 +1575,33 @@ CREATE TABLE IF NOT EXISTS message_raw (
     compression TEXT DEFAULT 'zlib',
     encryption_version INTEGER DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS email_calendar_pending (
+    message_id BIGINT PRIMARY KEY REFERENCES message_raw(message_id) ON DELETE CASCADE
+);
+
+-- Explicit MIME identifiers (In-Reply-To, References, attached originals),
+-- indexed across archived email copies. A copy's own Message-ID is
+-- messages.rfc822_message_id. messages.email_linkage_outcome IS NULL marks a
+-- copy whose keys are not derived yet.
+CREATE TABLE IF NOT EXISTS email_link_keys (
+    message_id BIGINT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('reply', 'reference', 'attached')),
+    value TEXT COLLATE "C" NOT NULL,
+    PRIMARY KEY (message_id, kind, value)
+);
+CREATE INDEX IF NOT EXISTS idx_email_link_keys_value ON email_link_keys(value, message_id);
+
+-- Empty target_source denotes a mail Message-ID. Other references address
+-- an imported message. Resolve at read time, including later arrivals.
+CREATE TABLE IF NOT EXISTS import_message_links (
+    message_id BIGINT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    target_source TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    PRIMARY KEY (message_id, target_source, target_id)
+);
+CREATE INDEX IF NOT EXISTS idx_import_message_links_target ON import_message_links(target_source, target_id, message_id);
+
 
 CREATE TABLE IF NOT EXISTS attachment_role_repair_progress (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -2675,7 +2681,7 @@ CREATE TABLE IF NOT EXISTS person_attribute_values (
     value_boolean     BOOLEAN,
     value_date        TEXT,
     value_timestamp   TIMESTAMPTZ,
-    value_json        JSONB,
+    value_json        JSON,
     value_record_type TEXT,
     value_record_id   BIGINT,
     active_from       TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -2867,7 +2873,7 @@ CREATE TABLE IF NOT EXISTS organization_attribute_values (
     value_boolean     BOOLEAN,
     value_date        TEXT,
     value_timestamp   TIMESTAMPTZ,
-    value_json        JSONB,
+    value_json        JSON,
     value_record_type TEXT,
     value_record_id   BIGINT,
     active_from       TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -3006,6 +3012,14 @@ CREATE TABLE IF NOT EXISTS person_contact_points (
 CREATE INDEX IF NOT EXISTS idx_person_contact_points_current_lookup
     ON person_contact_points(address_kind, service_id, scope_kind, scope_value, normalized_value)
     WHERE active_until IS NULL AND superseded_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_person_contact_points_email_mailbox
+    ON person_contact_points(normalized_value)
+    WHERE address_kind = 'email' AND active_until IS NULL AND superseded_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_person_contact_points_email_spelling
+    ON person_contact_points(normalized_value)
+    WHERE address_kind = 'email'
+      AND active_until IS NULL AND superseded_at IS NULL
+      AND (normalized_value LIKE '% %' OR normalized_value LIKE '%	%' OR normalized_value LIKE '%<%' OR normalized_value LIKE '%>%' OR normalized_value LIKE '%"%' OR normalized_value LIKE '%(%' OR normalized_value LIKE '%)%' OR normalized_value LIKE '%:%' OR normalized_value LIKE '%;%' OR normalized_value LIKE '%,%' OR normalized_value <> LOWER(normalized_value) OR LENGTH(normalized_value) <> OCTET_LENGTH(normalized_value));
 CREATE INDEX IF NOT EXISTS idx_person_contact_points_person_current
     ON person_contact_points(person_id, address_kind, pref, ordinal)
     WHERE active_until IS NULL AND superseded_at IS NULL;
@@ -3247,7 +3261,7 @@ CREATE INDEX IF NOT EXISTS idx_participant_observations_provider_user
 CREATE UNIQUE INDEX IF NOT EXISTS idx_participant_observations_identity
     ON participant_contact_observations(
         participant_id, source_id, address_kind, service_id, scope_kind, scope_value,
-        normalized_value
+        normalized_value, COALESCE(provider_user_id, ''), COALESCE(source_ref, '')
     ) WHERE active_until IS NULL AND superseded_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS identity_match_candidates (
@@ -3418,344 +3432,6 @@ CREATE TABLE IF NOT EXISTS attachment_pack_index (
     crc32c      BIGINT NOT NULL
 );
 
--- ==========================================================================
--- DOCUMENT ATTACHMENT EXTRACTION
--- ==========================================================================
-
-CREATE TABLE IF NOT EXISTS document_extraction_profiles (
-    id                    TEXT PRIMARY KEY,
-    fingerprint           TEXT NOT NULL UNIQUE,
-    provider              TEXT NOT NULL,
-    endpoint              TEXT NOT NULL,
-    region                TEXT NOT NULL,
-    model                 TEXT NOT NULL,
-    retention_posture     TEXT NOT NULL,
-    training_posture      TEXT NOT NULL,
-    allowed_media_types   JSONB NOT NULL,
-    include_inline        BOOLEAN NOT NULL DEFAULT FALSE,
-    policy_json           JSONB NOT NULL,
-    enabled               BOOLEAN NOT NULL DEFAULT FALSE,
-    created_at            TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    retired_at            TIMESTAMPTZ
-);
-
-CREATE TABLE IF NOT EXISTS document_provider_consents (
-    profile_id            TEXT PRIMARY KEY REFERENCES document_extraction_profiles(id) ON DELETE CASCADE,
-    profile_fingerprint   TEXT NOT NULL,
-    retention_posture     TEXT NOT NULL,
-    training_posture      TEXT NOT NULL,
-    consented_at          TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE IF NOT EXISTS document_extraction_rebuilds (
-    id                    TEXT PRIMARY KEY,
-    profile_id            TEXT NOT NULL REFERENCES document_extraction_profiles(id) ON DELETE CASCADE,
-    extraction_input_key  TEXT NOT NULL,
-    state                 TEXT NOT NULL CHECK (state IN ('building', 'completed')),
-    created_at            TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    completed_at          TIMESTAMPTZ
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS idx_document_extraction_rebuilds_active
-    ON document_extraction_rebuilds(profile_id, extraction_input_key)
-    WHERE state = 'building';
-
-CREATE TABLE IF NOT EXISTS document_extraction_rebuild_targets (
-    rebuild_id            TEXT NOT NULL REFERENCES document_extraction_rebuilds(id) ON DELETE CASCADE,
-    canonical_blob_hash   TEXT NOT NULL CHECK (length(canonical_blob_hash) = 64),
-    PRIMARY KEY (rebuild_id, canonical_blob_hash)
-);
-
-CREATE TABLE IF NOT EXISTS document_extractions (
-    id                    TEXT PRIMARY KEY,
-    profile_id            TEXT NOT NULL REFERENCES document_extraction_profiles(id) ON DELETE CASCADE,
-    rebuild_id            TEXT REFERENCES document_extraction_rebuilds(id) ON DELETE SET NULL,
-    canonical_blob_hash   TEXT NOT NULL CHECK (length(canonical_blob_hash) = 64),
-    extraction_input_key  TEXT NOT NULL DEFAULT 'original',
-    -- Media type of the occurrence the claim uploaded through. A head only
-    -- covers its owner while the representative occurrence still selects
-    -- this route; NULL predates route tracking and always matches.
-    source_media_type     TEXT,
-    state                 TEXT NOT NULL CHECK (state IN ('staging', 'ready', 'terminal', 'tombstoned')),
-    lease_owner           TEXT,
-    lease_fence           BIGINT NOT NULL DEFAULT 0,
-    lease_until           TIMESTAMPTZ,
-    attempt_count         INTEGER NOT NULL DEFAULT 0,
-    request_count         INTEGER NOT NULL DEFAULT 0 CHECK (request_count >= 0),
-    upload_count          INTEGER NOT NULL DEFAULT 0 CHECK (upload_count >= 0),
-    retry_count           INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0 AND retry_count <= request_count),
-    provider_latency_ms   BIGINT NOT NULL DEFAULT 0 CHECK (provider_latency_ms >= 0),
-    next_retry_at         TIMESTAMPTZ,
-    local_bytes           BIGINT NOT NULL,
-    provider_bytes        BIGINT,
-    units_processed       INTEGER,
-    returned_model        TEXT,
-    manifest_checksum     TEXT,
-    normalization_version INTEGER,
-    document_family       TEXT,
-    unit_kind             TEXT,
-    normalized_truncated  BOOLEAN NOT NULL DEFAULT FALSE,
-    terminal_reason       TEXT,
-    failure_reason        TEXT,
-    failure_detail        TEXT,
-    source_sequence       BIGINT NOT NULL DEFAULT 0,
-    created_at            TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at            TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at          TIMESTAMPTZ,
-    CHECK (local_bytes >= 0),
-    CHECK (provider_bytes IS NULL OR provider_bytes >= 0),
-    CHECK (units_processed IS NULL OR units_processed >= 0)
-);
-
-CREATE INDEX IF NOT EXISTS idx_document_extractions_owner
-    ON document_extractions(profile_id, canonical_blob_hash, extraction_input_key, state);
-CREATE INDEX IF NOT EXISTS idx_document_extractions_lease
-    ON document_extractions(state, lease_until);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_document_extractions_vector_identity
-    ON document_extractions(id, profile_id, canonical_blob_hash, extraction_input_key, source_sequence);
-
-CREATE TABLE IF NOT EXISTS document_extraction_conversions (
-    extraction_id        TEXT PRIMARY KEY REFERENCES document_extractions(id) ON DELETE CASCADE,
-    provider_media_type TEXT NOT NULL,
-    pdf_sha256           TEXT NOT NULL CHECK (length(pdf_sha256) = 64),
-    pdf_bytes            BIGINT NOT NULL CHECK (pdf_bytes > 0),
-    pages                INTEGER NOT NULL CHECK (pages > 0),
-    policy_fingerprint   TEXT NOT NULL,
-    converter_version    TEXT NOT NULL,
-    spans                JSONB NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS document_extraction_claims (
-    profile_id            TEXT NOT NULL REFERENCES document_extraction_profiles(id) ON DELETE CASCADE,
-    canonical_blob_hash   TEXT NOT NULL,
-    extraction_input_key  TEXT NOT NULL,
-    extraction_id         TEXT NOT NULL REFERENCES document_extractions(id) ON DELETE CASCADE,
-    lease_owner           TEXT NOT NULL,
-    lease_fence           BIGINT NOT NULL,
-    lease_until           TIMESTAMPTZ NOT NULL,
-    updated_at            TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (profile_id, canonical_blob_hash, extraction_input_key)
-);
-
-CREATE TABLE IF NOT EXISTS document_extraction_heads (
-    profile_id            TEXT NOT NULL REFERENCES document_extraction_profiles(id) ON DELETE CASCADE,
-    canonical_blob_hash   TEXT NOT NULL,
-    extraction_input_key  TEXT NOT NULL,
-    extraction_id         TEXT NOT NULL REFERENCES document_extractions(id) ON DELETE CASCADE,
-    source_sequence       BIGINT NOT NULL DEFAULT 0,
-    switched_at           TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (profile_id, canonical_blob_hash, extraction_input_key)
-);
-
-CREATE TABLE IF NOT EXISTS document_units (
-    extraction_id         TEXT NOT NULL REFERENCES document_extractions(id) ON DELETE CASCADE,
-    unit_index            INTEGER NOT NULL,
-    unit_kind             TEXT NOT NULL,
-    text                  TEXT NOT NULL,
-    header_text           TEXT,
-    footer_text           TEXT,
-    width                 INTEGER,
-    height                INTEGER,
-    dpi                    INTEGER,
-    checksum              TEXT NOT NULL,
-    char_count            INTEGER NOT NULL,
-    truncated             BOOLEAN NOT NULL DEFAULT FALSE,
-    heading_marks         JSONB NOT NULL DEFAULT '[]'::jsonb,
-    PRIMARY KEY (extraction_id, unit_index),
-    CHECK (unit_index >= 0),
-    CHECK (char_count >= 0)
-);
-
-CREATE TABLE IF NOT EXISTS document_chunks (
-    id                    BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    extraction_id         TEXT NOT NULL REFERENCES document_extractions(id) ON DELETE CASCADE,
-    chunk_key             TEXT NOT NULL,
-    ordinal               INTEGER NOT NULL,
-    text                  TEXT NOT NULL,
-    heading_path          JSONB NOT NULL,
-    first_unit_index      INTEGER NOT NULL,
-    last_unit_index       INTEGER NOT NULL,
-    synthetic_prefix_len  INTEGER NOT NULL DEFAULT 0,
-    checksum              TEXT NOT NULL,
-    char_count            INTEGER NOT NULL,
-    table_chunk           BOOLEAN NOT NULL DEFAULT FALSE,
-    code_chunk            BOOLEAN NOT NULL DEFAULT FALSE,
-    truncated             BOOLEAN NOT NULL DEFAULT FALSE,
-    search_fts            TSVECTOR GENERATED ALWAYS AS (to_tsvector('simple', COALESCE(text, ''))) STORED,
-    UNIQUE (extraction_id, chunk_key),
-    UNIQUE (extraction_id, ordinal),
-    CHECK (ordinal >= 0),
-    CHECK (first_unit_index >= 0 AND last_unit_index >= first_unit_index),
-    CHECK (synthetic_prefix_len >= 0 AND char_count >= 0)
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_document_chunks_vector_identity
-    ON document_chunks(id, extraction_id, chunk_key, checksum);
-
-CREATE INDEX IF NOT EXISTS idx_document_chunks_search_fts
-    ON document_chunks USING GIN(search_fts);
-
-CREATE TABLE IF NOT EXISTS document_chunk_spans (
-    extraction_id         TEXT NOT NULL,
-    chunk_key             TEXT NOT NULL,
-    span_ordinal          INTEGER NOT NULL,
-    unit_index            INTEGER NOT NULL,
-    start_char            INTEGER NOT NULL,
-    end_char              INTEGER NOT NULL,
-    synthetic             BOOLEAN NOT NULL DEFAULT FALSE,
-    PRIMARY KEY (extraction_id, chunk_key, span_ordinal),
-    FOREIGN KEY (extraction_id, chunk_key)
-        REFERENCES document_chunks(extraction_id, chunk_key) ON DELETE CASCADE,
-    FOREIGN KEY (extraction_id, unit_index)
-        REFERENCES document_units(extraction_id, unit_index) ON DELETE CASCADE,
-    CHECK (span_ordinal >= 0),
-    CHECK (start_char >= 0 AND end_char >= start_char)
-);
-
-CREATE TABLE IF NOT EXISTS document_occurrences (
-    occurrence_key        TEXT PRIMARY KEY,
-    attachment_id         BIGINT NOT NULL UNIQUE REFERENCES attachments(id) ON DELETE CASCADE,
-    message_id            BIGINT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
-    source_id             BIGINT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-    source_part_key       TEXT,
-    stable_source_part    BOOLEAN NOT NULL DEFAULT FALSE,
-    canonical_blob_hash   TEXT NOT NULL CHECK (length(canonical_blob_hash) = 64),
-    filename              TEXT,
-    mime_type             TEXT,
-    attachment_role       TEXT NOT NULL,
-    role_source           TEXT NOT NULL,
-    source_sequence       BIGINT NOT NULL DEFAULT 0,
-    reconciled_at         TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE INDEX IF NOT EXISTS idx_document_occurrences_hash
-    ON document_occurrences(canonical_blob_hash, message_id, occurrence_key);
-CREATE INDEX IF NOT EXISTS idx_document_occurrences_source
-    ON document_occurrences(source_id, message_id);
-
-CREATE TABLE IF NOT EXISTS document_index_state (
-    singleton             SMALLINT PRIMARY KEY CHECK (singleton = 1),
-    revision              BIGINT NOT NULL DEFAULT 0,
-    target_profile_id     TEXT,
-    updated_at            TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-INSERT INTO document_index_state(singleton, revision) VALUES (1, 0)
-ON CONFLICT (singleton) DO NOTHING;
-
-CREATE TABLE IF NOT EXISTS document_vector_generations (
-    id                           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    fingerprint                  TEXT NOT NULL,
-    target_extraction_profile_id TEXT NOT NULL REFERENCES document_extraction_profiles(id) ON DELETE RESTRICT,
-    embedding_profile            TEXT NOT NULL,
-    model                        TEXT NOT NULL,
-    dimension                    INTEGER NOT NULL CHECK (dimension > 0),
-    state                        TEXT NOT NULL CHECK (state IN ('building', 'active', 'retired')),
-    created_at                   TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    activated_at                 TIMESTAMPTZ,
-    retired_at                   TIMESTAMPTZ
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_document_vector_generations_building
-    ON document_vector_generations(state) WHERE state = 'building';
-CREATE UNIQUE INDEX IF NOT EXISTS idx_document_vector_generations_active
-    ON document_vector_generations(state) WHERE state = 'active';
-CREATE INDEX IF NOT EXISTS idx_document_vector_generations_live_fingerprint
-    ON document_vector_generations(fingerprint) WHERE state <> 'retired';
-
-CREATE TABLE IF NOT EXISTS document_vector_consents (
-    egress_fingerprint           TEXT PRIMARY KEY,
-    purpose                      TEXT NOT NULL CHECK (purpose IN ('document_embedding', 'query_embedding')),
-    generation_fingerprint       TEXT NOT NULL,
-    target_extraction_profile_id  TEXT NOT NULL REFERENCES document_extraction_profiles(id) ON DELETE RESTRICT,
-    embedding_profile            TEXT NOT NULL,
-    model                        TEXT NOT NULL,
-    dimension                    INTEGER NOT NULL CHECK (dimension > 0),
-    consented_at                 TIMESTAMPTZ NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS document_vector_provider_usage (
-    fingerprint          TEXT PRIMARY KEY,
-    provider_calls       BIGINT NOT NULL DEFAULT 0 CHECK (provider_calls >= 0),
-    provider_documents   BIGINT NOT NULL DEFAULT 0 CHECK (provider_documents >= 0),
-    provider_chunks      BIGINT NOT NULL DEFAULT 0 CHECK (provider_chunks >= 0),
-    provider_input_chars BIGINT NOT NULL DEFAULT 0 CHECK (provider_input_chars >= 0),
-    updated_at           TIMESTAMPTZ NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS document_vector_build_progress (
-    generation_id  BIGINT PRIMARY KEY REFERENCES document_vector_generations(id) ON DELETE CASCADE,
-    after_chunk_id BIGINT NOT NULL CHECK (after_chunk_id > 0),
-    updated_at     TIMESTAMPTZ NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS document_vector_publications (
-    generation_id                BIGINT NOT NULL REFERENCES document_vector_generations(id) ON DELETE RESTRICT,
-    extraction_id                TEXT NOT NULL,
-    extraction_profile_id        TEXT NOT NULL,
-    canonical_blob_hash          TEXT NOT NULL CHECK (length(canonical_blob_hash) = 64),
-    extraction_input_key         TEXT NOT NULL,
-    chunk_id                     BIGINT NOT NULL,
-    chunk_key                    TEXT NOT NULL,
-    chunk_checksum               TEXT NOT NULL,
-    source_sequence              BIGINT NOT NULL,
-    token                        TEXT NOT NULL UNIQUE,
-    state                        TEXT NOT NULL CHECK (state IN ('pending', 'ready', 'failed')),
-    lease_owner                  TEXT,
-    lease_fence                  BIGINT NOT NULL DEFAULT 0,
-    lease_until                  TIMESTAMPTZ,
-    attempt_count                INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
-    next_retry_at                TIMESTAMPTZ,
-    error_code                   TEXT,
-    backend_cleaned_at           TIMESTAMPTZ,
-    created_at                   TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at                   TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (generation_id, extraction_id, chunk_id)
-);
-CREATE INDEX IF NOT EXISTS idx_document_vector_publications_cleanup
-    ON document_vector_publications(generation_id, backend_cleaned_at, token);
-
--- Foreign-key cascades can remove occurrences before asynchronous attachment
--- reconciliation observes the deletion. Invalidate search cursors at the
--- authoritative row mutation so every deletion path is covered.
-CREATE OR REPLACE FUNCTION bump_document_index_revision_after_occurrence_delete()
-RETURNS TRIGGER AS $$
-BEGIN
-    UPDATE document_index_state
-    SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP
-    WHERE singleton = 1;
-    RETURN OLD;
-END;
-$$ LANGUAGE plpgsql;
-
-DROP TRIGGER IF EXISTS trg_document_occurrence_delete_revision ON document_occurrences;
-CREATE TRIGGER trg_document_occurrence_delete_revision
-AFTER DELETE ON document_occurrences
-FOR EACH ROW EXECUTE FUNCTION bump_document_index_revision_after_occurrence_delete();
-
--- Message type is a document-search filter. Invalidate cursors when an indexed
--- occurrence moves between filter scopes, regardless of which importer made
--- the authoritative message update.
-CREATE OR REPLACE FUNCTION bump_document_index_revision_after_message_type_update()
-RETURNS TRIGGER AS $$
-BEGIN
-    IF OLD.message_type IS DISTINCT FROM NEW.message_type
-       AND EXISTS (
-           SELECT 1
-           FROM document_occurrences o
-           JOIN document_extraction_heads h
-             ON h.canonical_blob_hash = o.canonical_blob_hash
-           WHERE o.message_id = NEW.id
-       ) THEN
-        UPDATE document_index_state
-        SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP
-        WHERE singleton = 1;
-    END IF;
-    RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
-
-DROP TRIGGER IF EXISTS trg_document_message_type_revision ON messages;
-CREATE TRIGGER trg_document_message_type_revision
-AFTER UPDATE OF message_type ON messages
-FOR EACH ROW EXECUTE FUNCTION bump_document_index_revision_after_message_type_update();
 CREATE INDEX IF NOT EXISTS idx_attachment_pack_index_pack
     ON attachment_pack_index(pack_id);
 
@@ -4002,7 +3678,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_source_message_id ON messages(source_mes
 -- column, not here: a legacy DB missing search_fts would fail this index
 -- during the schema-file Exec and roll back the whole apply. [cr2-10]
 
--- idx_message_recipients_email_from is built concurrently by Store.
+-- Recipient address indexes are built concurrently by Store.
 CREATE INDEX IF NOT EXISTS idx_message_recipients_message ON message_recipients(message_id);
 CREATE INDEX IF NOT EXISTS idx_message_recipients_participant ON message_recipients(participant_id, recipient_type);
 
@@ -4030,6 +3706,10 @@ CREATE INDEX IF NOT EXISTS idx_sync_runs_operations_running
     ON sync_runs(started_at DESC, id DESC) WHERE status = 'running';
 CREATE INDEX IF NOT EXISTS idx_sync_runs_operations_succeeded
     ON sync_runs(started_at DESC, id DESC) WHERE status = 'completed' AND errors_count = 0;
+CREATE INDEX IF NOT EXISTS idx_sync_runs_completed_order
+    ON sync_runs(source_id, id DESC) WHERE status = 'completed';
+CREATE INDEX IF NOT EXISTS idx_sync_runs_failed_order
+    ON sync_runs(source_id, id DESC) WHERE status = 'failed';
 
 -- A cursor page binds the exact membership/order view across every operation
 -- ledger. Aggregate counter checkpoints do not affect this revision.
@@ -4080,28 +3760,6 @@ CREATE TRIGGER trg_operation_history_person_embedding_delete AFTER DELETE ON per
 FOR EACH ROW EXECUTE FUNCTION advance_operation_history_membership_revision();
 DROP TRIGGER IF EXISTS trg_operation_history_person_embedding_update ON person_embedding_runs;
 CREATE TRIGGER trg_operation_history_person_embedding_update AFTER UPDATE ON person_embedding_runs
-FOR EACH ROW WHEN (OLD.started_at IS DISTINCT FROM NEW.started_at OR OLD.state IS DISTINCT FROM NEW.state)
-EXECUTE FUNCTION advance_operation_history_membership_revision();
-
-DROP TRIGGER IF EXISTS trg_operation_history_document_extraction_insert ON document_extraction_runs;
-CREATE TRIGGER trg_operation_history_document_extraction_insert AFTER INSERT ON document_extraction_runs
-FOR EACH ROW EXECUTE FUNCTION advance_operation_history_membership_revision();
-DROP TRIGGER IF EXISTS trg_operation_history_document_extraction_delete ON document_extraction_runs;
-CREATE TRIGGER trg_operation_history_document_extraction_delete AFTER DELETE ON document_extraction_runs
-FOR EACH ROW EXECUTE FUNCTION advance_operation_history_membership_revision();
-DROP TRIGGER IF EXISTS trg_operation_history_document_extraction_update ON document_extraction_runs;
-CREATE TRIGGER trg_operation_history_document_extraction_update AFTER UPDATE ON document_extraction_runs
-FOR EACH ROW WHEN (OLD.started_at IS DISTINCT FROM NEW.started_at OR OLD.state IS DISTINCT FROM NEW.state)
-EXECUTE FUNCTION advance_operation_history_membership_revision();
-
-DROP TRIGGER IF EXISTS trg_operation_history_document_embedding_insert ON document_embedding_runs;
-CREATE TRIGGER trg_operation_history_document_embedding_insert AFTER INSERT ON document_embedding_runs
-FOR EACH ROW EXECUTE FUNCTION advance_operation_history_membership_revision();
-DROP TRIGGER IF EXISTS trg_operation_history_document_embedding_delete ON document_embedding_runs;
-CREATE TRIGGER trg_operation_history_document_embedding_delete AFTER DELETE ON document_embedding_runs
-FOR EACH ROW EXECUTE FUNCTION advance_operation_history_membership_revision();
-DROP TRIGGER IF EXISTS trg_operation_history_document_embedding_update ON document_embedding_runs;
-CREATE TRIGGER trg_operation_history_document_embedding_update AFTER UPDATE ON document_embedding_runs
 FOR EACH ROW WHEN (OLD.started_at IS DISTINCT FROM NEW.started_at OR OLD.state IS DISTINCT FROM NEW.state)
 EXECUTE FUNCTION advance_operation_history_membership_revision();
 
@@ -4157,6 +3815,8 @@ EXECUTE FUNCTION advance_operation_history_membership_revision();
 
 CREATE INDEX IF NOT EXISTS idx_sync_run_items_run_status
     ON sync_run_items(sync_run_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sync_run_items_phase_message
+    ON sync_run_items(phase, source_message_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_source_import_items_source_provider
     ON source_import_items(source_id, provider, status);
 
@@ -4166,6 +3826,16 @@ CREATE INDEX IF NOT EXISTS idx_account_identities_address
 CREATE INDEX IF NOT EXISTS idx_collection_sources_source_id
     ON collection_sources(source_id);
 
+CREATE TABLE IF NOT EXISTS voice_transcripts (
+    message_id BIGINT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    attachment_id BIGINT NOT NULL,
+    vault_uid TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    source_version_id TEXT NOT NULL,
+    content_version_id TEXT NOT NULL,
+    transcript_text TEXT NOT NULL,
+    PRIMARY KEY (message_id, attachment_id, vault_uid, source_id, source_version_id, content_version_id)
+);
 
 -- Explicit email linkage evidence; source message/thread records stay intact.
 CREATE TABLE IF NOT EXISTS email_linkage_facts (
@@ -4216,7 +3886,8 @@ CREATE TABLE IF NOT EXISTS meeting_details (
     duration_seconds DOUBLE PRECISION,
     duration_basis TEXT NOT NULL DEFAULT '',
     action_coverage TEXT NOT NULL,
-    transcript_state TEXT NOT NULL
+    transcript_state TEXT NOT NULL,
+    link_key TEXT
 );
 CREATE TABLE IF NOT EXISTS meeting_action_items (
     message_id BIGINT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
@@ -4287,6 +3958,8 @@ CREATE TABLE IF NOT EXISTS source_merge_messages (
     match_basis TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_source_merge_messages_original ON source_merge_messages(original_source_id);
+CREATE INDEX IF NOT EXISTS idx_source_merge_messages_original_name ON source_merge_messages(original_source_id, original_message_id);
+CREATE INDEX IF NOT EXISTS idx_source_merge_messages_survivor ON source_merge_messages(survivor_message_id);
 -- These owning-row markers survive subsets that omit merge provenance. The
 -- original provider message ID lets media consumers verify imported raw data.
 CREATE TABLE IF NOT EXISTS source_merge_archive_only_messages (
@@ -4351,7 +4024,7 @@ CREATE INDEX IF NOT EXISTS idx_docbank_attachments_ready
 CREATE INDEX IF NOT EXISTS idx_docbank_attachment_receipts
  ON docbank_attachment_deliveries(content_hash, state);
 
--- Staged chat policy. Missing rows remain full for backwards compatibility.
+-- Chat policy. Supported chat sources need a policy row for default search.
 CREATE TABLE IF NOT EXISTS conversation_policy (
  conversation_id BIGINT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
  effective_tier TEXT NOT NULL DEFAULT 'full' CHECK (effective_tier IN ('full','cold','stub','skip')),
@@ -4365,6 +4038,7 @@ CREATE TABLE IF NOT EXISTS calendar_events (
     projection_version INTEGER NOT NULL,
     content_hash TEXT NOT NULL,
     provider_event_id TEXT NOT NULL DEFAULT '',
+    ical_uid TEXT NOT NULL DEFAULT '',
     series_provider_id TEXT NOT NULL DEFAULT '',
     kind TEXT NOT NULL DEFAULT '',
     original_start_at TIMESTAMPTZ,
@@ -4392,18 +4066,6 @@ CREATE TABLE IF NOT EXISTS calendar_event_attendees (
     rsvp TEXT NOT NULL,
     is_copy_self BOOLEAN NOT NULL DEFAULT FALSE,
     PRIMARY KEY (message_id, ordinal)
-);
-
--- Successful PDF selections remain unpublished until the complete extraction commits.
-CREATE TABLE IF NOT EXISTS document_extraction_ranges (
-    extraction_id TEXT NOT NULL REFERENCES document_extractions(id) ON DELETE CASCADE,
-    first_page INTEGER NOT NULL CHECK (first_page >= 1),
-    last_page INTEGER NOT NULL CHECK (last_page >= first_page),
-    total_pages INTEGER NOT NULL CHECK (total_pages >= last_page),
-    evidence TEXT NOT NULL,
-    evidence_checksum TEXT NOT NULL,
-    char_count BIGINT NOT NULL CHECK (char_count >= 0),
-    PRIMARY KEY (extraction_id, first_page)
 );
 
 CREATE TABLE IF NOT EXISTS loop_decisions (
@@ -4444,3 +4106,101 @@ $$ LANGUAGE plpgsql;
 DROP TRIGGER IF EXISTS trg_loop_evidence_message_bodies ON message_bodies;
 CREATE TRIGGER trg_loop_evidence_message_bodies AFTER INSERT OR UPDATE OR DELETE ON message_bodies
  FOR EACH ROW EXECUTE FUNCTION invalidate_loop_evidence_message_bodies();
+
+-- Processing requests belong to the mirrored file and Docbank profile fingerprint.
+CREATE TABLE IF NOT EXISTS docbank_attachment_processing (
+ destination_key TEXT NOT NULL,
+ content_hash TEXT NOT NULL,
+ fingerprint TEXT NOT NULL,
+ outcome TEXT NOT NULL,
+ job_id TEXT NOT NULL,
+ next_action_at TIMESTAMPTZ,
+ PRIMARY KEY (destination_key, content_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_docbank_processing_due
+ ON docbank_attachment_processing(destination_key, fingerprint, next_action_at, content_hash)
+ WHERE next_action_at IS NOT NULL;
+
+-- Public replies msgvault posts to archived Facebook and Instagram comments.
+-- A row is written before the send. A row left 'sending' means Meta's answer
+-- was lost, so an identical reply is refused until the owner clears it.
+CREATE TABLE IF NOT EXISTS meta_comment_replies (
+ id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ source_id BIGINT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+ comment_id TEXT NOT NULL,
+ body TEXT NOT NULL,
+ state TEXT NOT NULL CHECK (state IN ('sending', 'sent', 'failed')),
+ reply_id TEXT,
+ created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_meta_comment_replies_comment
+ ON meta_comment_replies(source_id, comment_id);
+CREATE INDEX IF NOT EXISTS idx_meta_comment_replies_sent
+ ON meta_comment_replies(source_id, reply_id) WHERE state = 'sent';
+CREATE TABLE IF NOT EXISTS meeting_link_decisions (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    left_message_id BIGINT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    left_kind TEXT NOT NULL CHECK (left_kind IN ('msg', 'evt')),
+    left_key TEXT NOT NULL,
+    right_message_id BIGINT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    right_kind TEXT NOT NULL CHECK (right_kind IN ('msg', 'evt')),
+    right_key TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK (decision IN ('link', 'split'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_meeting_link_decisions_pair ON meeting_link_decisions(left_message_id, left_kind, left_key, right_message_id, right_kind, right_key);
+CREATE INDEX IF NOT EXISTS idx_meeting_link_decisions_right ON meeting_link_decisions(right_message_id);
+CREATE TABLE IF NOT EXISTS meeting_copy_survivors (
+    message_id BIGINT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    survivor_message_id BIGINT NOT NULL REFERENCES messages(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_meeting_copy_survivors_survivor ON meeting_copy_survivors(survivor_message_id);
+
+-- Provider Inbox and read state that Microsoft sync last observed, separate
+-- from msgvault's local read state. NULL is a field no observation reported.
+-- Gmail state comes from its system labels and IMAP state from
+-- imap_message_memberships.
+CREATE TABLE IF NOT EXISTS provider_mailbox_observations (
+    message_id BIGINT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    is_inbox BOOLEAN,
+    provider_read BOOLEAN
+);
+
+CREATE TABLE IF NOT EXISTS participant_contact_observation_conversations (
+ observation_id BIGINT NOT NULL REFERENCES participant_contact_observations(id) ON DELETE CASCADE,
+ conversation_id BIGINT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+ PRIMARY KEY (observation_id, conversation_id)
+);
+CREATE INDEX IF NOT EXISTS idx_participant_observation_conversations_conversation
+ ON participant_contact_observation_conversations(conversation_id, observation_id);
+-- Rooms whose tier changed and whose people still need their facts, briefs
+-- and enrichment revision rebuilt. The post-commit policy cleanup drains it.
+CREATE TABLE IF NOT EXISTS conversation_policy_people_refresh (
+ conversation_id BIGINT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+ policy_revision BIGINT NOT NULL
+);
+
+-- Contact delivery authorization is separate from draft state and provider credentials.
+-- Absent rows default to draft_only. Policies cascade with persons; audit is retained by UID.
+CREATE TABLE IF NOT EXISTS delivery_policies (
+    person_id BIGINT NOT NULL REFERENCES persons(id) ON DELETE CASCADE,
+    mailbox TEXT NOT NULL DEFAULT '',
+    policy TEXT NOT NULL,
+    contact_point_id BIGINT REFERENCES person_contact_points(id) ON DELETE SET NULL,
+    approved_through_contact_point_id BIGINT,
+    PRIMARY KEY (person_id, mailbox)
+);
+CREATE TABLE IF NOT EXISTS delivery_policy_audit (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    person_uid TEXT NOT NULL,
+    revision BIGINT NOT NULL,
+    scope TEXT NOT NULL,
+    before_policy TEXT,
+    after_policy TEXT,
+    actor TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    contact_point_id BIGINT
+);
+CREATE INDEX IF NOT EXISTS idx_delivery_policy_audit_latest
+    ON delivery_policy_audit(person_uid, scope, revision DESC);

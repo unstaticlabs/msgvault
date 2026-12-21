@@ -94,7 +94,7 @@ func seed(destination string) error {
 		if createErr != nil {
 			return createErr
 		}
-		conversation, createErr := st.EnsureConversation(sourceID, scenario.key, scenario.subject)
+		conversation, createErr := st.EnsureConversation(ctx, sourceID, scenario.key, scenario.subject)
 		if createErr != nil {
 			return createErr
 		}
@@ -107,7 +107,7 @@ func seed(destination string) error {
 		}
 		var labels []int64
 		for _, name := range labelNames {
-			label, createErr := st.EnsureLabel(sourceID, name, name, "system")
+			label, createErr := st.EnsureLabel(ctx, sourceID, name, name, "system")
 			if createErr != nil {
 				return createErr
 			}

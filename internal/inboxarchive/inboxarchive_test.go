@@ -62,9 +62,9 @@ func newFixture(t *testing.T, sourceMessageIDs ...string) *fixture {
 
 	source, err := st.GetOrCreateSource("gmail", "alice@example.com")
 	require.NoError(err)
-	conv, err := st.EnsureConversation(source.ID, "thread-a", "Thread A")
+	conv, err := st.EnsureConversation(t.Context(), source.ID, "thread-a", "Thread A")
 	require.NoError(err)
-	inbox, err := st.EnsureLabel(source.ID, "INBOX", "INBOX", "system")
+	inbox, err := st.EnsureLabel(t.Context(), source.ID, "INBOX", "INBOX", "system")
 	require.NoError(err)
 
 	f := &fixture{t: t, store: st, source: source, inbox: inbox, rows: map[string]int64{}}
@@ -77,7 +77,7 @@ func newFixture(t *testing.T, sourceMessageIDs ...string) *fixture {
 			SizeEstimate:    1024,
 		})
 		require.NoError(err)
-		require.NoError(st.AddMessageLabels(rowID, []int64{inbox}))
+		require.NoError(st.AddMessageLabels(t.Context(), rowID, []int64{inbox}))
 		f.rows[id] = rowID
 	}
 	return f

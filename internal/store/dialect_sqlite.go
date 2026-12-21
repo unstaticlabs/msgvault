@@ -10,8 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
+	"go.kenn.io/msgvault/internal/sqldialect"
 	"go.kenn.io/msgvault/internal/sqliteutil"
 )
 
@@ -26,8 +26,9 @@ const SQLiteTimestampLayout = "2006-01-02 15:04:05.000"
 // instant it has proved the database had no write in flight, which the Store's
 // single long-lived instance accumulates across pages.
 type SQLiteDialect struct {
-	quiescentMu sync.Mutex
-	quiescentAt time.Time
+	quiescentMu         sync.Mutex
+	quiescentAt         time.Time
+	checkpointBusyLimit time.Duration // test seam; zero uses sqliteCheckpointBusyTimeout
 }
 
 func (d *SQLiteDialect) DriverName() string { return sqliteutil.DriverName() }
@@ -88,10 +89,19 @@ func (d *SQLiteDialect) TimestampParam(t time.Time) any {
 // lock contention.
 const sqliteQuiescentProbeTimeout = 250 * time.Millisecond
 
-// sqliteCheckpointBusyTimeout caps one scheduled WAL checkpoint attempt. The
+// sqlitePassiveCheckpointTimeout bounds waiting for a pooled connection on a
+// best-effort passive WAL checkpoint.
+const sqlitePassiveCheckpointTimeout = time.Second
+
+// sqliteCheckpointBusyTimeout caps one TRUNCATE WAL checkpoint attempt. The
 // busy handler cannot always be interrupted promptly by sqlite3_interrupt, so
-// the attempt must not inherit the connection's normal 30-second timeout.
-const sqliteCheckpointBusyTimeout = time.Second
+// the attempt must not inherit the connection's normal 30-second timeout, while
+// waiting long enough for brief readers to finish.
+const sqliteCheckpointBusyTimeout = 5 * time.Second
+
+// errWALCheckpointBusy is returned when PRAGMA wal_checkpoint(TRUNCATE) reports
+// busy != 0 because an active reader still pins an older WAL snapshot.
+var errWALCheckpointBusy = errors.New("WAL checkpoint incomplete: database busy")
 
 // ReadWatermarkBounds implements Dialect.
 //
@@ -344,6 +354,8 @@ func (d *SQLiteDialect) RFC822CanonicalIDIndexDefinition() string {
 // JSONBindExpr is "?" on SQLite — JSON columns are plain TEXT.
 func (d *SQLiteDialect) JSONBindExpr() string { return "?" }
 
+func (d *SQLiteDialect) JSONTextBindExpr() string { return "?" }
+
 func (d *SQLiteDialect) JSONIsDistinctExpr(col string) string { return col + " IS NOT ?" }
 
 // BuildFTSArg formats search terms as an FTS5 MATCH argument: each
@@ -362,16 +374,16 @@ func (d *SQLiteDialect) JSONIsDistinctExpr(col string) string { return col + " I
 // errors at the driver. Mirrors the empty-fallback shape in
 // PostgreSQLDialect.BuildFTSArg.
 func (d *SQLiteDialect) BuildFTSArg(terms []string) string {
-	quoted := make([]string, 0, len(terms))
-	for _, t := range terms {
-		if !hasFTSToken(t) {
-			continue
-		}
-		t = strings.ReplaceAll(t, `"`, `""`)
-		t = strings.ReplaceAll(t, "*", "")
-		quoted = append(quoted, `"`+t+`"*`)
+	return sqldialect.SQLiteFTSExpr(terms, " ")
+}
+
+// FTSExcludeClause excludes messages whose FTS5 row matches any excluded term.
+func (d *SQLiteDialect) FTSExcludeClause(terms []string) (string, []any) {
+	expr := sqldialect.SQLiteFTSExcludeExpr(terms)
+	if expr == "" {
+		return "", nil
 	}
-	return strings.Join(quoted, " ")
+	return "m.id NOT IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)", []any{expr}
 }
 
 // hasFTSToken reports whether s contains at least one rune that the
@@ -379,12 +391,7 @@ func (d *SQLiteDialect) BuildFTSArg(terms []string) string {
 // i.e., a Unicode letter or digit. Punctuation-only strings tokenize
 // to nothing, so a MATCH built from them is a syntax error.
 func hasFTSToken(s string) bool {
-	for _, r := range s {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			return true
-		}
-	}
-	return false
+	return sqldialect.HasFTSToken(s)
 }
 
 // InsertOrIgnorePrefix is a no-op for SQLite — OR IGNORE stays in the prefix.
@@ -399,29 +406,33 @@ func (d *SQLiteDialect) InsertOrIgnoreSuffix() string { return "" }
 func (d *SQLiteDialect) FTSUpsert(q querier, doc FTSDoc) error {
 	_, err := q.Exec(
 		`INSERT OR REPLACE INTO messages_fts(rowid, message_id, subject, body, from_addr, to_addr, cc_addr)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ? || COALESCE(char(10) || NULLIF(`+voiceSearchSQL(false, "?")+`, ''), ''))`,
 		doc.MessageID, doc.MessageID, doc.Subject, doc.Body,
-		doc.FromAddr, doc.ToAddrs, doc.CcAddrs,
+		doc.FromAddr, doc.ToAddrs, doc.CcAddrs, doc.MessageID,
 	)
 	return err
 }
 
 // FTSMatches compares the stored FTS5 columns with doc.
 func (d *SQLiteDialect) FTSMatches(q querier, doc FTSDoc) (bool, error) {
-	var subject, body, fromAddr, toAddrs, ccAddrs sql.NullString
+	var subject, body, fromAddr, toAddrs, ccAddrs, speech sql.NullString
 	err := q.QueryRow(
-		`SELECT subject, body, from_addr, to_addr, cc_addr FROM messages_fts WHERE rowid = ?`,
+		`SELECT subject, body, from_addr, to_addr, cc_addr, `+voiceSearchSQL(false, "messages_fts.rowid")+` FROM messages_fts WHERE rowid = ?`,
 		doc.MessageID,
-	).Scan(&subject, &body, &fromAddr, &toAddrs, &ccAddrs)
+	).Scan(&subject, &body, &fromAddr, &toAddrs, &ccAddrs, &speech)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
+	voice := speech.String
+	if voice != "" {
+		voice = "\n" + voice
+	}
 	return subject.String == doc.Subject && body.String == doc.Body &&
 		fromAddr.String == doc.FromAddr && toAddrs.String == doc.ToAddrs &&
-		ccAddrs.String == doc.CcAddrs, nil
+		ccAddrs.String == doc.CcAddrs+voice, nil
 }
 
 // FTSSearchClause returns SQL fragments for FTS5 full-text search.
@@ -440,7 +451,8 @@ func (d *SQLiteDialect) FTSMatches(q querier, doc FTSDoc) (bool, error) {
 // PostgreSQL applies setweight 'A'=1.0 to subject and 'B'=0.4 to sender,
 // with explicit C/D rank weights of 0.1 for recipients/body — a 10:4:1 ratio,
 // which bm25 reproduces as 10/1/4/1/1 across (subject, body, from, to,
-// cc). bm25 returns lower (more negative) scores for more relevant rows,
+// cc). Generated voice transcripts share cc_addr to keep body-only search
+// scoped to source text. bm25 returns lower (more negative) scores for more relevant rows,
 // so callers ORDER BY this expression ascending (the default).
 //
 // Known divergence: SQLite's bm25() applies Okapi BM25 document-length
@@ -450,7 +462,7 @@ func (d *SQLiteDialect) FTSMatches(q querier, doc FTSDoc) (bool, error) {
 // docs-site search ranking page ("Where Ordering Can Diverge") and
 // TestFTSRank_KnownDivergence for the expected-behavior pin and
 // rationale.
-func (d *SQLiteDialect) FTSSearchClause(rowIDs bool) (join, where, orderBy string, orderArgCount int) {
+func (d *SQLiteDialect) FTSSearchClause(rowIDs bool, _ []string) (join, where, orderBy string, orderArgCount int) {
 	where = "messages_fts MATCH ?"
 	if rowIDs {
 		where = SQLiteFTSRowIDCondition(where)
@@ -490,7 +502,7 @@ func (d *SQLiteDialect) FTSBackfillBatchSQL() string {
 	envelope := storedFTSEnvelopeSQL("GROUP_CONCAT")
 	return `INSERT OR REPLACE INTO messages_fts (rowid, message_id, subject, body, from_addr, to_addr, cc_addr)
 		SELECT m.id, m.id, ` + envelope.subject + `, COALESCE(mb.body_text, ''), ` +
-		envelope.fromAddr + `, ` + envelope.toAddrs + `, ` + envelope.ccAddrs + `
+		envelope.fromAddr + `, ` + envelope.toAddrs + `, ` + envelope.ccAddrs + ` || COALESCE(char(10) || NULLIF(` + voiceSearchSQL(false, "m.id") + `, ''), '')` + `
 		FROM messages m
 		LEFT JOIN message_bodies mb ON mb.message_id = m.id
 		WHERE m.id >= ? AND m.id < ?`
@@ -513,7 +525,7 @@ func (d *SQLiteDialect) FTSBackfillMissingBatchSQL(ctx context.Context, db *sql.
 // FTSAvailable probes for FTS5 by querying the virtual table.
 // Checking sqlite_master alone is insufficient: a binary built without FTS5
 // support will fail with "no such module: fts5" even if the table exists.
-func (d *SQLiteDialect) FTSAvailable(ctx context.Context, db *sql.DB) (bool, error) {
+func (d *SQLiteDialect) FTSAvailable(ctx context.Context, db SQLReader) (bool, error) {
 	var probe int
 	err := db.QueryRowContext(ctx, "SELECT 1 FROM messages_fts LIMIT 1").Scan(&probe)
 	if err != nil && ctx.Err() != nil {
@@ -1582,7 +1594,7 @@ func personSweepSQLiteTriggerStatements() []string {
 	}
 
 	appendTrigger := func(
-		name, timing, action, table, when, scope, mode, kind, effect string,
+		name, timing, action, table, when, scope, kind, effect string,
 	) []string {
 		whenClause := " WHEN EXISTS (SELECT 1 FROM person_tracking)"
 		if when != "" {
@@ -1591,18 +1603,7 @@ func personSweepSQLiteTriggerStatements() []string {
 		messageRows := `SELECT affected.person_id,affected.source_lane,
 			affected.source_id,affected.message_id,0 AS attachment_id,'' AS occurrence_key
 			FROM (` + scope + `) affected`
-		documentRows := `SELECT affected.person_id,'document_text' AS source_lane,
-			o.source_id,o.message_id,o.attachment_id,o.occurrence_key
-			FROM (` + scope + `) affected
-			JOIN document_occurrences o ON o.message_id=affected.message_id`
-		switch mode {
-		case "both":
-			scope = messageRows + " UNION " + documentRows
-		case "document":
-			scope = documentRows
-		default:
-			scope = messageRows
-		}
+		scope = messageRows
 		return []string{
 			"DROP TRIGGER IF EXISTS " + name,
 			fmt.Sprintf(`CREATE TRIGGER %s
@@ -1645,7 +1646,7 @@ func personSweepSQLiteTriggerStatements() []string {
 		 UNION
 		 SELECT * FROM (`+messageScope("NEW")+`)
 		 WHERE NEW.deleted_at IS NULL AND NEW.deleted_from_source_at IS NULL`,
-		"message", `CASE WHEN (OLD.deleted_at IS NULL AND OLD.deleted_from_source_at IS NULL)
+		`CASE WHEN (OLD.deleted_at IS NULL AND OLD.deleted_from_source_at IS NULL)
 		            AND (NEW.deleted_at IS NOT NULL OR NEW.deleted_from_source_at IS NOT NULL)
 		       THEN 'delete'
 		       WHEN OLD.sender_id IS NOT NEW.sender_id
@@ -1662,49 +1663,26 @@ func personSweepSQLiteTriggerStatements() []string {
 		       ELSE 'source-edited' END`))
 	add(appendTrigger("trg_person_sweep_messages_delete", "BEFORE", "DELETE", "messages",
 		"OLD.deleted_at IS NULL AND OLD.deleted_from_source_at IS NULL",
-		messageScope("OLD"), "both", "'delete'", "'source-deleted'"))
-	add(appendTrigger("trg_person_sweep_documents_message_update", "AFTER",
-		"UPDATE OF sender_id, conversation_id, deleted_at, deleted_from_source_at", "messages",
-		`OLD.sender_id IS NOT NEW.sender_id
-		 OR OLD.conversation_id IS NOT NEW.conversation_id
-		 OR OLD.deleted_at IS NOT NEW.deleted_at
-		 OR OLD.deleted_from_source_at IS NOT NEW.deleted_from_source_at`,
-		`SELECT * FROM (`+messageScope("OLD")+`)
-		 WHERE OLD.deleted_at IS NULL AND OLD.deleted_from_source_at IS NULL
-		 UNION
-		 SELECT * FROM (`+messageScope("NEW")+`)
-		 WHERE NEW.deleted_at IS NULL AND NEW.deleted_from_source_at IS NULL`,
-		"document",
-		`CASE WHEN (OLD.deleted_at IS NULL AND OLD.deleted_from_source_at IS NULL)
-		            AND (NEW.deleted_at IS NOT NULL OR NEW.deleted_from_source_at IS NOT NULL)
-		       THEN 'delete' ELSE 'scope' END`,
-		`CASE WHEN OLD.deleted_at IS NULL AND OLD.deleted_from_source_at IS NULL
-		            AND (NEW.deleted_at IS NOT NULL OR NEW.deleted_from_source_at IS NOT NULL)
-		       THEN 'source-deleted'
-		       WHEN (OLD.deleted_at IS NOT NULL OR OLD.deleted_from_source_at IS NOT NULL)
-		            AND NEW.deleted_at IS NULL AND NEW.deleted_from_source_at IS NULL
-		       THEN 'source-reimported'
-		       ELSE 'identity-reassigned' END`))
+		messageScope("OLD"), "'delete'", "'source-deleted'"))
 
 	add(appendTrigger("trg_person_sweep_bodies_insert", "AFTER", "INSERT", "message_bodies", "",
 		currentMessageScope("NEW.message_id"),
-		"message", "'upsert'", "''"))
+		"'upsert'", "''"))
 	add(appendTrigger("trg_person_sweep_bodies_update", "AFTER", "UPDATE", "message_bodies",
 		"OLD.body_text IS NOT NEW.body_text OR OLD.body_html IS NOT NEW.body_html",
 		currentMessageScope("NEW.message_id"),
-		"message", "'upsert'", "'source-edited'"))
+		"'upsert'", "'source-edited'"))
 	add(appendTrigger("trg_person_sweep_bodies_delete", "BEFORE", "DELETE", "message_bodies", "",
 		currentMessageScope("OLD.message_id"),
-		"message", "'upsert'", "'source-edited'"))
+		"'upsert'", "'source-edited'"))
 
 	add(appendTrigger("trg_person_sweep_recipients_insert", "AFTER", "INSERT", "message_recipients", "",
 		currentMessageForParticipant("NEW.message_id", "NEW.participant_id", "NEW.recipient_type"),
-		"both", "'scope'", "'scope-relinked'"))
+		"'scope'", "'scope-relinked'"))
 	add(appendTrigger("trg_person_sweep_recipients_update", "AFTER", "UPDATE", "message_recipients",
 		"OLD.message_id IS NOT NEW.message_id OR OLD.participant_id IS NOT NEW.participant_id OR OLD.recipient_type IS NOT NEW.recipient_type",
 		currentMessageForParticipant("OLD.message_id", "OLD.participant_id", "OLD.recipient_type")+" UNION "+
 			currentMessageForParticipant("NEW.message_id", "NEW.participant_id", "NEW.recipient_type"),
-		"both",
 		`CASE WHEN OLD.message_id IS NOT NEW.message_id
 		            OR OLD.participant_id IS NOT NEW.participant_id
 		       THEN 'scope' ELSE `+personSweepRecipientRoleChangeKindSQL(
@@ -1715,16 +1693,15 @@ func personSweepSQLiteTriggerStatements() []string {
 			"OLD.recipient_type", "NEW.recipient_type")+` END`))
 	add(appendTrigger("trg_person_sweep_recipients_delete", "BEFORE", "DELETE", "message_recipients", "",
 		currentMessageForParticipant("OLD.message_id", "OLD.participant_id", "OLD.recipient_type"),
-		"both", "'scope'", "'scope-unlinked'"))
+		"'scope'", "'scope-unlinked'"))
 
 	add(appendTrigger("trg_person_sweep_roster_insert", "AFTER", "INSERT", "conversation_participants", "",
 		currentConversationForParticipant("NEW.conversation_id", "NEW.participant_id"),
-		"both", "'scope'", "'scope-relinked'"))
+		"'scope'", "'scope-relinked'"))
 	add(appendTrigger("trg_person_sweep_roster_update", "AFTER", "UPDATE", "conversation_participants",
 		"OLD.conversation_id IS NOT NEW.conversation_id OR OLD.participant_id IS NOT NEW.participant_id OR OLD.role IS NOT NEW.role OR OLD.joined_at IS NOT NEW.joined_at OR OLD.left_at IS NOT NEW.left_at",
 		currentConversationForParticipant("OLD.conversation_id", "OLD.participant_id")+" UNION "+
 			currentConversationForParticipant("NEW.conversation_id", "NEW.participant_id"),
-		"both",
 		`CASE WHEN OLD.conversation_id IS NOT NEW.conversation_id
 		            OR OLD.participant_id IS NOT NEW.participant_id
 		       THEN 'scope' ELSE 'upsert' END`,
@@ -1733,19 +1710,19 @@ func personSweepSQLiteTriggerStatements() []string {
 		       THEN 'identity-reassigned' ELSE 'source-edited' END`))
 	add(appendTrigger("trg_person_sweep_roster_delete", "BEFORE", "DELETE", "conversation_participants", "",
 		currentConversationForParticipant("OLD.conversation_id", "OLD.participant_id"),
-		"both", "'scope'", "'scope-unlinked'"))
+		"'scope'", "'scope-unlinked'"))
 
 	add(appendTrigger("trg_person_sweep_bindings_insert", "AFTER", "INSERT", "person_participants", "",
 		currentMessagesForBinding("NEW.person_id", "NEW.participant_id"),
-		"both", "'scope'", "'scope-relinked'"))
+		"'scope'", "'scope-relinked'"))
 	add(appendTrigger("trg_person_sweep_bindings_update", "AFTER", "UPDATE", "person_participants",
 		"OLD.person_id IS NOT NEW.person_id OR OLD.participant_id IS NOT NEW.participant_id",
 		currentMessagesForBinding("OLD.person_id", "OLD.participant_id")+" UNION "+
 			currentMessagesForBinding("NEW.person_id", "NEW.participant_id"),
-		"both", "'scope'", "'identity-reassigned'"))
+		"'scope'", "'identity-reassigned'"))
 	add(appendTrigger("trg_person_sweep_bindings_delete", "BEFORE", "DELETE", "person_participants", "",
 		currentMessagesForBinding("OLD.person_id", "OLD.participant_id"),
-		"both", "'scope'", "'scope-unlinked'"))
+		"'scope'", "'scope-unlinked'"))
 	return stmts
 }
 
@@ -1997,6 +1974,11 @@ func (d *SQLiteDialect) contentChangedAtDefaultStamps(q querier) (bool, error) {
 // silences these when the column already exists (idempotent migrations).
 func (d *SQLiteDialect) LegacyColumnMigrations() []ColumnMigration {
 	return []ColumnMigration{
+		{`ALTER TABLE meeting_details ADD COLUMN link_key TEXT`, "meeting_details.link_key"},
+		{`ALTER TABLE calendar_events ADD COLUMN ical_uid TEXT NOT NULL DEFAULT ''`, "calendar_events.ical_uid"},
+		{`ALTER TABLE person_fact_decisions ADD COLUMN outcome TEXT`, "person_fact_decisions.outcome"},
+		{`ALTER TABLE carddav_sync_runs ADD COLUMN binding_conflicts INTEGER CHECK (binding_conflicts IS NULL OR binding_conflicts >= 0)`, "carddav_sync_runs.binding_conflicts"},
+		{`ALTER TABLE person_participants ADD COLUMN carddav_owned BOOLEAN NOT NULL DEFAULT FALSE`, "person_participants.carddav_owned"},
 		{`ALTER TABLE carddav_resources ADD COLUMN owns_display_name BOOLEAN NOT NULL DEFAULT FALSE`, "carddav_resources.owns_display_name"},
 		{`ALTER TABLE carddav_resources ADD COLUMN locally_published BOOLEAN NOT NULL DEFAULT FALSE`, "carddav_resources.locally_published"},
 		{`ALTER TABLE person_match_judgment_cursor ADD COLUMN started_at_zero BOOLEAN NOT NULL DEFAULT FALSE`, "person_match_judgment_cursor.started_at_zero"},
@@ -2006,9 +1988,6 @@ func (d *SQLiteDialect) LegacyColumnMigrations() []ColumnMigration {
 		{`ALTER TABLE carddav_publications ADD COLUMN approved_mutation_revision INTEGER`, "carddav_publications.approved_mutation_revision"},
 		{`ALTER TABLE person_sweep_cursors ADD COLUMN backstop_upper_key TEXT NOT NULL DEFAULT ''`, "person_sweep_cursors.backstop_upper_key"},
 		{`ALTER TABLE person_sweep_cursors ADD COLUMN backstop_after_key TEXT NOT NULL DEFAULT ''`, "person_sweep_cursors.backstop_after_key"},
-		{`ALTER TABLE person_sweep_cursors ADD COLUMN optimistic_document_key TEXT NOT NULL DEFAULT ''`, "person_sweep_cursors.optimistic_document_key"},
-		{`ALTER TABLE person_sweep_cursors ADD COLUMN reconcile_document_key TEXT NOT NULL DEFAULT ''`, "person_sweep_cursors.reconcile_document_key"},
-		{`ALTER TABLE person_sweep_cursors ADD COLUMN backstop_document_key TEXT NOT NULL DEFAULT ''`, "person_sweep_cursors.backstop_document_key"},
 		{`ALTER TABLE carddav_address_books ADD COLUMN needs_full_reconcile BOOLEAN NOT NULL DEFAULT FALSE`, "carddav_address_books.needs_full_reconcile"},
 		{`ALTER TABLE carddav_address_books ADD COLUMN sync_token TEXT NOT NULL DEFAULT ''`, "carddav_address_books.sync_token"},
 		{`ALTER TABLE carddav_conflicts ADD COLUMN review_revision INTEGER NOT NULL DEFAULT 1`, "carddav_conflicts.review_revision"},
@@ -2033,6 +2012,7 @@ func (d *SQLiteDialect) LegacyColumnMigrations() []ColumnMigration {
 		{`ALTER TABLE messages ADD COLUMN hidden_text_present BOOLEAN NOT NULL DEFAULT 0`, "hidden_text_present"},
 		{`ALTER TABLE messages ADD COLUMN account_address TEXT`, "account_address"},
 		{`ALTER TABLE messages ADD COLUMN account_path TEXT`, "account_path"},
+		{`ALTER TABLE messages ADD COLUMN email_linkage_outcome TEXT`, "email_linkage_outcome"},
 		{`ALTER TABLE messages ADD COLUMN draft_authored BOOLEAN NOT NULL DEFAULT FALSE`, "draft_authored"},
 		{`ALTER TABLE sources ADD COLUMN oauth_app TEXT`, "oauth_app"},
 		{`ALTER TABLE participants ADD COLUMN phone_number TEXT`, "phone_number"},
@@ -2067,6 +2047,7 @@ func (d *SQLiteDialect) LegacyColumnMigrations() []ColumnMigration {
 		// correct — the scan-and-fill worker (and backstop) will embed and
 		// stamp them. No backfill.
 		{`ALTER TABLE messages ADD COLUMN embed_gen INTEGER`, "embed_gen"},
+		{`ALTER TABLE messages ADD COLUMN embedding_revision INTEGER NOT NULL DEFAULT 0`, "embedding_revision"},
 		// last_modified: row-level last-modified watermark, the embed
 		// worker's optimistic-CAS token. SQLite rejects a non-constant
 		// DEFAULT in ADD COLUMN ("Cannot add a column with non-constant
@@ -2089,25 +2070,11 @@ func (d *SQLiteDialect) LegacyColumnMigrations() []ColumnMigration {
 		// Legacy rows stay NULL (unfillable without re-parsing raw MIME) and
 		// discovery falls back to the participant's email for them.
 		{`ALTER TABLE message_recipients ADD COLUMN email_address TEXT`, "message_recipients.email_address"},
+		{`ALTER TABLE message_recipients ADD COLUMN is_relayed BOOLEAN NOT NULL DEFAULT FALSE`, "message_recipients.is_relayed"},
 		{`ALTER TABLE attachments ADD COLUMN attachment_role TEXT NOT NULL DEFAULT 'unknown' CHECK (attachment_role IN ('standalone', 'inline', 'avatar', 'thumbnail', 'preview', 'sticker', 'ui_asset', 'unknown'))`, "attachments.attachment_role"},
 		{`ALTER TABLE attachments ADD COLUMN role_source TEXT NOT NULL DEFAULT 'unknown' CHECK (role_source IN ('mime_disposition', 'provider_explicit', 'importer_semantics', 'legacy_api', 'raw_mime_repair', 'unknown'))`, "attachments.role_source"},
 		{`ALTER TABLE attachments ADD COLUMN source_part_key TEXT CHECK (source_part_key IS NULL OR source_part_key != '')`, "attachments.source_part_key"},
 		{`ALTER TABLE attachments ADD COLUMN content_id TEXT`, "attachments.content_id"},
-		{`ALTER TABLE document_extraction_profiles ADD COLUMN include_inline BOOLEAN NOT NULL DEFAULT FALSE`, "document_extraction_profiles.include_inline"},
-		{`ALTER TABLE document_extractions ADD COLUMN failure_reason TEXT`, "document_extractions.failure_reason"},
-		{`ALTER TABLE document_extractions ADD COLUMN failure_detail TEXT`, "document_extractions.failure_detail"},
-		{`ALTER TABLE document_extractions ADD COLUMN rebuild_id TEXT REFERENCES document_extraction_rebuilds(id) ON DELETE SET NULL`, "document_extractions.rebuild_id"},
-		{`ALTER TABLE document_extractions ADD COLUMN request_count INTEGER NOT NULL DEFAULT 0 CHECK (request_count >= 0)`, "document_extractions.request_count"},
-		{`ALTER TABLE document_extractions ADD COLUMN upload_count INTEGER NOT NULL DEFAULT 0 CHECK (upload_count >= 0)`, "document_extractions.upload_count"},
-		{`ALTER TABLE document_extractions ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0 AND retry_count <= request_count)`, "document_extractions.retry_count"},
-		{`ALTER TABLE document_extractions ADD COLUMN provider_latency_ms INTEGER NOT NULL DEFAULT 0 CHECK (provider_latency_ms >= 0)`, "document_extractions.provider_latency_ms"},
-		{`ALTER TABLE document_extractions ADD COLUMN normalization_version INTEGER`, "document_extractions.normalization_version"},
-		{`ALTER TABLE document_extractions ADD COLUMN document_family TEXT`, "document_extractions.document_family"},
-		{`ALTER TABLE document_extractions ADD COLUMN unit_kind TEXT`, "document_extractions.unit_kind"},
-		{`ALTER TABLE document_extractions ADD COLUMN normalized_truncated BOOLEAN NOT NULL DEFAULT FALSE`, "document_extractions.normalized_truncated"},
-		{`ALTER TABLE document_extractions ADD COLUMN source_media_type TEXT`, "document_extractions.source_media_type"},
-		{`ALTER TABLE document_units ADD COLUMN heading_marks JSON NOT NULL DEFAULT '[]'`, "document_units.heading_marks"},
-		{`ALTER TABLE document_index_state ADD COLUMN target_profile_id TEXT`, "document_index_state.target_profile_id"},
 		{`ALTER TABLE attachments ADD COLUMN attachment_state TEXT`, "attachments.attachment_state"},
 		{`ALTER TABLE attachments ADD COLUMN attachment_skip_reason TEXT`, "attachments.attachment_skip_reason"},
 		// vcard_projection_revision: the lock and change token native vCard
@@ -2116,6 +2083,10 @@ func (d *SQLiteDialect) LegacyColumnMigrations() []ColumnMigration {
 		// write moves it, so no backfill is needed.
 		{`ALTER TABLE persons ADD COLUMN vcard_projection_revision INTEGER NOT NULL DEFAULT 1`,
 			"persons.vcard_projection_revision"},
+		{`ALTER TABLE persons ADD COLUMN delivery_revision INTEGER NOT NULL DEFAULT 0`,
+			"persons.delivery_revision"},
+		{`ALTER TABLE persons ADD COLUMN display_name_source_name_id INTEGER`,
+			"persons.display_name_source_name_id"},
 		{`ALTER TABLE person_names ADD COLUMN source_resource_uid TEXT`, "person_names.source_resource_uid"},
 		{`ALTER TABLE person_contact_points ADD COLUMN source_resource_uid TEXT`, "person_contact_points.source_resource_uid"},
 		{`ALTER TABLE person_addresses ADD COLUMN source_resource_uid TEXT`, "person_addresses.source_resource_uid"},
@@ -2177,7 +2148,7 @@ func (d *SQLiteDialect) SchemaFiles() []string {
 // readers or writers. ctx also bounds waiting for a pooled connection, and
 // frames it could not copy are reported as an error.
 func (d *SQLiteDialect) CheckpointWALPassive(ctx context.Context, db *sql.DB) error {
-	ctx, cancel := context.WithTimeout(ctx, sqliteCheckpointBusyTimeout)
+	ctx, cancel := context.WithTimeout(ctx, sqlitePassiveCheckpointTimeout)
 	defer cancel()
 	conn, err := db.Conn(ctx)
 	if err != nil {
@@ -2223,7 +2194,11 @@ func (d *SQLiteDialect) CheckpointWALContext(ctx context.Context, db *sql.DB) er
 	if err := conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&configuredBusyTimeout); err != nil {
 		return fmt.Errorf("read SQLite busy timeout for WAL checkpoint: %w", err)
 	}
-	busyTimeout := min(configuredBusyTimeout, sqliteCheckpointBusyTimeout.Milliseconds())
+	limit := d.checkpointBusyLimit
+	if limit <= 0 {
+		limit = sqliteCheckpointBusyTimeout
+	}
+	busyTimeout := min(configuredBusyTimeout, limit.Milliseconds())
 	if deadline, ok := ctx.Deadline(); ok {
 		remaining := time.Until(deadline).Milliseconds()
 		busyTimeout = min(busyTimeout, max(remaining, int64(0)))
@@ -2247,8 +2222,7 @@ func (d *SQLiteDialect) CheckpointWALContext(ctx context.Context, db *sql.DB) er
 	}
 	if busy != 0 {
 		return fmt.Errorf(
-			"WAL checkpoint incomplete: database busy "+
-				"(log=%d, checkpointed=%d)", log, checkpointed,
+			"%w (log=%d, checkpointed=%d)", errWALCheckpointBusy, log, checkpointed,
 		)
 	}
 	return nil

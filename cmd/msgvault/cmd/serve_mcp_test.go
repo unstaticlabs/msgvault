@@ -22,6 +22,7 @@ import (
 	"go.kenn.io/msgvault/internal/daemonclient"
 	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/query/querytest"
+	"go.kenn.io/msgvault/internal/testutil"
 	"go.kenn.io/msgvault/pkg/client/generated"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -41,7 +42,7 @@ func TestNativeMCPBridge(t *testing.T) {
 			switch r.Method + " " + r.URL.Path {
 			case "GET /api/v1/cli/accounts":
 				assert.Equal("true", r.Header.Get(apiprotocol.AllowPendingCountsHeader))
-				_, err := io.WriteString(w, `{"accounts":[],"counts_pending":true}`)
+				_, err := io.WriteString(w, `{"accounts":[]}`)
 				assert.NoError(err)
 			case "DELETE /api/v1/saved-views/42":
 				assert.NotEmpty(r.Header.Get("If-Match"))
@@ -56,9 +57,8 @@ func TestNativeMCPBridge(t *testing.T) {
 		client, err := newDaemonCLIClient(ctx, daemonclient.Config{URL: nativeMCPOrigin, APIKey: "owner", AllowInsecure: true, HTTPClient: &http.Client{Transport: transport}})
 		require.NoError(err)
 		defer func() { require.NoError(client.Close()) }()
-		_, pending, err := client.GetCLIAccounts(ctx)
+		_, err = client.GetCLIAccounts(ctx)
 		require.NoError(err)
-		assert.True(pending)
 		require.NoError(client.DeleteSavedView(ctx, 42, 1))
 		_, err = client.GetKataIssueContext(ctx, "project#abcd", generated.GetKataIssueContextQuery{})
 		require.NoError(err)
@@ -69,7 +69,7 @@ func TestNativeMCPBridge(t *testing.T) {
 				assert := assert.New(t)
 				require := require.New(t)
 				canceled, exited := make(chan struct{}), make(chan struct{})
-				unwind, release := context.WithCancel(context.Background())
+				unwind, release := context.WithCancel(t.Context())
 				defer release()
 				transport := nativeMCPTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					defer close(exited)
@@ -119,7 +119,7 @@ func TestNativeMCPBridge(t *testing.T) {
 			assert := assert.New(t)
 			require := require.New(t)
 			entered, canceled, exited := make(chan struct{}), make(chan struct{}), make(chan struct{})
-			unwind, release := context.WithCancel(context.Background())
+			unwind, release := context.WithCancel(t.Context())
 			engine := &querytest.MockEngine{ListMessagesFunc: func(ctx context.Context, _ query.MessageFilter) ([]query.MessageSummary, error) {
 				defer close(exited)
 				close(entered)
@@ -130,11 +130,11 @@ func TestNativeMCPBridge(t *testing.T) {
 			}}
 			cfg := &config.Config{Server: config.ServerConfig{APIKey: "owner", BindAddr: "127.0.0.1"}}
 			server := api.NewServerWithOptions(api.ServerOptions{Config: cfg, Logger: slog.New(slog.DiscardHandler), Engine: engine})
-			defer func() { release(); require.NoError(server.Shutdown(context.Background())) }()
+			defer func() { release(); require.NoError(server.Shutdown(t.Context())) }()
 			cmd := &cobra.Command{Use: "serve"}
 			addServeConfigFlags(cmd)
 			require.NoError(installServeMCP(t.Context(), cmd, server, &invocation{cfg: cfg}))
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 			require.NoError(err)
 			serving := make(chan error, 1)
 			go func() { serving <- server.StartOnListener(listener) }()
@@ -160,7 +160,7 @@ func TestNativeMCPBridge(t *testing.T) {
 			<-canceled
 			require.ErrorIs(<-requested, context.Canceled)
 			shutdown := make(chan error, 1)
-			go func() { shutdown <- server.Shutdown(context.Background()) }()
+			go func() { shutdown <- server.Shutdown(t.Context()) }()
 			require.ErrorIs(<-serving, http.ErrServerClosed)
 			select {
 			case err := <-shutdown:
@@ -183,7 +183,7 @@ func TestNativeMCPBridge(t *testing.T) {
 		assert := assert.New(t)
 		require := require.New(t)
 		entered := make(chan struct{})
-		unwind, release := context.WithCancel(context.Background())
+		unwind, release := context.WithCancel(t.Context())
 		engine := &querytest.MockEngine{ListMessagesFunc: func(ctx context.Context, _ query.MessageFilter) ([]query.MessageSummary, error) {
 			close(entered)
 			<-unwind.Done()
@@ -194,13 +194,13 @@ func TestNativeMCPBridge(t *testing.T) {
 		}}
 		cfg := &config.Config{Server: config.ServerConfig{APIKey: "owner"}}
 		server := api.NewServerWithOptions(api.ServerOptions{Config: cfg, Logger: slog.New(slog.DiscardHandler), Engine: engine})
-		defer func() { release(); require.NoError(server.Shutdown(context.Background())) }()
+		defer func() { release(); require.NoError(server.Shutdown(t.Context())) }()
 		cmd := &cobra.Command{Use: "serve"}
 		addServeConfigFlags(cmd)
 		serveCtx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		require.NoError(installServeMCP(serveCtx, cmd, server, &invocation{cfg: cfg}))
-		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 		require.NoError(err)
 		serving := make(chan error, 1)
 		go func() { serving <- server.StartOnListener(listener) }()
@@ -226,7 +226,7 @@ func TestNativeMCPBridge(t *testing.T) {
 		<-entered
 		cancel()
 		drained := make(chan error, 1)
-		go func() { drained <- server.Shutdown(context.Background()) }()
+		go func() { drained <- server.Shutdown(t.Context()) }()
 		require.ErrorIs(<-serving, http.ErrServerClosed)
 		release()
 		response := <-result
@@ -249,11 +249,11 @@ func TestNativeMCPBridge(t *testing.T) {
 				}
 			}}
 			server := api.NewServerWithOptions(api.ServerOptions{Config: cfg, Logger: slog.New(slog.DiscardHandler), Engine: engine, RequestTimeout: 20 * time.Millisecond})
-			defer func() { require.NoError(server.Shutdown(context.Background())) }()
+			defer func() { require.NoError(server.Shutdown(t.Context())) }()
 			cmd := &cobra.Command{Use: "serve"}
 			addServeConfigFlags(cmd)
 			require.NoError(installServeMCP(t.Context(), cmd, server, &invocation{cfg: cfg}))
-			request := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_messages","arguments":{}}}`))
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_messages","arguments":{}}}`))
 			request.Header.Set("Authorization", "Bearer owner")
 			request.Header.Set("Content-Type", "application/json")
 			request.Header.Set("Accept", "application/json, text/event-stream")
@@ -272,12 +272,26 @@ func TestInstallServeMCPCatalogs(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			checks := assert.New(t)
 			must := require.New(t)
-			cfg := &config.Config{Server: config.ServerConfig{APIKey: "owner", BindAddr: "0.0.0.0", TrustedProxies: []string{"127.0.0.1/32"}}}
+			cfg := config.NewDefaultConfig()
+			cfg.HomeDir = t.TempDir()
+			cfg.Data.DataDir = t.TempDir()
+			cfg.Server.APIKey = "owner"
+			cfg.Server.BindAddr = "0.0.0.0"
+			cfg.Server.APIPort = 0
+			cfg.Server.TrustedProxies = []string{"127.0.0.1/32"}
 			if mode == "families" {
 				cfg.Server.TrustedProxies = nil
 			}
-			server := api.NewServerWithOptions(api.ServerOptions{Config: cfg, Logger: slog.New(slog.DiscardHandler), Engine: &querytest.MockEngine{Messages: map[int64]*query.MessageDetail{42: {ID: 42, Subject: "synthetic message"}}}})
-			defer func() { must.NoError(server.Shutdown(context.Background())) }()
+			st := testutil.NewTestStore(t)
+			_, err := st.GetOrCreateSource("gcal", "calendar@example.com")
+			must.NoError(err)
+			cfg.CardDAV = config.CardDAVConfig{BaseURL: "https://carddav.example.com", Username: "person@example.com"}
+			cfg.Integrations.Kata = config.TaskIntegrationConfig{Enabled: true, Endpoint: "https://kata.example.com"}
+			must.NoError(cfg.Save())
+			cardDAV, err := api.NewCardDAVController(cfg, st, slog.New(slog.DiscardHandler))
+			must.NoError(err)
+			server := api.NewServerWithOptions(api.ServerOptions{Config: cfg, Store: &storeAPIAdapter{store: st}, CardDAV: cardDAV, Logger: slog.New(slog.DiscardHandler), Engine: &querytest.MockEngine{Messages: map[int64]*query.MessageDetail{42: {ID: 42, Subject: "synthetic message"}}}})
+			defer func() { must.NoError(server.Shutdown(t.Context())) }()
 			daemon := httptest.NewServer(server.Router())
 			defer daemon.Close()
 			must.Zero(cfg.Server.APIPort)
@@ -286,7 +300,7 @@ func TestInstallServeMCPCatalogs(t *testing.T) {
 			if mode != "read" {
 				must.NoError(cmd.Flags().Set("mcp-allow-writes", "true"))
 			}
-			families := map[string]string{"profile-writes": "promote_person", "identity-decisions": "accept_identity_match", "identity-scoring": "score_identity_matches", "person-merges": "merge_person", "carddav-writes": "approve_carddav_publication", "calendar-writes": "calendar_create", "kata-writes": "create_kata_issue", "source-writes": "sync_source"}
+			families := map[string]string{"profile-writes": "promote_person", "identity-decisions": "accept_identity_match", "identity-scoring": "score_identity_matches", "person-merges": "merge_person", "carddav-writes": "approve_carddav_publication", "calendar-writes": "calendar_create", "kata-writes": "create_kata_issue", "source-writes": "sync_source", "brief-writes": "set_person_brief_enrollment", "enrichment-settings-writes": "update_enrichment_policy", "sweep-writes": "run_people_sweep"}
 			if mode != "writes" {
 				for flag := range families {
 					must.NoError(cmd.Flags().Set("mcp-allow-"+flag, "true"))
@@ -294,7 +308,7 @@ func TestInstallServeMCPCatalogs(t *testing.T) {
 			}
 			must.NoError(installServeMCP(t.Context(), cmd, server, &invocation{cfg: cfg}))
 			for _, path := range []string{"/mcp", "/mcp/writes"} {
-				request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`))
+				request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`))
 				request.Header.Set("Authorization", "Bearer owner")
 				request.Header.Set("Content-Type", "application/json")
 				request.Header.Set("Accept", "application/json, text/event-stream")
@@ -308,6 +322,7 @@ func TestInstallServeMCPCatalogs(t *testing.T) {
 				}
 				must.Equal(http.StatusOK, response.Code, response.Body.String())
 				checks.Contains(response.Body.String(), `"get_stats"`)
+				checks.Contains(response.Body.String(), `"get_enrichment_policy"`)
 				if path == "/mcp" {
 					checks.NotContains(response.Body.String(), `"stage_deletion"`)
 				} else {
@@ -383,7 +398,7 @@ func TestInstallServeMCPCatalogs(t *testing.T) {
 
 func TestNativeMCPStartup(t *testing.T) {
 	catalog := func(server *api.Server) *httptest.ResponseRecorder {
-		request := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
 		request.Header.Set("Authorization", "Bearer owner")
 		request.Header.Set("Content-Type", "application/json")
 		request.Header.Set("Accept", "application/json, text/event-stream")
@@ -400,7 +415,7 @@ func TestNativeMCPStartup(t *testing.T) {
 			cfg.Vector.Enabled = true
 			cfg.Vector.Multimodal.Enabled = true
 			server := api.NewServerWithOptions(api.ServerOptions{Config: cfg, Logger: slog.New(slog.DiscardHandler), VectorCfg: cfg.Vector, VectorStatus: api.VectorStatusInitializing})
-			defer func() { require.NoError(server.Shutdown(context.Background())) }()
+			defer func() { require.NoError(server.Shutdown(t.Context())) }()
 			cmd := &cobra.Command{Use: "serve"}
 			addServeConfigFlags(cmd)
 			assert.Equal(http.StatusServiceUnavailable, catalog(server).Code)
@@ -423,6 +438,8 @@ func TestNativeMCPStartup(t *testing.T) {
 			require.Equal(http.StatusOK, response.Code, response.Body.String())
 			assert.Contains(response.Body.String(), `"find_similar_messages"`)
 			assert.Contains(response.Body.String(), `"search_visual_attachments"`)
+			assert.Contains(response.Body.String(), `"search_semantic_people"`)
+			assert.Contains(response.Body.String(), `"list_organizations"`)
 			status, _ := server.VectorStatus()
 			assert.Equal(api.VectorStatusInitializing, status)
 		})
@@ -434,7 +451,7 @@ func TestNativeMCPStartup(t *testing.T) {
 			cfg.Vector.Multimodal.Enabled = true
 			logger := slog.New(slog.DiscardHandler)
 			server := api.NewServerWithOptions(api.ServerOptions{Config: cfg, Logger: logger, VectorCfg: cfg.Vector, VectorStatus: api.VectorStatusInitializing})
-			defer func() { require.NoError(t, server.Shutdown(context.Background())) }()
+			defer func() { require.NoError(t, server.Shutdown(t.Context())) }()
 			server.SetVectorScopeCheck(func(ctx context.Context) (string, error) {
 				<-ctx.Done()
 				return "", ctx.Err()
@@ -446,9 +463,9 @@ func TestNativeMCPStartup(t *testing.T) {
 			response := catalog(server)
 			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 			assert.Contains(t, response.Body.String(), `"get_stats"`)
-			assert.NotContains(t, response.Body.String(), `"find_similar_messages"`)
+			assert.NotContains(t, response.Body.String(), `"search_visual_attachments"`)
 
-			request := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/health", nil)
 			request.Header.Set("Authorization", "Bearer owner")
 			response = httptest.NewRecorder()
 			server.Router().ServeHTTP(response, request)

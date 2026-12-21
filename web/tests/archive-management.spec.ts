@@ -1,5 +1,5 @@
 import { stubOperationStatus } from './kit-ui';
-import { expect, test } from '@playwright/test';
+import { expect, test, type Locator } from '@playwright/test';
 import { batch as deletionBatch } from '../src/lib/deletions/fixtures.test-support';
 
 test.beforeEach(async ({ page }) => {
@@ -15,6 +15,16 @@ const row = {
   attachment_size: 20, has_attachments: true, deleted_from_source: false,
   message_count: 1, match: {}
 };
+
+async function expectFittedCommand(command: Locator) {
+  await expect(command).toBeVisible();
+  const gap = await command.evaluate(element => {
+    const range = document.createRange();
+    range.selectNodeContents(element.querySelector('code')!);
+    return (element.getBoundingClientRect().right - range.getBoundingClientRect().right) / parseFloat(getComputedStyle(element).fontSize);
+  });
+  expect(gap).toBeLessThan(3);
+}
 
 for (const workspace of ['Sources', 'Staged deletions']) {
   test(`${workspace} keeps long lists scrollable within the workspace`, async ({ page }) => {
@@ -40,9 +50,48 @@ for (const workspace of ['Sources', 'Staged deletions']) {
     await scroller.hover();
     await page.mouse.wheel(0, 5000);
     await expect(lastRow).toBeInViewport();
-    if (workspace === 'Staged deletions') await expect(page.getByRole('button', { name: 'Copy msgvault delete-staged', exact: true })).toBeInViewport();
+    if (workspace === 'Staged deletions') {
+      const command = page.getByRole('button', { name: 'Copy command: msgvault delete-staged', exact: true });
+      await expect(command).toBeInViewport();
+      await expectFittedCommand(command);
+    }
   });
 }
+
+test('source commands fit their text and match their labels', async ({ page }) => {
+  await page.route('**/api/session', route => route.fulfill({ json: { auth_mode: 'loopback', https: false, plain_http_warning: false } }));
+  await page.route('**/api/v1/carddav/connections', route => route.fulfill({ json: { connections: [] } }));
+  await page.route('**/api/v1/sources/status', route => route.fulfill({ json: { sources: [
+    { id: 1, source_type: 'gmail', identifier: 'archive@example.com', display_name: 'Archive', can_sync: false, scheduled: false, sync_unavailable_reason: 'scheduler_unavailable' },
+    { id: 2, source_type: 'beeper', identifier: 'a', display_name: 'Signal', can_sync: false, scheduled: false, sync_unavailable_reason: 'reanchor_required' }
+  ] } }));
+  await page.route('**/api/v1/mail-sign-in', route => route.request().method() === 'GET'
+    ? route.fulfill({ json: { google_client: true, microsoft_client: false, microsoft_redirect_uri: 'http://localhost:8089/callback/microsoft' } })
+    : new Promise(() => {}));
+  await page.goto('/?workspace=sources');
+
+  await page.getByRole('button', { name: 'Details for Archive', exact: true }).click();
+  const mail = page.getByRole('dialog', { name: 'Archive', exact: true });
+  await expect(mail.getByText('Run msgvault sync-full --source-id 1 to sync.')).toHaveCSS('font-size', '14px');
+  await mail.getByRole('button', { name: 'Close' }).click();
+
+  await page.getByRole('button', { name: 'Details for Signal', exact: true }).click();
+  const sync = page.getByRole('region', { name: 'Sync', exact: true });
+  const syncCommand = sync.getByRole('button', { name: 'Copy command: msgvault sync-beeper reanchor --account a', exact: true });
+  await expectFittedCommand(syncCommand);
+  const statusSize = await sync.getByText('Re-anchor required').evaluate(element => getComputedStyle(element).fontSize);
+  await expect(syncCommand.locator('code')).toHaveCSS('font-size', statusSize);
+  await page.getByRole('dialog', { name: 'Signal', exact: true }).getByRole('button', { name: 'Close' }).click();
+
+  await page.getByRole('button', { name: 'Add source…' }).click();
+  await page.getByRole('button', { name: 'Gmail Includes Google Workspace' }).click();
+  await page.getByLabel('Email address').fill('reader@example.com');
+  await page.getByRole('button', { name: 'Sign in with Google' }).click();
+  const signIn = page.getByRole('button', { name: 'Copy command: ssh -L "8089:localhost:8089" user@server', exact: true });
+  await expectFittedCommand(signIn);
+  const leadInSize = await page.getByText('Using msgvault from another computer?', { exact: false }).evaluate(element => getComputedStyle(element).fontSize);
+  await expect(signIn.locator('code')).toHaveCSS('font-size', leadInSize);
+});
 
 function syncRun(status: string, processed: number) {
   return {
@@ -87,7 +136,7 @@ for (const failure of ['mail sync', 'contacts sync', 'contacts status']) {
       await expect(panel.getByRole('alert', { name: 'Sync state', exact: true })).toBeInViewport();
       await expect(panel.getByRole('button', { name: 'Retry sync state', exact: true })).toBeInViewport();
     } else {
-      await expect(panel.getByRole('button', { name: 'Sync now', exact: true })).toBeInViewport();
+      await expect(panel.getByRole('button', { name: 'Retry sync', exact: true })).toBeInViewport();
     }
   });
 }
@@ -154,11 +203,6 @@ test('archive management workspaces preserve reviewed authority and daemon job b
   await page.keyboard.press('Space');
   await expect(page.getByRole('status', { name: 'Selection status' })).toHaveText('1 selected');
   await expect(page.getByRole('button', { name: 'Export selection' })).toBeVisible();
-  await page.getByRole('button', { name: 'More selection actions' }).click();
-  await expect(page.getByRole('menuitem', { name: 'Open selection in source' })).toBeDisabled();
-  await expect(page.getByText('Your sources don’t provide links to open these items.')).toBeVisible();
-  await page.keyboard.press('Escape');
-  await expect(page.getByRole('menuitem', { name: 'Open selection in source' })).toHaveCount(0);
   await grid.focus();
   await expect.poll(() => preflights[0]).toMatchObject({ selection: {
     mode: 'explicit', row_keys: ['source:1:message:m1'], cache_revision: 'cache-management'
@@ -170,7 +214,7 @@ test('archive management workspaces preserve reviewed authority and daemon job b
   await expect(page.getByRole('button', { name: 'Stage 1 message' })).toBeVisible();
   await page.keyboard.press('Escape');
 
-  await page.getByRole('button', { name: 'Select all 1 matching items' }).click();
+  await page.getByRole('button', { name: 'Select all 1 matching' }).click();
   await page.keyboard.press('Shift+d');
   await expect(page.getByRole('dialog', { name: 'Review deletion' })).toBeVisible();
   await expect(page.getByRole('status', { name: 'Selection status' })).toHaveText('All 1 matching items selected');
@@ -194,4 +238,48 @@ test('archive management workspaces preserve reviewed authority and daemon job b
   await expect(page.getByRole('searchbox', { name: 'Search messages' })).toHaveValue('invoice');
   await expect(page.getByRole('grid', { name: 'Messages results' })).toBeFocused();
   await expect.poll(() => JSON.parse(new URL(page.url()).searchParams.get('explore') ?? '{}').query).toBe('invoice');
+});
+
+test('meeting context follows the browser tab order', async ({ page }) => {
+  await page.route('**/api/session', route => route.fulfill({ json: { auth_mode: 'loopback', https: false, plain_http_warning: false } }));
+  await page.route('**/api/v1/explore', route => route.fulfill({ json: {
+    rows: [{ ...row, message_type: 'meeting_transcript' }], total_count: 1, cache_revision: 'meeting', search_provenance: {}
+  } }));
+  await page.route('**/api/v1/explore/preflight', route => route.fulfill({ json: {
+    count: 1, deletable_count: 0, estimated_bytes: 20, cache_revision: 'meeting', search_provenance: {},
+    unavailable_actions: [
+      { action: 'stage_deletion', reason: 'selection_contains_items_that_cannot_be_deleted_from_source' },
+      { action: 'export', reason: 'selection_has_no_exportable_raw_message' }
+    ], action_targets: []
+  } }));
+  await page.goto(`/?explore=${encodeURIComponent(JSON.stringify({ workspace: 'everything' }))}`);
+  const grid = page.getByRole('grid', { name: 'Messages results' });
+  await expect(grid.getByText('Reviewed message')).toBeVisible();
+  await grid.focus();
+  await page.keyboard.press('Space');
+  const trigger = page.getByRole('button', { name: 'Meeting context…' });
+  await trigger.click();
+  const dialog = page.getByRole('dialog', { name: 'Meeting context', exact: true });
+  await page.keyboard.press('Tab');
+  await expect(dialog.getByRole('radio', { name: 'JSON' })).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(dialog.getByRole('checkbox', { name: 'Include transcript' })).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(dialog.getByRole('button', { name: 'Export meeting context' })).toBeFocused();
+});
+
+test('Staged deletions shows a full batch ID on a phone', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route('**/api/session', route => route.fulfill({ json: { auth_mode: 'loopback', https: false, plain_http_warning: false } }));
+  const id = 'f3c9a1d2-7b44-4e0e-9a51-2c6d8e1f0b37-20260719T100000Z';
+  const batch = deletionBatch(id, 'pending', 1);
+  await page.route('**/api/v1/deletions', route => route.fulfill({ json: { manifests: [batch] } }));
+  await page.route(`**/api/v1/deletions/${id}`, route => route.fulfill({ json: { ...batch, account: 'archive@example.com' } }));
+  await page.goto('/?workspace=deletions');
+  await page.getByRole('table', { name: 'Staged deletions' }).getByRole('row').nth(1).click();
+  const value = page.locator('.id .kit-copy-value__value');
+  await expect(value).toHaveText(id);
+  const fit = await value.evaluate(element => ({ overflow: element.scrollWidth - element.clientWidth, right: element.getBoundingClientRect().right }));
+  expect(fit.overflow, 'the whole ID shows').toBeLessThanOrEqual(0);
+  expect(fit.right).toBeLessThanOrEqual(390);
 });

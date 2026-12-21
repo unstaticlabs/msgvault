@@ -34,6 +34,7 @@ const (
 	toolSecurityWrite
 	toolSecurityProfileWrite
 	toolSecurityMailboxWrite
+	toolSecurityDeliveryPolicyWrite
 	toolSecurityIdentityDecision
 	toolSecurityIdentityScoring
 	toolSecurityPersonMerge
@@ -43,31 +44,44 @@ const (
 )
 
 type catalogCapabilities struct {
-	sqlQuery            bool
-	semanticSearch      bool
-	vectorInMessage     bool
-	similarMessages     bool
-	documentSearch      bool
-	mediaSearch         bool
-	people              bool
-	directoryPeople     bool
-	chatDiscovery       bool
-	visualSearch        bool
-	embeddingStatus     bool
-	savedViews          bool
-	meetings            bool
-	personAgenda        bool
-	personTier          bool
-	kata                bool
-	kataLookup          bool
-	kataDocbank         bool
-	contactRoutes       bool
-	calendarOccurrences bool
-	identityReview      bool
-	personCardDAV       bool
-	messageTags         bool
-	emailWork           bool
-	emailWorkRecovery   bool
+	collections          bool
+	deletionSelection    bool
+	sqlQuery             bool
+	semanticSearch       bool
+	vectorInMessage      bool
+	similarMessages      bool
+	mediaSearch          bool
+	people               bool
+	directoryPeople      bool
+	semanticPeople       bool
+	organizations        bool
+	chatDiscovery        bool
+	visualSearch         bool
+	embeddingStatus      bool
+	savedViews           bool
+	meetings             bool
+	meetingRecords       bool
+	meetingSuggestions   bool
+	meetingDecisions     bool
+	personAgenda         bool
+	personCards          bool
+	personTier           bool
+	kata                 bool
+	kataLookup           bool
+	kataDocbank          bool
+	contactRoutes        bool
+	emailFamily          bool
+	identityReview       bool
+	personCardDAV        bool
+	messageTags          bool
+	messageArchive       bool
+	calEvents            bool
+	timeline             bool
+	personCreate         bool
+	personCreateIfExists bool
+	calendarOccurrences  bool
+	emailWork            bool
+	emailWorkRecovery    bool
 }
 
 func visualSearchAvailable(capabilities catalogCapabilities) bool {
@@ -142,32 +156,47 @@ func (d toolDefinition) bind(h *handlers) func(context.Context, toolRequest) (*t
 func capabilitiesFor(opts ServeOptions) catalogCapabilities {
 	_, emailWork := opts.SavedViews.(savedview.EmailWorkReader)
 	_, emailWorkRecovery := opts.SavedViews.(savedview.EmailWorkRecovery)
+	_, collections := opts.Engine.(query.CollectionScopeLister)
+	_, getter := opts.Engine.(query.CollectionScopeGetter)
 	return catalogCapabilities{
-		sqlQuery:            opts.ArchiveSQLQuerier != nil,
-		semanticSearch:      opts.HybridEngine != nil || opts.HybridSearcher != nil,
-		vectorInMessage:     opts.HybridEngine != nil && opts.Backend != nil,
-		similarMessages:     opts.Backend != nil || opts.SimilarSearcher != nil,
-		documentSearch:      opts.DocumentSearcher != nil,
-		mediaSearch:         opts.MediaSearcher != nil,
-		people:              opts.PeopleBackend != nil,
-		directoryPeople:     opts.DirectoryBackend != nil,
-		chatDiscovery:       opts.ChatDiscoveryBackend != nil,
-		visualSearch:        opts.VisualSearcher != nil,
-		embeddingStatus:     opts.EmbeddingStatus != nil,
-		savedViews:          opts.SavedViews != nil,
-		meetings:            opts.Meetings != nil,
-		personAgenda:        opts.PersonAgendaBackend != nil,
-		personTier:          opts.PersonTierBackend != nil,
-		kata:                opts.Kata != nil,
-		kataLookup:          opts.Kata != nil && opts.KataLookup,
-		kataDocbank:         opts.Kata != nil && opts.KataDocbank,
-		contactRoutes:       opts.ContactRoutesBackend != nil,
-		calendarOccurrences: opts.CalendarOccurrences != nil,
-		identityReview:      opts.IdentityReview != nil,
-		personCardDAV:       opts.PersonCardDAV != nil,
-		messageTags:         opts.MessageTags != nil,
-		emailWork:           emailWork,
-		emailWorkRecovery:   emailWorkRecovery,
+		collections:          collections && getter && opts.CollectionScopesAvailable && !opts.DelegatedOnly,
+		deletionSelection:    deletionSelectionAvailable(opts),
+		sqlQuery:             opts.ArchiveSQLQuerier != nil,
+		semanticSearch:       opts.HybridEngine != nil || opts.HybridSearcher != nil,
+		vectorInMessage:      opts.HybridEngine != nil && opts.Backend != nil,
+		similarMessages:      opts.Backend != nil || opts.SimilarSearcher != nil,
+		mediaSearch:          opts.MediaSearcher != nil,
+		people:               opts.PeopleBackend != nil,
+		directoryPeople:      opts.DirectoryBackend != nil,
+		semanticPeople:       opts.SemanticPeopleBackend != nil,
+		organizations:        opts.OrganizationBackend != nil,
+		chatDiscovery:        opts.ChatDiscoveryBackend != nil,
+		visualSearch:         opts.VisualSearcher != nil,
+		embeddingStatus:      opts.EmbeddingStatus != nil,
+		savedViews:           opts.SavedViews != nil,
+		meetings:             opts.Meetings != nil,
+		meetingRecords:       opts.Meetings != nil && opts.MeetingRecords,
+		meetingSuggestions:   opts.Meetings != nil && opts.MeetingSuggestions,
+		meetingDecisions:     opts.Meetings != nil && opts.MeetingDecisions,
+		personAgenda:         opts.PersonAgendaBackend != nil,
+		personCards:          opts.PersonCardsBackend != nil && !opts.DelegatedOnly,
+		personTier:           opts.PersonTierBackend != nil,
+		kata:                 opts.Kata != nil,
+		kataLookup:           opts.Kata != nil && opts.KataLookup,
+		kataDocbank:          opts.Kata != nil && opts.KataDocbank,
+		contactRoutes:        opts.ContactRoutesBackend != nil,
+		emailFamily:          opts.EmailFamilyBackend != nil,
+		identityReview:       opts.IdentityReview != nil,
+		personCardDAV:        opts.PersonCardDAV != nil,
+		messageTags:          opts.MessageTags != nil,
+		messageArchive:       opts.MessageArchive != nil,
+		calEvents:            opts.CalEvents != nil,
+		timeline:             opts.Timeline != nil,
+		personCreate:         opts.PersonCreator != nil,
+		personCreateIfExists: opts.PersonCreateIfExists,
+		calendarOccurrences:  opts.CalendarOccurrences != nil,
+		emailWork:            emailWork,
+		emailWorkRecovery:    emailWorkRecovery,
 	}
 }
 
@@ -199,13 +228,16 @@ func operationCatalog(opts ServeOptions, _ *handlers) []toolDefinition {
 	definitions := []toolDefinition{}
 	if !opts.DelegatedOnly {
 		definitions = slices.Clone(stableOperationCatalogs.get(capabilitiesFor(opts)))
+		if opts.DeliveryPolicies != nil {
+			definitions = append(definitions, stableDeliveryPolicyDefinitions...)
+		}
 		if opts.IdentityScoring != nil {
 			definitions = append(definitions, stableIdentityScoringDefinitions...)
 		}
 	}
 	if opts.DelegatedOnly && opts.Engine != nil {
 		for _, definition := range stableOperationCatalogs.get(capabilitiesFor(opts)) {
-			if permission, ok := agentReadToolPermission(definition.name); ok && slices.Contains(opts.GrantPermissions, string(permission)) {
+			if permission, ok := agentToolPermission(definition.name); ok && slices.Contains(opts.GrantPermissions, string(permission)) {
 				definitions = append(definitions, definition)
 			}
 		}
@@ -227,6 +259,9 @@ func operationCatalog(opts ServeOptions, _ *handlers) []toolDefinition {
 			}
 		}
 	}
+	definitions = slices.DeleteFunc(definitions, func(d toolDefinition) bool { return !opts.Families.allows(d.name) })
+	// Metadata discovery is safe even with no archive grants or backend.
+	definitions = append(definitions, stableToolDiscoveryDefinition)
 	sort.Slice(definitions, func(i, j int) bool { return definitions[i].name < definitions[j].name })
 	return definitions
 }
@@ -236,6 +271,9 @@ func buildOperationCatalog(capabilities catalogCapabilities) []toolDefinition {
 	available := definitions[:0]
 	for _, definition := range definitions {
 		if definition.availability(capabilities) {
+			if !capabilities.collections && definition.inputSchema != nil {
+				delete(definition.inputSchema.Properties, "collection")
+			}
 			available = append(available, definition)
 		}
 	}
@@ -247,8 +285,11 @@ func buildOperationCatalog(capabilities catalogCapabilities) []toolDefinition {
 
 func operationDefinitions(capabilities catalogCapabilities) []toolDefinition {
 	definitions := []toolDefinition{
+		listCalendarEventsDefinition(),
+		timelineDefinition(),
 		aggregateDefinition(nil),
 		archiveFromInboxDefinition(nil),
+		listMessageCollectionsDefinition(),
 		createSavedViewDefinition(nil),
 		deleteSavedViewDefinition(nil),
 		exportAttachmentDefinition(nil),
@@ -256,13 +297,20 @@ func operationDefinitions(capabilities catalogCapabilities) []toolDefinition {
 		findSimilarMessagesDefinition(nil),
 		getAttachmentDefinition(nil),
 		getMessageDefinition(nil),
+		getMessageRecordsDefinition(),
 		messageTagDefinition(false),
 		messageTagDefinition(true),
+		messageArchiveDefinition(),
 		getIdentityMatchDefinition(),
 		getPersonMergeContextDefinition(),
 		getCardDAVPublicationDefinition(),
 		previewCardDAVPublicationDefinition(),
 		getCardDAVSyncStatusDefinition(),
+		getMeetingRecordDefinition(),
+		suggestMeetingLinksDefinition(),
+		meetingDecisionDefinition(ToolLinkMeeting, "Link two archived meeting copies.", (*handlers).linkMeeting),
+		meetingDecisionDefinition(ToolUnlinkMeeting, "Split two archived meeting copies.", (*handlers).unlinkMeeting),
+		meetingDecisionDefinition(ToolResetMeetingLink, "Clear a saved meeting choice.", (*handlers).resetMeetingLink),
 		getMeetingContextDefinition(nil),
 		getMeetingMetricsDefinition(nil),
 		getPersonNotesDefinition(nil),
@@ -274,9 +322,11 @@ func operationDefinitions(capabilities catalogCapabilities) []toolDefinition {
 		undoEmailWorkActionDefinition(nil),
 		getPersonAgendaDefinition(),
 		listCalendarOccurrencesDefinition(),
+		getPersonCardDefinition(),
 		previewPersonTiersDefinition(),
 		explainPersonTierDefinition(),
 		findContactCandidatesDefinition(),
+		getEmailFamilyDefinition(),
 		getPersonMessagingRoutesDefinition(),
 		getSavedViewDefinition(nil),
 		getStatsDefinition(nil),
@@ -285,12 +335,14 @@ func operationDefinitions(capabilities catalogCapabilities) []toolDefinition {
 		listIdentityMatchesDefinition(),
 		listMeetingActionItemsDefinition(nil),
 		listDirectoryPeopleDefinition(nil),
+		searchSemanticPeopleDefinition(),
+		listOrganizationsDefinition(),
 		findChatDefinition(),
+		listRelationshipsDefinition(nil),
 		listSavedViewsDefinition(nil),
 		querySQLDefinition(),
 		runSavedViewDefinition(nil),
 		searchByDomainsDefinition(nil),
-		searchDocumentsDefinition(nil),
 		searchMediaDefinition(),
 		searchInMessageDefinition(nil, capabilities.vectorInMessage),
 		searchMessageBodiesDefinition(nil),
@@ -301,14 +353,16 @@ func operationDefinitions(capabilities catalogCapabilities) []toolDefinition {
 		searchVisualAttachmentsDefinition(),
 		embeddingStatusDefinition(),
 		semanticSearchMessagesDefinition(nil, capabilities.semanticSearch),
-		stageDeletionDefinition(nil),
+		stageDeletionDefinition(capabilities.deletionSelection),
 		promotePersonDefinition(nil),
+		createPersonDefinition(capabilities.personCreateIfExists),
 		acceptIdentityMatchDefinition(),
 		mergePersonDefinition(),
 		approveCardDAVPublicationDefinition(),
 		syncCardDAVDefinition(),
 		rejectIdentityMatchDefinition(),
 		updatePersonNotesDefinition(nil),
+		setPersonContactListDefinition(nil),
 		updateSavedViewDefinition(nil),
 	}
 	definitions = append(definitions, kataDefinitions(capabilities.kataDocbank)...)
@@ -435,8 +489,6 @@ func alwaysAvailable(catalogCapabilities) bool { return true }
 
 func similarMessagesAvailable(c catalogCapabilities) bool { return c.similarMessages }
 
-func documentSearchAvailable(c catalogCapabilities) bool { return c.documentSearch }
-
 func peopleAvailable(c catalogCapabilities) bool { return c.people }
 
 func emailWorkRecoveryAvailable(c catalogCapabilities) bool {
@@ -448,6 +500,12 @@ func directoryPeopleAvailable(c catalogCapabilities) bool { return c.directoryPe
 func savedViewsAvailable(c catalogCapabilities) bool { return c.savedViews }
 
 func meetingsAvailable(c catalogCapabilities) bool { return c.meetings }
+
+func meetingRecordsAvailable(c catalogCapabilities) bool { return c.meetingRecords }
+
+func meetingSuggestionsAvailable(c catalogCapabilities) bool { return c.meetingSuggestions }
+
+func meetingDecisionsAvailable(c catalogCapabilities) bool { return c.meetingDecisions }
 
 func personAgendaAvailable(c catalogCapabilities) bool { return c.personAgenda }
 
@@ -564,6 +622,24 @@ func outputSchemaFor[T any]() *jsonschema.Schema {
 	return schema
 }
 
+// successOrFailureOutputSchema keeps success references relative to the root
+// without modifying either reusable input schema.
+func successOrFailureOutputSchema(output, failure *jsonschema.Schema) *jsonschema.Schema {
+	success := *output
+	success.Schema = ""
+	success.Defs = nil
+	success.Definitions = nil
+	refusal := *failure
+	refusal.Schema = ""
+	return &jsonschema.Schema{
+		Schema:      schema202012,
+		Type:        "object",
+		Defs:        output.Defs,
+		Definitions: output.Definitions,
+		AnyOf:       []*jsonschema.Schema{&success, &refusal},
+	}
+}
+
 func searchMessagesOutputSchema() *jsonschema.Schema {
 	metadata := outputSchemaFor[searchMetadataResponse]()
 	metadata.Schema = ""
@@ -600,8 +676,8 @@ const (
 	searchOperatorDoc = "Supported operators: from:, to:, cc:, bcc:, subject:, label: (or l:), filename: (attachment name substring), has:attachment, " +
 		"before:/after: (YYYY-MM-DD), older_than:/newer_than: (e.g. 7d, 2w, 1m, 1y), larger:/smaller: (e.g. 5M), " +
 		"account:, received: (exact addresses; received: excludes sent mail and calendar events). " +
-		"Bare domains on from:/to: match any address at that domain. Different operators are ANDed; " +
-		"repeated account: or received: values are ORed. " +
+		"from: matches full email addresses exactly, domains by suffix, and other values within sender names, addresses, or phone numbers. Bare domains on to: match any address at that domain. Different operators are ANDed; " +
+		"repeated from: values are ANDed; repeated account: or received: values are ORed. " +
 		"Not supported: negation (-) or parentheses grouping."
 	searchMetadataOperatorDoc = searchOperatorDoc + " " +
 		"Full-text message search accepts a standalone unquoted | between complete alternatives for OR; other modes read pipes as text."
@@ -613,6 +689,8 @@ const (
 		"Response: data, total, returned, offset, has_more."
 )
 
+const searchMirroredFilesDoc = "For mirrored file content use search_media when available."
+
 func searchMetadataDefinition(_ *handlers) toolDefinition {
 	searchIntro := "Search message metadata using a subset of Gmail query syntax (not full Gmail compatibility). " +
 		searchMetadataOperatorDoc + " " + searchMetadataFreeTextDoc + " "
@@ -621,10 +699,11 @@ func searchMetadataDefinition(_ *handlers) toolDefinition {
 	return readDefinition(
 		ToolSearchMetadata,
 		searchIntro+searchMetadataPaginationDoc+
-			"For body keywords use search_message_bodies; for vector/hybrid search use semantic_search_messages.",
+			"For body keywords use search_message_bodies; for vector/hybrid search use semantic_search_messages. "+searchMirroredFilesDoc,
 		closedObject(map[string]*jsonschema.Schema{
 			toolArgQuery:   stringSchema(queryDesc),
 			toolArgAccount: accountProperty(),
+			"collection":   collectionProperty(),
 			toolArgLimit:   searchLimitProperty(),
 			toolArgOffset:  offsetProperty(),
 		}, toolArgQuery),
@@ -634,13 +713,14 @@ func searchMetadataDefinition(_ *handlers) toolDefinition {
 }
 
 func searchMessagesDefinition(_ *handlers, vectorAvailable bool) toolDefinition {
-	description := "Deprecated compatibility tool; use search_metadata when mode is omitted and semantic_search_messages for mode=vector or mode=hybrid. " +
+	description := "Deprecated compatibility tool; use search_metadata when mode is omitted and semantic_search_messages for mode=vector or mode=hybrid. " + searchMirroredFilesDoc + " " +
 		searchMetadataOperatorDoc + " " + searchMetadataFreeTextDoc + " " + searchMetadataPaginationDoc
 	properties := map[string]*jsonschema.Schema{
 		toolArgQuery: stringSchema(
 			"Search query; omit mode for metadata search or set mode=vector|hybrid for semantic search",
 		),
 		toolArgAccount: accountProperty(),
+		"collection":   collectionProperty(),
 		toolArgLimit:   searchLimitProperty(),
 		toolArgOffset:  offsetProperty(),
 	}
@@ -659,7 +739,7 @@ func searchMessagesDefinition(_ *handlers, vectorAvailable bool) toolDefinition 
 }
 
 func searchMessageBodiesDefinition(_ *handlers) toolDefinition {
-	searchIntro := "Keyword full-text search over message bodies. " +
+	searchIntro := "Keyword full-text search over message bodies. " + searchMirroredFilesDoc + " " +
 		"Returns messages whose body text contains the query terms, newest-first, " +
 		"each with matches — up to 5 excerpt snippets centered on matched terms. " +
 		hiddenTextFlagDoc +
@@ -686,6 +766,7 @@ func searchMessageBodiesDefinition(_ *handlers) toolDefinition {
 		closedObject(map[string]*jsonschema.Schema{
 			toolArgQuery:   stringSchema(queryDesc),
 			toolArgAccount: accountProperty(),
+			"collection":   collectionProperty(),
 			toolArgLimit:   searchLimitProperty(),
 			toolArgOffset:  offsetProperty(),
 		}, toolArgQuery),
@@ -698,7 +779,7 @@ func semanticSearchMessagesDefinition(_ *handlers, vectorAvailable bool) toolDef
 	if !vectorAvailable {
 		return readDefinition(
 			ToolSemanticSearchMessages,
-			"Semantic (embedding) search over message bodies is unavailable: vector search is not configured on this server.",
+			"Semantic (embedding) search over message bodies is unavailable: vector search is not configured on this server. "+searchMirroredFilesDoc,
 			closedObject(map[string]*jsonschema.Schema{
 				toolArgQuery: stringSchema("Free-text query to embed (requires at least one free-text term)"),
 			}, toolArgQuery),
@@ -724,10 +805,11 @@ func semanticSearchMessagesDefinition(_ *handlers, vectorAvailable bool) toolDef
 		searchIntro+
 			"mode=vector for pure semantic search or mode=hybrid to fuse BM25 and vector ranking via RRF. "+
 			"Paginate with offset/limit (default limit 20, max 50). Response: data, returned, offset, has_more, mode, pool_saturated, generation. "+
-			"total is not available; use has_more to page.",
+			"total is not available; use has_more to page. "+searchMirroredFilesDoc,
 		closedObject(map[string]*jsonschema.Schema{
 			toolArgQuery:    stringSchema(queryDesc),
 			toolArgAccount:  accountProperty(),
+			"collection":    collectionProperty(),
 			toolArgLimit:    searchLimitProperty(),
 			toolArgOffset:   offsetProperty(),
 			toolArgMode:     mode,
@@ -748,7 +830,8 @@ func getMessageDefinition(_ *handlers) toolDefinition {
 			"sender_auth.verified covers only the sender domain; empty results mean the pinned receiver reported nothing. "+
 			"Returns plain text when available; HTML-only messages return a body_html slice with body_format=html. "+
 			"Set include_segments to return authored, quoted, forwarded, and signature byte ranges overlapping the body window, with absolute offsets and depth on quoted ranges. "+
-			"Authored means no relay marker was recognized; markers are recognized in English, plus Thunderbird's German and French separators and single-line dated reply headers, so other languages' history can appear authored. "+
+			"With include_segments, auto pages HTML lacking stored text as converted text (body_format=html_text); offsets refer to it, not raw HTML. "+
+			"Authored means no relay marker was recognized; markers are recognized in English, plus Thunderbird's German, French, Spanish (Spain), Italian, and Portuguese (Brazil and Portugal) separators and single-line dated reply headers, so other languages' history can appear authored. "+
 			"Non-email messages get one authored range. "+
 			hiddenTextFlagDoc+
 			"Body paging mirrors search pagination: body_length=total bytes, offset=where this chunk starts, body_returned=bytes in this chunk, has_more=more body follows. "+
@@ -757,12 +840,13 @@ func getMessageDefinition(_ *handlers) toolDefinition {
 			"Note: snippet is pre-stored source metadata (may be empty for non-Gmail sources).",
 		closedObject(map[string]*jsonschema.Schema{
 			"id":               safeIDSchema("Message ID"),
+			"collection":       collectionProperty(),
 			toolArgOffset:      nonNegativeIntegerSchema("Byte offset from the start of the selected body to begin reading (default 0). Ignored when center_at is provided.", 0),
 			"center_at":        signedSafeIntegerSchema("Byte offset from the start of the selected body to center the window on. Takes precedence over offset.", -1),
 			toolArgMaxChars:    signedSafeIntegerSchema("Maximum selected-body bytes to return (default 2000, max 4000). Values above 4000 are clamped to 4000; zero or negative values use the default.", 2000),
 			"body_format":      bodyFormat,
 			"full_body":        booleanSchema("Return the complete selected body in one response, ignoring offset, center_at, and max_chars. Use only when the full content is explicitly needed."),
-			"include_segments": booleanSchema("Include plain-text body ranges; HTML returns segments_unavailable=unsupported_format."),
+			"include_segments": booleanSchema("Include body ranges; body_format=html returns segments_unavailable=unsupported_format."),
 		}, "id"),
 		outputSchemaFor[getMessageResponse](),
 		(*handlers).getMessage,
@@ -906,6 +990,7 @@ func listMessagesDefinition(_ *handlers) toolDefinition {
 			"total=-1 because the full count is not computed; use has_more for paging.",
 		closedObject(map[string]*jsonschema.Schema{
 			toolArgAccount:    accountProperty(),
+			"collection":      collectionProperty(),
 			toolArgFrom:       stringSchema("Filter by sender email address"),
 			"to":              stringSchema("Filter by recipient email address"),
 			"label":           stringSchema("Filter by Gmail label"),
@@ -939,6 +1024,7 @@ func aggregateDefinition(_ *handlers) toolDefinition {
 		closedObject(map[string]*jsonschema.Schema{
 			toolArgGroupBy: stringSchema("Dimension to group by. When 'time', buckets are by calendar year only (Key is a year string like \"2024\").", toolArgSender, "recipient", "domain", "label", toolArgList, "time"),
 			toolArgAccount: accountProperty(),
+			"collection":   collectionProperty(),
 			toolArgLimit:   nonNegativeIntegerSchema("Maximum results to return (default 50)", 50),
 			toolArgAfter:   afterProperty(),
 			toolArgBefore:  beforeProperty(),
@@ -965,24 +1051,27 @@ func searchByDomainsDefinition(_ *handlers) toolDefinition {
 	)
 }
 
-func stageDeletionDefinition(_ *handlers) toolDefinition {
-	return adminWriteDefinition(
-		ToolStageDeletion,
-		fmt.Sprintf("Stage deletion without deleting immediately. Queries select Gmail, Microsoft Graph, and IMAP mail, report undeletable matches in skipped_count, and refuse above %d matches or when none are deletable. Structured filters select eligible Gmail and Microsoft Graph mail. ", maxStageDeletionResults)+
-			"Use EITHER 'query' (Gmail-style search) OR structured filters (from, domain, label, etc.), not both. To execute, set '[deletion] remote_enabled = true' in the invoking CLI's config.toml for durable consent, then run 'msgvault delete-staged'. One-command alternative: MSGVAULT_ENABLE_REMOTE_DELETE=1 msgvault delete-staged.",
-		closedObject(map[string]*jsonschema.Schema{
-			toolArgAccount:   accountProperty(),
-			toolArgQuery:     stringSchema("Gmail-style search query (e.g. 'from:linkedin subject:job alert'). Cannot be combined with structured filters."),
-			toolArgFrom:      stringSchema("Filter by sender email address"),
-			"domain":         stringSchema("Filter by sender domain (e.g. 'linkedin.com')"),
-			"label":          stringSchema("Filter by Gmail label (e.g. 'CATEGORY_PROMOTIONS')"),
-			toolArgAfter:     afterProperty(),
-			toolArgBefore:    beforeProperty(),
-			"has_attachment": booleanSchema("Only messages with attachments"),
-		}),
-		outputSchemaFor[stageDeletionResponse](),
-		(*handlers).stageDeletion,
-	)
+func stageDeletionDefinition(selection bool) toolDefinition {
+	input := closedObject(map[string]*jsonschema.Schema{
+		toolArgAccount:   accountProperty(),
+		toolArgQuery:     stringSchema("Gmail-style search query (e.g. 'from:linkedin subject:job alert'). Cannot be combined with structured filters."),
+		toolArgFrom:      stringSchema("Filter by sender email address"),
+		"domain":         stringSchema("Filter by sender domain (e.g. 'linkedin.com')"),
+		"label":          stringSchema("Filter by Gmail label (e.g. 'CATEGORY_PROMOTIONS')"),
+		toolArgAfter:     afterProperty(),
+		toolArgBefore:    beforeProperty(),
+		"has_attachment": booleanSchema("Only messages with attachments"),
+	})
+	description := fmt.Sprintf("Stage deletion without deleting immediately. Queries select Gmail, Microsoft Graph, and IMAP mail, report undeletable matches in skipped_count, and refuse above %d matches or when none are deletable. Structured filters select eligible Gmail and Microsoft Graph mail. ", maxStageDeletionResults) +
+		"Use EITHER 'query' (Gmail-style search) OR structured filters (from, domain, label, etc.), not both. "
+	output := outputSchemaFor[stageDeletionResponse]()
+	if selection {
+		input.Properties["selection"] = selectionProperty(input)
+		description += "Alternatively pass only a 'selection' built from explore_deletion_selection; the client must confirm its query, filters, exclusions, counts, and sample message IDs. "
+		output = operationalOutputSchema(output)
+	}
+	description += "To execute, set '[deletion] remote_enabled = true' in the invoking CLI's config.toml for durable consent, then run 'msgvault deletion execute <batch_id>'. One-command alternative: MSGVAULT_ENABLE_REMOTE_DELETE=1 msgvault deletion execute <batch_id>."
+	return adminWriteDefinition(ToolStageDeletion, description, input, output, (*handlers).stageDeletion)
 }
 
 func findSimilarMessagesDefinition(_ *handlers) toolDefinition {
@@ -1002,49 +1091,6 @@ func findSimilarMessagesDefinition(_ *handlers) toolDefinition {
 		(*handlers).findSimilarMessages,
 	)
 	definition.availability = similarMessagesAvailable
-	return definition
-}
-
-func searchDocumentsDefinition(_ *handlers) toolDefinition {
-	limit := boundedIntegerSchema("Maximum results to return (default 20, max 100)", 1, 100)
-	limit.Default = jsontext.Value("20")
-	mode := stringSchema("Search mode: lexical (default and auto); semantic/hybrid send the query to the embedding provider",
-		"auto", "lexical", "semantic", "hybrid")
-	mode.Default = jsontext.Value(`"lexical"`)
-	direction := stringSchema("How the owning message relates to the person",
-		"from_person", "to_person", "group")
-	definition := readDefinition(
-		ToolSearchDocuments,
-		"Search locally indexed content and filenames from standalone document attachments extracted by the configured document provider. Results preserve the exact attachment occurrence, containing message, unit range, excerpt, and provider/model provenance. Paginate with the opaque cursor; restart when the index revision changes.",
-		closedObject(map[string]*jsonschema.Schema{
-			toolArgQuery: stringSchema("Document content or filename query; terms are ANDed"),
-			"source_ids": {
-				Type: schemaTypeArray, Description: "Optional source ID scope",
-				Items: safeIDSchema("Source ID"),
-			},
-			"message_types": {
-				Type: schemaTypeArray, Description: "Optional containing message type scope",
-				Items: stringSchema("Containing message type"),
-			},
-			toolArgAttachmentID:  safeIDSchema("Optional exact attachment occurrence ID"),
-			toolArgMessageID:     safeIDSchema("Optional exact containing message ID"),
-			toolArgPersonID:      safeIDSchema("Optional durable person ID"),
-			toolArgParticipantID: safeIDSchema("Optional observed participant ID; translated through its durable person when bound"),
-			"directions": {
-				Type: schemaTypeArray, Description: "Optional union of from_person, to_person, and group; requires a person reference",
-				Items: direction,
-			},
-			toolArgAfter:      stringSchema("Only messages on or after YYYY-MM-DD"),
-			toolArgBefore:     stringSchema("Only messages before YYYY-MM-DD"),
-			toolArgLimit:      limit,
-			toolArgCursor:     stringSchema("Opaque cursor from the previous page"),
-			toolArgMode:       mode,
-			"candidate_limit": boundedIntegerSchema("Maximum candidates (default/max: lexical 10000; semantic/hybrid 100/1000)", 1, store.MaxLexicalDocumentSearchCandidateLimit),
-		}, toolArgQuery),
-		outputSchemaFor[store.DocumentSearchResponse](),
-		(*handlers).searchDocuments,
-	)
-	definition.availability = documentSearchAvailable
 	return definition
 }
 
@@ -1087,6 +1133,8 @@ type searchMetadataResponse struct {
 	CalendarCache *CalendarCache `json:"calendar_cache,omitempty"`
 	IndexState    string         `json:"index_state,omitempty"`
 	Warnings      []string       `json:"warnings,omitempty"`
+
+	Hints []query.SearchHint `json:"hints,omitempty"`
 }
 type searchInMessageResponse struct {
 	paginatedResponse[messageMatch]

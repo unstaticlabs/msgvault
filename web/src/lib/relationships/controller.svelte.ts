@@ -1,7 +1,10 @@
+import type { RelationshipsHTTPRequest } from '../api/generated/models';
 import {
+  buildCLICache,
   getDomain as generatedGetDomain,
   getParticipant as generatedGetParticipant,
   linkIdentityParticipants as generatedLinkIdentityParticipants,
+  refreshIdentityCache as generatedRefreshIdentityCache,
   unlinkIdentityParticipants as generatedUnlinkIdentityParticipants,
 } from '../api/generated/api/api';
 import {
@@ -13,6 +16,9 @@ import {
   searchParticipants as generatedSearchParticipants,
 } from '../api/generated/exploration/exploration';
 import type { APIClient } from '../api/client';
+import { requireCompletedCLIRun } from '../api/cli-run';
+import { refreshPending, servedEngine } from '../explore/api';
+import { watchCacheRefresh } from '../explore/refresh-watch';
 import type {
   DomainSummary,
   ExploreCacheUnavailable,
@@ -37,7 +43,7 @@ export type LinkOutcome =
     }
   | {
       ok: false;
-      code: 'already_linked' | 'invalid' | 'error';
+      code: 'already_linked' | 'invalid' | 'error' | 'cache_unsupported' | 'cache_build_required';
       message: string;
     };
 export interface RelationshipsMergeContext {
@@ -49,6 +55,8 @@ export interface RelationshipsMergeContext {
   facet: RelationshipFacet;
   query: string;
   showAll: boolean;
+  cadence: RelationshipsController['cadence'];
+  dueWithinDays: number | null;
 }
 type ListRow = RelationshipRow | PersonSummary | DomainSummary;
 type ListRows = RelationshipRow[] | PersonSummary[] | DomainSummary[];
@@ -61,6 +69,8 @@ type ListPageRequest =
       kind: 'relationships';
       filters: ExplorePredicate['filters'];
       showAll: boolean;
+      cadence?: RelationshipsHTTPRequest['cadence'];
+      due_within_days?: number;
     }
   | {
       kind: 'people' | 'domains';
@@ -103,6 +113,8 @@ export class RelationshipsController {
   query = $state('');
   sort = $state<IdentitySearchSort>({ ...DEFAULT_IDENTITY_SORT });
   showAll = $state(false);
+  cadence = $state<NonNullable<RelationshipsHTTPRequest['cadence']> | ''>('');
+  dueWithinDays = $state<number | null>(null);
   listRows = $state<ListRows>([]);
   listLoading = $state(false);
   listLoadingMore = $state(false);
@@ -112,6 +124,7 @@ export class RelationshipsController {
   listCursor = $state<string | null>(null);
   listTotalCount = $state<number | null>(null);
   degraded = $state<ExploreCacheUnavailable | null>(null);
+  buildingCache = $state(false);
   target = $state<string | null>(null);
   /** Fingerprint of the predicate `target` was last opened with — lets a
    * caller (AppShell's URL-hydration effect) tell "this target is already
@@ -136,6 +149,8 @@ export class RelationshipsController {
   lastContactAt = $state('');
   canonicalID = $state<number | null>(null);
   identityRevision = $state<number | null>(null);
+  pendingIdentityCacheRevision = $state<number | null>(null);
+  identityCacheRefreshing = $state(false);
   activityRevision = $state(0);
   relationshipCalendar = $state<RelationshipCalendar | null>(null);
   relationshipCalendarYear = $state(new Date().getUTCFullYear());
@@ -148,6 +163,7 @@ export class RelationshipsController {
   private listAbort: AbortController | undefined;
   private cacheBuildRetry: ReturnType<typeof setTimeout> | undefined;
   private detailAbort: AbortController | undefined;
+  private stopRefreshWatch: (() => void) | undefined;
   private detailCacheBuildRetry: ReturnType<typeof setTimeout> | undefined;
   private listGeneration = 0;
   private detailGeneration = 0;
@@ -180,6 +196,8 @@ export class RelationshipsController {
       facet: this.facet,
       query: this.query,
       showAll: this.showAll,
+      cadence: this.cadence,
+      dueWithinDays: this.dueWithinDays,
     };
   }
   async reconcilePersonMerge(context: RelationshipsMergeContext): Promise<void> {
@@ -200,12 +218,46 @@ export class RelationshipsController {
       this.facet === context.facet &&
       this.query === context.query &&
       this.showAll === context.showAll &&
+      this.cadence === context.cadence &&
+      this.dueWithinDays === context.dueWithinDays &&
       predicateFingerprint(this.lastListPredicate) === context.listPredicateFingerprint
     ) {
       reloads.push(this.loadList(context.listPredicate));
     }
     await Promise.all(reloads);
     if (reopened) this.activityRevision += 1;
+  }
+  /** Stop retained list work when another endpoint or an incompatible mode owns the view. */
+  suspendList(): void {
+    this.clearCacheBuildRetry();
+    this.listAbort?.abort();
+    ++this.listGeneration;
+    this.lastListPredicate = undefined;
+    this.listPageRequest = undefined;
+    this.listCursor = null;
+    this.listTotalCount = null;
+    this.listLoading = false;
+    this.listLoadingMore = false;
+    this.listError = null;
+    this.degraded = null;
+  }
+  refreshList(): Promise<void> {
+    return this.lastListPredicate ? this.loadList(this.lastListPredicate) : Promise.resolve();
+  }
+  async buildPeopleList(): Promise<void> {
+    if (this.buildingCache) return;
+    this.buildingCache = true;
+    this.listError = null;
+    try {
+      const { data, error, response } = await buildCLICache({ full_rebuild: true }, this.client);
+      if (!response.ok) throw new Error(error?.message || 'Could not build the people list.');
+      requireCompletedCLIRun(data ?? '');
+      await this.reconcilePersonMerge(this.personMergeContextSnapshot());
+    } catch (cause) {
+      this.listError = cause instanceof Error ? cause.message : 'Could not build the people list.';
+    } finally {
+      this.buildingCache = false;
+    }
   }
   async loadList(predicate: ExplorePredicate): Promise<void> {
     this.clearCacheBuildRetry();
@@ -229,7 +281,13 @@ export class RelationshipsController {
       this.facet === 'domains'
         ? { kind: 'domains', context: contextPredicate(predicate), query, sort: { ...this.sort } }
         : query === '' && this.sort.field === 'activity_count'
-          ? { kind: 'relationships', filters: predicate.filters, showAll: this.showAll }
+          ? {
+              kind: 'relationships',
+              filters: predicate.filters,
+              showAll: this.showAll,
+              ...(this.cadence ? { cadence: this.cadence } : {}),
+              ...(this.cadence === 'due' && this.dueWithinDays !== null ? { due_within_days: this.dueWithinDays } : {}),
+            }
           : { kind: 'people', context: contextPredicate(predicate), query, sort: { ...this.sort } };
     this.listPageRequest = request;
     const signature = canonicalFingerprint(request);
@@ -297,7 +355,14 @@ export class RelationshipsController {
     const page = cursor === undefined ? {} : { cursor };
     if (request.kind === 'relationships') {
       return generatedListRelationships(
-        { filters: request.filters, show_all: request.showAll, limit: RANKED_LIST_LIMIT, ...page },
+        {
+          filters: request.filters,
+          show_all: request.showAll,
+          limit: RANKED_LIST_LIMIT,
+          ...(request.cadence ? { cadence: request.cadence } : {}),
+          ...(request.due_within_days !== undefined ? { due_within_days: request.due_within_days } : {}),
+          ...page,
+        },
         {
           ...this.client,
           signal,
@@ -329,6 +394,7 @@ export class RelationshipsController {
   ): void {
     if (signal.aborted || generation !== this.listGeneration) return;
     const { data, error, response: res } = response;
+    this.watchCacheRefresh(res);
     if (data) {
       const rows = (data.rows ?? []) as ListRow[];
       this.listRows = (append ? mergeListRows(this.listRows as ListRow[], rows) : rows) as ListRows;
@@ -440,6 +506,7 @@ export class RelationshipsController {
       const [personResponse, summaryResponse] = await Promise.all([
         generatedGetParticipant(
           { id: id },
+          undefined,
           {
             ...this.client,
             signal,
@@ -453,6 +520,7 @@ export class RelationshipsController {
           : undefined,
       ]);
       if (signal.aborted || generation !== this.detailGeneration) return null;
+      this.watchCacheRefresh(personResponse.response);
       const base = personResponse.data;
       this.personActivityCount = base?.activity_count ?? null;
       if (base) { this.firstContactAt = base.first_at ?? ''; this.lastContactAt = base.last_at ?? ''; }
@@ -492,6 +560,7 @@ export class RelationshipsController {
           : undefined,
       ]);
       if (signal.aborted || generation !== this.detailGeneration) return;
+      this.watchCacheRefresh(detailResponse.response);
       const base = detailResponse.data;
       if (base) { this.firstContactAt = base.first_at; this.lastContactAt = base.last_at; }
       const summary = summaryResponse?.data?.summary ??
@@ -649,6 +718,23 @@ export class RelationshipsController {
       return { ok: false, code: 'error', message: errorMessage(cause, 0) };
     }
   }
+  async refreshIdentityCache(): Promise<LinkOutcome> {
+    this.identityCacheRefreshing = true;
+    try {
+      return await this.applyLinkResponse(await generatedRefreshIdentityCache(this.client), true);
+    } catch (cause: unknown) {
+      return { ok: false, code: 'error', message: errorMessage(cause, 0) };
+    } finally {
+      this.identityCacheRefreshing = false;
+    }
+  }
+  recordIdentityCacheState(revision: number, state: 'ready' | 'stale'): void {
+    if (state === 'stale') {
+      this.pendingIdentityCacheRevision = Math.max(this.pendingIdentityCacheRevision ?? revision, revision);
+    } else {
+      if (this.pendingIdentityCacheRevision !== null && revision >= this.pendingIdentityCacheRevision) this.pendingIdentityCacheRevision = null;
+    }
+  }
   private async applyLinkResponse(response: {
     data?: {
       identity_revision: number;
@@ -656,9 +742,11 @@ export class RelationshipsController {
     };
     error?: unknown;
     response: Response;
-  }): Promise<LinkOutcome> {
+  }, force = false): Promise<LinkOutcome> {
     const { data, error, response: res } = response;
     if (data) {
+      this.recordIdentityCacheState(data.identity_revision, data.cache_state);
+      if (force) this.relationshipCalendarCache.clear();
       // A null identityRevision means no identity revision was loaded, so
       // there is nothing to compare against — treat that as "changed" and
       // refresh anyway rather than silently skipping the reopen. The ranked
@@ -680,9 +768,10 @@ export class RelationshipsController {
     if (res.status === 409 && isErrorCode(error, 'already_linked'))
       return { ok: false, code: 'already_linked', message };
     if (res.status === 400) return { ok: false, code: 'invalid', message };
-    return { ok: false, code: 'error', message };
+    return { ok: false, code: isErrorCode(error, 'identity_cache_unsupported') ? 'cache_unsupported' : isErrorCode(error, 'identity_cache_build_required') ? 'cache_build_required' : 'error', message };
   }
   destroy(): void {
+    this.stopRefreshWatch?.();
     this.clearCacheBuildRetry();
     this.clearDetailCacheBuildRetry();
     this.listAbort?.abort();
@@ -701,6 +790,16 @@ export class RelationshipsController {
     this.relationshipCalendarCacheRevision = null;
     this.relationshipCalendarIdentityRevision = null;
     this.relationshipCalendarRestarted = restarted;
+  }
+  /** While the daemon still prepares its cache, the list and the open target
+   * may be replaced by the cache that finishes. Reload both once the refresh
+   * ends or the engine serving them changes. */
+  private watchCacheRefresh(response: Response): void {
+    if (this.stopRefreshWatch || response.status === 503 || !refreshPending(response)) return;
+    this.stopRefreshWatch = watchCacheRefresh(this.client, servedEngine(response), async () => {
+      this.stopRefreshWatch = undefined;
+      await this.reconcilePersonMerge(this.personMergeContextSnapshot());
+    });
   }
   private clearCacheBuildRetry(): void {
     if (this.cacheBuildRetry === undefined) return;

@@ -168,7 +168,7 @@ func TestEmailWorkMembersRejectsLiveDeletedOrReusedAnchors(t *testing.T) {
 	for i := 1; i <= 3; i++ {
 		source, err := st.GetOrCreateSource("gmail", fmt.Sprintf("owner-%d@example.test", i))
 		requirements.NoError(err)
-		conversation, err := st.EnsureConversation(source.ID, "qa-live", "[QA] Live identity")
+		conversation, err := st.EnsureConversation(t.Context(), source.ID, "qa-live", "[QA] Live identity")
 		requirements.NoError(err)
 		id, err := st.PersistMessage(&store.MessagePersistData{Message: &store.Message{SourceID: source.ID, ConversationID: conversation, SourceMessageID: fmt.Sprintf("msg%d", i), MessageType: "email"}, RawMIME: []byte(fmt.Sprintf("Message-ID: <message-%d@example.test>\r\n\r\n[QA]", i))})
 		requirements.NoError(err)
@@ -185,7 +185,7 @@ func TestEmailWorkMembersRejectsLiveDeletedOrReusedAnchors(t *testing.T) {
 	requirements.NoError(err)
 	source, err := st.GetSourceByID(3)
 	requirements.NoError(err)
-	conversation, err := st.EnsureConversation(source.ID, "new-live", "[QA] Unrelated replacement")
+	conversation, err := st.EnsureConversation(t.Context(), source.ID, "new-live", "[QA] Unrelated replacement")
 	requirements.NoError(err)
 	id, err := st.PersistMessage(&store.MessagePersistData{Message: &store.Message{SourceID: source.ID, ConversationID: conversation, SourceMessageID: "replacement", MessageType: "email"}, RawMIME: []byte("Message-ID: <unrelated@example.test>\r\n\r\n[QA]")})
 	requirements.NoError(err)

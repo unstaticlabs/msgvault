@@ -13,6 +13,7 @@ import (
 	"github.com/doordash-oss/oapi-codegen-dd/v3/pkg/runtime"
 	"go.kenn.io/msgvault/internal/apiprotocol"
 	"go.kenn.io/msgvault/internal/authz"
+	"go.kenn.io/msgvault/internal/httpretry"
 	apiclient "go.kenn.io/msgvault/pkg/client"
 	"go.kenn.io/msgvault/pkg/client/generated"
 	"go.opentelemetry.io/otel/propagation"
@@ -32,15 +33,23 @@ const (
 
 // Config holds configuration for creating a daemon HTTP client.
 type Config struct {
-	URL              string
-	APIKey           string
-	AgentToken       string
+	URL        string
+	APIKey     string
+	AgentToken string
+	// Credential returns the bearer for each request, such as one a credential
+	// helper issued. It excludes APIKey and AgentToken, and the client then
+	// refuses redirects so the bearer reaches only URL.
+	Credential       func(context.Context) (string, error)
 	LocalDaemonToken string
 	AllowInsecure    bool
 	Timeout          time.Duration
-	HTTPClient       *http.Client
-	Context          context.Context
-	RequestMode      RequestMode
+	// BusyWaitLimit bounds retries on daemon operation_in_progress responses for
+	// non-streaming requests. Zero uses the default ceiling; a negative duration
+	// disables retries so callers receive OperationInProgressError immediately.
+	BusyWaitLimit time.Duration
+	HTTPClient    *http.Client
+	Context       context.Context
+	RequestMode   RequestMode
 }
 
 // Client provides HTTP access to a local or configured remote msgvault daemon.
@@ -48,9 +57,11 @@ type Client struct {
 	baseURL          string
 	apiKey           string
 	agentToken       string
+	credential       func(context.Context) (string, error)
 	httpClient       *http.Client
 	typedClient      *apiclient.Client
 	busyNotify       func(message string)
+	busyWaitLimit    time.Duration
 	rootContext      context.Context
 	requestMode      RequestMode
 	localDaemonToken string
@@ -63,8 +74,20 @@ func (c *Client) SetBusyNotifier(f func(message string)) {
 	c.busyNotify = f
 }
 
+// SetBusyWaitLimit sets the maximum time non-streaming requests spend retrying
+// daemon operation_in_progress responses. A negative duration disables busy
+// retries so callers receive OperationInProgressError immediately; zero uses
+// the default ceiling.
+func (c *Client) SetBusyWaitLimit(limit time.Duration) {
+	c.busyWaitLimit = limit
+}
+
 // operationBusyRetryDelay is variable only so tests can shorten it.
 var operationBusyRetryDelay = time.Second
+
+// operationBusyWaitLimit bounds how long non-streaming requests retry when
+// another operation holds the daemon gate. Variable only so tests can shorten it.
+var operationBusyWaitLimit = time.Minute
 
 const operationBusyNotifyEvery = 30 * time.Second
 
@@ -96,6 +119,9 @@ func New(cfg Config) (*Client, error) {
 	}
 	if cfg.APIKey != "" && cfg.AgentToken != "" {
 		return nil, errors.New("APIKey and AgentToken are mutually exclusive")
+	}
+	if cfg.Credential != nil && (cfg.APIKey != "" || cfg.AgentToken != "") {
+		return nil, errors.New("a credential excludes APIKey and AgentToken")
 	}
 
 	parsedURL, err := url.Parse(cfg.URL)
@@ -149,12 +175,19 @@ func New(cfg Config) (*Client, error) {
 			return errors.New("agent token client does not follow redirects")
 		}
 	}
+	if cfg.Credential != nil {
+		httpClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+			return errors.New("credential helper client does not follow redirects")
+		}
+	}
 
 	c := &Client{
 		baseURL:          strings.TrimSuffix(cfg.URL, "/"),
 		apiKey:           cfg.APIKey,
 		agentToken:       cfg.AgentToken,
+		credential:       cfg.Credential,
 		httpClient:       httpClient,
+		busyWaitLimit:    cfg.BusyWaitLimit,
 		rootContext:      rootContext,
 		requestMode:      cfg.RequestMode,
 		localDaemonToken: cfg.LocalDaemonToken,
@@ -215,8 +248,9 @@ func (c *Client) GeneratedClient() (*apiclient.Client, error) {
 		runtime.WithHTTPClient(httpDoer{
 			client:      c.httpClient,
 			rootContext: c.requestContext(),
+			credential:  c.credential,
 		}),
-		runtime.WithRequestEditorFn(requestEditor(c.apiKey, c.agentToken, c.requestMode, c.localDaemonToken)),
+		runtime.WithRequestEditorFn(requestEditor(c.apiKey, c.agentToken, c.credential, c.requestMode, c.localDaemonToken)),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create generated API client: %w", err)
@@ -234,6 +268,11 @@ func (c *Client) DoGeneratedRequestWithContext(
 	options runtime.RequestOptions,
 ) (*http.Response, error) {
 	return c.doGeneratedRequestWithHTTPClient(ctx, method, path, options, c.httpClient, maxErrorBodyBytes)
+}
+
+// DoGeneratedAttributeWriteWithContext allows larger conflict responses for attribute writes.
+func (c *Client) DoGeneratedAttributeWriteWithContext(ctx context.Context, method, path string, options runtime.RequestOptions) (*http.Response, error) {
+	return c.doGeneratedRequestWithHTTPClient(ctx, method, path, options, c.httpClient, 1<<20)
 }
 
 // DoGeneratedStreamingRequestWithContext is like DoGeneratedRequestWithContext
@@ -277,7 +316,7 @@ func (c *Client) doGeneratedRequestWithHTTPClient(
 	if httpClient == nil {
 		httpClient = http.DefaultClient
 	}
-	resp, err := doRequestWithRootContext(c.requestContext(), httpClient, req, errorBodyLimit)
+	resp, err := doRequestWithRootContext(c.requestContext(), httpClient, req, errorBodyLimit, c.credential)
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
@@ -296,6 +335,7 @@ func httpClientWithoutTimeout(client *http.Client) *http.Client {
 type httpDoer struct {
 	client      *http.Client
 	rootContext context.Context
+	credential  func(context.Context) (string, error)
 }
 
 func (d httpDoer) Do(ctx context.Context, req *http.Request) (*http.Response, error) {
@@ -306,51 +346,126 @@ func (d httpDoer) Do(ctx context.Context, req *http.Request) (*http.Response, er
 	if ctx != nil {
 		req = req.WithContext(ctx)
 	}
-	return doRequestWithRootContext(d.rootContext, client, req, maxErrorBodyBytes)
+	return doRequestWithRootContext(d.rootContext, client, req, maxErrorBodyBytes, d.credential)
 }
+
+const (
+	rateLimitRetryMaxElapsed  = time.Minute
+	rateLimitRetryMaxAttempts = 60
+)
 
 func doRequestWithRootContext(
 	rootContext context.Context,
 	client *http.Client,
 	req *http.Request,
 	errorBodyLimit int64,
+	credential func(context.Context) (string, error),
 ) (*http.Response, error) {
 	requestContext := req.Context()
+	var (
+		mergedCtx            context.Context
+		stopRootCancellation func() bool
+		cancelMerged         context.CancelCauseFunc
+	)
 	switch {
 	case rootContext == nil || rootContext.Done() == nil:
 		// The per-call context remains the only cancellation source.
+		mergedCtx = requestContext
 	case requestContext.Done() == nil:
+		mergedCtx = rootContext
 		req = req.WithContext(rootContext)
 	default:
-		mergedContext, cancel := context.WithCancelCause(requestContext)
-		stopRootCancellation := context.AfterFunc(rootContext, func() {
-			cancel(context.Cause(rootContext))
+		mergedCtx, cancelMerged = context.WithCancelCause(requestContext)
+		stopRootCancellation = context.AfterFunc(rootContext, func() {
+			cancelMerged(context.Cause(rootContext))
 		})
-		req = req.WithContext(mergedContext)
+		req = req.WithContext(mergedCtx)
+	}
+	cleanupMerged := func() {
+		if stopRootCancellation != nil {
+			stopRootCancellation()
+			cancelMerged(nil)
+		}
+	}
 
+	canRetry := req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
+	start := time.Now()
+	attemptReq := req
+
+	for attempt := 0; ; attempt++ {
 		// #nosec G704 -- daemonclient intentionally sends requests to the
 		// caller-resolved msgvault daemon URL after New validates the scheme.
-		resp, err := client.Do(req)
+		resp, err := client.Do(attemptReq)
 		if err != nil {
-			stopRootCancellation()
-			cancel(nil)
+			cleanupMerged()
 			return nil, err
 		}
-		resp.Body = &cancelOnCloseBody{
-			ReadCloser:           resp.Body,
-			stopRootCancellation: stopRootCancellation,
-			cancel:               cancel,
+		if resp.StatusCode == http.StatusTooManyRequests && canRetry && attempt < rateLimitRetryMaxAttempts {
+			if delay, ok := httpretry.ParseRetryAfter(resp.Header.Get("Retry-After"), 0, time.Now()); ok {
+				if time.Since(start)+delay <= rateLimitRetryMaxElapsed {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+					_ = resp.Body.Close()
+					if err := waitRetryAfter(mergedCtx, delay); err != nil {
+						cleanupMerged()
+						return nil, err
+					}
+					nextReq, err := cloneRetryRequest(mergedCtx, req, credential)
+					if err != nil {
+						cleanupMerged()
+						return nil, err
+					}
+					attemptReq = nextReq
+					continue
+				}
+			}
+		}
+
+		if stopRootCancellation != nil {
+			resp.Body = &cancelOnCloseBody{
+				ReadCloser:           resp.Body,
+				stopRootCancellation: stopRootCancellation,
+				cancel:               cancelMerged,
+			}
 		}
 		return boundErrorBody(resp, errorBodyLimit), nil
 	}
+}
 
-	// #nosec G704 -- daemonclient intentionally sends requests to the
-	// caller-resolved msgvault daemon URL after New validates the scheme.
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
+func waitRetryAfter(ctx context.Context, delay time.Duration) error {
+	if delay <= 0 {
+		return ctx.Err()
 	}
-	return boundErrorBody(resp, errorBodyLimit), nil
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func cloneRetryRequest(
+	ctx context.Context,
+	req *http.Request,
+	credential func(context.Context) (string, error),
+) (*http.Request, error) {
+	clone := req.Clone(ctx)
+	if credential != nil {
+		bearer, err := credential(ctx)
+		if err != nil {
+			return nil, err
+		}
+		clone.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	if req.Body != nil && req.Body != http.NoBody {
+		body, err := req.GetBody()
+		if err != nil {
+			return nil, err
+		}
+		clone.Body = body
+	}
+	return clone, nil
 }
 
 const maxErrorBodyBytes = 64 << 10
@@ -401,9 +516,15 @@ func (b *cancelOnCloseBody) Close() error {
 
 type grantDecisionContextKey struct{}
 
-func requestEditor(apiKey, agentToken string, mode RequestMode, localDaemonToken string) apiclient.RequestEditorFn {
+func requestEditor(apiKey, agentToken string, credential func(context.Context) (string, error), mode RequestMode, localDaemonToken string) apiclient.RequestEditorFn {
 	return func(ctx context.Context, req *http.Request) error {
-		if agentToken != "" {
+		if credential != nil {
+			bearer, err := credential(ctx)
+			if err != nil {
+				return err
+			}
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		} else if agentToken != "" {
 			// #nosec G101 -- this is a header value set from the configured agent
 			// token, not a hardcoded credential.
 			req.Header.Set(apiprotocol.AgentTokenHeader, agentToken)

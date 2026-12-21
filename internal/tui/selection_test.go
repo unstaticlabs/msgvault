@@ -424,6 +424,7 @@ func TestUppercaseDReportsNoMatchingDeletableMessages(t *testing.T) {
 
 	assertModal(t, model, modalDeleteResult)
 	assert.Contains(t, model.modalResult, "no deletable messages match the current filter or search")
+	assert.NotContains(t, stripANSI(model.renderDeleteResultModal()), "[r] Retry")
 }
 
 func TestAllMatchesManifestRecordsMatchScopeInsteadOfStaleSelection(t *testing.T) {
@@ -519,7 +520,7 @@ func TestBulkDeletionResolutionBlocksMessageListActions(t *testing.T) {
 	}
 
 	canceled := make(chan struct{})
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	model.deletionCancel = func() {
 		cancel()
 		close(canceled)
@@ -563,7 +564,7 @@ func TestBulkDeletionResolutionBlocksAndCancelsAggregateActions(t *testing.T) {
 	assert.Nil(cmd)
 
 	canceled := make(chan struct{})
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	model.deletionCancel = func() {
 		cancel()
 		close(canceled)

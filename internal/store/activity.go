@@ -280,6 +280,33 @@ func activityWatermark(ctx context.Context, queryer contextRowQuerier) (int64, e
 	return parsed, nil
 }
 
+// ActivityProjectionPendingContext reports queued or unscanned messages that
+// the projector has not consumed yet.
+func (s *Store) ActivityProjectionPendingContext(ctx context.Context) (bool, error) {
+	watermark, err := s.ActivityWatermarkContext(ctx)
+	if err != nil {
+		return false, err
+	}
+	var pending bool
+	scope, scopeArgs := sourceScopeClause(ctx, "m.source_id")
+	incoming, incomingArgs := s.incomingScopeClause(ctx, "m.id", "m.source_id")
+	filter := scope + incoming
+	args := append(append([]any{}, scopeArgs...), incomingArgs...)
+	args = append(args, scopeArgs...)
+	args = append(args, incomingArgs...)
+	args = append(args, watermark)
+	args = append(args, scopeArgs...)
+	args = append(args, incomingArgs...)
+	if err := s.db.QueryRowContext(ctx, s.dialect.Rebind(`
+		SELECT EXISTS (SELECT 1 FROM activity_projection_queue q JOIN messages m ON m.id = q.message_id WHERE q.revision > q.processed_revision`+filter+`)
+		    OR EXISTS (SELECT 1 FROM activity_projection_conversation_queue q JOIN messages m ON m.conversation_id = q.conversation_id WHERE m.id > q.after_message_id`+filter+`)
+		    OR EXISTS (SELECT 1 FROM messages m WHERE m.id > ?`+filter+`)
+	`), args...).Scan(&pending); err != nil {
+		return false, fmt.Errorf("check pending activity projection: %w", err)
+	}
+	return pending, nil
+}
+
 func (s *Store) SetActivityWatermarkContext(ctx context.Context, messageID int64) error {
 	if messageID < 0 {
 		return fmt.Errorf("%w: watermark must be non-negative", ErrInvalidActivity)
@@ -790,11 +817,11 @@ func (s *Store) CompareAndSetActivityReconciledRevisionsContext(
 		if err := s.lockIdentityMutationTxContext(ctx, tx); err != nil {
 			return err
 		}
-		identity, err := s.currentIdentityRevisionTx(tx)
+		identity, err := s.currentIdentityRevisionTxContext(ctx, tx)
 		if err != nil {
 			return err
 		}
-		account, err := readAccountIdentityRevision(tx)
+		account, err := readAccountIdentityRevision(boundQuerier{ctx: ctx, q: tx})
 		if err != nil {
 			return err
 		}
@@ -836,6 +863,11 @@ type ContactState struct {
 	CadenceStatus       string          `json:"cadence_status"`
 	Stale               bool            `json:"stale"`
 	ComputedAt          time.Time       `json:"computed_at"`
+
+	FirstSeenAt      *time.Time              `json:"first_seen_at,omitempty"`
+	FirstSeenRef     string                  `json:"first_seen_ref,omitempty"`
+	FirstContactKind FirstContactKind        `json:"first_contact_kind,omitempty"`
+	Introducer       *FirstContactIntroducer `json:"introducer,omitzero" nullable:"false"`
 }
 
 func (s *Store) ContactRevisionsContext(
@@ -940,33 +972,28 @@ func (s *Store) StaleContactStatePersonsContext(
 		if err := s.lockIdentityMutationTxContext(ctx, tx); err != nil {
 			return err
 		}
-		identityRevision, err := s.currentIdentityRevisionTx(tx)
+		identityRevision, err := s.currentIdentityRevisionTxContext(ctx, tx)
 		if err != nil {
 			return err
 		}
-		accountRevision, err := readAccountIdentityRevision(tx)
+		accountRevision, err := readAccountIdentityRevision(boundQuerier{ctx: ctx, q: tx})
 		if err != nil {
 			return err
 		}
+		// Walk people in ID order so LIMIT can stop the scan. Only people
+		// without state need a probe for eligible direct evidence.
 		rows, err := tx.QueryContext(ctx, `
-			SELECT person_id
-			FROM (
-				SELECT person_id
-				FROM person_contact_state
-				WHERE dirty_at IS NOT NULL
-				   OR identity_revision <> ?
-				   OR account_identity_revision <> ?
-				UNION
-				SELECT aep.person_id
-				FROM activity_event_persons aep
-				WHERE aep.evidence = 'direct'
-				  AND NOT EXISTS (
-					SELECT 1
-					FROM person_contact_state pcs
-					WHERE pcs.person_id = aep.person_id
-				  )
-			) stale
-			ORDER BY person_id
+			SELECT p.id
+			FROM persons p LEFT JOIN person_contact_state pcs ON pcs.person_id = p.id
+			WHERE pcs.dirty_at IS NOT NULL
+			   OR pcs.identity_revision <> ?
+			   OR pcs.account_identity_revision <> ?
+			   OR (pcs.person_id IS NULL AND EXISTS (
+					SELECT 1 FROM activity_event_persons aep
+					WHERE aep.person_id = p.id AND aep.evidence = 'direct'
+					  AND `+FullActivityEventWhere("aep")+`
+			   ))
+			ORDER BY p.id
 			LIMIT ?
 		`, identityRevision, accountRevision, limit)
 		if err != nil {
@@ -1230,11 +1257,11 @@ func (s *Store) projectActivityBatchOnce(
 		if err := s.lockIdentityMutationTxContext(ctx, tx); err != nil {
 			return err
 		}
-		currentIdentity, err := s.currentIdentityRevisionTx(tx)
+		currentIdentity, err := s.currentIdentityRevisionTxContext(ctx, tx)
 		if err != nil {
 			return err
 		}
-		currentAccount, err := readAccountIdentityRevision(tx)
+		currentAccount, err := readAccountIdentityRevision(boundQuerier{ctx: ctx, q: tx})
 		if err != nil {
 			return err
 		}
@@ -1782,6 +1809,13 @@ func sortedInt64Set(values map[int64]struct{}) []int64 {
 // so no two of them interleave chunk acquisition.
 const activityContactLockChunk = 500
 
+func (s *Store) activityContactLockChunkSize() int {
+	if s.activityContactLockChunkOverride > 0 {
+		return s.activityContactLockChunkOverride
+	}
+	return activityContactLockChunk
+}
+
 func (s *Store) lockActivityContactPersonsTx(
 	ctx context.Context,
 	tx *loggedTx,
@@ -1792,9 +1826,10 @@ func (s *Store) lockActivityContactPersonsTx(
 	}
 	sorted := slices.Clone(personIDs)
 	slices.Sort(sorted)
+	chunkSize := s.activityContactLockChunkSize()
 
-	for start := 0; start < len(sorted); start += activityContactLockChunk {
-		chunk := sorted[start:min(start+activityContactLockChunk, len(sorted))]
+	for start := 0; start < len(sorted); start += chunkSize {
+		chunk := sorted[start:min(start+chunkSize, len(sorted))]
 		if err := s.lockRowsTx(ctx, tx, `
 			SELECT message_id, person_id
 			FROM activity_event_persons
@@ -1805,8 +1840,8 @@ func (s *Store) lockActivityContactPersonsTx(
 			return err
 		}
 	}
-	for start := 0; start < len(sorted); start += activityContactLockChunk {
-		chunk := sorted[start:min(start+activityContactLockChunk, len(sorted))]
+	for start := 0; start < len(sorted); start += chunkSize {
+		chunk := sorted[start:min(start+chunkSize, len(sorted))]
 		if err := s.lockRowsTx(ctx, tx, `
 			SELECT person_id
 			FROM person_contact_state
@@ -2105,11 +2140,11 @@ func (s *Store) RecomputeContactStateContext(
 		if err := s.lockIdentityMutationTxContext(ctx, tx); err != nil {
 			return err
 		}
-		identity, err := s.currentIdentityRevisionTx(tx)
+		identity, err := s.currentIdentityRevisionTxContext(ctx, tx)
 		if err != nil {
 			return err
 		}
-		account, err := readAccountIdentityRevision(tx)
+		account, err := readAccountIdentityRevision(boundQuerier{ctx: ctx, q: tx})
 		if err != nil {
 			return err
 		}
@@ -2190,7 +2225,8 @@ func (s *Store) recomputeContactStateTx(
 		       ae.owner_source_id, ae.owner_address
 		FROM activity_event_persons aep
 		JOIN activity_events ae ON ae.message_id = aep.message_id
-		WHERE aep.person_id = ? AND aep.evidence = 'direct'
+		JOIN messages m ON m.id = ae.message_id
+		WHERE aep.person_id = ? AND aep.evidence = 'direct' AND `+FullMessageWhere("m")+`
 		ORDER BY ae.occurred_at, ae.message_id
 	`, personID)
 	if err != nil {
@@ -2523,7 +2559,10 @@ func (s *Store) ContactStateContext(
 	err := s.withReadSnapshotContext(ctx, func(tx *loggedTx) error {
 		var err error
 		state, err = s.contactStateTxContext(ctx, tx, personID, now)
-		return err
+		if err != nil {
+			return err
+		}
+		return s.populateFirstContactTx(ctx, tx, &state)
 	})
 	if err != nil {
 		return ContactState{}, err

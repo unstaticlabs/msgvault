@@ -92,6 +92,40 @@ func (s *Server) SetVisualOperations(
 	s.vectorMu.Unlock()
 }
 
+func (s *Server) vectorComponentsInstalledLocked() bool {
+	return s.hybridEngine != nil ||
+		s.backend != nil ||
+		s.personSearchEngine != nil ||
+		s.visualSearch != nil ||
+		s.vectorStaleLatch
+}
+
+// SetVectorInitializing marks the vector subsystem as initializing before any
+// vector or visual components are installed. It is a no-op once vector
+// components are installed or scope drift is latched, so an active or latched
+// server is never demoted.
+func (s *Server) SetVectorInitializing() {
+	s.setPreComponentStatus(VectorStatusInitializing)
+}
+
+// SetVectorDisabled marks the vector subsystem as disabled before any vector
+// or visual components are installed. It is a no-op once vector components are
+// installed or scope drift is latched, so an active or latched server is never
+// demoted.
+func (s *Server) SetVectorDisabled() {
+	s.setPreComponentStatus(VectorStatusDisabled)
+}
+
+func (s *Server) setPreComponentStatus(status VectorStatus) {
+	s.vectorMu.Lock()
+	defer s.vectorMu.Unlock()
+	if s.vectorComponentsInstalledLocked() {
+		return
+	}
+	s.vectorStatus = status
+	s.vectorErr = ""
+}
+
 // SetVectorInitError marks the vector subsystem as failed. The daemon keeps
 // serving; vector endpoints return 503 carrying the message. Calling with a
 // nil error is a programmer error — there is nothing to report — and is a
@@ -424,10 +458,87 @@ func (s *Server) vectorHealthPublic() *VectorHealth {
 	return health
 }
 
+type publishedVectorConfigKey struct{}
+type explicitVectorConfigKey struct{}
+
+// WithPublishedVectorConfig carries the running text vector recipe into store
+// calls, which otherwise see the daemon's startup configuration.
+func (s *Server) WithPublishedVectorConfig(ctx context.Context) context.Context {
+	_, backend, cfg := s.vectorComponents()
+	if backend == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, publishedVectorConfigKey{}, cfg)
+}
+
+// WithVectorConfig supplies an explicit text vector recipe to a managed command.
+func WithVectorConfig(ctx context.Context, cfg vector.Config) context.Context {
+	ctx = context.WithValue(ctx, publishedVectorConfigKey{}, cfg)
+	return context.WithValue(ctx, explicitVectorConfigKey{}, true)
+}
+
+type beforeActivationKey struct{}
+type beforeGenerationKey struct{}
+
+// WithBeforeGeneration checks a managed build after it acquires exclusive access.
+func WithBeforeGeneration(ctx context.Context, before func(context.Context, vector.Backend) error) context.Context {
+	return context.WithValue(ctx, beforeGenerationKey{}, before)
+}
+
+// BeforeGeneration returns the check registered for generation selection.
+func BeforeGeneration(ctx context.Context) func(context.Context, vector.Backend) error {
+	before, _ := ctx.Value(beforeGenerationKey{}).(func(context.Context, vector.Backend) error)
+	return before
+}
+
+// WithBeforeActivation registers a step a managed build runs just before it
+// activates its index. An error from it stops the activation.
+func WithBeforeActivation(ctx context.Context, before func(context.Context) error) context.Context {
+	return context.WithValue(ctx, beforeActivationKey{}, before)
+}
+
+// BeforeActivation returns the step registered by WithBeforeActivation, if any.
+func BeforeActivation(ctx context.Context) func(context.Context) error {
+	before, _ := ctx.Value(beforeActivationKey{}).(func(context.Context) error)
+	return before
+}
+
+// ExplicitVectorConfig reports whether a managed command supplied a candidate recipe.
+func ExplicitVectorConfig(ctx context.Context) bool {
+	explicit, _ := ctx.Value(explicitVectorConfigKey{}).(bool)
+	return explicit
+}
+
+// PublishedVectorConfig reports the text vector recipe the serving daemon
+// published for this request, if any.
+func PublishedVectorConfig(ctx context.Context) (vector.Config, bool) {
+	cfg, ok := ctx.Value(publishedVectorConfigKey{}).(vector.Config)
+	return cfg, ok
+}
+
 func (s *Server) vectorComponents() (*hybrid.Engine, vector.Backend, vector.Config) {
 	s.vectorMu.RLock()
 	defer s.vectorMu.RUnlock()
 	return s.hybridEngine, s.backend, s.vectorCfg
+}
+
+func (s *Server) vectorSearchState() (*hybrid.Engine, vector.Backend, vector.Config, VectorStatus) {
+	s.vectorMu.RLock()
+	defer s.vectorMu.RUnlock()
+	return s.hybridEngine, s.backend, s.vectorCfg, s.vectorStatus
+}
+
+func vectorUnavailableFallbackReason(status VectorStatus) string {
+	switch status {
+	case VectorStatusInitializing:
+		return "vector_initializing"
+	case VectorStatusError:
+		return "vector_init_failed"
+	case VectorStatusStale:
+		return "index_stale"
+	default:
+		return "vector_not_enabled"
+	}
 }
 
 func (s *Server) personSearchComponent() PersonSearchEngine {

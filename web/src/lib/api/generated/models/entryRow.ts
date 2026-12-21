@@ -12,10 +12,12 @@ export interface EntryRow {
   attachment_size: number;
   conversation_id?: number;
   conversation_type: string;
+  counterpart_label?: string;
   counterpart_participant_id?: number;
   deleted_from_source: boolean;
   email_work?: EmailWorkSummary;
   has_attachments: boolean;
+  /** Provider Inbox membership last observed by sync; missing observations are unknown. */
   inbox_state?: EntryRowInboxState;
   key: string;
   kind: string;
@@ -28,7 +30,9 @@ export interface EntryRow {
   participant_ids?: number[];
   participant_labels?: string[];
   preview: string;
+  /** Provider read status last observed by sync; separate from msgvault local read state. */
   read_state?: EntryRowReadState;
+  sender_label?: string;
   source_id: number;
   source_identifier: string;
   source_type: string;

@@ -101,7 +101,7 @@
     <p class="state" role="status">No user has signed in yet.</p>
   {:else}
     <div class="table-scroll">
-      <Table ariaLabel="User access" class="users-table" zebra={false} unsorted>
+      <Table aria-label="User access" class="users-table" zebra={false} unsorted>
         {#snippet header()}
           <TableHeaderCell label="User" />
           <TableHeaderCell label="Role" />

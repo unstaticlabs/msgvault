@@ -46,9 +46,9 @@ func TestExecutableStateRejectsWhatTheStoreWouldNotPersist(t *testing.T) {
 	}{
 		{
 			name:    "unsupported schema version",
-			view:    store.SavedView{ID: 1, SchemaVersion: 3, CanonicalState: json.RawMessage(`{}`)},
+			view:    store.SavedView{ID: 1, SchemaVersion: 4, CanonicalState: json.RawMessage(`{}`)},
 			wantErr: store.ErrSavedViewUnsupportedSchemaVersion,
-			message: "schema version 3",
+			message: "schema version 4",
 		},
 		{
 			name:    "malformed state",
@@ -75,9 +75,9 @@ func TestExecutableStateRejectsWhatTheStoreWouldNotPersist(t *testing.T) {
 			// reach Explore, so the store's own validator runs on read too.
 			name: "definition outside the store vocabulary",
 			view: store.SavedView{ID: 3, SchemaVersion: 1, CanonicalState: json.RawMessage(
-				`{"sort":[{"field":"occurred_at","direction":"asc"}]}`)},
+				`{"sort":[{"field":"size","direction":"asc"}]}`)},
 			wantErr: store.ErrSavedViewInvalidState,
-			message: "saved view 3: invalid saved view canonical state: sort[0] must be occurred_at desc",
+			message: "saved view 3: invalid saved view canonical state: sort[0] must be occurred_at desc or asc",
 		},
 	}
 	for _, tc := range cases {
@@ -134,9 +134,9 @@ func TestExecutableStateRejectsNonExecutableDefinitions(t *testing.T) {
 	}{
 		{
 			name:    "unsupported schema version",
-			view:    store.SavedView{ID: 1, SchemaVersion: 3, CanonicalState: json.RawMessage(`{}`)},
+			view:    store.SavedView{ID: 1, SchemaVersion: 4, CanonicalState: json.RawMessage(`{}`)},
 			wantErr: store.ErrSavedViewUnsupportedSchemaVersion,
-			message: "schema version 3",
+			message: "schema version 4",
 		},
 		{
 			name:    "malformed state",
@@ -149,7 +149,7 @@ func TestExecutableStateRejectsNonExecutableDefinitions(t *testing.T) {
 			view: store.SavedView{ID: 3, SchemaVersion: 1, CanonicalState: json.RawMessage(
 				`{"filters":[{"field":"not_supported","operator":"eq","values":["x"]}]}`)},
 			wantErr: store.ErrSavedViewInvalidState,
-			message: `filters[0].field "not_supported" is not executable`,
+			message: `filters[0].field "not_supported" is not a supported filter dimension`,
 		},
 		{
 			name: "unsupported operator",
@@ -182,13 +182,6 @@ func TestExecutableStateRejectsNonExecutableDefinitions(t *testing.T) {
 			view:    store.SavedView{ID: 8, SchemaVersion: 1, CanonicalState: json.RawMessage(`{"presentation":"map"}`)},
 			wantErr: store.ErrSavedViewInvalidState,
 			message: `presentation "map" is not supported`,
-		},
-		{
-			name: "ascending sort",
-			view: store.SavedView{ID: 9, SchemaVersion: 1, CanonicalState: json.RawMessage(
-				`{"sort":[{"field":"occurred_at","direction":"asc"}]}`)},
-			wantErr: store.ErrSavedViewInvalidState,
-			message: "sort[0] must be occurred_at desc",
 		},
 		{
 			name:    "unknown column",

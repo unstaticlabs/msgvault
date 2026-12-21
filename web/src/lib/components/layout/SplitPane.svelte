@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { SplitResizeHandle, type SplitResizeEvent } from '@kenn-io/kit-ui';
+  import { overlayScrollbars, SplitResizeHandle, type SplitResizeEvent } from '@kenn-io/kit-ui';
   import { untrack, type Snippet } from 'svelte';
   import { splitHandleSize } from './split-handle';
+  import { savedSplitSize } from './split-size.svelte';
 
   interface Props {
     ariaLabel: string;
@@ -52,28 +53,7 @@
   const minSized = $derived(vertical ? minSecondary ?? 160 : minPrimary);
   const minOther = $derived(vertical ? minPrimary : minSecondary ?? 320);
 
-  function readStoredSize(): number | undefined {
-    try {
-      const storage = globalThis.localStorage;
-      if (typeof storage === 'undefined') return undefined;
-      const stored = storage.getItem(storageKey);
-      if (stored === null) return undefined;
-      const parsed = Number(stored);
-      return Number.isFinite(parsed) ? parsed : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
-  function persistSize(size: number): void {
-    try {
-      const storage = globalThis.localStorage;
-      if (typeof storage === 'undefined') return;
-      storage.setItem(storageKey, String(size));
-    } catch {
-      // Storage can be unavailable without making the layout unusable.
-    }
-  }
+  let savedSize = untrack(() => savedSplitSize(storageKey));
 
   let host = $state<HTMLDivElement>();
   let sizedSize = $state(untrack(() => initialSize));
@@ -99,7 +79,7 @@
     sizedSize = next;
     if (persist) {
       userSized = true;
-      persistSize(next);
+      savedSize.set(next);
     }
     onSizeChange?.(next);
   }
@@ -111,11 +91,7 @@
   /** Double-clicking the handle returns to the default size and forgets the
    * persisted value, so the pane follows defaults again on future mounts. */
   function resetSize(): void {
-    try {
-      globalThis.localStorage?.removeItem(storageKey);
-    } catch {
-      // Storage can be unavailable without making the layout unusable.
-    }
+    savedSize.reset();
     userSized = false;
     if (initialFraction !== undefined && available > 0) {
       setSize(Math.round(available * initialFraction), false);
@@ -138,9 +114,11 @@
     const target = host;
     void orientation;
     void storageKey;
+    void collapsed;
     if (!target) return;
     untrack(() => {
-      const stored = readStoredSize();
+      savedSize = savedSplitSize(storageKey);
+      const stored = savedSize.value;
       userSized = stored !== undefined;
       sizedSize = stored ?? initialSize;
       available = 0;
@@ -166,6 +144,7 @@
     class="pane primary"
     data-pane="primary"
     style:flex-basis={vertical ? undefined : `${sizedSize}px`}
+    {@attach overlayScrollbars()}
   >
     {#if primary}{@render primary()}{/if}
   </section>
@@ -189,6 +168,7 @@
       class="pane secondary"
       data-pane="secondary"
       style:flex-basis={vertical ? `${sizedSize}px` : undefined}
+      {@attach overlayScrollbars()}
     >
       {#if secondary}{@render secondary()}{/if}
     </section>

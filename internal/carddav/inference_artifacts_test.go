@@ -32,6 +32,148 @@ func TestLegacyPendingCreateRequiresExactApproval(t *testing.T) {
 	assert.Equal(store.CardDAVMutationCreate, pending.PendingOperation)
 }
 
+func TestInferenceMigrationV2RequiresReviewBeforeRetryingPendingCreate(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		source     store.Provenance
+		kind       store.ContactAddressKind
+		value      string
+		superseded bool
+		wantReview bool
+	}{
+		{"inferred", store.ProvenanceEnrichment, store.ContactAddressEmail, "alex@example.com", false, true},
+		{"superseded", store.ProvenanceEnrichment, store.ContactAddressEmail, "alex@example.com", true, true},
+		{"declared", store.ProvenanceUser, store.ContactAddressEmail, "alex@example.com", false, false},
+		{"nonrendering", store.ProvenanceEnrichment, store.ContactAddressUsername, "@alice", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require := require.New(t)
+			assert := assert.New(t)
+			fixture := &mutationFixture{putFailures: 1}
+			service, st, personID, _ := seededMutationService(t, fixture)
+			contact, err := st.AddPersonContactPointContext(t.Context(), personID, store.PersonContactPointInput{
+				AddressKind: tc.kind, OriginalValue: tc.value,
+				Envelope: store.ValueEnvelopeInput{Source: tc.source},
+			})
+			require.NoError(err)
+			// v1 did not track inferred contacts, so a failed create captured an
+			// automatic approval even though the contact had never been reviewed.
+			_, err = st.DB().Exec(st.Rebind(`DELETE FROM person_carddav_inference_state WHERE person_id=?`), personID)
+			require.NoError(err)
+			require.Error(service.PublishPerson(t.Context(), personID))
+			require.Equal(1, fixture.puts)
+			pending, err := st.GetCardDAVPublicationContext(t.Context(), personID)
+			require.NoError(err)
+			require.True(pending.HasExactBodyApproval())
+			if tc.kind == store.ContactAddressEmail {
+				require.Contains(string(pending.OutgoingBody), tc.value)
+			}
+			if tc.superseded {
+				require.NoError(st.SupersedePersonContactPointContext(t.Context(), personID, contact.Envelope.ID, nil))
+			}
+			_, err = st.DB().Exec(`DELETE FROM applied_migrations WHERE name='carddav_inference_export_state_v2'`)
+			require.NoError(err)
+			require.NoError(st.InitSchema())
+
+			if tc.wantReview {
+				require.ErrorIs(service.PublishPerson(t.Context(), personID), store.ErrCardDAVInferenceReviewRequired)
+				assert.Equal(1, fixture.puts)
+				preview, err := service.PreviewPublication(t.Context(), personID)
+				require.NoError(err)
+				assert.Equal(PublicationReviewPending, preview.Kind)
+				assert.True(preview.ReviewRequired)
+				assert.Equal(string(pending.OutgoingBody), preview.VCard)
+				require.NoError(service.PublishReviewedPerson(t.Context(), personID, preview.ApprovalToken))
+			} else {
+				require.NoError(service.PublishPerson(t.Context(), personID))
+			}
+			assert.Equal(2, fixture.puts)
+			assert.Equal(pending.OutgoingBody, fixture.body)
+		})
+	}
+}
+
+func TestEquivalentRenderedInferredProfileEditsKeepPublicationApproval(t *testing.T) {
+	for _, kind := range []string{"phone formatting", "unused name original", "unused postal original"} {
+		t.Run(kind, func(t *testing.T) {
+			require := require.New(t)
+			assert := assert.New(t)
+			fixture := &mutationFixture{}
+			service, st, personID, _ := seededMutationService(t, fixture)
+
+			var originalID int64
+			var want string
+			var patch store.PersonProfilePatch
+			switch kind {
+			case "phone formatting":
+				want = "TEL:+12025550123\r\n"
+				original, err := st.AddPersonContactPointContext(t.Context(), personID, store.PersonContactPointInput{
+					AddressKind: store.ContactAddressPhone, OriginalValue: "+12025550123",
+					Envelope: store.ValueEnvelopeInput{Source: store.ProvenanceEnrichment},
+				})
+				require.NoError(err)
+				originalID = original.Envelope.ID
+				patch.ContactPoints = &store.PersonContactPointPatch{
+					Supersede: []int64{originalID},
+					Add: []store.PersonContactPointInput{{
+						AddressKind: store.ContactAddressPhone, OriginalValue: "+1 (202) 555-0123",
+						Envelope: store.ValueEnvelopeInput{Source: store.ProvenanceEnrichment},
+					}},
+				}
+			case "unused name original":
+				want = "FN:Alice Example\r\n"
+				original, err := st.AddPersonNameContext(t.Context(), personID, store.PersonNameInput{
+					NameKind: store.PersonNameFormatted, Formatted: new("Alice Example"), OriginalValue: "source form one",
+					Envelope: store.ValueEnvelopeInput{Source: store.ProvenanceEnrichment},
+				})
+				require.NoError(err)
+				originalID = original.Envelope.ID
+				patch.Names = &store.PersonNamePatch{
+					Supersede: []int64{originalID},
+					Add: []store.PersonNameInput{{
+						NameKind: store.PersonNameFormatted, Formatted: new("Alice Example"), OriginalValue: "source form two",
+						Envelope: store.ValueEnvelopeInput{Source: store.ProvenanceEnrichment},
+					}},
+				}
+			case "unused postal original":
+				want = "ADR:;;1 Example Street;;;;\r\n"
+				original, err := st.AddPersonAddressContext(t.Context(), personID, store.PersonAddressInput{
+					AddressKind: store.PersonAddressPostal, StreetAddress: new("1 Example Street"), OriginalValue: "source form one",
+					Envelope: store.ValueEnvelopeInput{Source: store.ProvenanceEnrichment},
+				})
+				require.NoError(err)
+				originalID = original.Envelope.ID
+				patch.Addresses = &store.PersonAddressPatch{
+					Supersede: []int64{originalID},
+					Add: []store.PersonAddressInput{{
+						AddressKind: store.PersonAddressPostal, StreetAddress: new("1 Example Street"), OriginalValue: "source form two",
+						Envelope: store.ValueEnvelopeInput{Source: store.ProvenanceEnrichment},
+					}},
+				}
+			}
+
+			before, err := service.PreviewPublication(t.Context(), personID)
+			require.NoError(err)
+			require.True(before.ReviewRequired)
+			require.NoError(service.PublishReviewedPerson(t.Context(), personID, before.ApprovalToken))
+
+			person, err := st.GetPersonContext(t.Context(), personID)
+			require.NoError(err)
+			_, err = st.ApplyPersonProfilePatchContext(t.Context(), personID, person.Revision, patch)
+			require.NoError(err)
+
+			after, err := service.PreviewPublication(t.Context(), personID)
+			require.NoError(err)
+			assert.Contains(after.VCard, want)
+			assert.False(after.ReviewRequired)
+			require.NoError(service.PublishPerson(t.Context(), personID))
+			view, err := service.PublicationView(t.Context(), personID)
+			require.NoError(err)
+			assert.False(view.InferenceReviewRequired)
+		})
+	}
+}
+
 func TestUnpublishCancelsAbsentPendingCreate(t *testing.T) {
 	t.Parallel()
 	require := require.New(t)
@@ -44,6 +186,42 @@ func TestUnpublishCancelsAbsentPendingCreate(t *testing.T) {
 	assert.Zero(fixture.deletes)
 	_, err := st.GetCardDAVPublicationContext(t.Context(), personID)
 	require.ErrorIs(err, store.ErrCardDAVPublicationNotFound)
+}
+
+func TestPendingCreateGroupCollision(t *testing.T) {
+	t.Parallel()
+	for _, action := range []string{"preview", "cancel"} {
+		t.Run(action, func(t *testing.T) {
+			t.Parallel()
+			require := require.New(t)
+			fixture := &mutationFixture{putStatus: http.StatusPreconditionFailed, missingStatus: http.StatusGatewayTimeout}
+			service, st, personID, book := seededMutationService(t, fixture)
+			require.Error(service.PublishPerson(t.Context(), personID))
+			pending, err := st.GetCardDAVPublicationContext(t.Context(), personID)
+			require.NoError(err)
+			require.Equal(store.CardDAVMutationCreate, pending.PendingOperation)
+			require.Equal(1, fixture.gets)
+
+			group := []byte("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:person\r\nFN:Family\r\nKIND:group\r\nEND:VCARD\r\n")
+			fixture.setRemote(group, `"group"`)
+			switch action {
+			case "cancel":
+				require.NoError(service.UnpublishPersonFromBook(t.Context(), personID, book.ID))
+			case "preview":
+				_, err = service.PreviewPublication(t.Context(), personID)
+				require.ErrorIs(err, ErrGroupCard)
+			}
+			_, err = st.GetCardDAVResourceContext(t.Context(), book.ID, pending.Href)
+			require.ErrorIs(err, store.ErrCardDAVResourceNotFound)
+			_, err = st.GetCardDAVPublicationContext(t.Context(), personID)
+			require.ErrorIs(err, store.ErrCardDAVPublicationNotFound)
+			require.NoError(service.UnpublishPerson(t.Context(), personID))
+			assert.Equal(t, 2, fixture.gets)
+			assert.Equal(t, 1, fixture.puts)
+			assert.Zero(t, fixture.deletes)
+			assert.Equal(t, group, fixture.body)
+		})
+	}
 }
 
 func TestPendingPreviewApprovesImmutableBytesLeavingNewInference(t *testing.T) {
@@ -291,7 +469,7 @@ func TestConflictReviewSupportsTwoSubscribedNonWriteBooks(t *testing.T) {
 	require.NoError(err)
 	require.Len(books, 2)
 	for _, book := range books {
-		require.NoError(st.SetCardDAVBookRolesContext(t.Context(), book.ID, store.CardDAVBookRoles{IsSubscribed: true}))
+		require.NoError(st.SetCardDAVBookRolesContext(t.Context(), book.ID, store.CardDAVBookRoles{IsSubscribed: true}, nil))
 	}
 	books, err = st.ListCardDAVAddressBooksContext(t.Context(), store.AllCardDAVAccounts)
 	require.NoError(err)
@@ -396,7 +574,7 @@ func TestConflictKeepRemoteDoesNotGrantArtifactInferenceApproval(t *testing.T) {
 	service, st, personID, _ := seededMutationServiceForServer(t, server)
 	require.NoError(service.PublishPerson(t.Context(), personID))
 	addProjectedEmail(t, st, personID)
-	fixture.body = conflictCard("person", "Remote Person")
+	fixture.body = bytes.Replace(fixture.body, []byte("END:VCARD"), []byte("X-REMOTE:changed\r\nEND:VCARD"), 1)
 	fixture.etag = `"changed"`
 	fixture.force412 = true
 	var conflictErr *ConflictError
@@ -530,7 +708,7 @@ func TestPublicationReviewStaysStaleWhenTargetIsRemoved(t *testing.T) {
 	appendInferenceReviewNote(t, st, personID, "Reviewed candidate")
 	preview, err := service.PreviewPublication(t.Context(), personID)
 	require.NoError(err)
-	require.NoError(st.SetCardDAVBookRolesContext(t.Context(), book.ID, store.CardDAVBookRoles{}))
+	require.NoError(st.SetCardDAVBookRolesContext(t.Context(), book.ID, store.CardDAVBookRoles{}, nil))
 	require.ErrorIs(service.PublishReviewedPerson(t.Context(), personID, preview.ApprovalToken), store.ErrCardDAVReviewStale)
 	assert.Zero(t, fixture.puts)
 }

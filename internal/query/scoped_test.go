@@ -33,6 +33,10 @@ var knownOptionalInterfaces = []reflect.Type{
 	reflect.TypeFor[SemanticMessageSearcher](),
 }
 
+// configurationMethods configure an engine before it serves requests and run
+// no archive query, so a scope has nothing to filter.
+var configurationMethods = map[string]bool{"SetFTSSearchReady": true, "SetSenderMessageBoundForTest": true}
+
 // TestScopedEngineParity pins the wrapper to the production engines: every
 // optional interface an engine implements must survive wrapping, and every
 // exported method of the engine must exist on the wrapper so a new query path
@@ -50,6 +54,9 @@ func TestScopedEngineParity(t *testing.T) {
 					"%s: wrapper must implement %s exactly when the engine does", name, iface)
 			}
 			for method := range innerType.Methods() {
+				if configurationMethods[method.Name] {
+					continue
+				}
 				_, ok := wrappedType.MethodByName(method.Name)
 				assert.True(t, ok, "%s: exported method %s is not scoped by the wrapper", name, method.Name)
 			}

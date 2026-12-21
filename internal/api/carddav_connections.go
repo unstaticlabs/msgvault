@@ -111,6 +111,23 @@ func (c *CardDAVController) connectionNames() []string {
 	return names
 }
 
+func (c *CardDAVController) hasConfiguredConnection(name string) bool {
+	if c == nil {
+		return false
+	}
+	root := c.root()
+	root.mu.RLock()
+	defer root.mu.RUnlock()
+	if root.cfg == nil {
+		return false
+	}
+	if name == config.DefaultCardDAVConnection {
+		return true
+	}
+	_, exists := root.cfg.CardDAVConnections[name]
+	return exists
+}
+
 func (c *CardDAVController) scopedCandidate(candidate cardDAVCandidate, generation int64) cardDAVCandidate {
 	if service, ok := candidate.(*carddav.Service); ok {
 		return service.ForConnection(c.connection(), generation)
@@ -330,6 +347,10 @@ func (c *CardDAVController) Sync(ctx context.Context, req CardDAVSyncRequest) (c
 		total.Created += result.Created
 		total.Updated += result.Updated
 		total.Removed += result.Removed
+		if outcome.RunID != nil {
+			// Each run previews global binding state, so the last one is final.
+			total.BindingConflicts = result.BindingConflicts
+		}
 		if err == nil {
 			outcome.Status = "succeeded"
 			succeeded = true

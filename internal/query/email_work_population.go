@@ -157,9 +157,9 @@ func (e *DuckDBEngine) readEmailWorkPopulation(ctx context.Context, sources []in
 		activity.ProviderThreadID = thread.String
 		activity.OccurredAt = occurred.Time
 		if !facts.Valid {
-			activity.Linkage = mime.EmailLinkage{Version: mime.EmailLinkageVersion, Outcome: "pending_extraction"}
+			activity.Linkage = mime.EmailWorkLinkage{Version: mime.EmailWorkLinkageVersion, Outcome: "pending_extraction"}
 		} else if err := json.Unmarshal([]byte(facts.String), &activity.Linkage); err != nil {
-			activity.Linkage = mime.EmailLinkage{Version: mime.EmailLinkageVersion, Outcome: "invalid_facts"}
+			activity.Linkage = mime.EmailWorkLinkage{Version: mime.EmailWorkLinkageVersion, Outcome: "invalid_facts"}
 		}
 		population.activities[activity.MessageID] = activity
 		providerComplete[activity.MessageID] = complete

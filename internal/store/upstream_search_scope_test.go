@@ -25,7 +25,7 @@ func TestUpstreamSearchPagesScopeBeforeRankCountAndLimit(t *testing.T) {
 	for i := range 2 {
 		source, err := st.GetOrCreateSource("gmail", fmt.Sprintf("page-%d@example.test", i))
 		requirements.NoError(err)
-		conv, err := st.EnsureConversation(source.ID, "thread", "Synthetic")
+		conv, err := st.EnsureConversation(t.Context(), source.ID, "thread", "Synthetic")
 		requirements.NoError(err)
 		if i == 1 {
 			allowedSource = source.ID

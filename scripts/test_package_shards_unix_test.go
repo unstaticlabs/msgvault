@@ -58,9 +58,11 @@ func TestSilent(t *testing.T) {}
 			assert.NotContains(result, "skip reason sentinel")
 			assert.Contains(result, "--- SKIP: TestNested/routes/skipped (")
 			assert.Contains(result, "ok shard 4: 1 tests")
+			assert.Regexp(`(?m)^-test\.shuffle \d+$`, result)
 			if fail == "1" {
 				assert.Contains(blocks[2], "=== RUN   TestNested/routes/get")
 				assert.Contains(blocks[2], "nested failure sentinel")
+				assert.Contains(result, "-test.run=^(TestNested)$")
 				assert.Contains(blocks[2], "--- FAIL: TestNested/routes/get (")
 				assert.Regexp(`(?m)^FAIL\texample\.com/shardfixture\t\d+\.\d{3}s$`, blocks[2])
 			} else {
@@ -178,7 +180,7 @@ func newPackageShardsUnixFixture(t *testing.T, shards, source string) (string, f
 	t.Setenv("MSGVAULT_TEST_DB", "")
 	return dir, func(t *testing.T) (string, error) {
 		t.Helper()
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, bash, script, ".", shards, "fts5 sqlite_vec", "30s")
 		cmd.Dir = dir

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -16,6 +17,7 @@ import (
 	"go.kenn.io/msgvault/internal/api"
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/gmail"
+	"go.kenn.io/msgvault/internal/imap"
 	msgmime "go.kenn.io/msgvault/internal/mime"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/testutil"
@@ -49,6 +51,10 @@ type scriptedGmailDraftClient struct {
 func (c *scriptedGmailDraftClient) CreateDraft(_ context.Context, raw []byte, threadID string) (*gmail.Draft, error) {
 	c.createCalls++
 	c.createThreadID = threadID
+	if threadID == "" {
+		// Gmail assigns a fresh thread to a draft created without one.
+		threadID = "gmail-new-thread"
+	}
 	if c.createErr != nil {
 		return nil, c.createErr
 	}
@@ -138,7 +144,7 @@ func newGmailDraftTestFixtureWithStore(t *testing.T, newStore func(*testing.T) *
 	source, err := st.GetOrCreateSource("gmail", "owner@example.test")
 	require.NoError(t, err)
 	require.NoError(t, st.AddAccountIdentity(source.ID, source.Identifier, "manual"))
-	conversationID, err := st.EnsureConversation(source.ID, "gmail-thread-1", "Question")
+	conversationID, err := st.EnsureConversation(t.Context(), source.ID, "gmail-thread-1", "Question")
 	require.NoError(t, err)
 	senderID, err := st.EnsureParticipant("sender@example.test", "Sender", "example.test")
 	require.NoError(t, err)
@@ -300,7 +306,7 @@ func TestGmailDraftCreateAndSendAsUseLocalBehavior(t *testing.T) {
 	assert.Equal(created.GmailMessageID, draft.CurrentReceipt.GmailMessageID)
 
 	var labelCount int
-	require.NoError(fixture.store.DB().QueryRow(fixture.store.Rebind(`
+	require.NoError(fixture.store.DB().QueryRowContext(t.Context(), fixture.store.Rebind(`
 		SELECT COUNT(*) FROM message_labels ml
 		JOIN labels l ON l.id = ml.label_id
 		WHERE ml.message_id = ? AND l.source_label_id = 'DRAFT'
@@ -414,7 +420,7 @@ func TestGmailDraftReplyAllInfersSenderAndIndexesCc(t *testing.T) {
 	assertions.Equal(created.MessageID, matches[0].ID)
 }
 
-func TestGmailDraftRejectsComposeAndCrossSourceReply(t *testing.T) {
+func TestGmailDraftRejectsCrossSourceReply(t *testing.T) {
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	fixture := newGmailDraftTestFixture(t)
@@ -423,11 +429,6 @@ func TestGmailDraftRejectsComposeAndCrossSourceReply(t *testing.T) {
 	requirements.NoError(fixture.store.AddAccountIdentity(other.ID, other.Identifier, "manual"))
 	fixture.adapter.gmailDraftPolicy = append(fixture.adapter.gmailDraftPolicy,
 		config.GmailDraftSource{SourceID: other.ID, Enabled: true})
-	err = fixture.adapter.runCLIComposeDraft(t.Context(), api.CLIRunRequest{
-		Args: []string{"draft-compose", "--source-id", strconv.FormatInt(fixture.source.ID, 10), "--to", "recipient@example.test"},
-	}, nil)
-	requirements.ErrorContains(err, "draft_disabled")
-	requirements.EqualError(errors.Unwrap(err), "draft-compose requires an IMAP source")
 	err = fixture.adapter.runCLIReplyDraft(t.Context(), api.CLIRunRequest{
 		Args: []string{"draft-reply", strconv.FormatInt(fixture.parentID, 10), "--source-id", strconv.FormatInt(other.ID, 10), "--body", "reply"},
 	}, nil)
@@ -826,7 +827,7 @@ func TestGmailDraftDeleteFinishFailureIsRetryableWithoutProviderMutation(t *test
 			if test.absent {
 				fixture.client.getErr = &gmail.NotFoundError{Path: "/drafts/gmail-draft-managed"}
 			}
-			_, err := fixture.store.DB().Exec(`
+			_, err := fixture.store.DB().ExecContext(t.Context(), `
 				CREATE TRIGGER fail_gmail_draft_finish
 				BEFORE UPDATE OF discarded_at ON gmail_drafts
 				WHEN NEW.discarded_at IS NOT NULL
@@ -855,14 +856,14 @@ func TestGmailDraftDeleteFinishFailureIsRetryableWithoutProviderMutation(t *test
 			getCalls := fixture.client.getCalls
 			deleteCalls := fixture.client.deleteCalls
 
-			_, err = fixture.store.DB().Exec("DROP TRIGGER fail_gmail_draft_finish")
+			_, err = fixture.store.DB().ExecContext(t.Context(), "DROP TRIGGER fail_gmail_draft_finish")
 			require.NoError(err)
 			if test.blockedBy != "" {
 				switch test.blockedBy {
 				case "grant":
 					fixture.adapter.gmailDraftPolicy = []config.GmailDraftSource{{SourceID: fixture.source.ID, Enabled: false}}
 				case "source":
-					_, err = fixture.store.DB().Exec("UPDATE sources SET source_type = ? WHERE id = ?", "imap", fixture.source.ID)
+					_, err = fixture.store.DB().ExecContext(t.Context(), "UPDATE sources SET source_type = ? WHERE id = ?", "imap", fixture.source.ID)
 					require.NoError(err)
 				}
 
@@ -882,7 +883,7 @@ func TestGmailDraftDeleteFinishFailureIsRetryableWithoutProviderMutation(t *test
 				if test.blockedBy == "grant" {
 					fixture.adapter.gmailDraftPolicy = []config.GmailDraftSource{{SourceID: fixture.source.ID, Enabled: true}}
 				} else {
-					_, err = fixture.store.DB().Exec("UPDATE sources SET source_type = ? WHERE id = ?", sourceTypeGmail, fixture.source.ID)
+					_, err = fixture.store.DB().ExecContext(t.Context(), "UPDATE sources SET source_type = ? WHERE id = ?", sourceTypeGmail, fixture.source.ID)
 					require.NoError(err)
 				}
 			}
@@ -908,7 +909,7 @@ func TestGmailDraftUncertainOutcomeRecordFailureReturnsLocalPersistenceCode(t *t
 	assert := assert.New(t)
 	fixture := newSQLiteGmailDraftTestFixture(t)
 	draft := fixture.seedDraft(t)
-	_, err := fixture.store.DB().Exec(`
+	_, err := fixture.store.DB().ExecContext(t.Context(), `
 		CREATE TRIGGER fail_gmail_draft_uncertain_outcome
 		BEFORE UPDATE OF pending_code ON gmail_drafts
 		WHEN NEW.pending_code = 'remote_unknown'
@@ -945,7 +946,7 @@ func TestGmailDraftDeleteOutcomeRecordFailureIsRetryableAfterReinspection(t *tes
 	assert := assert.New(t)
 	fixture := newSQLiteGmailDraftTestFixture(t)
 	draft := fixture.seedDraft(t)
-	_, err := fixture.store.DB().Exec(`
+	_, err := fixture.store.DB().ExecContext(t.Context(), `
 		CREATE TRIGGER fail_gmail_draft_delete_outcome
 		BEFORE UPDATE OF pending_code ON gmail_drafts
 		WHEN NEW.pending_code = 'deleted'
@@ -965,7 +966,7 @@ func TestGmailDraftDeleteOutcomeRecordFailureIsRetryableAfterReinspection(t *tes
 	assert.Empty(pending.Pending.Code)
 	deleteCalls := fixture.client.deleteCalls
 
-	_, err = fixture.store.DB().Exec("DROP TRIGGER fail_gmail_draft_delete_outcome")
+	_, err = fixture.store.DB().ExecContext(t.Context(), "DROP TRIGGER fail_gmail_draft_delete_outcome")
 	require.NoError(err)
 	fixture.client.getErr = &gmail.NotFoundError{Path: "/drafts/gmail-draft-managed"}
 	events, err = fixture.lifecycle(t, api.CLIRunDraftDeleteCommand, draft, "")
@@ -1006,6 +1007,33 @@ func TestGmailDraftExternalAdoptionReturnsFailure(t *testing.T) {
 	require.NoError(err)
 	assert.Equal(int64(2), adopted.Revision)
 	assert.Equal("gmail-message-external", adopted.CurrentReceipt.GmailMessageID)
+}
+
+func TestGmailDraftExternalAdoptionAfterUnbuildableArchive(t *testing.T) {
+	fixture := newGmailDraftTestFixture(t)
+	draft := fixture.seedDraft(t)
+	fixture.client.getDraft.Message.ID = "gmail-message-multipart"
+	fixture.client.getDraft.Message.Raw = gmailDraftTestRawWithAttachment("multipart@example.test")
+	_, err := fixture.lifecycle(t, api.CLIRunDraftEditCommand, draft, "candidate")
+	require.EqualError(t, err, "changed_externally")
+	adopted, err := fixture.store.GetGmailDraftContext(t.Context(), draft.DraftID)
+	require.NoError(t, err)
+
+	fixture.client.getDraft.Message.ID = "gmail-message-plain"
+	fixture.client.getDraft.Message.Raw = gmailDraftTestRaw("plain text", "plain@example.test")
+	events, err := fixture.lifecycle(t, api.CLIRunDraftEditCommand, adopted, "candidate")
+	require.EqualError(t, err, "changed_externally")
+	require.Len(t, events, 1)
+	var output gmailDraftLifecycleOutput
+	require.NoError(t, json.Unmarshal([]byte(events[0].Data), &output))
+	assert.Equal(t, "changed_externally", output.Status)
+	require.NotNil(t, output.ProviderObservation)
+	assert.Equal(t, "gmail-message-plain", output.ProviderObservation.GmailMessageID)
+	latest, err := fixture.store.GetGmailDraftContext(t.Context(), draft.DraftID)
+	require.NoError(t, err)
+	assert.Equal(t, int64(3), latest.Revision)
+	assert.Equal(t, "gmail-message-plain", latest.CurrentReceipt.GmailMessageID)
+	assert.Zero(t, fixture.client.updateCalls)
 }
 
 func TestGmailDraftDelegatedExternalAdoptionChecksSender(t *testing.T) {
@@ -1082,6 +1110,41 @@ func TestGmailDraftExternalAdoptionPersistsAttachments(t *testing.T) {
 	require.Error(err)
 	assert.Equal("invalid_draft", err.Error())
 	assert.Equal(0, fixture.client.updateCalls)
+}
+
+func TestGmailDraftExternalAdoptionUsesHTMLWhenPlainTextBlank(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	fixture := newGmailDraftTestFixture(t)
+	draft := fixture.seedDraft(t)
+	raw := "From: owner@example.test\r\n" +
+		"To: sender@example.test\r\n" +
+		"Subject: Re: Question\r\n" +
+		"Message-ID: <gmail-external-blank@example.test>\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: multipart/alternative; boundary=\"b1\"\r\n\r\n" +
+		"--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n \r\n\r\n" +
+		"--b1\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>html reply zebrafish</p>\r\n" +
+		"--b1--\r\n"
+	fixture.client.getDraft = &gmail.Draft{
+		ID: "gmail-draft-managed",
+		Message: gmail.RawMessage{
+			ID: "gmail-message-external-blank", ThreadID: "gmail-thread-1",
+			Raw: []byte(raw),
+		},
+	}
+
+	_, err := fixture.lifecycle(t, api.CLIRunDraftEditCommand, draft, "candidate")
+	require.Error(err)
+	assert.Equal("changed_externally", err.Error())
+
+	adopted, err := fixture.store.GetGmailDraftContext(t.Context(), draft.DraftID)
+	require.NoError(err)
+	message, err := fixture.store.GetMessageContext(t.Context(), adopted.CurrentMessageID)
+	require.NoError(err)
+	assert.Contains(message.BodyText, "html reply zebrafish")
+	assert.Contains(message.Snippet, "html reply zebrafish")
+	assert.Contains(message.BodyHTML, "html reply zebrafish")
 }
 
 func TestGmailDraftCancellationClearsClaim(t *testing.T) {
@@ -1322,7 +1385,7 @@ func TestGmailDraftAcceptedReplacementReceiptIsOutputWhenOutcomeRecordFails(t *t
 	assert := assert.New(t)
 	fixture := newSQLiteGmailDraftTestFixture(t)
 	draft := fixture.seedDraft(t)
-	_, err := fixture.store.DB().Exec(`
+	_, err := fixture.store.DB().ExecContext(t.Context(), `
 		CREATE TRIGGER fail_gmail_draft_outcome
 		BEFORE UPDATE OF pending_code ON gmail_drafts
 		WHEN NEW.pending_code = 'accepted_local_failed'
@@ -1370,7 +1433,7 @@ func TestGmailDraftRemoteUnknownCreateHumanOutputIncludesRFC822ID(t *testing.T) 
 	assert.Contains(events[0].Data, "RFC822 Message-ID: <")
 	assert.Contains(events[0].Data, "inspect operation")
 	var count int
-	require.NoError(fixture.store.DB().QueryRow("SELECT COUNT(*) FROM gmail_drafts").Scan(&count))
+	require.NoError(fixture.store.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM gmail_drafts").Scan(&count))
 	assert.Zero(count)
 }
 
@@ -1408,22 +1471,29 @@ func TestGmailDraftPendingDeleteReconciles(t *testing.T) {
 }
 
 func TestGmailDraftPendingEditReconciles(t *testing.T) {
-	for _, observed := range []string{"original", "replacement", "synced_replacement", "external", "absent"} {
+	for _, observed := range []string{"original", "replacement", "synced_replacement", "external", "absent", "strict unaccepted", "strict accepted same"} {
 		t.Run(observed, func(t *testing.T) {
 			assert := assert.New(t)
 			require := require.New(t)
 			f := newGmailDraftTestFixture(t)
 			draft := f.seedDraft(t)
 			raw := gmailDraftTestRaw("candidate", "candidate@example.test")
+			if strings.HasPrefix(observed, "strict ") {
+				current, err := f.store.GetMessageRawContext(t.Context(), draft.CurrentMessageID)
+				require.NoError(err)
+				candidate, err := imap.BuildDraftReplacement(current, "FIRST_NAME", time.Now(), "candidate@example.test")
+				require.NoError(err)
+				raw = candidate.Raw
+			}
 			_, err := f.store.ClaimGmailDraftContext(t.Context(), draft.DraftID, draft.Revision, store.GmailDraftOperationEdit, raw)
 			require.NoError(err)
 			code, replacementID := "remote_unknown", ""
-			if observed == "replacement" || observed == "synced_replacement" {
+			if observed == "replacement" || observed == "synced_replacement" || observed == "strict accepted same" {
 				code, replacementID = "accepted_local_failed", "gmail-message-replacement"
 			}
 			require.NoError(f.store.RecordGmailDraftOutcomeContext(t.Context(), draft.DraftID, draft.Revision, code, replacementID))
 			switch observed {
-			case "replacement", "synced_replacement":
+			case "replacement", "synced_replacement", "strict accepted same":
 				f.client.getDraft.Message.ID = "gmail-message-replacement"
 				f.client.getDraft.Message.Raw = raw
 			case "external":
@@ -1447,11 +1517,26 @@ func TestGmailDraftPendingEditReconciles(t *testing.T) {
 				require.NoError(err)
 			}
 			f.client.updateDraft = &gmail.Draft{ID: "gmail-draft-managed", Message: gmail.RawMessage{ID: "gmail-message-new", ThreadID: "gmail-thread-1"}}
-			events, err := f.lifecycle(t, api.CLIRunDraftEditCommand, draft, "new body")
+			var events []api.CLIRunEvent
+			if strings.HasPrefix(observed, "strict ") {
+				events, err = lintRun(t, f.adapter, nil, "draft-edit", draft.DraftID, "--revision", strconv.FormatInt(draft.Revision, 10), "--body", "FIRST_NAME", "--strict", "--json")
+			} else {
+				events, err = f.lifecycle(t, api.CLIRunDraftEditCommand, draft, "new body")
+			}
 			switch observed {
 			case "original":
 				require.NoError(err)
 				assert.Equal(1, f.client.updateCalls)
+			case "strict unaccepted":
+				require.EqualError(err, "draft_lint_failed")
+				assert.Zero(f.client.updateCalls)
+			case "strict accepted same":
+				require.NoError(err)
+				require.Len(events, 1)
+				assert.Equal(cliStreamStdout, events[0].Type)
+				assert.Contains(events[0].Data, `"status":"recovered"`)
+				assert.Contains(events[0].Data, `"code":"unresolved_placeholder"`)
+				assert.Zero(f.client.updateCalls)
 			case "replacement", "synced_replacement":
 				require.ErrorContains(err, "revision_mismatch")
 				require.Len(events, 1)
@@ -1507,7 +1592,7 @@ func TestGmailDraftSendAsRefusesDelegatedGrant(t *testing.T) {
 func TestGmailDraftLifecycleReportsStoreReadFailure(t *testing.T) {
 	f := newSQLiteGmailDraftTestFixture(t)
 	draft := f.seedDraft(t)
-	_, err := f.store.DB().Exec("DROP TABLE gmail_drafts")
+	_, err := f.store.DB().ExecContext(t.Context(), "DROP TABLE gmail_drafts")
 	require.NoError(t, err)
 	err = f.adapter.runCLIDraftLifecycle(t.Context(), api.CLIRunRequest{Args: []string{api.CLIRunDraftGetCommand, draft.DraftID}}, nil)
 	require.ErrorContains(t, err, "draft_read_failed")

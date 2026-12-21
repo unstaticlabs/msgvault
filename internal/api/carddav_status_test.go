@@ -34,7 +34,7 @@ func TestCardDAVStatusUnconfiguredRemainsReadable(t *testing.T) {
 	})
 
 	resp := httptest.NewRecorder()
-	srv.Router().ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/api/v1/carddav/status", nil))
+	srv.Router().ServeHTTP(resp, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/carddav/status", nil))
 	require.Equal(http.StatusOK, resp.Code, resp.Body.String())
 	var status CardDAVStatusResponse
 	require.NoError(json.NewDecoder(resp.Body).Decode(&status))
@@ -85,7 +85,7 @@ func cardDAVReadServer(t *testing.T, cfg *config.Config, controller *CardDAVCont
 func getCardDAVRead(t *testing.T, srv *Server, path string) *httptest.ResponseRecorder {
 	t.Helper()
 	resp := httptest.NewRecorder()
-	srv.Router().ServeHTTP(resp, httptest.NewRequest(http.MethodGet, path, nil))
+	srv.Router().ServeHTTP(resp, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
 	return resp
 }
 
@@ -354,7 +354,7 @@ func TestCardDAVRunHistoryPagesNewestFirstWithoutRuntimeService(t *testing.T) {
 		run, err := st.StartCardDAVSyncRunContext(t.Context(), store.CardDAVSyncRunStart{AccountID: store.DefaultCardDAVAccountID, Trigger: store.CardDAVSyncTriggerManual, Full: i == 0})
 		require.NoError(err)
 		ids = append(ids, run.ID)
-		_, err = st.FinishCardDAVSyncRunContext(t.Context(), run.ID, store.CardDAVSyncRunFinish{State: store.CardDAVSyncRunSucceeded, Books: int64(i + 1)})
+		_, err = st.FinishCardDAVSyncRunContext(t.Context(), run.ID, store.CardDAVSyncRunFinish{State: store.CardDAVSyncRunSucceeded, Books: int64(i + 1), BindingConflicts: new(int64(1))})
 		require.NoError(err)
 	}
 	controller := &CardDAVController{cfg: cfg, store: st}
@@ -366,6 +366,7 @@ func TestCardDAVRunHistoryPagesNewestFirstWithoutRuntimeService(t *testing.T) {
 	require.NoError(json.NewDecoder(first.Body).Decode(&firstPage))
 	require.Len(firstPage.Runs, 2)
 	assertions.Equal([]int64{ids[2], ids[1]}, []int64{firstPage.Runs[0].ID, firstPage.Runs[1].ID})
+	assertions.Equal(new(int64(1)), firstPage.Runs[0].BindingConflicts)
 	require.NotNil(firstPage.NextBeforeID)
 	assertions.Equal(ids[1], *firstPage.NextBeforeID)
 
@@ -406,7 +407,7 @@ func TestCardDAVStatusAndRunsMapMissingDependenciesAndStorageFailureSafely(t *te
 	}
 
 	st := testutil.NewTestStore(t)
-	_, err := st.DB().Exec(`DROP TABLE carddav_sync_runs`)
+	_, err := st.DB().ExecContext(t.Context(), `DROP TABLE carddav_sync_runs`)
 	require.NoError(t, err)
 	controller := &CardDAVController{cfg: cfg, store: st}
 	for _, path := range []string{"/api/v1/carddav/status", "/api/v1/carddav/runs"} {

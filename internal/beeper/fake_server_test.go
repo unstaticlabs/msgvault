@@ -21,6 +21,9 @@ import (
 // per-chat slice ordered oldest→newest; SortKey doubles as the cursor value.
 type fakeMsg struct {
 	ID              string
+	ChatID          string // overrides ch.ID when set (e.g. member chat in a merge container)
+	AccountID       string // overrides ch.AccountID when set (e.g. member account in a merge container)
+	OmitAccountID   bool   // omits accountID from serialized JSON (tests missing-account fallback)
 	SortKey         int
 	Timestamp       time.Time
 	Type            string // "" defaults to TEXT
@@ -38,17 +41,25 @@ type fakeMsg struct {
 }
 
 type fakeChat struct {
-	ID        string
-	AccountID string
+	Merge            *ChatMerge
+	MergedIntoChatID string
+	DetailTruncated  bool
+	ID               string
+	AccountID        string
 	// SearchAccountID controls which requested account returns this chat while
 	// AccountID remains the payload value. It lets importer tests model a
 	// response whose account field is empty or inconsistent.
 	SearchAccountID string
-	Network         string
-	Title           string
-	Type            string // "single" | "group"
-	LastActivity    time.Time
-	Participants    []map[string]any
+	// MemberAccountIDs lists additional accounts whose per-account search
+	// returns this chat, modelling a Beeper merge container whose accountID is
+	// the Beeper account itself while each member account's search also returns
+	// the container.
+	MemberAccountIDs []string
+	Network          string
+	Title            string
+	Type             string // "single" | "group"
+	LastActivity     time.Time
+	Participants     []map[string]any
 	// ParticipantsTruncated makes the search listing report hasMore=true so
 	// the importer fetches the chat detail for the full list.
 	ParticipantsTruncated bool
@@ -106,6 +117,9 @@ type fakeBeeper struct {
 	failMessageLists map[string]bool
 	// failMessageListsTimes fails the next N message-list fetches of a chat.
 	failMessageListsTimes map[string]int
+	// failMessageListCursor fails message-list fetches for chatID when the
+	// requested cursor equals the stored value.
+	failMessageListCursor map[string]string
 	// cancelAfterPages invokes cancelFn once after that many message-list
 	// pages have been fully served (0 = disabled), emulating a mid-walk
 	// interrupt between pages.
@@ -125,7 +139,7 @@ type fakeBeeper struct {
 func newFakeBeeper(t *testing.T) *fakeBeeper {
 	t.Helper()
 	return &fakeBeeper{t: t, pageSize: 20, assets: map[string][]byte{}, failMessageGets: map[string]bool{},
-		failMessageLists: map[string]bool{}, failMessageListsTimes: map[string]int{}, failChatGets: map[string]bool{}}
+		failMessageLists: map[string]bool{}, failMessageListsTimes: map[string]int{}, failMessageListCursor: map[string]string{}, failChatGets: map[string]bool{}}
 }
 
 // setMessageListFailure toggles a 400 response for message-list fetches of a chat.
@@ -397,7 +411,7 @@ func (f *fakeBeeper) writeChatSearch(w http.ResponseWriter, r *http.Request) {
 		if ch.SearchAccountID != "" {
 			filterAccountID = ch.SearchAccountID
 		}
-		if accountID != "" && filterAccountID != accountID {
+		if accountID != "" && filterAccountID != accountID && !slices.Contains(ch.MemberAccountIDs, accountID) {
 			continue
 		}
 		if !after.IsZero() && !ch.LastActivity.After(after) {
@@ -458,7 +472,7 @@ func (f *fakeBeeper) writeChat(w http.ResponseWriter, chatID string) {
 func (f *fakeBeeper) chatJSON(ch *fakeChat, listing bool) map[string]any {
 	parts := ch.Participants
 	hasMore := false
-	if listing && ch.ParticipantsTruncated {
+	if (listing && ch.ParticipantsTruncated) || (!listing && ch.DetailTruncated) {
 		limit := ch.ParticipantListingLimit
 		if limit <= 0 || limit > len(parts) {
 			limit = 1
@@ -474,14 +488,16 @@ func (f *fakeBeeper) chatJSON(ch *fakeChat, listing bool) map[string]any {
 		participants["total"] = len(ch.Participants)
 	}
 	return map[string]any{
-		"id":           ch.ID,
-		"accountID":    ch.AccountID,
-		"network":      ch.Network,
-		"title":        ch.Title,
-		"type":         ch.Type,
-		"participants": participants,
-		"lastActivity": ch.LastActivity.UTC().Format(time.RFC3339Nano),
-		"unreadCount":  0,
+		"merge":            ch.Merge,
+		"mergedIntoChatID": ch.MergedIntoChatID,
+		"id":               ch.ID,
+		"accountID":        ch.AccountID,
+		"network":          ch.Network,
+		"title":            ch.Title,
+		"type":             ch.Type,
+		"participants":     participants,
+		"lastActivity":     ch.LastActivity.UTC().Format(time.RFC3339Nano),
+		"unreadCount":      0,
 	}
 }
 
@@ -518,6 +534,10 @@ func (f *fakeBeeper) writeMessages(w http.ResponseWriter, r *http.Request, chatI
 	}
 	q := r.URL.Query()
 	cursor := q.Get("cursor")
+	if failCursor, ok := f.failMessageListCursor[chatID]; ok && cursor == failCursor {
+		http.Error(w, `{"error":"cursor fetch failed"}`, http.StatusBadRequest)
+		return
+	}
 	direction := q.Get("direction")
 	if cursor != "" && direction == "" {
 		direction = "before"
@@ -607,10 +627,13 @@ func (f *fakeBeeper) messageJSON(ch *fakeChat, m *fakeMsg) map[string]any {
 	if typ == "" {
 		typ = "TEXT"
 	}
+	chatID := ch.ID
+	if m.ChatID != "" {
+		chatID = m.ChatID
+	}
 	out := map[string]any{
 		"id":         m.ID,
-		"chatID":     ch.ID,
-		"accountID":  ch.AccountID,
+		"chatID":     chatID,
 		"senderID":   m.SenderID,
 		"senderName": m.SenderName,
 		"timestamp":  m.Timestamp.UTC().Format(time.RFC3339Nano),
@@ -618,6 +641,13 @@ func (f *fakeBeeper) messageJSON(ch *fakeChat, m *fakeMsg) map[string]any {
 		"type":       typ,
 		"isSender":   m.IsSender,
 		"isDeleted":  m.IsDeleted,
+	}
+	if !m.OmitAccountID {
+		accountID := ch.AccountID
+		if m.AccountID != "" {
+			accountID = m.AccountID
+		}
+		out["accountID"] = accountID
 	}
 	if m.Text != "" {
 		out["text"] = m.Text

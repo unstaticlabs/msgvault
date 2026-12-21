@@ -9,47 +9,28 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/kit/embedlocal"
 )
 
-func TestConfig_DefaultsAndParse(t *testing.T) {
-	assert := assert.New(t)
-	input := `
-enabled = true
-backend = "sqlite-vec"
-db_path = "/tmp/vectors.db"
-
-[embeddings]
-endpoint = "http://mac-studio.tailnet:8080/v1"
-api_key_env = "MSGVAULT_EMBED_KEY"
-model = "nomic-embed-text-v1.5"
-dimension = 768
-batch_size = 32
-timeout = "15s"
-max_retries = 2
-max_input_chars = 16000
-
-[preprocess]
-strip_quotes = true
-strip_signatures = true
-
-[search]
-rrf_k = 60
-k_per_signal = 100
-subject_boost = 2.0
-max_page_size_hybrid = 50
-
-[embed.schedule]
-cron = "*/5 * * * *"
-run_after_sync = true
-`
-	var c Config
-	_, err := toml.Decode(input, &c)
-	require.NoError(t, err, "decode")
-	assert.True(c.Enabled, "Enabled should be true")
-	assert.Equal("sqlite-vec", c.Backend)
-	assert.Equal(768, c.Embeddings.Dimension)
-	assert.Equal(15*time.Second, c.Embeddings.Timeout)
-	assert.Equal(60, c.Search.RRFK)
+func TestBuiltinTextModelCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		model     string
+		dimension int
+		format    EmbeddingAPIFormat
+		want      bool
+	}{
+		{"Nomic alias", "nomic-embed-text:latest", 768, APIFormatOpenAI, true},
+		{"Granite", embedlocal.Granite30MModel, 384, APIFormatOpenAI, true},
+		{"wrong width", embedlocal.Granite30MModel, 768, APIFormatOpenAI, false},
+		{"unknown", "unknown", 384, APIFormatOpenAI, false},
+		{"wrong format", embedlocal.Granite30MModel, 384, APIFormatKit, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := EmbeddingsConfig{Model: tc.model, Dimension: tc.dimension, APIFormat: tc.format, LocalOnly: true}
+			assert.Equal(t, tc.want, cfg.LocalCompatible())
+		})
+	}
 }
 
 func TestConfig_Validate(t *testing.T) {
@@ -68,6 +49,7 @@ func TestConfig_Validate(t *testing.T) {
 		{"HTTPS_OK", func(c *Config) { c.Embeddings.Endpoint = "https://host:8080/v1" }, ""},
 		{"PgvectorBackend_OK", func(c *Config) { c.Backend = "pgvector" }, ""},
 		{"OpenAIAPIFormat_OK", func(c *Config) { c.Embeddings.APIFormat = APIFormatOpenAI }, ""},
+		{"KitAPIFormat_OK", func(c *Config) { c.Embeddings.APIFormat = APIFormatKit }, ""},
 		{"VoyageContextualAPIFormat_OK", func(c *Config) {
 			c.Embeddings.APIFormat = APIFormatVoyageContextual
 			c.Embeddings.Model = "voyage-context-4"
@@ -659,6 +641,13 @@ allow_image_queries = false
 	assert.Equal(4000, cfg.Multimodal.MaxContextChars)
 }
 
+func TestBuiltinImageQueriesDisabled(t *testing.T) {
+	for _, allow := range []*bool{nil, new(true), new(false)} {
+		cfg := MultimodalConfig{Enabled: true, Provider: "builtin", AllowImageQueries: allow}
+		assert.False(t, cfg.ImageQueriesEnabled())
+	}
+}
+
 func TestMultimodalValidation(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -673,6 +662,14 @@ func TestMultimodalValidation(t *testing.T) {
 		{name: "dimension", mutate: func(c *Config) { c.Multimodal.Dimension = 768 }, wantErr: "dimension"},
 		{name: "context cap", mutate: func(c *Config) { c.Multimodal.MaxContextChars = -1 }, wantErr: "max_context_chars"},
 		{name: "key env", mutate: func(c *Config) { c.Multimodal.APIKeyEnv = "BAD-NAME" }, wantErr: "api_key_env"},
+		{name: "builtin video", mutate: func(c *Config) {
+			c.Multimodal = MultimodalConfig{Enabled: true, Provider: "builtin", IncludeVideo: new(true)}
+			c.ApplyDefaults()
+		}, wantErr: "include_video"},
+		{name: "builtin model", mutate: func(c *Config) {
+			c.Multimodal = MultimodalConfig{Enabled: true, Provider: "builtin", Model: "other-model"}
+			c.ApplyDefaults()
+		}, wantErr: "model"},
 		{name: "no document media", mutate: func(c *Config) {
 			c.Multimodal.IncludeImages = new(false)
 			c.Multimodal.IncludeAnimatedGIFs = new(false)
@@ -701,7 +698,7 @@ func TestMultimodalFingerprintChangesForPolicyAndScope(t *testing.T) {
 	base := Config{Multimodal: MultimodalConfig{Enabled: true}}
 	base.ApplyDefaults()
 	baseline := base.MultimodalGenerationFingerprint()
-	require.NotEmpty(t, baseline)
+	assert.Equal(t, "visual-v1-2fbd4d25c1f7aea0203e4ae4b535355b5149e0a8b54be698b6215695abfa2643", baseline)
 
 	tests := []struct {
 		name   string
@@ -784,4 +781,131 @@ include_animated_gifs = true
 	err = cfg.Validate()
 	require.Error(err)
 	require.Contains(err.Error(), "include_animated_gifs")
+}
+
+func TestKitMultimodalConfig(t *testing.T) {
+	for _, tt := range []struct {
+		name, api, endpoint string
+		valid               bool
+	}{
+		{"kit", "kit", "https://embed.example.com/v1", true},
+		{"vertex", "vertex", "https://us-central1-aiplatform.googleapis.com/v1/projects/project-a/locations/us-central1/publishers/google/models", true},
+		{"missing endpoint", "kit", "", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{Multimodal: MultimodalConfig{Enabled: true, Provider: tt.api, Endpoint: tt.endpoint, Model: "model", Dimension: 1024}}
+			if tt.api == "vertex" {
+				cfg.Multimodal.Model = "gemini-embedding-2"
+			}
+			cfg.ApplyDefaults()
+			if tt.valid {
+				require.NoError(t, cfg.Validate())
+			} else {
+				require.ErrorContains(t, cfg.Validate(), "endpoint")
+			}
+		})
+	}
+	invalidModel := Config{Multimodal: MultimodalConfig{Enabled: true, Provider: "vertex", Endpoint: "https://aiplatform.googleapis.com/v1/projects/project-a/locations/global/publishers/google/models", Model: "text-embedding-005", Dimension: 1024}}
+	invalidModel.ApplyDefaults()
+	require.ErrorContains(t, invalidModel.Validate(), "gemini-embedding-2")
+	cfg := Config{Multimodal: MultimodalConfig{Provider: "kit"}}
+	cfg.ApplyDefaults()
+	assert.Empty(t, cfg.Multimodal.Endpoint)
+	assert.Empty(t, cfg.Multimodal.Model)
+	assert.Equal(t, 1024, cfg.Multimodal.Dimension)
+	assert.Empty(t, cfg.Multimodal.APIKeyEnv)
+	cfg.Multimodal.Endpoint = "https://embed.example.com/v1"
+	cfg.Multimodal.Model = "model"
+	cfg.Multimodal.IncludeAnimatedGIFs = new(true)
+	require.ErrorContains(t, cfg.Multimodal.Validate(), "animated_gifs")
+}
+
+func TestKitVisualFingerprintIgnoresContext(t *testing.T) {
+	cfg := Config{Multimodal: MultimodalConfig{Provider: "vertex", Endpoint: "https://example.com/v1", Model: "gemini-embedding-2", Dimension: 1024}}
+	cfg.ApplyDefaults()
+	before := cfg.MultimodalGenerationFingerprint()
+	cfg.Multimodal.MaxContextChars++
+	assert.Equal(t, before, cfg.MultimodalGenerationFingerprint())
+}
+
+func TestKitTextFormatFingerprint(t *testing.T) {
+	cfg := validConfig()
+	openAI := cfg.GenerationFingerprint()
+	cfg.Embeddings.APIFormat = APIFormatOpenAI
+	cfg.Embeddings.Endpoint = "http://other.example:8080/v1"
+	assert.Equal(t, openAI, cfg.GenerationFingerprint(), "openai fingerprints stay endpoint-independent")
+
+	cfg.Embeddings.APIFormat = APIFormatKit
+	cfg.Embeddings.Endpoint = "http://server-a.example:8080/v1"
+	serverA := cfg.GenerationFingerprint()
+	assert.True(t, strings.HasPrefix(serverA, openAI+":akit:d"), serverA)
+	assert.NotContains(t, serverA, "server-a.example")
+
+	cfg.Embeddings.Endpoint = "HTTP://Server-A.example:8080/v1/"
+	assert.Equal(t, serverA, cfg.GenerationFingerprint(), "normalized destination")
+
+	cfg.Embeddings.Endpoint = "http://server-b.example:8080/v1"
+	assert.NotEqual(t, serverA, cfg.GenerationFingerprint(), "switching servers stales the generation")
+
+	cfg.Embeddings.Endpoint = "https://server.example/tenant/a%2Fb/v1"
+	escaped := cfg.GenerationFingerprint()
+	cfg.Embeddings.Endpoint = "https://server.example/tenant/a/b/v1"
+	assert.NotEqual(t, escaped, cfg.GenerationFingerprint(), "escaped path separators distinguish destinations")
+}
+
+func TestKitTextRejectsEmbeddingRequestURLs(t *testing.T) {
+	for _, endpoint := range []string{"https://server.example/v1/embed", "https://server.example/v1/embeddings/"} {
+		t.Run(endpoint, func(t *testing.T) {
+			cfg := validConfig().Embeddings
+			cfg.APIFormat, cfg.Endpoint = APIFormatKit, endpoint
+			assert.Error(t, cfg.Validate())
+		})
+	}
+}
+
+func TestGenerationPolicyRecognizesStoredFormats(t *testing.T) {
+	cfg := validConfig()
+	known := cfg.GenerationFingerprint()
+	cfg.Embeddings.APIFormat = APIFormatKit
+	kit := cfg.GenerationFingerprint()
+	cfg.Embeddings.APIFormat = APIFormatVoyageContextual
+	contextual := cfg.GenerationFingerprint()
+	for _, tc := range []struct {
+		name        string
+		fingerprint string
+		want        bool
+	}{
+		{"current", known, false},
+		{"kit", kit, false},
+		{"contextual", contextual, false},
+		{"scope", known + ":smt-email,sms:src-3,7", false},
+		{"future preprocessing flag", strings.Replace(known, "p1-111111", "p1-1111111", 1), true},
+		{"future worker", strings.Replace(known, ":e1", ":e2", 1), true},
+		{"unknown suffix", known + ":zfuture:dabc", true},
+		{"unknown API", known + ":akit2:dabc", true},
+		{"unrecognized", "old:4", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) { assert.Equal(t, tc.want, NewerGenerationPolicy(tc.fingerprint)) })
+	}
+}
+
+func TestEmbeddingsRequiredFields(t *testing.T) {
+	for _, format := range []EmbeddingAPIFormat{APIFormatOpenAI, APIFormatKit, APIFormatVoyageContextual} {
+		t.Run(string(format), func(t *testing.T) {
+			cfg := validConfig().Embeddings
+			cfg.APIFormat = format
+			cfg.Endpoint = ""
+			err := cfg.Validate()
+			var field *FieldError
+			require.ErrorAs(t, err, &field)
+			require.ErrorIs(t, err, ErrRequired)
+			assert.Equal(t, "vector.embeddings.endpoint", field.Key)
+			cfg.Endpoint = "https://example.com"
+			cfg.Model = ""
+			err = cfg.Validate()
+			require.ErrorAs(t, err, &field)
+			require.ErrorIs(t, err, ErrRequired)
+			assert.Equal(t, "vector.embeddings.model", field.Key)
+		})
+	}
 }

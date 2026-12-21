@@ -3,6 +3,7 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import { createAPIClient } from '../api/client';
 import { ExploreLoader, type ExploreLoaderCallbacks } from './loader.svelte';
+import { CACHE_REFRESH_POLL_MS as RETRY } from './refresh-watch';
 import { LOAD_THROUGH_END_MAX_PAGES } from './paging';
 import { ExploreState } from './state.svelte';
 
@@ -381,6 +382,104 @@ describe('ExploreLoader', () => {
     }
   });
 
+  describe('while the daemon prepares its analytical cache', () => {
+    const pending = { headers: { 'X-Msgvault-Analytics-Refresh': 'pending' } };
+    function serve(archive: { revision: string; rows: number[]; settled: boolean; engine?: string }) {
+      const requests: Array<{ limit?: number; cursor?: string }> = [];
+      const fetchFn = vi.fn<typeof fetch>(async (input) => {
+        if (new URL((input as Request).url).pathname === '/health') {
+          requests.push({});
+          return Response.json({ status: 'ok', analytics_engine: archive.engine ?? 'duckdb' }, archive.settled ? undefined : pending);
+        }
+        const body = await (input as Request).clone().json() as { limit?: number; cursor?: string };
+        requests.push(body);
+        const headers = { headers: { ...(archive.settled ? {} : pending.headers), 'X-Msgvault-Analytics-Engine': archive.engine ?? 'duckdb' } };
+        if (body.cursor) {
+          return Response.json(exploreResponse({ rows: [entry(archive.rows[1]!)], cache_revision: archive.revision }), headers);
+        }
+        const rows = body.limit === 1 ? [] : [entry(archive.rows[0]!)];
+        return Response.json(exploreResponse({
+          rows, cache_revision: archive.revision, next_cursor: body.limit === 1 ? undefined : 'cursor-1'
+        }), headers);
+      });
+      return { fetchFn, requests };
+    }
+    async function open(fetchFn: typeof fetch) {
+      vi.useFakeTimers();
+      window.history.replaceState(null, '', `/?explore=${encodeURIComponent(JSON.stringify({ workspace: 'everything' }))}`);
+      const state = new ExploreState(window);
+      const { loader, cleanup } = setup(fetchFn, state);
+      await vi.advanceTimersByTimeAsync(0);
+      return { loader, close: () => { cleanup(); state.destroy(); vi.useRealTimers(); } };
+    }
+
+    it('reloads the open list when a new cache is published', async () => {
+      const archive = { revision: 'cache-1', rows: [1, 2], settled: false };
+      const { fetchFn } = serve(archive);
+      const { loader, close } = await open(fetchFn);
+      try {
+        expect(loader.rows.map((row) => row.key)).toEqual(['message:1']);
+        archive.revision = 'cache-2';
+        archive.rows = [3, 4];
+        archive.settled = true;
+        await vi.advanceTimersByTimeAsync(RETRY);
+        flushSync();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(loader.rows.map((row) => row.key)).toEqual(['message:3']);
+      } finally {
+        close();
+      }
+    });
+
+    it('stops probing without reloading once the daemon finishes with the same cache', async () => {
+      const archive = { revision: 'cache-1', rows: [1, 2], settled: false };
+      const { fetchFn, requests } = serve(archive);
+      const { loader, close } = await open(fetchFn);
+      try {
+        archive.settled = true;
+        await vi.advanceTimersByTimeAsync(10 * RETRY);
+        flushSync();
+        expect(requests.map((request) => request.limit)).toEqual([500, undefined, undefined, 1]);
+        expect(loader.rows.map((row) => row.key)).toEqual(['message:1']);
+      } finally {
+        close();
+      }
+    });
+
+    it('keeps probing when the daemon switched engines but the cache is still provisional', async () => {
+      const archive = { revision: 'cache-1', rows: [1, 2], settled: false, engine: 'sql-fallback' };
+      const { fetchFn, requests } = serve(archive);
+      const { loader, close } = await open(fetchFn);
+      try {
+        archive.engine = 'duckdb';
+        await vi.advanceTimersByTimeAsync(3 * RETRY);
+        flushSync();
+        expect(requests.map((request) => request.limit)).toEqual([500, undefined, undefined, 1, undefined, undefined]);
+        expect(loader.rows.map((row) => row.key)).toEqual(['message:1']);
+      } finally {
+        close();
+      }
+    });
+
+    it('reloads when the daemon switches to live results before the rebuild finishes', async () => {
+      const archive = { revision: 'cache-1', rows: [1, 2], settled: false, engine: 'duckdb' };
+      const { fetchFn } = serve(archive);
+      const { loader, close } = await open(fetchFn);
+      try {
+        await vi.advanceTimersByTimeAsync(RETRY);
+        archive.engine = 'sql-fallback';
+        archive.revision = 'live-2';
+        archive.rows = [3, 4];
+        await vi.advanceTimersByTimeAsync(RETRY);
+        flushSync();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(loader.rows.map((row) => row.key)).toEqual(['message:3']);
+      } finally {
+        close();
+      }
+    });
+  });
+
   it('keeps loaded groups and retries the same grouped cursor after a failure', async () => {
     window.history.replaceState(null, '', `/?explore=${encodeURIComponent(JSON.stringify({ workspace: 'everything' }))}`);
     let cursorCalls = 0;
@@ -494,19 +593,59 @@ describe('ExploreLoader', () => {
     state.destroy();
   });
 
-  it('leaves initial-load failures on the global error state', async () => {
+  it.each([
+    ['a server error', async () => Response.json({ message: 'Synthetic initial failure' }, { status: 500 }),
+      'Synthetic initial failure', { code: 500, unreachable: false, explained: false, message: 'Synthetic initial failure' }],
+    ['a rejected fetch', async () => { throw new TypeError('network unreachable'); },
+      'network unreachable', { unreachable: true, message: 'network unreachable' }],
+    ['an unreadable answer', async () => { throw new Error('Synthetic failure'); },
+      'Synthetic failure', { unreachable: false, message: 'Synthetic failure' }],
+    ['a server explanation', async () => Response.json(
+      { error: 'query_resource_exhausted', message: 'Try narrowing the results with filters.' }, { status: 503 }
+    ), 'Try narrowing the results with filters.', { code: 503, unreachable: false, explained: true, message: 'Try narrowing the results with filters.' }],
+    ['a bad search', async () => Response.json(
+      { error: 'invalid_query', message: 'Synthetic invalid query' }, { status: 400 }
+    ), 'Synthetic invalid query', { code: 400, unreachable: false, explained: true, message: 'Synthetic invalid query' }],
+    ['a code with no message', async () => Response.json({ error: 'query_resource_exhausted' }, { status: 503 }),
+      'Exploration request failed (503)', { code: 503, unreachable: false, explained: false, message: 'Exploration request failed (503)' }],
+    ['a crash that names a code', async () => Response.json(
+      { error: 'internal_error', message: 'Synthetic internal failure' }, { status: 500 }
+    ), 'Synthetic internal failure', { code: 500, unreachable: false, explained: false, message: 'Synthetic internal failure' }]
+  ])('keeps %s on the global error state until the next load', async (_name, respond, message, failure) => {
     window.history.replaceState(null, '', `/?explore=${encodeURIComponent(JSON.stringify({ workspace: 'everything' }))}`);
-    const fetchFn = vi.fn<typeof fetch>(async (input) => {
-      const request = input as Request;
-      if (new URL(request.url).pathname !== '/api/v1/explore') return Response.json(exploreResponse());
-      return Response.json({ message: 'Synthetic initial failure' }, { status: 500 });
-    });
+    const fetchFn = vi.fn<typeof fetch>(respond as () => Promise<Response>);
     const state = new ExploreState(window);
     const { loader, cleanup } = setup(fetchFn, state);
 
-    await vi.waitFor(() => expect(loader.error).toBe('Synthetic initial failure'));
+    await vi.waitFor(() => expect(loader.error).toBe(message));
+    expect(loader.loadFailure).toEqual(failure);
     expect(loader.rows).toHaveLength(0);
     expect(loader.pageError).toBe('');
+    fetchFn.mockImplementation(async () => Response.json(exploreResponse()));
+    loader.retry();
+    flushSync();
+    expect(loader.error).toBe('');
+    expect(loader.loadFailure).toBeUndefined();
+
+    cleanup();
+    state.destroy();
+  });
+
+  it('records the status of a later page that fails while restoring', async () => {
+    window.history.replaceState(null, '', `/?explore=${encodeURIComponent(JSON.stringify({ workspace: 'everything' }))}`);
+    let pages = 0;
+    const fetchFn = vi.fn<typeof fetch>(async (input) => {
+      if (new URL((input as Request).url).pathname !== '/api/v1/explore') return Response.json(exploreResponse());
+      pages += 1;
+      if (pages > 1) return Response.json({ message: 'Synthetic page failure' }, { status: 502 });
+      return Response.json(exploreResponse({ rows: [entry(1)], total_count: 3, next_cursor: 'cursor-1' }));
+    });
+    const state = new ExploreState(window);
+    state.replaceTransient({ selectedRow: 'message:3' });
+    const { loader, cleanup } = setup(fetchFn, state);
+
+    await vi.waitFor(() => expect(loader.error).toBe('Synthetic page failure'));
+    expect(loader.loadFailure).toMatchObject({ code: 502, unreachable: false, explained: false });
 
     cleanup();
     state.destroy();
@@ -645,8 +784,8 @@ describe('ExploreLoader', () => {
   });
 });
 
-it('excludes an archive reader marker while restoring the actual active and scroll rows', async () => {
-  window.history.replaceState(null, '', `/?explore=${encodeURIComponent(JSON.stringify({ workspace: 'everything', selectedRow: 'archive-meeting:42', activeRow: 'message:2', scrollAnchor: { key: 'message:2', offset: 4 } }))}`);
+it.each(['archive-meeting:42', 'conversation:42'])('excludes %s while restoring the actual active and scroll rows', async (selectedRow) => {
+  window.history.replaceState(null, '', `/?explore=${encodeURIComponent(JSON.stringify({ workspace: 'everything', selectedRow, activeRow: 'message:2', scrollAnchor: { key: 'message:2', offset: 4 } }))}`);
   const requests: string[] = [];
   const fetchFn = vi.fn<typeof fetch>(async (input) => {
     const request = input instanceof Request ? input : new Request(input);
@@ -658,6 +797,6 @@ it('excludes an archive reader marker while restoring the actual active and scro
   const state = new ExploreState(window); const { loader, cleanup } = setup(fetchFn, state);
   await vi.waitFor(() => { expect(loader.loading).toBe(false); expect(loader.restoring).toBe(false); expect(loader.rows).toHaveLength(2); });
   expect(requests).toEqual(['first', 'page-2']);
-  expect(state.current.selectedRow).toBe('archive-meeting:42');
+  expect(state.current.selectedRow).toBe(selectedRow);
   cleanup(); state.destroy();
 });

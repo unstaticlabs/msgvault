@@ -22,7 +22,6 @@ import (
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/daemonclient"
 	"go.kenn.io/msgvault/internal/query"
-	"go.kenn.io/msgvault/internal/telemetry"
 )
 
 func TestLoadThreadMessagesBeyondRateLimitBurst(t *testing.T) {
@@ -75,8 +74,8 @@ func TestShowThreadPaginationAndIdentity(t *testing.T) {
 	}
 	t.Setenv("CODEX_THREAD_ID", "")
 	t.Setenv("CLAUDECODE", "")
-	t.Setenv(telemetry.EnabledEnv, "1")
-	t.Setenv(posthog.GenericEnabledEnv, "")
+	t.Setenv(posthog.PrefixedEnabledEnv("MSGVAULT"), "")
+	t.Setenv(posthog.GenericEnabledEnv, "1")
 	clearTelemetryVetoEnvironment(t)
 	terminal := cliActionTerminal
 	cliActionTerminal = func(uintptr) bool { return true }
@@ -119,11 +118,19 @@ func TestShowThreadPaginationAndIdentity(t *testing.T) {
 					}
 					assert.NoError(json.NewEncoder(w).Encode(map[string]any{"conversation_id": 7, "total": 2, "offset": tc.offset, "has_more": tc.offset == 0, "messages": messages}))
 				case "/api/v1/cli/message":
-					body := "Synthetic reply"
+					body := "Synthetic reply\uFFFC"
 					if tc.quotedBody {
 						body = "> old reply"
 					}
-					assert.NoError(json.NewEncoder(w).Encode(map[string]any{"id": tc.detailID, "conversation_id": tc.detailConversation, "body_text": body, "snippet": "stored preview", "from": []map[string]any{{"email": "alice@example.com", "name": "Alice"}}}))
+					assert.NoError(json.NewEncoder(w).Encode(map[string]any{
+						"id":              tc.detailID,
+						"conversation_id": tc.detailConversation,
+						"body_text":       body,
+						"snippet":         "stored preview",
+						"from":            []map[string]any{{"email": "alice@example.com", "name": "Alice"}},
+						"message_type":    "imessage",
+						"has_attachments": true,
+					}))
 				default:
 					w.WriteHeader(http.StatusNotFound)
 				}
@@ -167,7 +174,7 @@ func TestShowThreadPaginationAndIdentity(t *testing.T) {
 					assert.NotContains(out, "old reply")
 					assert.NotContains(out, "stored preview")
 				} else {
-					assert.Contains(out, "Synthetic reply")
+					assert.Contains(out, "Synthetic reply[attachment]")
 				}
 				assert.Contains(out, "Alice <alice@example.com>")
 				assert.Contains(out, "· undated ·")
@@ -192,7 +199,7 @@ func TestShowThreadPaginationAndIdentity(t *testing.T) {
 				if tc.quotedBody {
 					assert.Empty(page.Messages[0]["body_text"])
 				} else {
-					assert.Equal("Synthetic reply", page.Messages[0]["body_text"])
+					assert.Equal("Synthetic reply\uFFFC", page.Messages[0]["body_text"])
 				}
 			} else {
 				assert.Empty(page.Messages)
@@ -288,7 +295,8 @@ func TestShowThreadInvalidPaginationShowsUsage(t *testing.T) {
 			root.SetErr(&output)
 			err := executeRootContext(t.Context(), root)
 			require.ErrorContains(t, err, args[0]+" must be")
-			assert.Contains(t, output.String(), "Usage:")
+			assert.Equal(t, 2, ExitCode(err))
+			assert.Contains(t, output.String(), "hint:")
 		})
 	}
 }

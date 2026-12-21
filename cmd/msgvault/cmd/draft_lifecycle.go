@@ -43,6 +43,7 @@ func newDraftEditCommand() *cobra.Command {
 	command.Flags().String("body-html", "", "formatted alternative for a rich email draft")
 	_ = command.MarkFlagRequired("revision")
 	_ = command.MarkFlagRequired("body")
+	addDraftLintFlags(command)
 	command.Flags().Bool("json", false, "emit one JSON result")
 	return command
 }

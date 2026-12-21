@@ -31,3 +31,33 @@ func TestStripReplyQuotes(t *testing.T) {
 		})
 	}
 }
+
+func TestMaskReplyQuotes(t *testing.T) {
+	for _, tc := range []struct{ name, body, want string }{
+		{"authored text", "Hello\nWorld", "Hello\nWorld"},
+		{"quoted line", "Hi\n> q\nOK", "Hi\n   \nOK"},
+		{"multibyte line with CRLF", "Hi\r\n> reçu\r\nOK", "Hi\r\n       \r\nOK"},
+		{"answer below quote block", "On Monday, A wrote:\n> q\nOK", "                   \n   \nOK"},
+		{"unmarked tail", "On Monday, A wrote:\nq\nOK", "                   \n \n  "},
+		{"separated Outlook headers", "hello\nFrom: a\nOn Monday, A wrote:\n> q\nSent: b", "hello\nFrom: a\n                   \n   \nSent: b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, MaskReplyQuotes(tc.body))
+		})
+	}
+}
+
+func TestMaskDraftReplyQuotes(t *testing.T) {
+	for _, tc := range []struct{ body, present, absent string }{
+		{"On Monday I wrote:\nFIRST_NAME", "FIRST_NAME", ""},
+		{"Thanks\nOn Monday someone wrote:\n> Hello FIRST_NAME\n", "Thanks", "FIRST_NAME"},
+		{"On Monday someone wrote:\n> Hello FIRST_NAME\n\nThanks LAST_NAME", "Thanks LAST_NAME", "FIRST_NAME"},
+		{"Thanks\n--- Forwarded message ---\nFIRST_NAME", "Thanks", "FIRST_NAME"},
+	} {
+		got := MaskDraftReplyQuotes(tc.body)
+		assert.Contains(t, got, tc.present)
+		if tc.absent != "" {
+			assert.NotContains(t, got, tc.absent)
+		}
+	}
+}

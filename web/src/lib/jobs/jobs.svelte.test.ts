@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { lanes as operationLanes } from '../../test/operations';
 import { createAPIClient } from '../api/client';
 import { JobsStore } from './jobs.svelte';
@@ -6,10 +6,12 @@ import { jobLane, sourceStatus, syncRunStatus } from './fixtures.test-support';
 import canonical from '../../../tests/e2e/fixtures/operations-public.json';
 import type { OperationRunSummary } from '../api/generated/models';
 import { OperationsController } from '../operations/controller.svelte';
+import { mailFileImport } from '../sources/mail-file-import.svelte';
+import { openImportStream, resetMailFileImport } from '../sources/mail-file-import.test-support';
 
 const active = canonical.runs.find(run => run.kind === 'visual_embedding') as OperationRunSummary;
 const knownJobs = [
-  { name: 'failures', sources: [sourceStatus({ scheduler_last_error: 'Token expired' })], lanes: [jobLane('document_extraction')], details: ['Token expired', 'Upstream operation failed.'], health: 'failed' },
+  { name: 'failures', sources: [sourceStatus({ scheduler_last_error: 'Token expired' })], lanes: [jobLane('person_embedding')], details: ['Token expired', 'Upstream operation failed.'], health: 'failed' },
   { name: 'running work', sources: [], lanes: [jobLane('visual_embedding', { active, latest: active })], details: [''], health: 'running' },
 ];
 
@@ -43,7 +45,7 @@ it.each(knownJobs.flatMap(fixture => ['sources', 'operations', 'history'].map(fa
 it.each([true, false])('reports unavailable history only for configured lanes, configured=%s', async configured => {
   const client = createAPIClient(async input => {
     const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
-    return Response.json(path.includes('/sources') ? { sources: [] } : { lanes: operationLanes(jobLane('document_extraction', { configured, latest: undefined, history_availability: 'unavailable', unavailable_code: 'document_extraction_history_unavailable' })) });
+    return Response.json(path.includes('/sources') ? { sources: [] } : { lanes: operationLanes(jobLane('person_embedding', { configured, latest: undefined, history_availability: 'unavailable', unavailable_code: 'person_embedding_history_unavailable' })) });
   });
   const operations = new OperationsController(client);
   const store = new JobsStore(client, operations);
@@ -88,6 +90,111 @@ it('discards a held source observation after a newer refresh', async () => {
     expect(store.health).toBe('running');
   } finally {
     release();
+    store.dispose();
+    operations.destroy();
+  }
+});
+
+it('offers source setup only after a successful empty source read and keeps it through refresh failures', async () => {
+  let sources: ReturnType<typeof sourceStatus>[] = [];
+  let failing = true;
+  const client = createAPIClient(async input => {
+    const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+    if (path.includes('/sources')) return failing ? Response.json({}, { status: 500 }) : Response.json({ sources });
+    return Response.json({ lanes: operationLanes() });
+  });
+  const operations = new OperationsController(client);
+  const store = new JobsStore(client, operations);
+  try {
+    expect(store.noSources).toBe(false);
+    await store.refresh();
+    expect(store.noSources).toBe(false);
+    failing = false;
+    await store.refresh();
+    expect(store.noSources).toBe(true);
+    failing = true;
+    await store.refresh();
+    expect(store.noSources).toBe(true);
+    expect(store.error).toBe('Unable to refresh all job status.');
+    failing = false;
+    sources = [sourceStatus()];
+    await store.refresh();
+    expect(store.noSources).toBe(false);
+    failing = true;
+    await store.refresh();
+    expect(store.noSources).toBe(false);
+    failing = false;
+    sources = [];
+    await store.refresh();
+    expect(store.noSources).toBe(true);
+  } finally {
+    store.dispose();
+    operations.destroy();
+  }
+});
+
+it('tracks the archive upgrade across source refreshes', async () => {
+  let upgrade = 'pending';
+  let sourceFails = false;
+  let operationRead: Promise<void> | undefined;
+  let release!: () => void;
+  const client = createAPIClient(async input => {
+    const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+    if (path.includes('/sources')) {
+      if (sourceFails) throw new Error('network failure');
+      return Response.json({ sources: [sourceStatus({ scheduler_last_error: 'Token expired' })] }, { headers: upgrade ? { 'X-Msgvault-Archive-Upgrade': upgrade } : {} });
+    }
+    await operationRead;
+    return Response.json({ lanes: operationLanes() });
+  });
+  const operations = new OperationsController(client);
+  const store = new JobsStore(client, operations);
+  try {
+    await store.refresh();
+    expect(store.archiveUpgradePending).toBe(true);
+    sourceFails = true;
+    await store.refresh();
+    expect(store.archiveUpgradePending).toBe(true);
+    sourceFails = false;
+    upgrade = '';
+    operationRead = new Promise<void>(resolve => { release = resolve; });
+    const refresh = store.refresh();
+    await vi.waitFor(() => expect(store.archiveUpgradePending).toBe(false));
+    release();
+    await refresh;
+  } finally { release?.(); store.dispose(); operations.destroy(); }
+});
+
+it('lists a running mail-file import and rereads jobs when it ends', async () => {
+  let sources: ReturnType<typeof sourceStatus>[] = [];
+  let finish!: (event: string) => void;
+  const client = createAPIClient(async input => {
+    const request = input as Request;
+    const path = new URL(request.url).pathname;
+    if (path.includes('/sources')) return Response.json({ sources });
+    if (path === '/api/v1/cli/run') {
+      const stream = openImportStream(request);
+      finish = stream.finish;
+      return stream.response;
+    }
+    return Response.json({ lanes: operationLanes() });
+  });
+  const operations = new OperationsController(client);
+  const store = new JobsStore(client, operations);
+  try {
+    await store.refresh();
+    mailFileImport.path = '"C:\\Users\\me\\Downloads\\sample.mbox"';
+    mailFileImport.email = 'reader@example.com';
+    void mailFileImport.start(client);
+    expect(store.items).toEqual([{ id: 'mail-file-import', name: 'Importing sample.mbox', state: 'running', detail: '', target: { kind: 'source' } }]);
+
+    sources = [sourceStatus({ id: 2, source_type: 'mbox', display_name: 'Imported mail', scheduled: false, sync_unavailable_reason: 'source_not_schedulable' })];
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    finish('{"type":"failed","error":"exit status 1"}');
+
+    await vi.waitFor(() => expect(store.sources.get('2')?.displayName).toBe('Imported mail'));
+  } finally {
+    await resetMailFileImport();
     store.dispose();
     operations.destroy();
   }
