@@ -2,9 +2,7 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["config:recommended", "schedule:weekly"],
   "timezone": "America/New_York",
-  "dependencyDashboard": true,
   "enabledManagers": ["dockerfile", "github-actions", "gomod", "pep621"],
-  "forkProcessing": "enabled",
   "osvVulnerabilityAlerts": true,
   "minimumReleaseAge": "7 days",
   "minimumReleaseAgeBehaviour": "timestamp-required",
@@ -23,6 +21,8 @@
       "enabled": true
     }
   },
+  "forkProcessing": "enabled",
+  "dependencyDashboard": true,
   "packageRules": [
     {
       "matchManagers": ["dockerfile"],
