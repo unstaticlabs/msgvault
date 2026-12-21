@@ -1,6 +1,7 @@
 package store_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -63,7 +64,7 @@ func TestSourceMergeAccessPreviewMatchesNativeVisibilityAfterTransfer(t *testing
 		cfg.Auth.APIKeys = append(cfg.Auth.APIKeys, config.APIKeyConfig{Name: email, Key: email, Role: c.role, User: email})
 	}
 	server := api.NewServerWithOptions(api.ServerOptions{Config: cfg, Store: st, UserStore: st, Engine: query.NewEngine(st.DB(), st.IsPostgreSQL()), Logger: slog.New(slog.DiscardHandler)})
-	t.Cleanup(func() { requirements.NoError(server.Shutdown(t.Context())) })
+	t.Cleanup(func() { requirements.NoError(server.Shutdown(context.WithoutCancel(t.Context()))) })
 	clientAddresses := map[string]string{}
 	for index, c := range cases {
 		clientAddresses[c.user.Email] = fmt.Sprintf("192.0.2.%d:40000", index+1)

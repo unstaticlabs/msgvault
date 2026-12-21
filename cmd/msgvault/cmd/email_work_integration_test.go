@@ -54,7 +54,7 @@ func TestEmailWorkMemberBodyRejectsReusedNativeID(t *testing.T) {
 				engine = query.NewEngine(st.DB(), st.IsPostgreSQL())
 			}
 			daemon := api.NewServerWithOptions(api.ServerOptions{Config: &config.Config{Server: config.ServerConfig{APIKey: "synthetic-work-key"}}, Store: &storeAPIAdapter{store: st}, Engine: engine, Logger: slog.New(slog.DiscardHandler)})
-			t.Cleanup(func() { requirements.NoError(daemon.Shutdown(t.Context())) })
+			t.Cleanup(func() { requirements.NoError(daemon.Shutdown(context.WithoutCancel(t.Context()))) })
 			fetch := func(uid string) *httptest.ResponseRecorder {
 				request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("/api/v1/messages/%d?expected_message_uid=%s", id, uid), nil)
 				request.Header.Set("X-Api-Key", "synthetic-work-key")

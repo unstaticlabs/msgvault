@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"strings"
@@ -40,7 +41,7 @@ func newOIDCTestServer(t *testing.T, idp *oidctest.Server, userStore UserStore) 
 		Logger:    testLogger(),
 	})
 	t.Cleanup(func() {
-		require.NoError(t, srv.Shutdown(t.Context()))
+		require.NoError(t, srv.Shutdown(context.WithoutCancel(t.Context())))
 	})
 	return srv
 }
@@ -163,7 +164,7 @@ func TestOIDCBrowserLoginRefusals(t *testing.T) {
 	assert.NotContains(callback.Body.String(), "<script>")
 
 	plain := NewServer(&config.Config{Server: config.ServerConfig{APIKey: testSessionAPIKey}}, nil, nil, testLogger())
-	t.Cleanup(func() { _ = plain.Shutdown(t.Context()) })
+	t.Cleanup(func() { _ = plain.Shutdown(context.WithoutCancel(t.Context())) })
 	assert.Equal(http.StatusNotFound, performSessionRequest(t, plain, http.MethodGet, sessionOIDCStartPath, nil, nil, true).Code)
 	assert.Nil(decodeSessionStatus(t, performSessionRequest(t, plain, http.MethodGet, sessionPath, nil, nil, true)).OIDC)
 }

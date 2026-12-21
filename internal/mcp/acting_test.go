@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -183,7 +184,7 @@ func newDaemonForSidecar(t *testing.T) (*httptest.Server, *store.Store) {
 		Config: cfg, Engine: &querytest.MockEngine{}, UserStore: st,
 		Logger: slog.New(slog.DiscardHandler),
 	})
-	t.Cleanup(func() { require.NoError(t, srv.Shutdown(t.Context())) })
+	t.Cleanup(func() { require.NoError(t, srv.Shutdown(context.WithoutCancel(t.Context()))) })
 	daemon := httptest.NewServer(srv.Router())
 	t.Cleanup(daemon.Close)
 	return daemon, st

@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -129,7 +130,7 @@ func TestSourceMergeCLIReportsAccessChangesThroughNativeDaemon(t *testing.T) {
 	server := api.NewServer(cfg, &storeAPIAdapter{store: st, config: cfg, logger: testLoggerValue()}, nil, testLoggerValue())
 	httpServer := httptest.NewServer(server.Router())
 	t.Cleanup(httpServer.Close)
-	t.Cleanup(func() { requirements.NoError(server.Shutdown(t.Context())) })
+	t.Cleanup(func() { requirements.NoError(server.Shutdown(context.WithoutCancel(t.Context()))) })
 	ctx := configureRemoteDaemonForTest(t, httpServer.URL)
 	run := func(flags ...string) string {
 		var output bytes.Buffer

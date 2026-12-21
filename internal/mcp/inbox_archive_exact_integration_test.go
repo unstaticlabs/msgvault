@@ -101,7 +101,7 @@ func TestArchiveExactIDsThroughMCPAndDaemon(t *testing.T) {
 	cfg := &config.Config{InboxArchive: config.InboxArchiveConfig{RemoteEnabled: true}}
 	daemon := api.NewServerWithOptions(api.ServerOptions{Config: cfg, Store: st, Engine: engine, OperationGate: api.NewSerialOperationGate(), InboxArchive: exactArchiveRunner{st, provider}, Logger: slog.New(slog.DiscardHandler)})
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 10*time.Second)
 		defer cancel()
 		assert.NoError(daemon.Shutdown(ctx))
 	})

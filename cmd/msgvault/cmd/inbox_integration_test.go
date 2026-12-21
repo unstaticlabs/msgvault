@@ -67,7 +67,7 @@ func TestInboxSavedViewMCPThroughNativeDaemon(t *testing.T) {
 	requirements.NoError(err)
 	defer func() { requirements.NoError(engine.Close()) }()
 	daemon := api.NewServerWithOptions(api.ServerOptions{Config: &config.Config{Server: config.ServerConfig{APIKey: "synthetic-inbox-key"}}, Store: st, SavedViewStore: st, Engine: engine, Logger: slog.New(slog.DiscardHandler)})
-	defer func() { requirements.NoError(daemon.Shutdown(t.Context())) }()
+	defer func() { requirements.NoError(daemon.Shutdown(context.WithoutCancel(t.Context()))) }()
 	endpoint := httptest.NewTLSServer(daemon.Router())
 	defer endpoint.Close()
 	client, err := daemonclient.New(daemonclient.Config{URL: endpoint.URL, APIKey: "synthetic-inbox-key", HTTPClient: endpoint.Client()})
