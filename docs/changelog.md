@@ -6,7 +6,9 @@ description: Release history for msgvault
 
 All notable changes to msgvault, grouped by release.
 
-## Unreleased downstream build
+## Unreleased
+
+Downstream build (`-usl` tag).
 
 This build combines upstream 0.28.0 and later fixes with the existing
 downstream Inbox, calendar and multi-user workflows.
