@@ -4,6 +4,7 @@
   "timezone": "America/New_York",
   "dependencyDashboard": true,
   "enabledManagers": ["dockerfile", "github-actions", "gomod", "pep621"],
+  "forkProcessing": "enabled",
   "osvVulnerabilityAlerts": true,
   "minimumReleaseAge": "7 days",
   "minimumReleaseAgeBehaviour": "timestamp-required",
