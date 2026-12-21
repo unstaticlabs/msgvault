@@ -74,10 +74,11 @@ type DeletionTarget struct {
 
 // MessageDetail represents a full message with body and attachments.
 type MessageDetail struct {
+	senderclass.Readout
+
 	CalendarState *store.CalendarEventState `json:"calendar_state,omitempty"`
 	InboxState    string                    `json:"inbox_state,omitempty" enum:"inbox,outside,unknown"`
 	ReadState     string                    `json:"read_state,omitempty" enum:"read,unread,unknown"`
-	senderclass.Readout
 
 	ImportedRecords  []mailrecords.ImportedRecord `json:"imported_records,omitempty"`
 	LinkedMessageIDs []int64                      `json:"linked_message_ids,omitempty"`

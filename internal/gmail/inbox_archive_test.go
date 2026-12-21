@@ -1,7 +1,6 @@
 package gmail
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -77,7 +76,7 @@ func TestArchiveFromInboxRemovesOnlyTheInboxLabel(t *testing.T) {
 	client, recorded := archiveTestServer(t, http.StatusNoContent)
 
 	failures, err := client.ArchiveFromInbox(
-		context.Background(), []string{"msg-1", "msg-2"})
+		t.Context(), []string{"msg-1", "msg-2"})
 	require.NoError(err)
 	assert.Empty(failures, "batchModify is applied as a unit, so nothing is partially failed")
 
@@ -99,7 +98,7 @@ func TestArchiveFromInboxEmptyInputIssuesNoRequest(t *testing.T) {
 
 	client, recorded := archiveTestServer(t, http.StatusNoContent)
 
-	failures, err := client.ArchiveFromInbox(context.Background(), nil)
+	failures, err := client.ArchiveFromInbox(t.Context(), nil)
 	require.NoError(err)
 	assert.Empty(failures)
 	assert.Empty(recorded())
@@ -117,7 +116,7 @@ func TestArchiveFromInboxRefusesOversizedBatch(t *testing.T) {
 		ids[i] = "msg"
 	}
 
-	_, err := client.ArchiveFromInbox(context.Background(), ids)
+	_, err := client.ArchiveFromInbox(t.Context(), ids)
 	require.Error(t, err)
 	assert.Empty(recorded(), "an oversized batch must not reach the API")
 }
@@ -130,7 +129,7 @@ func TestArchiveFromInboxPropagatesProviderErrors(t *testing.T) {
 	client, _ := archiveTestServer(t, http.StatusForbidden)
 
 	failures, err := client.ArchiveFromInbox(
-		context.Background(), []string{"msg-1"})
+		t.Context(), []string{"msg-1"})
 	require.Error(t, err)
 	assert.Empty(failures)
 }

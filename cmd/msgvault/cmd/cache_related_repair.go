@@ -209,14 +209,3 @@ func exportRelatedDatasets(
 	}
 	return nil
 }
-
-func (s *cacheSourceSnapshot) providerLabelProjectionSQL() string {
-	columns := "NULL::BIGINT AS source_id,NULL::VARCHAR AS source_label_id,NULL::VARCHAR AS label_type"
-	if s.hasProviderLabels {
-		columns = "source_id,source_label_id,label_type"
-	}
-	if s.hasLabelRole {
-		return columns + ",system_role"
-	}
-	return columns + ",NULL::VARCHAR AS system_role"
-}

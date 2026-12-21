@@ -1,7 +1,6 @@
 package query
 
 import (
-	"context"
 	"fmt"
 	"go.kenn.io/msgvault/internal/store"
 	"path/filepath"
@@ -16,7 +15,7 @@ func TestExploreEmailWorkItemsRetainsPermittedFamilyAfterWitnessFilters(t *testi
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	engine := emailWorkPopulationFixture(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	individual, err := engine.Explore(ctx, ExploreRequest{})
 	requirements.NoError(err)
 	assertions.Equal(int64(3), individual.TotalCount)
@@ -64,7 +63,7 @@ func TestExploreEmailWorkGroupsSelectionAndSearchAgree(t *testing.T) {
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	engine := emailWorkPopulationFixture(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	request := ExploreRequest{Context: Context{RowUnit: RowUnitEmailWork, WorkAuthorityKey: "qa-reader"}}
 	result, err := engine.Explore(ctx, request)
 	requirements.NoError(err)
@@ -112,7 +111,7 @@ func TestEmailWorkMembersPreservesProvenanceAliasesScopeAndRevision(t *testing.T
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	engine := emailWorkPopulationFixture(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	explore := ExploreRequest{Context: Context{RowUnit: RowUnitEmailWork, WorkAuthorityKey: "qa-reader"}}
 	rows, err := engine.Explore(ctx, explore)
 	requirements.NoError(err)
@@ -174,14 +173,14 @@ func TestEmailWorkMembersRejectsLiveDeletedOrReusedAnchors(t *testing.T) {
 		requirements.NoError(err)
 		// Give both disposable fixtures the same opaque namespace; allocation,
 		// deletion tombstones and replacement are still the actual native lifecycle.
-		_, err = st.DB().Exec("UPDATE email_work_seeds SET uid=? WHERE live_message_id=?", fmt.Sprintf("%032x", i), id)
+		_, err = st.DB().ExecContext(t.Context(), "UPDATE email_work_seeds SET uid=? WHERE live_message_id=?", fmt.Sprintf("%032x", i), id)
 		requirements.NoError(err)
 	}
 	engine.sqliteDB = st.DB()
 	request := EmailWorkMembersRequest{Explore: ExploreRequest{Context: Context{RowUnit: RowUnitEmailWork, WorkAuthorityKey: "qa-reader"}}, UID: fmt.Sprintf("%032x", 3)}
-	_, err = engine.EmailWorkMembers(context.Background(), request)
+	_, err = engine.EmailWorkMembers(t.Context(), request)
 	requirements.NoError(err)
-	_, err = st.DB().Exec("DELETE FROM messages WHERE id=3")
+	_, err = st.DB().ExecContext(t.Context(), "DELETE FROM messages WHERE id=3")
 	requirements.NoError(err)
 	source, err := st.GetSourceByID(3)
 	requirements.NoError(err)
@@ -190,10 +189,10 @@ func TestEmailWorkMembersRejectsLiveDeletedOrReusedAnchors(t *testing.T) {
 	id, err := st.PersistMessage(&store.MessagePersistData{Message: &store.Message{SourceID: source.ID, ConversationID: conversation, SourceMessageID: "replacement", MessageType: "email"}, RawMIME: []byte("Message-ID: <unrelated@example.test>\r\n\r\n[QA]")})
 	requirements.NoError(err)
 	requirements.Equal(int64(3), id, "SQLite fixture must actually reuse the deleted physical ID")
-	_, err = engine.EmailWorkMembers(context.Background(), request)
+	_, err = engine.EmailWorkMembers(t.Context(), request)
 	requirements.ErrorIs(err, store.ErrEmailWorkAliasGone)
 	request.UID = fmt.Sprintf("%032x", 1)
-	_, err = engine.EmailWorkMembers(context.Background(), request)
+	_, err = engine.EmailWorkMembers(t.Context(), request)
 	requirements.ErrorIs(err, ErrEmailWorkRevisionChanged, "an old family must not drill into a reused member either")
 }
 
@@ -201,7 +200,7 @@ func TestEmailWorkMemberPageRetainsRequestedImmutableAnchor(t *testing.T) {
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	engine := emailWorkPopulationFixture(t)
-	response, err := engine.EmailWorkMembers(context.Background(), EmailWorkMembersRequest{Explore: ExploreRequest{Context: Context{RowUnit: RowUnitEmailWork, WorkAuthorityKey: "synthetic-reader"}}, UID: fmt.Sprintf("%032x", 3), Page: PageSpec{Limit: 1}})
+	response, err := engine.EmailWorkMembers(t.Context(), EmailWorkMembersRequest{Explore: ExploreRequest{Context: Context{RowUnit: RowUnitEmailWork, WorkAuthorityKey: "synthetic-reader"}}, UID: fmt.Sprintf("%032x", 3), Page: PageSpec{Limit: 1}})
 	requirements.NoError(err)
 	requirements.Len(response.Members, 1)
 	assertions.Equal(int64(1), response.Members[0].MessageID)

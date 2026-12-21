@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"bytes"
-	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -30,7 +29,7 @@ import (
 func TestPrepareEmailWorkCLIUsesNativeResumableDaemonAndSourceAuthority(t *testing.T) {
 	requirements := require.New(t)
 	assertions := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	home := t.TempDir()
 	st, dbPath := testutil.NewLegacyNullableSQLiteEmailStore(t)
 	cache := filepath.Join(home, "analytics")
@@ -51,13 +50,13 @@ func TestPrepareEmailWorkCLIUsesNativeResumableDaemonAndSourceAuthority(t *testi
 		requirements.NoError(err)
 	}
 	// A historical nullable type must remain eligible for the documented CLI.
-	_, err = st.DB().Exec("UPDATE messages SET message_type=NULL WHERE source_id=?", source.ID)
+	_, err = st.DB().ExecContext(t.Context(), "UPDATE messages SET message_type=NULL WHERE source_id=?", source.ID)
 	requirements.NoError(err)
 	// Recreate the pre-feature archive boundary: mail/raw exists, derived facts
 	// and opaque work seeds have never been allocated. No viewer writes them.
-	_, err = st.DB().Exec("DELETE FROM email_linkage_facts")
+	_, err = st.DB().ExecContext(t.Context(), "DELETE FROM email_linkage_facts")
 	requirements.NoError(err)
-	_, err = st.DB().Exec("DELETE FROM email_work_seeds")
+	_, err = st.DB().ExecContext(t.Context(), "DELETE FROM email_work_seeds")
 	requirements.NoError(err)
 	user, err := st.RecordUserLogin(ctx, store.UserLogin{Issuer: "https://synthetic-idp.example.test", Subject: "preparation", Email: "qa-prepare@example.test", Role: string(authz.RoleMember)})
 	requirements.NoError(err)
@@ -89,7 +88,7 @@ func TestPrepareEmailWorkCLIUsesNativeResumableDaemonAndSourceAuthority(t *testi
 	_, err = run(strconv.FormatInt(source.ID, 10))
 	requirements.Error(err, "viewer cannot allocate derived identities")
 	var count int
-	requirements.NoError(st.DB().QueryRow("SELECT COUNT(*) FROM email_work_seeds").Scan(&count))
+	requirements.NoError(st.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM email_work_seeds").Scan(&count))
 	assertions.Zero(count)
 	cliConfig.Remote.APIKey = "synthetic-prepare-member"
 	output, err := run(strconv.FormatInt(source.ID, 10), "--batch-size", "2", "--all")
@@ -104,9 +103,9 @@ func TestPrepareEmailWorkCLIUsesNativeResumableDaemonAndSourceAuthority(t *testi
 	assertions.True(last.Progress.Done)
 	assertions.Equal(1, last.Progress.Processed)
 	assertions.Equal("ready", last.CacheState)
-	requirements.NoError(st.DB().QueryRow("SELECT COUNT(*) FROM email_work_seeds").Scan(&count))
+	requirements.NoError(st.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM email_work_seeds").Scan(&count))
 	assertions.Equal(3, count)
-	requirements.NoError(st.DB().QueryRow("SELECT COUNT(*) FROM email_linkage_facts").Scan(&count))
+	requirements.NoError(st.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM email_linkage_facts").Scan(&count))
 	assertions.Equal(3, count, "corrupt raw cannot strand subsequent mail")
 	revision, err := st.DerivedDataRevision()
 	requirements.NoError(err)

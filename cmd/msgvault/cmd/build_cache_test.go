@@ -1379,7 +1379,7 @@ func TestBuildCacheIncrementalReadsOnlyNewSliceAndMatchesFullBuild(t *testing.T)
 	_, err = buildCache(t.Context(), dbPath, incDir, false)
 	require.NoError(err, "incremental exports must read only the new slice")
 	var oldNativeSent bool
-	require.NoError(duck.QueryRow("SELECT native_sent FROM read_parquet(?) WHERE message_id = 1", filepath.Join(incDir, query.DatasetEmailWorkDelivery, "*.parquet")).Scan(&oldNativeSent))
+	require.NoError(duck.QueryRowContext(t.Context(), "SELECT native_sent FROM read_parquet(?) WHERE message_id = 1", filepath.Join(incDir, query.DatasetEmailWorkDelivery, "*.parquet")).Scan(&oldNativeSent))
 	require.True(oldNativeSent, "old provider evidence comes from the committed membership, never the deliberately unreadable source row")
 	_, err = db.ExecContext(t.Context(), `UPDATE messages SET size_estimate = 1000 WHERE id = 1;
 		UPDATE message_recipients SET participant_id = 1 WHERE message_id = 1 AND participant_id = 'unreadable';

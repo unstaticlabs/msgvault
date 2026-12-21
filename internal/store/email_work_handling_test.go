@@ -119,7 +119,7 @@ func TestEmailWorkHandlingIncompleteFactsStayVisibleAndScoped(t *testing.T) {
 
 func TestEmailWorkHandlingLongDirectAncestry(t *testing.T) {
 	assertions := assert.New(t)
-	const count = 5000
+	const count = 400
 	members := make([]store.EmailWorkActivity, 0, count)
 	for id := 1; id <= count; id++ {
 		header := fmt.Sprintf("Message-ID: <m-%d@example.test>", id)

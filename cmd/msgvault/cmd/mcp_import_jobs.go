@@ -33,7 +33,7 @@ func decodeImportJobArguments(args map[string]any) (generated.ImportJobRequest, 
 
 func importJobRefusal(code string) bool {
 	switch code {
-	case "validation_failed", "ambiguous_account", "account_not_syncable", "sync_already_active", "server_busy", "service_unavailable", "request_too_large", "unsupported_media_type":
+	case "validation_failed", "ambiguous_account", "account_not_syncable", "sync_already_active", serverBusyCode, "service_unavailable", "request_too_large", "unsupported_media_type":
 		return true
 	}
 	return false

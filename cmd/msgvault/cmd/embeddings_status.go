@@ -21,7 +21,7 @@ var embeddingsStatusSource int64
 var embeddingsStatusInterval time.Duration
 
 var embeddingsStatusCmd = &cobra.Command{
-	Use: "status", Short: "Show embedding coverage, live progress, and batch timings", Args: cobra.NoArgs,
+	Use: statusCommandName, Short: "Show embedding coverage, live progress, and batch timings", Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, _ []string) error {
 		if embeddingsStatusSource < 0 || cmd.Flags().Changed("source") && embeddingsStatusSource == 0 {
 			return usageErr(cmd, errors.New("--source must be positive"))

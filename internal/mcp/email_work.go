@@ -16,7 +16,7 @@ func getEmailWorkItemDefinition(_ *handlers) toolDefinition {
 			"saved_view_revision": safeIDSchema("Producing Saved View revision"),
 			"work_uid":            stringSchema("Opaque email_work.uid returned by the row"),
 			"cache_revision":      stringSchema("Producing run_saved_view cache_revision"),
-			"limit":               nonNegativeIntegerSchema("Copies per page (default 100, max 500)", 100),
+			toolArgLimit:          nonNegativeIntegerSchema("Copies per page (default 100, max 500)", 100),
 			"offset":              nonNegativeIntegerSchema("Member offset (default zero)", 0),
 		}, "saved_view_id", "saved_view_revision", "work_uid", "cache_revision"), outputSchemaFor[query.EmailWorkMembersResponse](), (*handlers).getEmailWorkItem)
 	definition.availability = emailWorkAvailable

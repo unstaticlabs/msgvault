@@ -58,7 +58,7 @@ func (reader *DocbankAttachmentReader) SearchAttachments(ctx, remoteCtx context.
 }
 
 func (reader *DocbankAttachmentReader) searchFencedAttachments(ctx, remoteCtx context.Context, query, mode string, limit int, scope *personscope.Scope, resolve func() (*personscope.Scope, error), fallbackHits []docbankmedia.SearchHit) (MediaAttachmentSearch, error) {
-	response := MediaAttachmentSearch{Results: []MediaAttachmentResult{}, RequestedMode: mode, ActualMode: "unavailable", Coverage: docbankmedia.SearchCoverage{State: "unknown"}, Degradations: []string{}}
+	response := MediaAttachmentSearch{Results: []MediaAttachmentResult{}, RequestedMode: mode, ActualMode: "unavailable", Coverage: docbankmedia.SearchCoverage{State: unknownState}, Degradations: []string{}}
 	fail := func(err error) (MediaAttachmentSearch, error) {
 		response.Error = attachmentSearchError(err)
 		return response, err
@@ -155,7 +155,7 @@ func applyAttachmentSearchReport(response *MediaAttachmentSearch, requestedMode 
 	response.Coverage.CompleteDocuments += report.Coverage.CompleteDocuments
 	response.Degradations = append(response.Degradations, report.Degradations...)
 	response.Partial = response.Partial || requestedMode != report.ActualMode || len(response.Degradations) > 0 ||
-		(report.ActualMode != mediaSearchModeLexical && report.Coverage.State != "complete")
+		(report.ActualMode != mediaSearchModeLexical && report.Coverage.State != completeState)
 }
 
 func (reader *DocbankAttachmentReader) searchFolderAttachments(ctx, remoteCtx context.Context, query, mode string, limit int, resolve func() (*personscope.Scope, error)) (MediaAttachmentSearch, error) {

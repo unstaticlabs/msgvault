@@ -38,7 +38,7 @@ func TestNativeMeetingMetricsIntersectAuthenticatedSources(t *testing.T) {
 	response := performSessionRequest(t, f.srv, http.MethodPost, "/api/v1/meetings/metrics", []byte(`{"scope":{"source_ids":[1,2]}}`), withKey("alice-secret-value"), false)
 	requirements.Equal(http.StatusOK, response.Code, response.Body.String())
 	assertions.Equal([]int64{f.one}, backend.metricsScope.SourceIDs)
-	requirements.NoError(f.st.SetUserSources(context.Background(), f.alice.ID, []int64{}))
+	requirements.NoError(f.st.SetUserSources(t.Context(), f.alice.ID, []int64{}))
 	f.srv.visibility.reset()
 	response = performSessionRequest(t, f.srv, http.MethodPost, "/api/v1/meetings/metrics", []byte(`{}`), withKey("alice-secret-value"), false)
 	requirements.Equal(http.StatusOK, response.Code, response.Body.String())
@@ -50,7 +50,7 @@ func TestNativeInferenceLoginKeepsOIDCAdminOwnersSeparate(t *testing.T) {
 	requirements := require.New(t)
 	server := &Server{}
 	ownerFor := func(subject string) (string, bool) {
-		request := httptest.NewRequest(http.MethodPost, "/api/v1/settings/people-inference/codex/login", nil)
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/settings/people-inference/codex/login", nil)
 		auth := requestAuthentication{Mode: AuthModeToken, Principal: authz.Principal{Role: authz.RoleAdmin, IdentityIssuer: "https://issuer.example.test", IdentitySubject: subject}}
 		request = request.WithContext(context.WithValue(request.Context(), requestSecurityContextKey{}, requestSecurity{auth: auth}))
 		return server.peopleCodexLoginOwner(httptest.NewRecorder(), request)

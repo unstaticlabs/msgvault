@@ -414,14 +414,3 @@ func gcMessageExists(t *testing.T, dbPath string, messageID int64) bool {
 		"count GC message")
 	return count == 1
 }
-
-func gcArchivePageCount(t *testing.T, databasePath string) int64 {
-	t.Helper()
-	requirements := require.New(t)
-	st, err := store.OpenReadOnly(databasePath)
-	requirements.NoError(err, "open GC archive without changing planner statistics")
-	defer func() { requirements.NoError(st.Close()) }()
-	var pages int64
-	requirements.NoError(st.DB().QueryRow(`PRAGMA page_count`).Scan(&pages))
-	return pages
-}

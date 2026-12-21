@@ -69,10 +69,11 @@ var (
 
 // APIMessage represents a message for API responses.
 type APIMessage struct {
+	senderclass.Readout
+
 	CalendarState *CalendarEventState
 	InboxState    string
 	ReadState     string
-	senderclass.Readout
 
 	ImportedRecords  []mailrecords.ImportedRecord
 	LinkedMessageIDs []int64

@@ -1,7 +1,6 @@
 package query_test
 
 import (
-	"context"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/msgvault/internal/query"
@@ -24,10 +23,10 @@ func TestProviderStateDetailIgnoresLocalReadAndPreservesUnknown(t *testing.T) {
 			requirements.NoError(err)
 			engine := query.NewEngine(st.DB(), st.IsPostgreSQL())
 			state := func() []string {
-				message, err := engine.GetMessage(context.Background(), id)
+				message, err := engine.GetMessage(t.Context(), id)
 				requirements.NoError(err)
 				requirements.NotNil(message)
-				rows, err := engine.GetMessageSummariesByIDs(context.Background(), []int64{id})
+				rows, err := engine.GetMessageSummariesByIDs(t.Context(), []int64{id})
 				requirements.NoError(err)
 				if message.DeletedAt == nil {
 					requirements.Len(rows, 1)
@@ -57,7 +56,7 @@ func TestProviderStateDetailIgnoresLocalReadAndPreservesUnknown(t *testing.T) {
 				requirements.NoError(st.ApplyIMAPMailboxDeltas(source.ID, []store.IMAPMailboxDelta{{Mailbox: "INBOX", Reset: true, State: store.IMAPFolderState{Mailbox: "INBOX", UIDValidity: 1, UIDNext: 2}, Memberships: []store.IMAPMembershipObservation{{UID: 1, SourceMessageID: "state-id", Flags: []string{}}}}}))
 			}
 			assertions.Equal([]string{"inbox", "unread"}, state())
-			_, err = st.DB().Exec(st.Rebind("UPDATE messages SET is_read = TRUE WHERE id = ?"), id)
+			_, err = st.DB().ExecContext(t.Context(), st.Rebind("UPDATE messages SET is_read = TRUE WHERE id = ?"), id)
 			requirements.NoError(err)
 			assertions.Equal([]string{"inbox", "unread"}, state(), "local application read is not provider read")
 			if provider == "gmail" {
@@ -77,7 +76,7 @@ func TestProviderStateDetailIgnoresLocalReadAndPreservesUnknown(t *testing.T) {
 				// IMAP state follows the archived Inbox copy, not the label.
 				assertions.Equal([]string{"inbox", "read"}, state())
 			}
-			_, err = st.DB().Exec(st.Rebind("UPDATE messages SET deleted_from_source_at = CURRENT_TIMESTAMP WHERE id = ?"), id)
+			_, err = st.DB().ExecContext(t.Context(), st.Rebind("UPDATE messages SET deleted_from_source_at = CURRENT_TIMESTAMP WHERE id = ?"), id)
 			requirements.NoError(err)
 			assertions.Equal([]string{"unknown", "unknown"}, state())
 		})

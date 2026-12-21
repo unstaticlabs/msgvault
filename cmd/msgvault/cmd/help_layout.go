@@ -370,3 +370,6 @@ Additional help topics:{{range .Commands}}{{if .IsAdditionalHelpTopicCommand}}
 
 Use "{{.CommandPath}} [command] --help" for more information about a command.{{end}}
 `
+
+// statusCommandName is the shared name of the status subcommands.
+const statusCommandName = "status"

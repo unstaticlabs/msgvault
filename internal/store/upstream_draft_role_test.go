@@ -21,16 +21,16 @@ func TestUnifiedSchemaNormalizesDraftRolesWithoutLosingEvidence(t *testing.T) {
 	})
 	requirements.NoError(err)
 	// Recreate the exact legacy literal, even if native label ingestion normalizes it.
-	_, err = st.DB().Exec(st.Rebind("UPDATE labels SET system_role='draft' WHERE id=?"), ids["old"])
+	_, err = st.DB().ExecContext(t.Context(), st.Rebind("UPDATE labels SET system_role='draft' WHERE id=?"), ids["old"])
 	requirements.NoError(err)
-	_, err = st.DB().Exec("DELETE FROM applied_migrations WHERE name='email_work_draft_role_alias_v1'")
+	_, err = st.DB().ExecContext(t.Context(), "DELETE FROM applied_migrations WHERE name='email_work_draft_role_alias_v1'")
 	requirements.NoError(err)
 	before, err := st.DerivedDataRevision()
 	requirements.NoError(err)
 	requirements.NoError(st.InitSchemaContext(t.Context()))
 	for key, want := range map[string]string{"old": "drafts", "native": "drafts", "sent": "sent"} {
 		var got string
-		requirements.NoError(st.DB().QueryRow(st.Rebind("SELECT system_role FROM labels WHERE id=?"), ids[key]).Scan(&got))
+		requirements.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind("SELECT system_role FROM labels WHERE id=?"), ids[key]).Scan(&got))
 		assertions.Equal(want, got)
 	}
 	after, err := st.DerivedDataRevision()

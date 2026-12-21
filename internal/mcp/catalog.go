@@ -382,7 +382,7 @@ func querySQLDefinition() toolDefinition {
 			"sql":   stringSchema("One read-only SQL statement"),
 			"fresh": booleanSchema("Request a background cache check including writes committed before this request"),
 		}, "sql"),
-		&jsonschema.Schema{Schema: schema202012, Type: "object", OneOf: []*jsonschema.Schema{result, accepted}},
+		&jsonschema.Schema{Schema: schema202012, Type: schemaTypeObject, OneOf: []*jsonschema.Schema{result, accepted}},
 		(*handlers).querySQL,
 	)
 	definition.availability = func(capabilities catalogCapabilities) bool { return capabilities.sqlQuery }
@@ -555,7 +555,7 @@ func rejectAllSchema() *jsonschema.Schema {
 }
 
 func stringSchema(description string, values ...string) *jsonschema.Schema {
-	schema := &jsonschema.Schema{Type: "string", Description: description}
+	schema := &jsonschema.Schema{Type: schemaTypeString, Description: description}
 	if len(values) > 0 {
 		schema.Enum = make([]any, len(values))
 		for i, value := range values {
@@ -1179,3 +1179,9 @@ type stageDeletionResponse struct {
 	HasMore       bool   `json:"has_more"`
 	NextStep      string `json:"next_step"`
 }
+
+// JSON schema type names used by tool definitions.
+const (
+	schemaTypeString = "string"
+	schemaTypeObject = "object"
+)

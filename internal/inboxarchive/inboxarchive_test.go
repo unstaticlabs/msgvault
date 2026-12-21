@@ -110,7 +110,7 @@ func TestArchiveDropsLocalInboxLabel(t *testing.T) {
 	provider := &fakeProvider{}
 
 	result, err := inboxarchive.New(provider, f.store).
-		Archive(context.Background(), f.source, []string{"msg-1", "msg-2"})
+		Archive(t.Context(), f.source, []string{"msg-1", "msg-2"})
 	require.NoError(err)
 
 	assert.Equal(2, result.Requested)
@@ -134,7 +134,7 @@ func TestArchiveConvergesEachChunkBeforeTheNext(t *testing.T) {
 
 	result, err := inboxarchive.New(provider, f.store).
 		WithChunkSize(2).
-		Archive(context.Background(), f.source,
+		Archive(t.Context(), f.source,
 			[]string{"msg-1", "msg-2", "msg-3", "msg-4", "msg-5"})
 
 	require.Error(err, "the third chunk was refused")
@@ -155,10 +155,10 @@ func TestArchiveIsIdempotent(t *testing.T) {
 	archiver := inboxarchive.New(provider, f.store)
 	ids := []string{"msg-1", "msg-2"}
 
-	_, err := archiver.Archive(context.Background(), f.source, ids)
+	_, err := archiver.Archive(t.Context(), f.source, ids)
 	require.NoError(err)
 
-	second, err := archiver.Archive(context.Background(), f.source, ids)
+	second, err := archiver.Archive(t.Context(), f.source, ids)
 	require.NoError(err, "re-archiving an already archived message is not an error")
 	assert.Equal(2, second.Archived)
 	assert.Empty(f.stillInInbox())
@@ -174,7 +174,7 @@ func TestArchiveReportsPerMessageFailures(t *testing.T) {
 	}
 
 	result, err := inboxarchive.New(provider, f.store).
-		Archive(context.Background(), f.source, []string{"msg-1", "msg-2", "msg-3"})
+		Archive(t.Context(), f.source, []string{"msg-1", "msg-2", "msg-3"})
 	require.NoError(err)
 
 	assert.Equal(2, result.Archived)
@@ -201,7 +201,7 @@ func TestArchiveYieldsBetweenChunks(t *testing.T) {
 			checks++
 			return true
 		}).
-		Archive(context.Background(), f.source,
+		Archive(t.Context(), f.source,
 			[]string{"msg-1", "msg-2", "msg-3", "msg-4"})
 
 	require.NoError(err, "yielding is not a failure")
@@ -218,7 +218,7 @@ func TestArchiveHonoursContextCancellation(t *testing.T) {
 	require := require.New(t)
 
 	f := newFixture(t, "msg-1", "msg-2")
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
 	provider := &fakeProvider{}

@@ -39,7 +39,7 @@ type DraftCommandError struct {
 
 func (e *DraftCommandError) Error() string { return e.Message }
 
-var stableDraftOutputSchema = &jsonschema.Schema{Schema: schema202012, Type: "object"}
+var stableDraftOutputSchema = &jsonschema.Schema{Schema: schema202012, Type: schemaTypeObject}
 
 var stableDraftDefinitions = func() map[string]toolDefinition {
 	definitions := map[string]toolDefinition{

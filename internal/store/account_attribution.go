@@ -181,7 +181,7 @@ func (s *Store) applyAttributionFlipsTx(tx *loggedTx) error {
 // attributionLockForMessage is the shared lock a write of one message needs:
 // its source when the row is email or calendar, nothing otherwise.
 func attributionLockForMessage(sourceID int64, messageType string) attributionLock {
-	if (IsEmailMessageType(messageType) || messageType == "calendar_event") && sourceID > 0 {
+	if (IsEmailMessageType(messageType) || messageType == messageTypeCalendarEvent) && sourceID > 0 {
 		return attributionLock{Sources: []int64{sourceID}}
 	}
 	return attributionLock{}

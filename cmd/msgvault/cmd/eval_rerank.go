@@ -223,7 +223,7 @@ func (r *evalRerankReport) json(cutoffs eval.Cutoffs) map[string]any {
 	hit1, hit10 := hitColumns(cutoffs)
 	metrics := func(arm *evalRerankArm) map[string]any {
 		out := map[string]any{
-			"status": arm.Status, "requests": arm.Requests,
+			statusCommandName: arm.Status, "requests": arm.Requests,
 			"usage_complete": arm.UsageComplete,
 			"input_tokens":   arm.InputTokens, "output_tokens": arm.OutputTokens,
 			"cost_usd": arm.CostUSD,

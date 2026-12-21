@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"context"
 	"database/sql"
 	"fmt"
 	"path/filepath"
@@ -61,18 +60,18 @@ func TestBuildCacheEmailWorkNativeAndCSVPublication(t *testing.T) {
 				return strings.ReplaceAll(filepath.ToSlash(filepath.Join(cache, dataset, "*.parquet")), "'", "''")
 			}
 			var count int
-			requirements.NoError(db.QueryRow(fmt.Sprintf("SELECT COUNT(*) FROM read_parquet('%s')", parquet(query.DatasetEmailWorkFacts))).Scan(&count))
+			requirements.NoError(db.QueryRowContext(t.Context(), fmt.Sprintf("SELECT COUNT(*) FROM read_parquet('%s')", parquet(query.DatasetEmailWorkFacts))).Scan(&count))
 			assertions.Equal(2, count)
-			requirements.NoError(db.QueryRow(fmt.Sprintf("SELECT COUNT(*) FROM read_parquet('%s')", parquet(query.DatasetEmailWorkSeeds))).Scan(&count))
+			requirements.NoError(db.QueryRowContext(t.Context(), fmt.Sprintf("SELECT COUNT(*) FROM read_parquet('%s')", parquet(query.DatasetEmailWorkSeeds))).Scan(&count))
 			assertions.Equal(2, count)
-			requirements.NoError(db.QueryRow(fmt.Sprintf("SELECT COUNT(*) FROM read_parquet('%s')", parquet(query.DatasetEmailWorkIdentities))).Scan(&count))
+			requirements.NoError(db.QueryRowContext(t.Context(), fmt.Sprintf("SELECT COUNT(*) FROM read_parquet('%s')", parquet(query.DatasetEmailWorkIdentities))).Scan(&count))
 			assertions.Equal(2, count)
 			var sent, draft, complete bool
-			requirements.NoError(db.QueryRow(fmt.Sprintf("SELECT native_sent,native_draft,provider_complete FROM read_parquet('%s') WHERE message_id=?", parquet(query.DatasetEmailWorkDelivery)), ids[0]).Scan(&sent, &draft, &complete))
+			requirements.NoError(db.QueryRowContext(t.Context(), fmt.Sprintf("SELECT native_sent,native_draft,provider_complete FROM read_parquet('%s') WHERE message_id=?", parquet(query.DatasetEmailWorkDelivery)), ids[0]).Scan(&sent, &draft, &complete))
 			assertions.True(sent)
 			assertions.False(draft)
 			assertions.True(complete)
-			requirements.NoError(db.QueryRow(fmt.Sprintf("SELECT native_sent,native_draft,provider_complete FROM read_parquet('%s') WHERE message_id=?", parquet(query.DatasetEmailWorkDelivery)), ids[1]).Scan(&sent, &draft, &complete))
+			requirements.NoError(db.QueryRowContext(t.Context(), fmt.Sprintf("SELECT native_sent,native_draft,provider_complete FROM read_parquet('%s') WHERE message_id=?", parquet(query.DatasetEmailWorkDelivery)), ids[1]).Scan(&sent, &draft, &complete))
 			assertions.False(sent, "an IMAP folder named SENT is not completed activity evidence")
 			assertions.False(complete, "absent authoritative membership stays unavailable")
 			// The provider role and actual membership, rather than a folder's
@@ -84,7 +83,7 @@ func TestBuildCacheEmailWorkNativeAndCSVPublication(t *testing.T) {
 			result, err := buildCache(t.Context(), dbPath, cache, false)
 			requirements.NoError(err)
 			assertions.False(result.Skipped)
-			requirements.NoError(db.QueryRow(fmt.Sprintf("SELECT native_sent,native_draft,provider_complete FROM read_parquet('%s') WHERE message_id=?", parquet(query.DatasetEmailWorkDelivery)), ids[1]).Scan(&sent, &draft, &complete))
+			requirements.NoError(db.QueryRowContext(t.Context(), fmt.Sprintf("SELECT native_sent,native_draft,provider_complete FROM read_parquet('%s') WHERE message_id=?", parquet(query.DatasetEmailWorkDelivery)), ids[1]).Scan(&sent, &draft, &complete))
 			assertions.True(sent)
 			assertions.True(draft, "a saved provider Draft flag blocks completed activity")
 			assertions.True(complete)
@@ -93,7 +92,7 @@ func TestBuildCacheEmailWorkNativeAndCSVPublication(t *testing.T) {
 			result, err = buildCache(t.Context(), dbPath, cache, false)
 			requirements.NoError(err)
 			assertions.False(result.Skipped, "same-max-ID flag change must refresh delivery facts")
-			requirements.NoError(db.QueryRow(fmt.Sprintf("SELECT native_sent,native_draft,provider_complete FROM read_parquet('%s') WHERE message_id=?", parquet(query.DatasetEmailWorkDelivery)), ids[1]).Scan(&sent, &draft, &complete))
+			requirements.NoError(db.QueryRowContext(t.Context(), fmt.Sprintf("SELECT native_sent,native_draft,provider_complete FROM read_parquet('%s') WHERE message_id=?", parquet(query.DatasetEmailWorkDelivery)), ids[1]).Scan(&sent, &draft, &complete))
 			assertions.True(sent)
 			assertions.False(draft)
 			assertions.True(complete)
@@ -106,7 +105,7 @@ func TestBuildCacheLocalWorkRecoveryNativeAndCSV(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			requirements := require.New(t)
 			assertions := assert.New(t)
-			ctx := context.Background()
+			ctx := t.Context()
 			if mode == "csv" {
 				t.Setenv("MSGVAULT_FORCE_CSV_SNAPSHOT", "1")
 			}
@@ -223,7 +222,7 @@ func TestBuildCacheLocalWorkRecoveryNativeAndCSV(t *testing.T) {
 			assertions.Contains(members.Summary.Reasons, "local_confirmation")
 			assertions.Len(members.LocalActions, 2)
 			assertions.Len(members.Members, 2)
-			_, err = st.DB().Exec("UPDATE messages SET is_read=FALSE WHERE id=?", ids[0])
+			_, err = st.DB().ExecContext(t.Context(), "UPDATE messages SET is_read=FALSE WHERE id=?", ids[0])
 			requirements.NoError(err)
 			preference, err := engine.EmailWorkMembers(ctx, query.EmailWorkMembersRequest{Explore: request, UID: targets[0].UID})
 			requirements.NoError(err)
@@ -278,7 +277,7 @@ func TestBuildCacheLegacySignedIDIncremental(t *testing.T) {
 			conv, err := st.EnsureConversation(t.Context(), source.ID, "legacy", "[QA]")
 			r.NoError(err)
 			insert := func(id int64) {
-				_, err := st.DB().Exec(`INSERT INTO messages(id,source_id,conversation_id,source_message_id,message_type,sent_at) VALUES (?,?,?,?,NULL,?)`, id, source.ID, conv, fmt.Sprintf("signed-%d", id), "2026-01-01T12:00:00Z")
+				_, err := st.DB().ExecContext(t.Context(), `INSERT INTO messages(id,source_id,conversation_id,source_message_id,message_type,sent_at) VALUES (?,?,?,?,NULL,?)`, id, source.ID, conv, fmt.Sprintf("signed-%d", id), "2026-01-01T12:00:00Z")
 				r.NoError(err)
 			}
 			insert(-7)
@@ -295,7 +294,7 @@ func TestBuildCacheLegacySignedIDIncremental(t *testing.T) {
 			engine, err := query.NewDuckDBEngine(t.Context(), cache, path, st.DB())
 			r.NoError(err)
 			defer func() { r.NoError(engine.Close()) }()
-			rows, err := engine.Explore(context.Background(), query.ExploreRequest{})
+			rows, err := engine.Explore(t.Context(), query.ExploreRequest{})
 			r.NoError(err)
 			a.Equal(int64(3), rows.TotalCount, "incremental publication must not duplicate zero/negative existing rows")
 			ids := []int64{}

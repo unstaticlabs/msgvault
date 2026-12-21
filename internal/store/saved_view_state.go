@@ -171,7 +171,7 @@ func validateSavedViewFilterSet(filters []SavedViewFilter) error {
 	seen := map[string]bool{}
 	var identityValues, sourceValues []string
 	for i, filter := range filters {
-		dimension := string(SavedViewFilterDimension(filter.Field))
+		dimension := SavedViewFilterDimension(filter.Field)
 		if dimension != "account" && dimension != "participant" && dimension != "domain" && dimension != "mailing_list" {
 			if seen[dimension] {
 				return fmt.Errorf("filter dimension %q may appear only once", dimension)

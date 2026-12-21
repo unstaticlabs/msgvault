@@ -1835,3 +1835,9 @@ func nullableSchemaProperty(schema *huma.Schema, propertyName string) {
 		"validate": "omitempty",
 	}
 }
+
+// Shared state names for reports whose value is not a message state.
+const (
+	unknownState  = "unknown"
+	completeState = "complete"
+)

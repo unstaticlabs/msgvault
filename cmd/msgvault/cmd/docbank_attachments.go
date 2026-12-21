@@ -18,7 +18,7 @@ func newDocbankCmd(open func(context.Context) (*daemonclient.Client, func(), err
 	parent := &cobra.Command{Use: "docbank", Short: "Manage the Docbank attachment mirror"}
 	attachments := &cobra.Command{Use: "attachments", Short: "Mirror stored attachment bytes into Docbank"}
 	var jsonOutput bool
-	status := &cobra.Command{Use: "status", Short: "Show consent, delivery counts and failure reasons", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+	status := &cobra.Command{Use: statusCommandName, Short: "Show consent, delivery counts and failure reasons", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		client, cleanup, err := open(cmd.Context())
 		if err != nil {
 			return err

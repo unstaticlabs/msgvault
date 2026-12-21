@@ -3214,7 +3214,7 @@ func viewTypeString(v query.ViewType) string {
 	case query.ViewTime:
 		return "time"
 	default:
-		return "unknown"
+		return unknownState
 	}
 }
 

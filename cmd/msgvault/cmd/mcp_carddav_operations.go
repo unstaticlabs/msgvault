@@ -87,7 +87,7 @@ type cardDAVArguments struct {
 
 func cardDAVRoleRefusal(code string) bool {
 	switch code {
-	case "conflict", "server_busy", "carddav_unavailable", "carddav_paused_for_upgrade", "carddav_roles_changed":
+	case "conflict", serverBusyCode, "carddav_unavailable", "carddav_paused_for_upgrade", "carddav_roles_changed":
 		return true
 	}
 	return false

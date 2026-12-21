@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"context"
 	"database/sql"
 	"fmt"
 	"path/filepath"
@@ -42,7 +41,7 @@ func TestBuildCacheMailboxMutationRefreshesAtSameMessageID(t *testing.T) {
 		engine, err := query.NewDuckDBEngine(t.Context(), cache, dbPath, nil)
 		requirements.NoError(err)
 		defer func() { requirements.NoError(engine.Close()) }()
-		rows, err := engine.Aggregate(context.Background(), query.ViewLabels, query.DefaultAggregateOptions())
+		rows, err := engine.Aggregate(t.Context(), query.ViewLabels, query.DefaultAggregateOptions())
 		requirements.NoError(err)
 		for _, row := range rows {
 			if row.Key == "INBOX" {
@@ -55,7 +54,7 @@ func TestBuildCacheMailboxMutationRefreshesAtSameMessageID(t *testing.T) {
 		engine, err := query.NewDuckDBEngine(t.Context(), cache, dbPath, nil)
 		requirements.NoError(err)
 		defer func() { requirements.NoError(engine.Close()) }()
-		result, err := engine.Explore(context.Background(), query.ExploreRequest{})
+		result, err := engine.Explore(t.Context(), query.ExploreRequest{})
 		requirements.NoError(err)
 		requirements.Len(result.Rows, 1)
 		assertions.Equal(source.ID, result.Rows[0].SourceID)
@@ -133,7 +132,7 @@ func TestBuildCacheThreeAccountInboxStateFilters(t *testing.T) {
 		{"Inbox and Unread", query.Context{SourceIDs: sources, InboxStates: []string{"inbox"}, ReadStates: []string{"unread"}}, combinedIDs},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			result, err := engine.Explore(context.Background(), query.ExploreRequest{Context: test.context})
+			result, err := engine.Explore(t.Context(), query.ExploreRequest{Context: test.context})
 			requirements.NoError(err)
 			var ids []int64
 			for _, row := range result.Rows {

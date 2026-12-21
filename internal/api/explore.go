@@ -1132,7 +1132,7 @@ func exploreContext(filters []ExploreFilter) (query.Context, error) {
 		switch filter.Dimension {
 		case exploreFilterHandlingState:
 			for _, value := range filter.Values {
-				if !slices.Contains([]string{"handled", "actionable", "unknown"}, value) {
+				if !slices.Contains([]string{"handled", "actionable", unknownState}, value) {
 					return result, errors.New("handling_state accepts handled, actionable or unknown")
 				}
 			}

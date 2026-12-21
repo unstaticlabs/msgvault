@@ -2830,7 +2830,7 @@ func (s *Server) handleCLIRebuildFTS(w http.ResponseWriter, r *http.Request) {
 	s.ftsIndexState.Store("")
 	if writeErr == nil {
 		writeErr = writeEvent(cliRebuildFTSEvent{
-			Type:    "complete",
+			Type:    cliStreamEventTypeComplete,
 			Indexed: indexed,
 		})
 	}
