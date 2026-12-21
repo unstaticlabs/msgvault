@@ -130,18 +130,26 @@
   </div>
 {/snippet}
 
+{#snippet emailWorkControls()}
+  <Checkbox checked={isEmailWork(filters)} label="Group related email"
+    onchange={(enabled) => onFiltersChange(withEmailWork(filters, enabled))} />
+  {#if isEmailWork(filters)}
+    <SelectDropdown title="Handling" value={handlingValue} options={handlingOptions}
+      onchange={(value) => onFiltersChange(value === 'needs_attention' ? [...withHandlingState(filters, ''), {dimension: 'handling_state', values: ['actionable', 'unknown']}] : withHandlingState(filters, value))} />
+  {/if}
+{/snippet}
+
+{#snippet messagesFilterExtra()}
+  {@render emailWorkControls()}
+  {#if extraInPopover}{@render popoverExtra()}{:else}{@render filterExtra?.()}{/if}
+{/snippet}
+
 <section class="context-bar" aria-label="Active analytical context" data-toolbar>
   <!-- L7: groups of 28 controls, 8 apart inside a group and 16 between groups; a group wraps whole. -->
   <div class="context-controls">
     <div class="context-group">
-    <Checkbox checked={isEmailWork(filters)} label="Group related email"
-      onchange={(enabled) => onFiltersChange(withEmailWork(filters, enabled))} />
-    {#if isEmailWork(filters)}
-      <SelectDropdown title="Handling" value={handlingValue} options={handlingOptions}
-        onchange={(value) => onFiltersChange(value === 'needs_attention' ? [...withHandlingState(filters, ''), {dimension: 'handling_state', values: ['actionable', 'unknown']}] : withHandlingState(filters, value))} />
-    {/if}
     {#if messages}
-      <FilterMenu {client} {filters} {lockedFilter} extraActive={extraInPopover && extraActive} onChange={onFiltersChange} onClear={() => { onClearFilters(); if (extraInPopover) onClearExtra?.(); }} extra={extraInPopover ? popoverExtra : filterExtra} />
+      <FilterMenu {client} {filters} {lockedFilter} extraActive={extraInPopover && extraActive} onChange={onFiltersChange} onClear={() => { onClearFilters(); if (extraInPopover) onClearExtra?.(); }} extra={messagesFilterExtra} />
     {:else}
     <Button
       surface={filtersOpen || filters.length > 0 ? 'soft' : 'outline'}
@@ -245,6 +253,7 @@
           <Button surface="outline" label="Clear filters" onclick={onClearFilters} />
         {/if}
       </div>
+      {@render emailWorkControls()}
       <MailboxStateFilter {filters} onChange={onFiltersChange} />
       <AccountFilter {client} {filters} onChange={onFiltersChange} />
       {#if isEmailWork(filters)}<p class="mailbox-note">Related email is grouped within the selected accounts. Handling uses reply evidence and local confirmations; provider read and Inbox status remain separate.</p>{/if}
