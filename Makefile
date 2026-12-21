@@ -160,6 +160,7 @@ PG_SHIPPED_ONLY_PKGS := \
 	./internal/imessage \
 	./internal/importer \
 	./internal/importer/mboxzip \
+	./internal/inboxarchive \
 	./internal/inline \
 	./internal/kataevidence \
 	./internal/kataissues \
@@ -237,6 +238,7 @@ PG_SHIPPED_ONLY_PKGS := \
 	./pkg/mcp \
 	./scripts \
 	./scripts/contextual-retrieval-eval \
+	./scripts/email-work-fixture \
 	./scripts/meeting-fixture \
 	./scripts/smoke-fixture
 

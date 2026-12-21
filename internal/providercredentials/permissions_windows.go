@@ -121,18 +121,6 @@ func openSecurityHandle(path string, directory bool, access uint32) (windows.Han
 }
 
 func secureOwnerOnlyHandle(handle windows.Handle) error {
-	var info windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
-		return fmt.Errorf("inspect provider credential object for DACL: %w", err)
-	}
-	access, inheritance := windows.ACCESS_MASK(windows.GENERIC_ALL), uint32(windows.NO_INHERITANCE)
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
-		// The directory is owner-only, but ordinary sibling lock files must
-		// retain owner access when its ACL is published. Files remain protected
-		// at birth and never inherit a later directory permission change.
-		access = fileutil.FileAllAccess
-		inheritance = windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT
-	}
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		return fmt.Errorf("get current user SID: %w", err)
