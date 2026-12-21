@@ -1,8 +1,8 @@
 # December upstream integration
 
-The distribution integrates upstream `e47028759` (0.28.0 and later fixes) into
+The distribution integrates upstream `657e90244` (0.28.0 and later fixes) into
 USL `0814b5cfc`, preserving both histories. The merge base was `d4dafaea88`.
-This adds 738 upstream commits. The [downstream build guide](downstream-build.md)
+This adds 762 upstream commits. The [downstream build guide](downstream-build.md)
 owns the repository roles and the release procedure; the
 [November record](2026-11-upstream-compatibility.md) describes the predecessor.
 
