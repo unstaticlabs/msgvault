@@ -142,6 +142,7 @@ is true, keep calling `get_message` with the same `id` and advance `offset` by
     "hidden_text_present": false,
     "id": 9001,
     "inbox_state": "unknown",
+    "is_from_me": false,
     "labels": [],
     "message_type": "email",
     "offset": 0,
