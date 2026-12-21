@@ -455,13 +455,10 @@ without CGO, and the store concurrency repetitions skip them too. The skipped
 jobs still run on every push to `main`. Only `CI gate` is a required check, so
 this split needs no branch protection change.
 
-CI jobs use GitHub-hosted runners. The `CI gate`, `changes`, and
-`Sibling pins on main` jobs take seconds and run on the Namespace profile
-`namespace-profile-linux-1cpu`, so they do not wait in the GitHub-hosted queue.
-That profile uses Namespace's
-[Restricted access level](https://namespace.so/docs/solutions/github-actions/runner-controls/access-levels),
-which disables workload access to Namespace features and APIs. GitHub fork
-approvals, token permissions, and secrets are separate controls.
+CI jobs use GitHub-hosted runners. Upstream runs the short `CI gate`, `changes`
+and `Sibling pins on main` jobs on a Namespace profile; this fork has no such
+profile, so those jobs use `ubuntu-26.04` and a merge from upstream must keep
+that label or they wait forever for a runner that does not exist.
 
 ## Lint & Format
 
