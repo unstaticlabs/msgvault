@@ -70,7 +70,6 @@ func queryCalendarEventRowsWithinBudget(ctx context.Context, r SQLReader, predic
 	args = append(append([]any(nil), args...), scopeArgs...)
 	probe := `SELECT COUNT(*) FROM (SELECT e.message_id ` + calendarEventFrom + "(" + predicate + ") LIMIT ?) AS candidates"
 	probeArgs := append([]any(nil), args...)
-	probeArgs = append(probeArgs, scopeArgs...)
 	probeArgs = append(probeArgs, budget+1)
 	var count int
 	if err := r.QueryRowContext(ctx, probe, probeArgs...).Scan(&count); err != nil {
