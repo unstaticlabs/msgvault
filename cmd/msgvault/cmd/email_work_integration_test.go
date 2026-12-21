@@ -53,7 +53,7 @@ func TestEmailWorkMemberBodyRejectsReusedNativeID(t *testing.T) {
 			if withEngine {
 				engine = query.NewEngine(st.DB(), st.IsPostgreSQL())
 			}
-			daemon := api.NewServerWithOptions(api.ServerOptions{Config: &config.Config{Server: config.ServerConfig{APIKey: "synthetic-work-key"}}, Store: &storeAPIAdapter{store: st}, Engine: engine, Logger: slog.New(slog.DiscardHandler)})
+			daemon := api.NewServerWithOptions(api.ServerOptions{IdentityCacheRefreshWait: time.Minute, Config: &config.Config{Server: config.ServerConfig{APIKey: "synthetic-work-key"}}, Store: &storeAPIAdapter{store: st}, Engine: engine, Logger: slog.New(slog.DiscardHandler)})
 			t.Cleanup(func() { requirements.NoError(daemon.Shutdown(context.WithoutCancel(t.Context()))) })
 			fetch := func(uid string) *httptest.ResponseRecorder {
 				request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("/api/v1/messages/%d?expected_message_uid=%s", id, uid), nil)
@@ -147,7 +147,7 @@ func TestEmailWorkRecoveryThroughAuthenticatedNativeHTTP(t *testing.T) {
 	requirements.NoError(err)
 	requirements.NoError(st.SetUserSources(ctx, user.ID, sourceIDs))
 	cfg := &config.Config{Server: config.ServerConfig{APIKey: "synthetic-admin"}, Auth: config.AuthConfig{APIKeys: []config.APIKeyConfig{{Name: "qa-viewer", Key: "synthetic-viewer", Role: string(authz.RoleViewer), User: "qa-member@example.test"}, {Name: "qa-member", Key: "synthetic-member", Role: string(authz.RoleMember), User: "qa-member@example.test"}}}}
-	daemon := api.NewServerWithOptions(api.ServerOptions{Config: cfg, Store: native, SavedViewStore: st, UserStore: st, Engine: engine, Logger: slog.New(slog.DiscardHandler)})
+	daemon := api.NewServerWithOptions(api.ServerOptions{IdentityCacheRefreshWait: time.Minute, Config: cfg, Store: native, SavedViewStore: st, UserStore: st, Engine: engine, Logger: slog.New(slog.DiscardHandler)})
 	defer func() { requirements.NoError(daemon.Shutdown(ctx)) }()
 	post := func(path, key string, body any) *httptest.ResponseRecorder {
 		payload, err := json.Marshal(body)
@@ -510,7 +510,7 @@ func TestEmailWorkLegacySignedIDsThroughNativeExport(t *testing.T) {
 			}
 			a.ElementsMatch([]int64{-7, 0, 10}, ids)
 			native := &emailWorkHTTPNativeStore{storeAPIAdapter: &storeAPIAdapter{store: st, analyticsDir: cache}, dbPath: dbPath, cache: cache}
-			daemon := api.NewServerWithOptions(api.ServerOptions{Config: &config.Config{Server: config.ServerConfig{APIKey: "synthetic-legacy"}}, Store: native, Engine: engine, Logger: slog.New(slog.DiscardHandler)})
+			daemon := api.NewServerWithOptions(api.ServerOptions{IdentityCacheRefreshWait: time.Minute, Config: &config.Config{Server: config.ServerConfig{APIKey: "synthetic-legacy"}}, Store: native, Engine: engine, Logger: slog.New(slog.DiscardHandler)})
 			defer func() { r.NoError(daemon.Shutdown(ctx)) }()
 			payload, err := json.Marshal(api.EmailWorkExportRequest{UID: seed.UID, CacheRevision: members.CacheRevision})
 			r.NoError(err)

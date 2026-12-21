@@ -103,8 +103,12 @@
   const geometry = new RowGeometry();
   const cards = $derived(layout === 'cards');
   // A card holds a title, two lines of preview and a meta line, with room for a larger phone font.
-  const CARD_HEIGHT = 88;
-  const rowHeight = $derived(cards ? (geometry.height === undefined ? undefined : CARD_HEIGHT) : geometry.height);
+  const workRows = $derived(rows.some((row) => row.email_work !== undefined));
+  // Related-email cards also show the full account and identity, which wrap rather than truncate.
+  const CARD_HEIGHT = $derived(workRows ? 144 : 88);
+  const rowHeight = $derived(cards
+    ? (geometry.height === undefined ? undefined : CARD_HEIGHT)
+    : geometry.height === undefined ? undefined : compact.current && workRows ? Math.max(144, geometry.height) : geometry.height);
   const OVERSCAN = 6;
 
   let table = $state<ReturnType<typeof VirtualTable<EntryRow>>>();
@@ -460,6 +464,7 @@
   class="everything-table"
   class:selection-mode={selectionMode}
   class:everything-table--cards={cards}
+  class:everything-table--work={workRows}
   style:--card-row-height={cards ? `${CARD_HEIGHT}px` : undefined}
   aria-label="Messages table"
 >
@@ -538,6 +543,7 @@
         class:data-row--inspected={inspectedKey === row.key}
         id={rowId(row)}
         data-row-key={row.key}
+        style:height={compact.current && workRows && !cards && rowHeight !== undefined ? `${rowHeight}px` : undefined}
         aria-selected={selection?.isSelected(row.key)}
         aria-current={inspectedKey === row.key ? 'true' : undefined}
         onclick={() => onOpen?.(row)}
@@ -840,7 +846,8 @@
     box-shadow: inset 2px 0 0 var(--accent-blue), inset 0 -1px 0 var(--border-muted);
   }
 
-  .work-account { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+  .everything-table--work :global(.identity-badge) { white-space: normal; overflow-wrap: anywhere; text-overflow: clip; }
+  .work-account { display: block; min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
   .mailbox-status { display: block; color: var(--text-muted); font-size: var(--font-size-xs); overflow-wrap: anywhere; }
 
   .cell--title strong {

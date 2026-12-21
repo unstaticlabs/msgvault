@@ -1154,14 +1154,17 @@ func writeTableParquet(tb testing.TB, db *sql.DB, path, columns, values string, 
 	tb.Helper()
 	_, err := db.ExecContext(tb.Context(), "CREATE TABLE fixture_values AS SELECT * FROM (VALUES "+values+")")
 	require.NoError(tb, err, "parse fixture values for %s", path)
-	valueRows, err := db.QueryContext(tb.Context(), "SELECT * FROM fixture_values LIMIT 0")
-	require.NoError(tb, err, "read fixture values for %s", path)
-	valueColumns, err := valueRows.Columns()
-	require.NoError(tb, err, "read fixture value arity for %s", path)
-	require.NoError(tb, valueRows.Err(), "inspect fixture values for %s", path)
-	// Release the connection before the next statement: a single-connection
-	// pool otherwise waits on itself.
-	require.NoError(tb, valueRows.Close(), "close fixture values for %s", path)
+	// Read the arity in its own scope so the result set releases its connection
+	// before the next statement; a single-connection pool otherwise waits on itself.
+	valueColumns := func() []string {
+		valueRows, err := db.QueryContext(tb.Context(), "SELECT * FROM fixture_values LIMIT 0")
+		require.NoError(tb, err, "read fixture values for %s", path)
+		defer func() { _ = valueRows.Close() }()
+		cols, err := valueRows.Columns()
+		require.NoError(tb, err, "read fixture value arity for %s", path)
+		require.NoError(tb, valueRows.Err(), "inspect fixture values for %s", path)
+		return cols
+	}()
 	expectedColumns := strings.Split(columns, ", ")
 	require.Lenf(tb, valueColumns, len(expectedColumns),
 		"fixture values for %s have %d columns but %d are declared; update its messages row",

@@ -2,6 +2,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -600,12 +601,15 @@ type ServerOptions struct {
 	CacheBuildStatusReader CacheBuildStatusReader
 	// BackupQuiesce, when set, runs inside each backup freeze window.
 	BackupQuiesce BackupQuiesceFunc
-	ShutdownToken string
-	ShutdownFunc  func()
-	RestartFunc   func(context.Context) error
-	HybridEngine  *hybrid.Engine
-	VectorCfg     vector.Config
-	Backend       vector.Backend
+	// IdentityCacheRefreshWait bounds how long a write waits for the analytics
+	// refresh before it reports the cache as stale; zero keeps the default.
+	IdentityCacheRefreshWait time.Duration
+	ShutdownToken            string
+	ShutdownFunc             func()
+	RestartFunc              func(context.Context) error
+	HybridEngine             *hybrid.Engine
+	VectorCfg                vector.Config
+	Backend                  vector.Backend
 	// PersonSearchEngine is the optional semantic people service.
 	PersonSearchEngine PersonSearchEngine
 	// VectorStatus is the initial vector subsystem status. Zero value
@@ -769,7 +773,7 @@ func NewServerWithOptions(opts ServerOptions) *Server {
 			logger: opts.Logger, freshFor: virtualAccountCatalogFreshFor,
 		},
 		statsSnapshotWait:        statsSnapshotWait,
-		identityCacheRefreshWait: identityCacheRefreshWait,
+		identityCacheRefreshWait: cmp.Or(opts.IdentityCacheRefreshWait, identityCacheRefreshWait),
 		vectorStatsTimeout:       vectorStatsTimeout,
 		blobStore:                opts.BlobStore,
 		messageRecordings:        opts.MessageRecordings,
