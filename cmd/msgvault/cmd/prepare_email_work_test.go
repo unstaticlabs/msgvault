@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -64,7 +65,7 @@ func TestPrepareEmailWorkCLIUsesNativeResumableDaemonAndSourceAuthority(t *testi
 	configuration := &config.Config{Server: config.ServerConfig{APIKey: "synthetic-admin"}, Auth: config.AuthConfig{APIKeys: []config.APIKeyConfig{{Name: "member", Key: "synthetic-prepare-member", Role: "member", User: "qa-prepare@example.test"}, {Name: "viewer", Key: "synthetic-prepare-viewer", Role: "viewer", User: "qa-prepare@example.test"}}}}
 	native := &emailWorkHTTPNativeStore{storeAPIAdapter: &storeAPIAdapter{store: st, analyticsDir: cache}, dbPath: dbPath, cache: cache}
 	server := api.NewServerWithOptions(api.ServerOptions{Config: configuration, Store: native, UserStore: st, Logger: slog.New(slog.DiscardHandler)})
-	t.Cleanup(func() { requirements.NoError(server.Shutdown(ctx)) })
+	t.Cleanup(func() { requirements.NoError(server.Shutdown(context.WithoutCancel(ctx))) })
 	mux := http.NewServeMux()
 	mux.Handle("/api/ping", daemon.NewPingHandler(daemon.PingHandlerOptions{Service: daemonService, Version: Version}))
 	mux.Handle("/", server.Router())

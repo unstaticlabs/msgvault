@@ -146,7 +146,7 @@ func TestInstallPath(t *testing.T) {
 	tools := filepath.Join(fixture, "tools")
 	req.NoError(os.Mkdir(tools, 0o700))
 	// The shell probes also read system login profiles that use these tools.
-	for name := range strings.FieldsSeq("uname mkdir mktemp tar gzip mv chmod grep dirname rm cp id run-parts tr") {
+	for name := range strings.FieldsSeq("uname mkdir mktemp tar gzip mv chmod grep dirname rm cp id run-parts tr awk cut sha256sum shasum") {
 		path, err := exec.LookPath(name)
 		if err == nil {
 			req.NoError(os.Symlink(path, filepath.Join(tools, name)))
@@ -156,14 +156,25 @@ func TestInstallPath(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	archive := filepath.Join(fixture, "release.tar.gz")
-	output, err := exec.CommandContext(ctx, "tar", "-czf", archive, "-C", fixture, "msgvault").CombinedOutput()
+	// The Linux installer requires the matching helper and a checksum entry.
+	req.NoError(os.WriteFile(filepath.Join(fixture, "msgvault-codex-bridge"), []byte("#!/bin/sh\nexit 0\n"), 0o700))
+	output, err := exec.CommandContext(ctx, "tar", "-czf", archive, "-C", fixture, "msgvault", "msgvault-codex-bridge").CombinedOutput()
 	req.NoError(err, string(output))
+	archiveBytes, err := os.ReadFile(archive)
+	req.NoError(err)
+	var sums strings.Builder
+	for _, platform := range []string{"linux_amd64", "linux_arm64", "darwin_amd64", "darwin_arm64"} {
+		_, _ = fmt.Fprintf(&sums, "%s  msgvault_1.0.0_%s.tar.gz\n", installerDigest(archiveBytes), platform)
+	}
+	req.NoError(os.WriteFile(filepath.Join(fixture, "SHA256SUMS"), []byte(sums.String()), 0o600))
 	req.NoError(os.WriteFile(filepath.Join(transport, "curl"), []byte(`#!/bin/sh
 case "$1:$2" in
     -fsSLI:-o) [ "$6" = https://github.com/unstaticlabs/msgvault/releases/latest ] || exit 1
         printf https://github.com/unstaticlabs/msgvault/releases/tag/v1.0.0 ;;
     -fsSL:https://github.com/unstaticlabs/msgvault/releases/download/v1.0.0/msgvault_1.0.0_*.tar.gz)
         cp "$FIXTURE/release.tar.gz" "$4" ;;
+    -fsSL:https://github.com/unstaticlabs/msgvault/releases/download/v1.0.0/SHA256SUMS)
+        cp "$FIXTURE/SHA256SUMS" "$4" ;;
     *) exit 1 ;;
 esac
 `), 0o700))
