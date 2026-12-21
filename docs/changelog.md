@@ -31,6 +31,11 @@ with the existing downstream Inbox, calendar and multi-user workflows.
 - Remote API and MCP clients can make 20 requests per second per client
   address, with a burst of 40, before the daemon answers `429`. The limit was
   10 with a burst of 20.
+- A message keeps one reply draft per destination account. A second
+  [`draft-reply`](cli-reference.md#draft-reply), from another assistant run or a
+  retry, returns `draft_exists` with the existing draft instead of writing a
+  competing one. `--idempotency-key` lets a retry after a lost response receive
+  the draft it created.
 - Install downstream binaries and images from `unstaticlabs/msgvault`.
   The personal fork is used for contributions and does not publish this build.
 

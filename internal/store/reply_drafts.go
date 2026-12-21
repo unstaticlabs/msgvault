@@ -1,0 +1,63 @@
+package store
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strconv"
+)
+
+// ErrReplyDraftNotFound reports that msgvault keeps no draft replying to the parent.
+var ErrReplyDraftNotFound = errors.New("no managed reply draft")
+
+// LiveReplyDraftIDContext returns the managed draft that msgvault keeps on
+// sourceID as the reply to parentID, or ErrReplyDraftNotFound. When older
+// duplicates exist, it returns the one whose current message is newest.
+//
+// A Gmail draft keeps its Gmail ID when someone edits it in Gmail, and
+// msgvault can still adopt or delete it, so it counts until msgvault discards
+// it. An IMAP client saves an edit under a new UID. Once sync sees the managed
+// message leave its mailbox, msgvault can neither edit nor delete it, so it no
+// longer counts.
+func (s *Store) LiveReplyDraftIDContext(ctx context.Context, sourceID, parentID int64) (string, error) {
+	var draftID string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT draft_id FROM (
+			SELECT d.draft_id, d.current_message_id
+			FROM imap_drafts d
+			JOIN messages m ON m.id = d.current_message_id
+			WHERE d.source_id = ? AND d.discarded_at IS NULL AND m.reply_to_message_id = ?
+			  AND EXISTS (
+				SELECT 1 FROM imap_message_memberships mm
+				WHERE mm.source_id = d.source_id AND mm.message_id = d.current_message_id
+				  AND mm.mailbox = d.current_mailbox
+			  )
+			UNION ALL
+			SELECT d.draft_id, d.current_message_id
+			FROM gmail_drafts d
+			JOIN messages m ON m.id = d.current_message_id
+			WHERE d.source_id = ? AND d.discarded_at IS NULL AND m.reply_to_message_id = ?
+		) live
+		ORDER BY current_message_id DESC
+		LIMIT 1
+	`, sourceID, parentID, sourceID, parentID).Scan(&draftID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrReplyDraftNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("find reply draft for message %d: %w", parentID, err)
+	}
+	return draftID, nil
+}
+
+// ReplyDraftIDForKey derives the draft ID that a draft-reply idempotency key
+// reserves for one parent on one destination source, so a retry finds the
+// draft its first attempt created. It has the shape of a generated draft ID.
+func ReplyDraftIDForKey(sourceID, parentID int64, key string) string {
+	sum := sha256.Sum256([]byte("msgvault draft-reply\x00" + strconv.FormatInt(sourceID, 10) +
+		"\x00" + strconv.FormatInt(parentID, 10) + "\x00" + key))
+	return "draft-" + hex.EncodeToString(sum[:16])
+}

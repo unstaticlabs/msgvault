@@ -411,6 +411,32 @@ func newDraftReplyFixture(t *testing.T) draftReplyFixture {
 	return draftReplyFixture{store: st, source: source, parentID: parentID, config: imapConfig, refreshed: new([]string)}
 }
 
+// withParent archives another parent message in the fixture's thread and
+// returns the fixture replying to it.
+func (f draftReplyFixture) withParent(t *testing.T, sourceMessageID, rfc822MessageID string) draftReplyFixture {
+	t.Helper()
+	parent, err := f.store.GetMessageContext(t.Context(), f.parentID)
+	require.NoError(t, err)
+	raw := []byte("From: Sender <sender@example.com>\r\n" +
+		"To: " + testutil.IMAPTestUsername + "\r\n" +
+		"Subject: Question\r\n" +
+		"Message-ID: <" + rfc822MessageID + ">\r\n\r\n" +
+		"Another parent body\r\n")
+	f.parentID, err = f.store.PersistMessage(&store.MessagePersistData{
+		Message: &store.Message{
+			SourceID: f.source.ID, SourceMessageID: sourceMessageID,
+			ConversationID: parent.ConversationID, RFC822MessageID: sql.NullString{String: rfc822MessageID, Valid: true},
+			MessageType: store.MessageTypeEmail, SenderID: sql.NullInt64{Int64: parent.FromParticipantID, Valid: parent.FromParticipantID > 0},
+			Subject:      sql.NullString{String: "Question", Valid: true},
+			SentAt:       sql.NullTime{Time: time.Date(2026, 1, 3, 3, 4, 5, 0, time.UTC), Valid: true},
+			SizeEstimate: int64(len(raw)),
+		},
+		BodyText: sql.NullString{String: "Another parent body", Valid: true}, RawMIME: raw,
+	})
+	require.NoError(t, err)
+	return f
+}
+
 func (f draftReplyFixture) grantedAdapter() *storeAPIAdapter {
 	return &storeAPIAdapter{
 		store:       f.store,
@@ -694,7 +720,9 @@ func TestRunCLIReplyDraftPublishesRemoteAndLocalRows(t *testing.T) {
 	assertions.NotContains(events[0].Data, "reply body")
 	assertions.Equal([]string{fixture.source.Identifier}, *fixture.refreshed)
 
-	events, err = fixture.run(t, adapter, "--log-level=debug", "--verbose", "--body", "second body", "--log-sql-slow-ms", "50")
+	// The parent now has its reply draft, so the human-readable output is
+	// checked on a reply to another message.
+	events, err = fixture.withParent(t, "INBOX|10", "other-parent@example.com").run(t, adapter, "--log-level=debug", "--verbose", "--body", "second body", "--log-sql-slow-ms", "50")
 	requirements.NoError(err)
 	requirements.Len(events, 1)
 	assertions.Len(*fixture.refreshed, 2)

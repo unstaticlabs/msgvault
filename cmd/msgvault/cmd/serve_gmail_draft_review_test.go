@@ -25,6 +25,7 @@ import (
 type scriptedGmailDraftClient struct {
 	createDraft    *gmail.Draft
 	createErr      error
+	createHook     func()
 	createThreadID string
 	getDraft       *gmail.Draft
 	getErr         error
@@ -49,6 +50,9 @@ type scriptedGmailDraftClient struct {
 func (c *scriptedGmailDraftClient) CreateDraft(_ context.Context, raw []byte, threadID string) (*gmail.Draft, error) {
 	c.createCalls++
 	c.createThreadID = threadID
+	if c.createHook != nil {
+		c.createHook()
+	}
 	if c.createErr != nil {
 		return nil, c.createErr
 	}

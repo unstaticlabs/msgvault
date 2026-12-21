@@ -692,7 +692,9 @@ func TestDraftLifecycleExactCopy(t *testing.T) {
 	requirements.NoError(err)
 	assertions.Nil(draft.Pending)
 
-	second := createReviewDraft(t, fixture, adapter, "valid second draft")
+	// The refused draft still answers its parent, so the second draft replies
+	// to another message.
+	second := createReviewDraft(t, fixture.withParent(t, "INBOX|10", "other-parent@example.com"), adapter, "valid second draft")
 	events, err = runReviewLifecycle(t, adapter, api.CLIRunDraftEditCommand, second.DraftID, "--revision", "1", "--body", "works", "--json")
 	requirements.NoError(err)
 	requirements.Len(events, 1)

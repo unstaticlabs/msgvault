@@ -58,14 +58,31 @@ func (s *Store) PersistIMAPDraftContext(
 	participants []ParticipantPersistData,
 	build func([]int64) *MessagePersistData,
 ) (IMAPDraft, error) {
+	return s.PersistIMAPDraftWithIDContext(ctx, "", receipt, participants, build)
+}
+
+// PersistIMAPDraftWithIDContext is PersistIMAPDraftContext under a draft ID
+// the caller chose, such as one derived from a retry key. An empty draftID
+// gets a new one.
+func (s *Store) PersistIMAPDraftWithIDContext(
+	ctx context.Context,
+	draftID string,
+	receipt IMAPDraftReceipt,
+	participants []ParticipantPersistData,
+	build func([]int64) *MessagePersistData,
+) (IMAPDraft, error) {
 	if err := validateIMAPDraftReceipt(receipt); err != nil {
 		return IMAPDraft{}, err
 	}
 	if build == nil {
 		return IMAPDraft{}, errors.New("persist IMAP draft requires a message builder")
 	}
-	draftID, err := newIMAPDraftID()
-	if err != nil {
+	if draftID == "" {
+		var err error
+		if draftID, err = newIMAPDraftID(); err != nil {
+			return IMAPDraft{}, err
+		}
+	} else if err := imapDrafts.validateID(draftID); err != nil {
 		return IMAPDraft{}, err
 	}
 	var draft IMAPDraft

@@ -102,6 +102,9 @@ are described in the [MCP reference](../usage/chat.md#available-tools).
 ## Prepare a draft
 
 When the user requests a reply, call `draft_reply` with `message_id` and `body`.
+A message keeps one reply draft per destination account: `draft_exists` reports
+the existing draft's `draft_id` and `revision`, so read or edit that draft
+instead. Pass the same `idempotency_key` when you retry after a lost response.
 Use `draft_get` with `draft_id` to read the draft and its current revision;
 `draft_edit` requires `draft_id`, `revision`, and the new `body`. Draft creation
 and editing do not send messages. The user reviews and sends the draft through

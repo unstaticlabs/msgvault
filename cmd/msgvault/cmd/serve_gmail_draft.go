@@ -158,6 +158,10 @@ func (a *storeAPIAdapter) runGmailReplyDraft(
 			a.refreshDraftCache(evidenceCtx, target.source)
 		}
 	}
+	draftID, settled, err := a.reserveReplyDraft(ctx, target, intent.JSON, emit)
+	if settled || err != nil {
+		return err
+	}
 
 	clientFactory := a.gmailDraftClientFactory
 	if clientFactory == nil {
@@ -200,8 +204,8 @@ func (a *storeAPIAdapter) runGmailReplyDraft(
 	}
 	evidenceCtx, cancel := localDraftEvidenceContext(ctx)
 	defer cancel()
-	localDraft, err := a.store.PersistGmailDraftContext(
-		evidenceCtx, receipt, gmailDraftParticipants(reply.Parsed),
+	localDraft, err := a.store.PersistGmailDraftWithIDContext(
+		evidenceCtx, draftID, receipt, gmailDraftParticipants(reply.Parsed),
 		gmailDraftReplyPersistData(target, reply, receipt, messageIDValue),
 	)
 	if err != nil {

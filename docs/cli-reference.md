@@ -366,6 +366,7 @@ See [IMAP drafts](/docs/usage/imap/#drafts) for the full sender rules.
 msgvault draft-reply <message-id> --body <text>
 msgvault draft-reply <message-id> --all --account <account> --from <address> --body <text>
 msgvault draft-reply <message-id> --source-id 42 --body= --json
+msgvault draft-reply <message-id> --body <text> --idempotency-key <key> --json
 ```
 
 Use `--all` to include the parent sender, To, and Cc recipients. Msgvault
@@ -373,6 +374,23 @@ deduplicates them in order, removes the destination account's confirmed
 identities, and never copies the parent's Bcc recipients. Use `--account` or
 `--source-id` to choose a destination. An offline parent requires one of those
 selectors; msgvault never treats imported provenance as provider credentials.
+
+A message has at most one managed reply draft in each destination account.
+While one exists, another `draft-reply` to the same message writes nothing and
+returns `draft_exists` with that draft's ID and revision, without its content.
+Read it with `draft-get`, or change it with `draft-edit` at that revision. Two
+requests sent at the same moment cannot both write: the second returns
+`sync_active`, and once the first has created its draft, a retry returns
+`draft_exists`. A Gmail draft counts until msgvault deletes it; once you send
+or delete it in Gmail, `draft-delete` clears it. An IMAP draft stops counting
+once sync sees it leave the mailbox, because msgvault can then neither edit
+nor delete it.
+
+`--idempotency-key` makes a retry after a lost response safe. Use up to 128
+bytes of printable text. Repeating the key for the same message and destination
+returns the draft it created with the status `replayed`, as `draft-get` shows
+it without its content, and writes nothing. If that draft has been deleted, the
+key returns `draft_discarded`; use a new key to draft another reply.
 
 The daemon appends the composed message to the configured literal mailbox with
 the `\Draft` flag, then stores the local message and its `(mailbox, uidvalidity,
