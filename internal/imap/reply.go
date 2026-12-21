@@ -16,6 +16,9 @@ import (
 	"go.kenn.io/msgvault/internal/store"
 )
 
+// ErrReplyRecipientRequired means a simple reply has no unique external target.
+var ErrReplyRecipientRequired = errors.New("cannot determine a single reply recipient. Please choose recipients explicitly. Use reply-all only to include everyone visible")
+
 // ReplyDraft is the composed RFC822 message and its parsed representation.
 type ReplyDraft struct {
 	Raw    []byte
@@ -138,18 +141,7 @@ func replyRecipients(header mail.Header, from *mail.Address, options ReplyOption
 			return nil, nil, fmt.Errorf("parent has invalid reply address: %w", err)
 		}
 	}
-	if !options.ReplyAll {
-		return primary, nil, nil
-	}
 
-	parentTo, err := parseDraftHeaderAddresses(header, "To", false)
-	if err != nil {
-		return nil, nil, err
-	}
-	parentCc, err := parseDraftHeaderAddresses(header, "Cc", false)
-	if err != nil {
-		return nil, nil, err
-	}
 	excluded := make(map[string]struct{}, len(options.SelfAddresses)+1)
 	excluded[store.NormalizeIdentifierForCompare(from.Address)] = struct{}{}
 	for _, address := range options.SelfAddresses {
@@ -163,7 +155,7 @@ func replyRecipients(header mail.Header, from *mail.Address, options ReplyOption
 		}
 	}
 
-	seen := make(map[string]struct{}, len(primary)+len(parentTo)+len(parentCc))
+	seen := make(map[string]struct{})
 	appendVisible := func(dst []*mail.Address, addresses []*mail.Address) []*mail.Address {
 		for _, address := range addresses {
 			key := store.NormalizeIdentifierForCompare(address.Address)
@@ -179,12 +171,47 @@ func replyRecipients(header mail.Header, from *mail.Address, options ReplyOption
 		return dst
 	}
 	to = appendVisible(to, primary)
+	if !options.ReplyAll {
+		if len(to) == 0 {
+			recipients, err := sentReplyTo(header, excluded)
+			if err != nil {
+				return nil, nil, err
+			}
+			to = appendVisible(to, recipients)
+		}
+		if len(to) != 1 {
+			return nil, nil, ErrReplyRecipientRequired
+		}
+		return to, nil, nil
+	}
+
+	parentTo, err := parseDraftHeaderAddresses(header, "To", false)
+	if err != nil {
+		return nil, nil, err
+	}
+	parentCc, err := parseDraftHeaderAddresses(header, "Cc", false)
+	if err != nil {
+		return nil, nil, err
+	}
 	to = appendVisible(to, parentTo)
 	cc = appendVisible(cc, parentCc)
 	if len(to) == 0 && len(cc) == 0 {
 		return nil, nil, errors.New("reply-all has no recipients outside the sending account")
 	}
 	return to, cc, nil
+}
+
+// sentReplyTo considers only direct recipients of our own messages. A local
+// Reply-To on incoming mail must never redirect a reply to another reader.
+func sentReplyTo(header mail.Header, self map[string]struct{}) ([]*mail.Address, error) {
+	author, err := parseOneAddress(header.Get("From"))
+	if err != nil {
+		return nil, errors.New("parent has invalid From")
+	}
+	if _, local := self[store.NormalizeIdentifierForCompare(author.Address)]; !local {
+		return nil, ErrReplyRecipientRequired
+	}
+	return parseDraftHeaderAddresses(header, "To", false)
 }
 
 func newReplyMessageID() (string, error) {

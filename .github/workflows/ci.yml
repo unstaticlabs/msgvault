@@ -474,7 +474,7 @@ jobs:
 
       - uses: actions/setup-node@v7.1.0
         with:
-          node-version: 26.13.0
+          node-version: 26.15.1
 
       - uses: step-security/setup-bun@v2.1.3
         with:
@@ -586,7 +586,7 @@ jobs:
 
       - uses: actions/setup-node@v7.1.0
         with:
-          node-version: 26.13.0
+          node-version: 26.15.1
 
       - uses: step-security/setup-bun@v2.1.3
         with:

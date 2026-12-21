@@ -20,10 +20,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/msgvault/internal/api"
+	"go.kenn.io/msgvault/internal/authz"
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/daemonclient"
 	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/query/querytest"
+	"go.kenn.io/msgvault/internal/store"
 )
 
 type sqlToolEngine struct {
@@ -216,6 +218,118 @@ func TestQuerySQLToolDoesNotUseOwnerOnlyDaemon(t *testing.T) {
 	result := callSQLToolHTTP(t, handler, "SELECT 1", "")
 	assert.NotEmpty(t, result.Error)
 	assert.Zero(t, ownerCalls.Load())
+}
+
+func TestQuerySQLToolReportsSafeDaemonFailure(t *testing.T) {
+	tests := []struct {
+		name       string
+		status     int
+		code       string
+		retryAfter string
+		wantCode   string
+		wantDelay  float64
+	}{
+		{"rate limit", http.StatusTooManyRequests, "rate_limit_exceeded", "3", "rate_limit_exceeded", 3},
+		{"rate limit with capped delay", http.StatusTooManyRequests, "rate_limit_exceeded", "900", "rate_limit_exceeded", 60},
+		{"rate limit without valid delay", http.StatusTooManyRequests, "rate_limit_exceeded", "synthetic confidential detail", "rate_limit_exceeded", 0},
+		{"unavailable engine", http.StatusServiceUnavailable, "engine_unavailable", "", "engine_unavailable", 0},
+		{"unavailable builder", http.StatusServiceUnavailable, "cache_build_unavailable", "", "cache_build_unavailable", 0},
+		{"unavailable cache", http.StatusServiceUnavailable, "analytical_cache_unavailable", "", "analytical_cache_unavailable", 0},
+		{"timed out", http.StatusServiceUnavailable, "query_timeout", "", "query_timeout", 0},
+		{"canceled", http.StatusServiceUnavailable, "query_canceled", "", "query_canceled", 0},
+		{"rejected by engine", http.StatusBadRequest, "query_error", "", "query_error", 0},
+		{"unexpected internal", http.StatusInternalServerError, "unexpected", "", "", 0},
+		{"mismatched status and code", http.StatusInternalServerError, "rate_limit_exceeded", "3", "", 0},
+	}
+	const private = "synthetic confidential detail"
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assertions := assert.New(t)
+			checks := require.New(t)
+			var daemonCalls atomic.Int32
+			daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				daemonCalls.Add(1)
+				assertions.Equal("/api/v1/query/archive", r.URL.Path)
+				w.Header().Set("Content-Type", "application/json")
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
+				}
+				w.WriteHeader(tc.status)
+				assertions.NoError(json.NewEncoder(w).Encode(map[string]string{"error": tc.code, "message": private}))
+			}))
+			t.Cleanup(daemon.Close)
+			engine, err := daemonclient.NewEngine(daemonclient.Config{URL: daemon.URL, APIKey: "synthetic-key", AllowInsecure: true})
+			checks.NoError(err)
+			t.Cleanup(func() { checks.NoError(engine.Close()) })
+			handler := newMCPHTTPServer(ServeOptions{Engine: engine, ArchiveSQLQuerier: engine}, HTTPOptions{}).Handler
+			result := callSQLToolHTTP(t, handler, "SELECT 1", "")
+			assertions.Equal(int32(1), daemonCalls.Load())
+			assertions.InDelta(-32603, result.Error["code"], 0)
+			assertions.NotContains(fmt.Sprint(result.Error), private)
+			if tc.wantCode == "" {
+				assertions.Equal("internal server error", result.Error["message"])
+				assertions.NotContains(result.Error, "data")
+				return
+			}
+			assertions.NotEqual("internal server error", result.Error["message"])
+			data, ok := result.Error["data"].(map[string]any)
+			checks.True(ok, "recognized errors should carry machine-readable data")
+			assertions.Equal(tc.wantCode, data["code"])
+			if tc.wantDelay == 0 {
+				assertions.NotContains(data, "retry_after_seconds")
+			} else {
+				assertions.InDelta(tc.wantDelay, data["retry_after_seconds"], 0)
+			}
+		})
+	}
+}
+
+func TestQuerySQLToolRedactsDelegatedDaemonRefusal(t *testing.T) {
+	const email = "synthetic-reader@example.invalid"
+	const private = "synthetic private daemon detail"
+	for _, scenario := range []string{"unknown reader", "viewer without archive SQL rights", "daemon error detail"} {
+		t.Run(scenario, func(t *testing.T) {
+			assertions := assert.New(t)
+			checks := require.New(t)
+			var daemon *httptest.Server
+			if scenario == "daemon error detail" {
+				daemon = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					assertions.Equal("/api/v1/query/archive", r.URL.Path)
+					assertions.Equal(email, r.Header.Get(authz.ActingUserHeader))
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusUnauthorized)
+					assertions.NoError(json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized", "message": private}))
+				}))
+				t.Cleanup(daemon.Close)
+			} else {
+				var users *store.Store
+				daemon, users = newDaemonForSidecar(t)
+				if scenario == "viewer without archive SQL rights" {
+					_, err := users.RecordUserLogin(t.Context(), store.UserLogin{
+						Issuer: "https://idp.example.invalid", Subject: "synthetic-reader",
+						Email: email, DisplayName: "Synthetic reader", Role: string(authz.RoleViewer),
+					})
+					checks.NoError(err)
+				}
+			}
+			engine, err := daemonclient.NewEngine(daemonclient.Config{
+				URL: daemon.URL, APIKey: "sidecar-secret-value", AllowInsecure: true, HTTPClient: daemon.Client(),
+			})
+			checks.NoError(err)
+			t.Cleanup(func() { checks.NoError(engine.Close()) })
+			handler := newMCPHTTPServer(ServeOptions{Engine: engine, ArchiveSQLQuerier: engine}, HTTPOptions{
+				Keys: []NamedKey{{Name: "synthetic-reader", Key: "synthetic-reader-key", Role: authz.RoleViewer, User: email}},
+			}).Handler
+
+			result := callSQLToolHTTP(t, handler, "SELECT 1", "synthetic-reader-key")
+			assertions.Empty(result.Result)
+			assertions.InDelta(-32603, result.Error["code"], 0)
+			assertions.Equal("internal server error", result.Error["message"])
+			assertions.NotContains(result.Error, "data")
+			assertions.NotContains(fmt.Sprint(result), email)
+			assertions.NotContains(fmt.Sprint(result), private)
+		})
+	}
 }
 
 func callSQLToolHTTP(t *testing.T, handler http.Handler, statement, apiKey string) rawRPCResponse {

@@ -564,6 +564,20 @@ includes archive writes committed before the request, queuing a follow-up check
 if another build is running. Older daemons omit the tool; a failed restricted
 query never falls back to privileged SQL.
 
+When `query_sql` fails, existing clients still receive JSON-RPC error `-32603`.
+For recognized archive errors, `error.data.code` identifies the cause:
+
+- `rate_limit_exceeded`: retry after `error.data.retry_after_seconds` when
+  provided. The reported delay is capped at 60 seconds.
+- `engine_unavailable`, `cache_build_unavailable`, or
+  `analytical_cache_unavailable`: archive analytics are unavailable. Try later.
+- `query_timeout`: narrow the query before trying again.
+- `query_canceled`: the query ended early.
+- `query_error`: check the supported views and fields.
+
+Other failures keep the generic error. Responses exclude raw query and storage
+errors.
+
 Use `find_chat` before reading a thread when a person's full name finds only
 one network. A query for `Jordan Lee Chen` can also find a chat named `Lee Chen`.
 Call `list_thread(id=result.message_id)` for chronological reading from the

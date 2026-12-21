@@ -480,6 +480,9 @@ func (a *storeAPIAdapter) runCLIReplyDraft(
 		ReplyAll: intent.ReplyAll, SelfAddresses: selfAddresses,
 	}, time.Now(), "")
 	if err != nil {
+		if errors.Is(err, imaplib.ErrReplyRecipientRequired) {
+			emitDraftHint(emit, intent.JSON, "invalid_reply_metadata", imaplib.ErrReplyRecipientRequired.Error())
+		}
 		return draftReplyError("invalid_reply_metadata", err)
 	}
 	if target.source.SourceType == "gmail" {
@@ -493,6 +496,23 @@ func (a *storeAPIAdapter) runCLIReplyDraft(
 		return a.runGmailReplyDraft(ctx, intent, target, reply, "<"+messageIDValue+">", emit)
 	}
 	return a.createDraft(ctx, target, reply, intent.JSON, emit)
+}
+
+// emitDraftHint supplements a stable error code with fixed, caller-safe guidance.
+// Never forward an underlying error, which may contain private message data.
+func emitDraftHint(emit func(api.CLIRunEvent) error, asJSON bool, status, message string) {
+	if emit == nil {
+		return
+	}
+	if asJSON {
+		data, err := json.Marshal(map[string]string{"status": status, "message": message}, json.Deterministic(true))
+		if err != nil {
+			return
+		}
+		message = string(data)
+	}
+	// A failed hint must not replace the original refusal.
+	_ = emit(api.CLIRunEvent{Type: cliStreamStderr, Data: message + "\n"})
 }
 
 // refreshDraftCache runs the daemon's best-effort analytics rebuild once the
