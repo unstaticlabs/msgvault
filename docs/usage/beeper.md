@@ -27,7 +27,7 @@ You can also archive or unarchive an entire Beeper chat from msgvault using
 `msgvault unarchive --message <id> --whole-chat` (or MCP `archive_message` with
 `whole_chat: true`, plus `--dry-run` to preview). Like every provider mailbox
 change it needs `[inbox_archive] remote_enabled = true` in the daemon's
-`config.toml`, and the MCP tool also needs `--allow-mailbox-writes`. Archiving uses your stored
+`config.toml`, and the MCP tool also needs `--allow-mailbox-writes`, delegated grants included (a `message.archive` grant replaces neither). Archiving uses your stored
 Beeper token without requiring `[[beeper.drafts]]`; it requires `--whole-chat`,
 refuses merged chats and mismatched chat identities, and is not available to
 `--incoming-sender`-restricted delegated grants. See

@@ -34,6 +34,14 @@ func (s *archiveHTTPStore) ArchiveMessage(ctx context.Context, id int64, change 
 	s.calls++
 	return &emailtags.ArchiveResult{MessageID: id, Archived: *change.Archived, DryRun: change.DryRun}, s.fail
 }
+
+// archiveEnabledConfig opts the daemon in to provider mailbox changes.
+func archiveEnabledConfig() *config.Config {
+	cfg := &config.Config{}
+	cfg.InboxArchive.RemoteEnabled = true
+	return cfg
+}
+
 func TestArchiveMessageRouteValidationAndGate(t *testing.T) {
 	assertionsForTest := assert.New(t) //nolint:paralleltest // swaps the gate wait bound
 	old := operationGateWaitLimit
@@ -41,7 +49,7 @@ func TestArchiveMessageRouteValidationAndGate(t *testing.T) {
 	t.Cleanup(func() { operationGateWaitLimit = old })
 	st := &archiveHTTPStore{}
 	gate := NewSerialOperationGate()
-	srv := NewServerWithOptions(ServerOptions{Config: &config.Config{}, Store: st, Logger: testLogger(), OperationGate: gate})
+	srv := NewServerWithOptions(ServerOptions{Config: archiveEnabledConfig(), Store: st, Logger: testLogger(), OperationGate: gate})
 	call := func(id, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/messages/"+id+"/archive", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")

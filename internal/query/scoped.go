@@ -227,8 +227,11 @@ func (s *scopedEngine) GetMessageBySourceID(ctx context.Context, sourceMessageID
 	return message, nil
 }
 
-// GetAttachment and GetAttachmentsByHash are deliberately unscoped: attachment
-// blobs are content-addressed and shared across sources by design.
+// GetAttachment and GetAttachmentsByHash are deliberately unscoped at this
+// layer: attachment blobs are content-addressed and shared across sources. The
+// HTTP route /attachments/{hash}/content filters its candidates to the sources
+// the user can see and answers 404 otherwise; /cli/attachment still serves by
+// hash.
 func (s *scopedEngine) GetAttachment(ctx context.Context, id int64) (*AttachmentInfo, error) {
 	return s.inner.GetAttachment(ctx, id)
 }

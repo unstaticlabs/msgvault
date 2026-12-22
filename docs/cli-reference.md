@@ -513,8 +513,9 @@ Unrelated labels and read/unread state are preserved.
 
 The owner has access. The daemon refuses every call, previews included, unless
 `[inbox_archive] remote_enabled = true` is set in its `config.toml`: this changes
-your live mailbox. Delegated calls require `message.archive` on the message's
-source. Gmail writes require `gmail.modify` or `mail.google.com`; reauthorize
+your live mailbox. Delegated calls also require `message.archive` on the message's
+source; a grant never replaces the daemon opt-in, and MCP `archive_message` also
+needs `--allow-mailbox-writes` for a delegated session. Gmail writes require `gmail.modify` or `mail.google.com`; reauthorize
 with `msgvault add-account <account> --force` if the daemon reports
 `insufficient_scope`. Providers other than Gmail and Beeper return `archive_unsupported`.
 See the [API contract](api-server.md#message-archiving) for readback and errors.

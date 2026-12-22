@@ -48,7 +48,11 @@ func TestMediaSearchStatus(t *testing.T) {
 			server.mediaSearchRateLimiter.Close()
 			server.mediaSearchRateLimiter = NewRateLimiter(1, 1)
 			t.Cleanup(server.mediaSearchRateLimiter.Close)
-			require.True(server.mediaSearchRateLimiter.Allow("owner"))
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/media/search/status", nil)
+			request.RemoteAddr = "127.0.0.1:1234"
+			request.Header.Set("X-Api-Key", recordingsTestAPIKey)
+			// Empty the bucket this credential really uses: status must not need it.
+			require.True(server.mediaSearchRateLimiter.Allow(server.routeRateLimitKey(request)))
 			gate := &recordingOperationGate{allow: false}
 			server.operationGate = gate
 			switch state {
@@ -57,9 +61,6 @@ func TestMediaSearchStatus(t *testing.T) {
 			case "no client":
 				server.messageRecordings.Client = nil
 			}
-			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/media/search/status", nil)
-			request.RemoteAddr = "127.0.0.1:1234"
-			request.Header.Set("X-Api-Key", recordingsTestAPIKey)
 			response := httptest.NewRecorder()
 			server.Router().ServeHTTP(response, request)
 			assert.Zero(f.validated)
@@ -1864,7 +1865,10 @@ func TestMediaSearchGuardBypassesOperationGate(t *testing.T) {
 	server.mediaSearchRateLimiter.Close()
 	server.mediaSearchRateLimiter = NewRateLimiter(1, 1)
 	t.Cleanup(server.mediaSearchRateLimiter.Close)
-	require.True(server.mediaSearchRateLimiter.Allow("owner"))
+	// A real first request spends the one token of the bucket the guard derives
+	// for this credential, so the next request must be refused.
+	code, _, raw := searchMediaFor(t, server, "q=quartz")
+	require.Equal(http.StatusOK, code, raw)
 	limited := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/media/search?q=quartz", nil)
 	limited.RemoteAddr = "127.0.0.1:4321"
 	limited.Header.Set("X-Api-Key", recordingsTestAPIKey)

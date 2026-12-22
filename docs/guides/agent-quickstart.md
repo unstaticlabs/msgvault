@@ -278,6 +278,7 @@ backend checks for action permissions, source scope, and sender identity, and
 | `reopen_open_loop` | loop_write | `--allow-loop-writes` | owner-only |
 | `snooze_open_loop` | loop_write | `--allow-loop-writes` | owner-only |
 | `archive_from_inbox` | mailbox_write | `--allow-mailbox-writes` | owner-only |
+| `archive_message` | mailbox_write | `--allow-mailbox-writes` | message.archive |
 | `set_person_fact_pin` | person_fact_write | `--allow-person-fact-writes` | owner-only |
 | `set_person_tracking` | person_fact_write | `--allow-person-fact-writes` | owner-only |
 | `decide_person_merge_candidate` | person_merge | `--allow-person-merges` | owner-only |
@@ -408,7 +409,6 @@ backend checks for action permissions, source scope, and sender identity, and
 | `update_slack_sync_policy` | source_write | `--allow-source-writes` | owner-only |
 | `run_people_sweep` | sweep_write | `--allow-sweep-writes` | owner-only |
 | `apply_email_work_action` | write | — | owner-only |
-| `archive_message` | write | — | message.archive |
 | `create_saved_view` | write | — | owner-only |
 | `delete_saved_view` | write | — | owner-only |
 | `draft_compose` | write | — | backend-dependent |

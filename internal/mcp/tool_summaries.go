@@ -47,12 +47,6 @@ func securityFlag(class toolSecurityClass) string {
 }
 
 func toolClassAllowed(class toolSecurityClass, opts ServeOptions, allowWrites bool) bool {
-	// A delegated session is the owner's per-source, per-permission consent for
-	// the tools its grant names, so the server flag has nothing left to decide;
-	// the daemon's own opt-in still refuses mailbox changes when it is off.
-	if class == toolSecurityMailboxWrite && opts.DelegatedOnly {
-		return allowWrites
-	}
 	return (class == toolSecurityRead || allowWrites) && securityPolicyFor(class, opts).enabled
 }
 

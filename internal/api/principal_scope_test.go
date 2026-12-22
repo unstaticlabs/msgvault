@@ -178,9 +178,11 @@ func TestScopedPrincipalHealthHidesSourceDiagnostics(t *testing.T) {
 	}
 }
 
-// The same boundary closes routes that read the request's source scope from the
-// context: they used to answer a user about sources bound to someone else.
-func TestScopedPrincipalBoundaryCoversSourceScopedRoutes(t *testing.T) {
+// The same boundary closes the conversation and task routes, the unfiltered
+// identity list and the source ids of /cli/collections. It does not claim
+// /cli/identities?source_id= or hidden collection names, which are tracked
+// separately.
+func TestScopedPrincipalBoundaryCoversConversationTaskIdentityAndCollectionSourceIDs(t *testing.T) {
 	f := newPrincipalScopeFixture(t)
 	var conversation int64
 	require.NoError(t, f.st.DB().QueryRowContext(t.Context(), f.st.Rebind("SELECT conversation_id FROM messages WHERE id = ?"), f.msgTwo).Scan(&conversation))

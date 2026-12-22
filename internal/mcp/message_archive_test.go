@@ -46,6 +46,13 @@ func TestArchiveMessageToolPolicyAndArguments(t *testing.T) {
 	opts.GrantPermissions = []string{"message.archive"}
 	require.Contains(t, toolsByName(t, rawListTools(t, opts, true)), ToolArchiveMessage)
 	assert.NotContains(t, toolsByName(t, rawListTools(t, opts, false)), ToolArchiveMessage)
+	// A grant never stands in for --allow-mailbox-writes or the daemon seam.
+	noFlag := opts
+	noFlag.AllowMailboxWrites = false
+	assert.NotContains(t, toolsByName(t, rawListTools(t, noFlag, true)), ToolArchiveMessage)
+	noSeam := opts
+	noSeam.InboxArchiver = nil
+	assert.NotContains(t, toolsByName(t, rawListTools(t, noSeam, true)), ToolArchiveMessage)
 }
 
 // archive_message changes the live provider mailbox like archive_from_inbox, so
