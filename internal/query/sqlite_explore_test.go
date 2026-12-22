@@ -317,7 +317,6 @@ func TestSQLiteExploreReaderCancellation(t *testing.T) {
 
 func TestSQLiteExploreRefusesCacheOperations(t *testing.T) {
 	t.Parallel()
-	assert := assert.New(t)
 	live := liveExploreFixture(t).live
 	for name, request := range map[string]ExploreRequest{
 		"participant":             {Context: Context{ParticipantIDs: []int64{1}}},
@@ -329,14 +328,14 @@ func TestSQLiteExploreRefusesCacheOperations(t *testing.T) {
 	} {
 		_, err := live.Explore(t.Context(), request)
 		var unavailable *CacheUnavailableError
-		assert.ErrorAs(err, &unavailable, name)
+		require.ErrorAs(t, err, &unavailable, name)
 	}
 	// A handling filter without related rows is malformed on every engine, as
 	// on the cache; it must not silently list every message.
 	_, err := live.Explore(t.Context(), ExploreRequest{Context: Context{HandlingStates: []string{"actionable"}}})
-	assert.ErrorIs(err, ErrInvalidExploreRequest)
+	require.ErrorIs(t, err, ErrInvalidExploreRequest)
 	_, err = live.Explore(t.Context(), ExploreRequest{Context: Context{RowUnit: RowUnit("bogus")}})
-	assert.ErrorIs(err, ErrInvalidExploreRequest)
+	require.ErrorIs(t, err, ErrInvalidExploreRequest)
 }
 
 func conversationCounterpartFixture(t *testing.T, accountIdentity, inboundLatest, secondOwner bool) sqliteExploreFixture {

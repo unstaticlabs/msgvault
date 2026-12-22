@@ -26,7 +26,8 @@ func TestCredentialRateLimitKeysAreSeparatePerIdentity(t *testing.T) {
 		return requestAuthentication{Mode: AuthModeAPIKey, Principal: authz.Principal{Kind: authz.PrincipalUser, Email: email, Role: authz.RoleMember}}
 	}
 	assert.NotEqual(t, key(named("alice-key")), key(named("bob-key")))
-	assert.Equal(t, key(named("alice-key")), key(named("alice-key")))
+	first := key(named("alice-key"))
+	assert.Equal(t, first, key(named("alice-key")), "a key keeps its bucket across requests")
 	assert.NotEqual(t, key(token("https://idp.example.test", "alice")), key(token("https://idp.example.test", "bob")))
 	assert.NotEqual(t, key(token("https://idp-a.example.test", "same")), key(token("https://idp-b.example.test", "same")))
 	assert.NotEqual(t, key(acting("alice@example.test")), key(acting("bob@example.test")))

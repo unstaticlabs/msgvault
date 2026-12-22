@@ -35,9 +35,9 @@ func NewScopedEngine(inner Engine, visible []int64) Engine {
 	for _, id := range visible {
 		base.set[id] = struct{}{}
 	}
-	if _, ok := inner.(LiveExplorer); ok {
+	if live, ok := inner.(LiveExplorer); ok {
 		if _, isCache := inner.(Explorer); !isCache {
-			return &scopedLiveExploreEngine{scopedTextEngine: &scopedTextEngine{scopedEngine: base}}
+			return &scopedLiveExploreEngine{scopedTextEngine: &scopedTextEngine{scopedEngine: base}, live: live}
 		}
 	}
 	if _, ok := inner.(Explorer); ok {
@@ -726,18 +726,20 @@ func (s *scopedAnalyticalEngine) ResolveExploreMeetings(ctx context.Context, req
 // scopedLiveExploreEngine keeps the live entry listing for a scoped caller. The
 // snapshot is the inner engine's; the listing and the emptiness check are
 // confined to the visible sources.
-type scopedLiveExploreEngine struct{ *scopedTextEngine }
+type scopedLiveExploreEngine struct {
+	*scopedTextEngine
 
-func (s *scopedLiveExploreEngine) live() LiveExplorer { return s.inner.(LiveExplorer) }
+	live LiveExplorer
+}
 
 func (s *scopedLiveExploreEngine) Explore(ctx context.Context, request ExploreRequest) (*ExploreResponse, error) {
-	return s.live().Explore(ctx, s.restrictExplore(request))
+	return s.live.Explore(ctx, s.restrictExplore(request))
 }
 
 func (s *scopedLiveExploreEngine) BeginExploreSnapshot(ctx context.Context) (context.Context, func(), string, error) {
-	return s.live().BeginExploreSnapshot(ctx)
+	return s.live.BeginExploreSnapshot(ctx)
 }
 
 func (s *scopedLiveExploreEngine) ArchiveEmpty(ctx context.Context) (bool, error) {
-	return s.live().ArchiveEmpty(s.scopeContext(ctx))
+	return s.live.ArchiveEmpty(s.scopeContext(ctx))
 }
