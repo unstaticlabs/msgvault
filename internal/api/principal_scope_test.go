@@ -177,3 +177,38 @@ func TestScopedPrincipalHealthHidesSourceDiagnostics(t *testing.T) {
 		assert.NotContains(t, string(body), "synthetic provider failure", key)
 	}
 }
+
+// The same boundary closes routes that read the request's source scope from the
+// context: they used to answer a user about sources bound to someone else.
+func TestScopedPrincipalBoundaryCoversSourceScopedRoutes(t *testing.T) {
+	f := newPrincipalScopeFixture(t)
+	var conversation int64
+	require.NoError(t, f.st.DB().QueryRowContext(t.Context(), f.st.Rebind("SELECT conversation_id FROM messages WHERE id = ?"), f.msgTwo).Scan(&conversation))
+	id := strconv.FormatInt(f.msgTwo, 10)
+	for _, route := range []struct {
+		path   string
+		status int
+	}{
+		{"/api/v1/conversations/" + strconv.FormatInt(conversation, 10) + "?anchor=" + id, http.StatusNotFound},
+		{"/api/v1/messages/" + id + "/tasks", http.StatusNotFound},
+		{"/api/v1/cli/identities", http.StatusOK},
+		{"/api/v1/cli/collections", http.StatusOK},
+		{"/api/v1/cli/accounts", http.StatusOK},
+	} {
+		code, body := f.get(t, principalScopeAlice, route.path)
+		assert.Equal(t, route.status, code, route.path)
+		assert.NotContains(t, string(body), "two@example.test", route.path)
+		assert.NotContains(t, string(body), "needle beta", route.path)
+	}
+	code, body := f.get(t, principalScopeAlice, "/api/v1/cli/collections")
+	require.Equal(t, http.StatusOK, code)
+	var collections struct {
+		Collections []struct {
+			SourceIDs []int64 `json:"source_ids"`
+		} `json:"collections"`
+	}
+	require.NoError(t, json.Unmarshal(body, &collections))
+	for _, collection := range collections.Collections {
+		assert.NotContains(t, collection.SourceIDs, f.two)
+	}
+}
