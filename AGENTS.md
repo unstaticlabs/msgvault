@@ -56,3 +56,10 @@ Three architectural boundaries guide most engineering decisions here:
 5. Write issues and PRs in English. State whether the PR delivers a user-facing or developer-experience benefit; focus descriptions on problem, resulting behavior, and review boundaries, omitting routine `Validation`/`Test plan` command-run sections.
 6. **Before opening a PR**: build for a real use and run on real data where applicable (note what it did); make the PR useful on its own (no dependency on unmerged follow-ups or guards for unshipped `main` behavior); extend the closest existing command, importer, query, or library and name it (or explain why not); omit unused options, states, paging, flags, or API surface; review your diff like a maintainer (cut duplicates of `main` and uncalled code, rethink designs when findings cluster); check schema, API, and protocol versions against `main` before pushing. For uncertain upstream work, prefer a focused draft PR linked to the motivating issue.
 7. **Fork PRs only**: keep at most one unreviewed PR per stack and 10 open PRs total; at 10, hold the next PR and tell the user.
+
+## Codex Review
+
+Codex reviews every pull request on its own. After each push, wait a few minutes for its review of
+the current head, read every finding and check it against the code. Before merging, fix the ones that
+are true; answer the others with the reason and resolve their thread. If no review comes, say so in
+the pull request.
