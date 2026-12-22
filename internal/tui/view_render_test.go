@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -1113,4 +1114,58 @@ func TestAnalyticsNoticeShownWhileLoading(t *testing.T) {
 	model.loading = false
 	assert.NotContains(t, model.View().Content, "Analytics cache not built",
 		"notice should disappear once loading completes")
+}
+
+func TestEmptyArchiveSourceSetup(t *testing.T) {
+	tests := []struct {
+		name    string
+		message accountsLoadedMsg
+		want    []string
+	}{
+		{name: "no sources", want: []string{"Gmail:", "msgvault add-account", "<email>", "web UI"}},
+		{name: "existing source", message: accountsLoadedMsg{accounts: []query.AccountInfo{{ID: 1, SourceType: "gmail", Identifier: "archive@example.com"}}}, want: []string{"No data"}},
+		{name: "failed source read", message: accountsLoadedMsg{err: errors.New("source read failed")}, want: []string{"No data"}},
+	}
+	for _, tt := range tests {
+		for _, size := range []struct{ width, height int }{{40, 30}} {
+			t.Run(fmt.Sprintf("%s/%dx%d", tt.name, size.width, size.height), func(t *testing.T) {
+				model := NewBuilder().WithSize(size.width, size.height).Build()
+				model.loading = false
+				noData := stripANSI(model.aggregateTableView())
+				assert.Contains(t, noData, "No data")
+				updated, _ := model.Update(tt.message)
+				model = asModel(t, updated)
+				view := stripANSI(model.aggregateTableView())
+				for _, want := range tt.want {
+					assert.Contains(t, view, want)
+				}
+				assert.Equal(t, strings.Count(noData, "\n"), strings.Count(view, "\n"))
+			})
+		}
+	}
+
+	for _, size := range []struct{ width, height int }{{30, 7}} {
+		t.Run(fmt.Sprintf("short terminal keeps the command and height/%dx%d", size.width, size.height), func(t *testing.T) {
+			model := NewBuilder().WithSize(size.width, size.height).Build()
+			model.loading = false
+			noData := stripANSI(model.aggregateTableView())
+			updated, _ := model.Update(accountsLoadedMsg{})
+			model = asModel(t, updated)
+			view := stripANSI(model.aggregateTableView())
+			assert.Contains(t, strings.Join(strings.Fields(view), " "), "msgvault add-account <email>")
+			assert.Contains(t, view, "web UI")
+			assert.Equal(t, strings.Count(noData, "\n"), strings.Count(view, "\n"))
+		})
+	}
+}
+
+func TestDetailViewsShowLinkedMessages(t *testing.T) {
+	model := NewBuilder().WithSize(80, 24).Build()
+	detail := &query.MessageDetail{LinkedMessageIDs: []int64{7, 9}}
+	model.messageDetail = detail
+	model.meetingState.detail = detail
+	for _, lines := range [][]string{model.buildDetailLines(), model.meetingDetailLines()} {
+		assert.Contains(t, lines, "Linked message: 7")
+		assert.Contains(t, lines, "Linked message: 9")
+	}
 }

@@ -15,6 +15,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/msgvault/internal/conversationpolicy"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/pkg/archive"
 )
@@ -27,7 +28,7 @@ func TestSQLiteArchiveReadsExistingMail(t *testing.T) {
 	require.NoError(err)
 	source, err := st.GetOrCreateSource("gmail", "reader@example.com")
 	require.NoError(err)
-	conversation, err := st.EnsureConversation(source.ID, "mail-thread", "Observatory")
+	conversation, err := st.EnsureConversation(t.Context(), source.ID, "mail-thread", "Observatory")
 	require.NoError(err)
 	id, err := st.UpsertMessage(&store.Message{
 		SourceID: source.ID, ConversationID: conversation, SourceMessageID: "mail-1", MessageType: "email",
@@ -70,9 +71,9 @@ func TestSQLiteArchiveRequiresSourceLifecycleSetup(t *testing.T) {
 	require.NoError(err)
 	// Version 8 predates source lifecycle tables. Keep that historical marker
 	// literal so omitting the version bump makes runtime opening fail this test.
-	_, err = st.DB().Exec("UPDATE archive_metadata SET value = '8' WHERE key = 'schema_version'")
+	_, err = st.DB().ExecContext(t.Context(), "UPDATE archive_metadata SET value = '8' WHERE key = 'schema_version'")
 	require.NoError(err)
-	_, err = st.DB().Exec("DROP TABLE source_settings")
+	_, err = st.DB().ExecContext(t.Context(), "DROP TABLE source_settings")
 	require.NoError(err)
 
 	runtime, err := archive.OpenSQLite(t.Context(), path)
@@ -81,10 +82,10 @@ func TestSQLiteArchiveRequiresSourceLifecycleSetup(t *testing.T) {
 	}
 	require.ErrorContains(err, "run setup")
 	var version string
-	require.NoError(st.DB().QueryRow("SELECT value FROM archive_metadata WHERE key = 'schema_version'").Scan(&version))
+	require.NoError(st.DB().QueryRowContext(t.Context(), "SELECT value FROM archive_metadata WHERE key = 'schema_version'").Scan(&version))
 	assert.Equal("8", version, "runtime opening must not certify an upgrade")
 	var tables int
-	require.NoError(st.DB().QueryRow("SELECT count(*) FROM sqlite_master WHERE name = 'source_settings'").Scan(&tables))
+	require.NoError(st.DB().QueryRowContext(t.Context(), "SELECT count(*) FROM sqlite_master WHERE name = 'source_settings'").Scan(&tables))
 	assert.Zero(tables, "runtime opening must not create the missing table")
 
 	require.NoError(archive.SetupSQLite(t.Context(), path))
@@ -133,7 +134,7 @@ func TestSQLiteRuntimeCollectsAcrossCredentialReplacement(t *testing.T) {
 	require.NoError(err)
 	source, err := st.GetOrCreateSource("slack", "TEXAMPLE:UEXAMPLE")
 	require.NoError(err)
-	conversation, err := st.EnsureConversation(source.ID, "CEXAMPLE", "Announcements")
+	conversation, err := st.EnsureConversation(t.Context(), source.ID, "CEXAMPLE", "Announcements")
 	require.NoError(err)
 	id, err := st.UpsertMessage(&store.Message{
 		SourceID: source.ID, ConversationID: conversation, SourceMessageID: "1704110400.000001", MessageType: "slack",
@@ -176,7 +177,7 @@ func TestOpenSQLiteRequiresSetupForChatMembers(t *testing.T) {
 		// Schema version 11 is the last one without the chat member index.
 		"UPDATE archive_metadata SET value = '11' WHERE key = 'schema_version'",
 	} {
-		_, err = st.DB().Exec(statement)
+		_, err = st.DB().ExecContext(t.Context(), statement)
 		require.NoError(err, statement)
 	}
 	require.NoError(st.Close())
@@ -194,4 +195,93 @@ func TestOpenSQLiteRequiresSetupForChatMembers(t *testing.T) {
 	_, err = runtime.Store().UpsertMessage(&store.Message{SourceID: source.ID, ConversationID: chat,
 		SourceMessageID: "after", MessageType: "beeper"})
 	require.NoError(err)
+}
+
+// An archive upgraded from before room policy has chat rooms without policy
+// rows, which default search hides. Setup must give them their rows.
+func TestSetupSQLiteInitializesPolicyForUpgradedChatRooms(t *testing.T) {
+	require := require.New(t)
+	path := filepath.Join(t.TempDir(), "archive.db")
+	require.NoError(archive.SetupSQLite(t.Context(), path))
+	st, err := store.Open(path)
+	require.NoError(err)
+	source, err := st.GetOrCreateSource("slack", "T0SYNTHETIC")
+	require.NoError(err)
+	conversation, err := st.EnsureConversation(t.Context(), source.ID, "general", "General")
+	require.NoError(err)
+	id, err := st.UpsertMessage(&store.Message{
+		SourceID: source.ID, ConversationID: conversation, SourceMessageID: "chat-1", MessageType: "slack",
+		Subject: sql.NullString{String: "Observatory", Valid: true},
+	})
+	require.NoError(err)
+	require.NoError(st.UpsertFTS(id, "Observatory", "The telescope is ready.", "", "", ""))
+	// Simulate rows written before the conversation policy table existed.
+	_, err = st.DB().ExecContext(t.Context(), `DELETE FROM conversation_policy`)
+	require.NoError(err)
+	require.NoError(st.Close())
+
+	require.NoError(archive.SetupSQLite(t.Context(), path))
+	runtime, err := archive.OpenSQLite(t.Context(), path)
+	require.NoError(err)
+	t.Cleanup(func() { require.NoError(runtime.Close()) })
+	searchIDs(t, runtime, "telescope", 1)
+}
+
+func TestSQLitePolicySetupReadiness(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "archive.db")
+	setup := func() error { return archive.SetupSQLite(t.Context(), path) }
+	require.NoError(t, setup())
+	st, err := store.Open(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, st.Close()) })
+	exercisePolicySetup(t, st, setup, func() (*archive.Archive, error) {
+		return archive.OpenSQLite(t.Context(), path)
+	})
+}
+
+// Activity can age out of its window while nothing runs. Setup must expire
+// such a room, as CLI startup does, rather than keep it full.
+func TestSetupSQLiteExpiresActivityThatAgedOut(t *testing.T) {
+	require := require.New(t)
+	path := filepath.Join(t.TempDir(), "archive.db")
+	require.NoError(archive.SetupSQLite(t.Context(), path))
+	st, err := store.Open(path)
+	require.NoError(err)
+	source, err := st.GetOrCreateSource("slack", "T0SYNTHETIC")
+	require.NoError(err)
+	room, err := st.EnsureConversation(t.Context(), source.ID, "large", "Large room")
+	require.NoError(err)
+	require.NoError(st.SetConversationMemberCount(room, 25))
+	now := time.Now().UTC()
+	_, err = st.UpsertMessage(&store.Message{
+		SourceID: source.ID, ConversationID: room, SourceMessageID: "own", MessageType: "slack",
+		IsFromMe: true, SentAt: sql.NullTime{Time: now.Add(-36 * time.Hour), Valid: true},
+	})
+	require.NoError(err)
+	settings := conversationpolicy.RecommendedSettings()
+	settings.ActivityWindowDays = 1
+	// Classified two days ago, when the own message was recent.
+	_, err = st.ConfigureConversationPolicy(t.Context(), settings, now.Add(-30*time.Hour))
+	require.NoError(err)
+	require.Equal(conversationpolicy.Full, policyTier(t, st, room))
+	require.NoError(st.Close())
+
+	require.NoError(archive.SetupSQLite(t.Context(), path))
+	st, err = store.Open(path)
+	require.NoError(err)
+	defer func() { _ = st.Close() }()
+	require.Equal(conversationpolicy.Cold, policyTier(t, st, room), "the own message is now outside the activity window")
+}
+
+func policyTier(t *testing.T, st *store.Store, room int64) conversationpolicy.Tier {
+	t.Helper()
+	rows, err := st.ListConversationPolicies(t.Context())
+	require.NoError(t, err)
+	for _, row := range rows {
+		if row.ConversationID == room {
+			return row.EffectiveTier
+		}
+	}
+	require.FailNow(t, "missing policy row")
+	return ""
 }

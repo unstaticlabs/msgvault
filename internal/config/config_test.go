@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,6 +14,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/msgvault/internal/vector"
 )
 
 func TestPersonMatchConfigLoadsWithoutCredentialValue(t *testing.T) {
@@ -352,7 +354,7 @@ builder_temp_limit = "12gB"
 }
 
 // The daemon-query knobs mirror the cache-builder ones: the InteractivePolicy
-// defaults are laptop-sized, and a large archive has to raise them or heavy
+// temp-limit default is laptop-sized, and a large archive has to raise them or heavy
 // queries fail once they spill past max_temp_directory_size.
 func TestLoadWithAnalyticsQueryResourceLimits(t *testing.T) {
 	assertions := assert.New(t)
@@ -496,6 +498,27 @@ func TestWebAndTaskIntegrationConfig(t *testing.T) {
 	assert.Equal("archive", loaded.Integrations.Tasks.DefaultProject)
 }
 
+func TestSearchConfigDefaultDeletionScope(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{name: "omitted", content: "", want: "active"},
+		{name: "any", content: "[search]\ndefault_deletion_scope = \"any\"\n", want: "any"},
+		{name: "normalized", content: "[search]\ndefault_deletion_scope = \" Deleted \"\n", want: "deleted"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.toml")
+			require.NoError(t, os.WriteFile(path, []byte(tt.content), 0o600))
+			loaded, err := Load(path, "")
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, loaded.Search.DefaultDeletionScope)
+		})
+	}
+}
+
 func TestWebConfigRejectsInvalidValues(t *testing.T) {
 	tests := []struct {
 		key   string
@@ -574,8 +597,8 @@ func TestKataIntegrationConfig(t *testing.T) {
 		wantErr string
 	}{
 		{name: "disabled by default", want: TaskIntegrationConfig{DefaultProject: "msgvault"}},
-		{name: "enabled needs endpoint", content: "enabled = true\n", wantErr: "[integrations.kata] endpoint is required"},
-		{name: "whitespace endpoint", content: "enabled = true\nendpoint = '  '\n", wantErr: "[integrations.kata] endpoint is required"},
+		{name: "enabled with local discovery", content: "enabled = true\n", want: TaskIntegrationConfig{Enabled: true, DefaultProject: "msgvault"}},
+		{name: "whitespace endpoint", content: "enabled = true\nendpoint = '  '\n", want: TaskIntegrationConfig{Enabled: true, Endpoint: "  ", DefaultProject: "msgvault"}},
 		{name: "reject remote plaintext", content: "endpoint = 'http://kata.example.com'\n", wantErr: "invalid [integrations.kata] endpoint"},
 		{
 			name:    "explicit connection with default project",
@@ -694,20 +717,6 @@ func TestServerDaemonAutoStartDefault(t *testing.T) {
 
 	assert.Nil(t, cfg.Server.DaemonAutoStart)
 	assert.True(t, cfg.Server.DaemonAutoStartEnabled())
-}
-
-func TestLoadTelemetryEnabled(t *testing.T) {
-	for content, want := range map[string]bool{
-		"":                               true,
-		"[telemetry]\nenabled = true\n":  true,
-		"[telemetry]\nenabled = false\n": false,
-	} {
-		configPath := filepath.Join(t.TempDir(), "config.toml")
-		require.NoError(t, os.WriteFile(configPath, []byte(content), 0o644))
-		cfg, err := Load(configPath, "")
-		require.NoError(t, err)
-		assert.Equal(t, want, cfg.Telemetry.EnabledOrDefault(), "config %q", content)
-	}
 }
 
 func TestLoadWithServerDaemonAutoRestart(t *testing.T) {
@@ -1098,6 +1107,28 @@ func TestExpandPath(t *testing.T) {
 			assert.Equal(t, tt.expected, expandPath(tt.input), "expandPath(%q)", tt.input)
 		})
 	}
+
+	// Windows allows quotes in file names, so an import path must keep them.
+	// expandPath strips them there, so this calls ExpandTilde directly.
+	assert.Equal(t, "'archive.mbox'", ExpandTilde("'archive.mbox'"))
+}
+
+func TestUnquoteWindowsPath(t *testing.T) {
+	tests := []struct {
+		name, goos, input, want string
+	}{
+		{"windows double quotes", "windows", `"C:\a b\x.mbox"`, `C:\a b\x.mbox`},
+		{"windows leaves single quotes", "windows", `'x.mbox'`, `'x.mbox'`},
+		{"windows unquoted", "windows", `C:\x.mbox`, `C:\x.mbox`},
+		{"windows lone quote", "windows", `"`, `"`},
+		{"linux keeps quotes", "linux", `"C:archive.mbox"`, `"C:archive.mbox"`},
+		{"windows empty quotes", "windows", `""`, ``},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, unquoteWindowsPath(tt.input, tt.goos))
+		})
+	}
 }
 
 func TestLoadEmptyPath(t *testing.T) {
@@ -1138,6 +1169,9 @@ export_dir = "~/custom/exports"
 [oauth]
 client_secrets = "~/secrets/client.json"
 
+[matrix]
+whatsapp_bridge_db = "~/bridge.db"
+
 [sync]
 rate_limit_qps = 10
 `
@@ -1156,6 +1190,7 @@ rate_limit_qps = 10
 
 	expectedSecrets := filepath.Join(home, "secrets/client.json")
 	assert.Equal(expectedSecrets, cfg.OAuth.ClientSecrets)
+	assert.Equal(filepath.Join(home, "bridge.db"), cfg.Matrix.WhatsAppBridgeDB)
 
 	assert.Equal(10, cfg.Sync.RateLimitQPS)
 }
@@ -1267,6 +1302,9 @@ export_dir = "exports"
 
 [oauth]
 client_secrets = "secrets/client.json"
+
+[matrix]
+whatsapp_bridge_db = "bridge.db"
 `
 	require.NoError(os.WriteFile(configPath, []byte(configContent), 0o644), "failed to write config file")
 
@@ -1279,6 +1317,7 @@ client_secrets = "secrets/client.json"
 
 	expectedSecrets := filepath.Join(tmpDir, "secrets/client.json")
 	assert.Equal(expectedSecrets, cfg.OAuth.ClientSecrets)
+	assert.Equal(filepath.Join(tmpDir, "bridge.db"), cfg.Matrix.WhatsAppBridgeDB)
 }
 
 func TestLoadExplicitPathWithTilde(t *testing.T) {
@@ -2089,6 +2128,28 @@ strip_signatures = false
 	assert.True(cfg.Vector.Preprocess.StripQuotesEnabled(), "StripQuotesEnabled() should be true (unset → default)")
 }
 
+func TestLoadEmbeddingTransportDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		name, settings string
+		batch          int
+		timeout        time.Duration
+	}{
+		{"local", "local_only = true", 8, 5 * time.Minute},
+		{"remote", `endpoint = "https://example.com/v1"`, 32, 30 * time.Second},
+		{"local overrides", "local_only = true\nbatch_size = 17\ntimeout = \"45s\"", 17, 45 * time.Second},
+		{"local batch override", "local_only = true\nbatch_size = 32", 32, 5 * time.Minute},
+		{"local timeout override", "local_only = true\ntimeout = \"30s\"", 8, 30 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.toml")
+			require.NoError(t, os.WriteFile(path, []byte("[vector.embeddings]\n"+tc.settings+"\n"), 0o600))
+			cfg, err := Load(path, "")
+			require.NoError(t, err)
+			assert.Equal(t, []any{tc.batch, tc.timeout}, []any{cfg.Vector.Embeddings.BatchSize, cfg.Vector.Embeddings.Timeout})
+		})
+	}
+}
+
 func TestLoadAllowsIndependentMultimodalVectorLane(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
@@ -2115,6 +2176,24 @@ message_types = ["MMS", "beeper", "mms"]
 	assert.True(cfg.Vector.Multimodal.VideoEnabled())
 	assert.Equal([]string{"beeper", "mms"},
 		cfg.Vector.Multimodal.Scope.BuildScope().MessageTypes)
+}
+
+func TestLoadMultimodalSectionPresence(t *testing.T) {
+	for _, tc := range []struct {
+		name, content string
+		configured    bool
+	}{
+		{"absent", "", false},
+		{"present", "[vector.multimodal]\nenabled = false\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.toml")
+			require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600))
+			cfg, err := Load(path, "")
+			require.NoError(t, err)
+			assert.Equal(t, tc.configured, cfg.MultimodalConfigured)
+		})
+	}
 }
 
 func TestLoadRejectsInvalidEnabledMultimodalConfig(t *testing.T) {
@@ -2574,4 +2653,143 @@ trusted_imap_sent_mailboxes = { "imaps://alice@example.com@imap.example.com:993"
 	require.NoError(err)
 	assert.Empty(cfg.Sync.TrustedIMAPSentMailboxes,
 		"unconfigured archives carry no explicit Sent-folder trust")
+}
+
+func TestLoadAppleImportPaths(t *testing.T) {
+	home, err := os.UserHomeDir()
+	require.NoError(t, err)
+	for _, tc := range []struct{ name, path string }{
+		{name: "relative", path: "apple/chat.db"},
+		{name: "tilde", path: "~/apple/chat.db"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require := require.New(t)
+			assert := assert.New(t)
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.toml")
+			content := fmt.Sprintf("[[whatsapp_apple]]\nname = 'personal'\nenabled = true\nphone = '+15550000000'\nschedule = '*/10 * * * *'\npath = '%s'\n[imessage]\ndb_path = '%s'\n", tc.path, tc.path)
+			require.NoError(os.WriteFile(path, []byte(content), 0o600))
+			cfg, err := Load(path, "")
+			require.NoError(err)
+			wantPath := filepath.Join(dir, "apple/chat.db")
+			if strings.HasPrefix(tc.path, "~/") {
+				wantPath = filepath.Join(home, "apple/chat.db")
+			}
+			assert.Equal(wantPath, cfg.IMessage.DBPath)
+			assert.Equal(wantPath, cfg.WhatsAppApple[0].Path)
+		})
+	}
+}
+
+func TestLoadApplePhonePrefix(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		content   string
+		wantError string
+	}{
+		{name: "requires plus", content: "[[whatsapp_apple]]\nenabled = true\nphone = '15550000000'\n", wantError: "whatsapp_apple[0].phone must start with +"},
+		{name: "disabled without phone", content: "[[whatsapp_apple]]\nenabled = false\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require := require.New(t)
+			path := filepath.Join(t.TempDir(), "config.toml")
+			require.NoError(os.WriteFile(path, []byte(tc.content), 0600))
+			cfg, err := Load(path, "")
+			if tc.wantError != "" {
+				require.ErrorContains(err, tc.wantError)
+			} else {
+				require.NoError(err)
+				require.NoError(cfg.DaemonConfigError())
+				return
+			}
+			cfg, err = LoadClientWithOverrides(path, "", RuntimeOverrides{})
+			require.NoError(err)
+			require.ErrorContains(cfg.DaemonConfigError(), tc.wantError)
+		})
+	}
+}
+
+func TestRemovedDocumentConfigGuidesMigration(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	warnedRemovedDocuments.Store(false)
+	t.Cleanup(func() { warnedRemovedDocuments.Store(false) })
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	path := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(os.WriteFile(path, []byte("[attachments.documents]\nenabled = true\nmodel = 'retired'\n"), 0o600))
+	cfg, err := Load(path, "")
+	require.NoError(err)
+	require.NotNil(cfg)
+	snapshot, err := ReadConfigFile(path)
+	require.NoError(err)
+	reloaded, err := cfg.ReloadConfigFile(snapshot)
+	require.NoError(err)
+	require.NotNil(reloaded)
+	assert.Contains(logs.String(), "level=WARN")
+	assert.Contains(logs.String(), "[attachments.documents] was removed; delete it and set [integrations.docbank] document_profile")
+	assert.Contains(logs.String(), "for Mistral run docbank processing probe --profile <name> --seeds <dir>")
+	assert.Equal(1, strings.Count(logs.String(), "[attachments.documents]"))
+}
+
+func TestMicrosoftNamedApps(t *testing.T) {
+	cfg := MicrosoftConfig{ClientID: "default", TenantID: "tenant-a", RedirectURI: "http://localhost:9000/callback", Apps: map[string]MicrosoftApp{
+		"orgb":  {ClientID: "client-b"},
+		"empty": {},
+	}}
+	app, err := cfg.App("")
+	require.NoError(t, err)
+	assert.Equal(t, "default", app.ClientID)
+	app, err = cfg.App("orgb")
+	require.NoError(t, err)
+	assert.Equal(t, "client-b", app.ClientID)
+	assert.Equal(t, "common", app.EffectiveTenantID())
+	assert.Equal(t, "http://localhost:8089/callback/microsoft", app.EffectiveRedirectURI())
+	_, err = cfg.App("missing")
+	require.ErrorContains(t, err, "[microsoft.apps.missing]")
+	_, err = cfg.App("empty")
+	require.ErrorContains(t, err, "[microsoft.apps.empty]")
+}
+
+func TestBuiltinVisualDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		name, content, provider string
+		enabled                 bool
+		cron                    string
+		after                   bool
+	}{
+		{"default", "[vector]\nenabled=true\n", "builtin", true, "", false},
+		{"disabled", "[vector]\nenabled=true\n[vector.multimodal]\nenabled=false\n", "builtin", false, "", false},
+		{"enabled again", "[vector]\nenabled=true\n[vector.multimodal]\nenabled=true\n", "builtin", true, "", false},
+		{"images off", "[vector]\nenabled=true\n[vector.multimodal]\ninclude_images=false\n", "voyage", false, "", false},
+		{"animated gifs", "[vector]\nenabled=true\n[vector.multimodal]\ninclude_animated_gifs=true\n", "voyage", false, "", false},
+		{"video", "[vector]\nenabled=true\n[vector.multimodal]\ninclude_video=true\n", "voyage", false, "", false},
+		{"voyage", "[vector]\nenabled=true\n[vector.multimodal]\nprovider='voyage'\n", "voyage", false, "", false},
+		{"endpoint", "[vector]\nenabled=true\n[vector.multimodal]\nendpoint='https://example.com/v1'\n", "voyage", false, "", false},
+		{"credential", "[vector]\nenabled=true\n[vector.multimodal]\napi_key_env='CUSTOM_KEY'\n", "voyage", false, "", false},
+		{"model", "[vector]\nenabled=true\n[vector.multimodal]\nmodel='custom'\n", "voyage", false, "", false},
+		{"capabilities", "[vector]\nenabled=true\n[vector.multimodal]\ncapabilities_file='manifest.json'\n", "voyage", false, "", false},
+		{"empty automatic schedule", "[vector]\nenabled=true\n[vector.embed.schedule]\ncron=''\nrun_after_sync=false\n", "builtin", true, "*/15 * * * *", true},
+		{"empty explicit schedule", "[vector]\nenabled=true\n[vector.multimodal]\nprovider='builtin'\nenabled=true\n[vector.embed.schedule]\ncron=''\nrun_after_sync=false\n", "builtin", true, "*/15 * * * *", true},
+		{"text schedule", "[vector]\nenabled=true\n[vector.multimodal]\nprovider='builtin'\nenabled=true\n[vector.embed.schedule]\ncron='0 * * * *'\nrun_after_sync=false\n", "builtin", true, "0 * * * *", false},
+		{"text off", "[vector]\nenabled=false\n", "voyage", false, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.toml")
+			require.NoError(t, os.WriteFile(path, []byte(tc.content+"\n[vector.embeddings]\nendpoint='http://localhost:8080/v1'\nmodel='test'\ndimension=768\n"), 0o600))
+			cfg, err := Load(path, "")
+			require.NoError(t, err)
+			assert.Equal(t, tc.provider, cfg.Vector.Multimodal.Provider)
+			assert.Equal(t, tc.enabled, cfg.Vector.Multimodal.Enabled)
+			if tc.cron != "" {
+				assert.Equal(t, tc.cron, cfg.Vector.Multimodal.Schedule.Cron)
+				assert.Equal(t, tc.after, cfg.Vector.Multimodal.Schedule.RunAfterSync)
+			}
+			if tc.provider == "builtin" {
+				assert.Equal(t, vector.BuiltinVisualModel, cfg.Vector.Multimodal.Model)
+			}
+		})
+	}
 }

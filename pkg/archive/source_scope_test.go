@@ -16,6 +16,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/msgvault/internal/api"
 	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/search"
 	"go.kenn.io/msgvault/internal/store"
@@ -38,7 +39,7 @@ func newSourceScopeFixture(t *testing.T) (*store.Store, archive.QueryEngine, htt
 	for i, identifier := range []string{"reader-a@example.com", "reader-b@example.com"} {
 		source, err := st.GetOrCreateSource("gmail", identifier)
 		requirements.NoError(err)
-		conversation, err := st.EnsureConversation(source.ID, "thread", "Telescope")
+		conversation, err := st.EnsureConversation(t.Context(), source.ID, "thread", "Telescope")
 		requirements.NoError(err)
 		fixtures[i] = scopedSourceFixture{source: source, conversation: conversation}
 		for j := range 2 {
@@ -53,8 +54,8 @@ func newSourceScopeFixture(t *testing.T) (*store.Store, archive.QueryEngine, htt
 			requirements.NoError(st.UpsertFTS(id, "telescope", "telescope body", "", "", ""))
 			fixtures[i].messages = append(fixtures[i].messages, id)
 		}
-		requirements.NoError(st.UpsertAttachment(fixtures[i].messages[0], identifier+".txt", "text/plain", "", "", 12))
-		requirements.NoError(st.DB().QueryRow(st.Rebind("SELECT id FROM attachments WHERE message_id=?"), fixtures[i].messages[0]).Scan(&fixtures[i].attachment))
+		requirements.NoError(st.UpsertAttachment(t.Context(), fixtures[i].messages[0], identifier+".txt", "text/plain", "", "", 12))
+		requirements.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind("SELECT id FROM attachments WHERE message_id=?"), fixtures[i].messages[0]).Scan(&fixtures[i].attachment))
 	}
 	_, err := st.CreateCollection("both", "", []int64{fixtures[0].source.ID, fixtures[1].source.ID})
 	requirements.NoError(err)
@@ -62,7 +63,8 @@ func newSourceScopeFixture(t *testing.T) (*store.Store, archive.QueryEngine, htt
 	requirements.NoError(err)
 	engine := query.NewEngine(st.DB(), st.IsPostgreSQL())
 	srv := archive.NewServer(archive.ServerOptions{Store: st, Engine: engine})
-	t.Cleanup(func() { requirements.NoError(srv.Shutdown(context.Background())) })
+	// Cleanup runs after t.Context() is canceled.
+	t.Cleanup(func() { requirements.NoError(srv.Shutdown(context.WithoutCancel(t.Context()))) })
 	return st, engine, srv.Handler(nil), fixtures
 }
 
@@ -223,9 +225,14 @@ func TestLibrarySourceScopeEmptyAndUnclassified(t *testing.T) {
 		assertions.Equal(http.StatusNotFound, w.Code, w.Body.String())
 	}
 	ctx := archive.WithSourceScope(t.Context(), []int64{sources[0].source.ID})
-	for _, path := range []string{"/api/v1/stats", "/api/v1/search?q=telescope&mode=vector", "/api/v1/search?q=telescope&mode=hybrid", "/api/v1/attachments/abcdef/content"} {
+	for _, path := range []string{"/api/v1/stats", "/api/v1/attachments/abcdef/content"} {
 		w := sourceScopeRequest(ctx, t, handler, path)
 		assertions.Equal(http.StatusForbidden, w.Code, w.Body.String())
+	}
+	for _, mode := range []string{"vector", "hybrid"} {
+		w := sourceScopeRequest(ctx, t, handler, "/api/v1/search?q=telescope&mode="+mode)
+		assertions.Equal(http.StatusServiceUnavailable, w.Code, w.Body.String())
+		assertions.Contains(w.Body.String(), "vector_not_enabled")
 	}
 	w := sourceScopeRequest(t.Context(), t, handler, "/api/v1/messages")
 	requirements.Equal(http.StatusOK, w.Code, w.Body.String())
@@ -285,12 +292,22 @@ func TestLibrarySourceScopeFiltersNativeObjectReads(t *testing.T) {
 	assertions.Zero(window.Total)
 }
 
-type sourceScopeCustomStore struct{ *store.Store }
+type sourceScopeCustomTestStore interface {
+	api.MessageStore
+	api.CtxMessageStore
+	BeginReadSnapshotContext(ctx context.Context) (context.Context, func(), error)
+	DB() *sql.DB
+	IsPostgreSQL() bool
+	FTSSearchReady() bool
+}
+
+type sourceScopeCustomStore struct{ sourceScopeCustomTestStore }
 
 func TestLibrarySourceScopeRequiresNativeStore(t *testing.T) {
 	st := testutil.NewTestStore(t)
 	srv := archive.NewServer(archive.ServerOptions{Store: &sourceScopeCustomStore{st}})
-	t.Cleanup(func() { require.NoError(t, srv.Shutdown(context.Background())) })
+	// Cleanup runs after t.Context() is canceled.
+	t.Cleanup(func() { require.NoError(t, srv.Shutdown(context.WithoutCancel(t.Context()))) })
 	w := sourceScopeRequest(archive.WithSourceScope(t.Context(), []int64{1}), t, srv.Handler(nil), "/api/v1/messages")
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
 }
@@ -390,7 +407,8 @@ func TestLibrarySourceScopeHidesUnauthorizedMergeTarget(t *testing.T) {
 	_, err = st.MergeSourcesContext(t.Context(), store.MergeSourcesRequest{FromSourceID: retired.ID, IntoSourceID: active.ID})
 	requirements.NoError(err)
 	srv := archive.NewServer(archive.ServerOptions{Store: st, Engine: query.NewEngine(st.DB(), st.IsPostgreSQL())})
-	t.Cleanup(func() { requirements.NoError(srv.Shutdown(context.Background())) })
+	// Cleanup runs after t.Context() is canceled.
+	t.Cleanup(func() { requirements.NoError(srv.Shutdown(context.WithoutCancel(t.Context()))) })
 	handler := srv.Handler(nil)
 	for _, tc := range []struct {
 		name       string

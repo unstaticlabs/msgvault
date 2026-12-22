@@ -33,10 +33,11 @@ personal_information; pass --me <numeric-id> to override it (required for
 single-chat exports, which do not identify the owner).
 
 Service messages (membership changes, calls, pins) are not imported.
-Re-running an export adds messages the archive lacks and fills media slots
-that still lack bytes. Archived text, senders, timestamps, and edit flags stay
-as first imported. Messages are keyed by peer and message ID.
-An interrupted run resumes chat by chat from the same export directory.
+Re-importing adds new messages, fills missing media and updates the text of
+messages marked as edited. Original senders and timestamps stay unchanged.
+Messages are keyed by peer and message ID.
+An interrupted run resumes chat by chat if result.json stays unchanged in the
+same directory.
 
 Examples:
   msgvault import-telegram ~/Downloads/TelegramExport
@@ -49,7 +50,7 @@ Examples:
 				return errors.New("--limit must be non-negative")
 			}
 			if !isDaemonCLISubprocess() {
-				return runDaemonCLICommandHTTPFromCobraWithLocalFiles(cmd, args, nil)
+				return runDaemonCLICommandHTTPFromCobraWithLocalFiles(cmd, args)
 			}
 			return runImportTelegram(cmd, args[0], opts)
 		},
@@ -74,7 +75,7 @@ func runImportTelegram(cmd *cobra.Command, exportDir string, opts telegramCLIOpt
 	}
 
 	dbPath := cfg.DatabaseDSN()
-	s, cleanup, err := openWritableStoreAndInitForIngestInvocation(state)
+	s, cleanup, err := openWritableStoreAndInitForIngestInvocation(cmd.Context(), state)
 	if err != nil {
 		return err
 	}
@@ -98,11 +99,11 @@ func runImportTelegram(cmd *cobra.Command, exportDir string, opts telegramCLIOpt
 		NoResume:       opts.NoResume,
 		Logger:         state.logger,
 	})
-	err = errors.Join(err, runExportPostImportMigrations(cmd.OutOrStdout(), s, summary.SourceID, opts.NoDefaultIdentity, state))
+	err = errors.Join(err, runExportPostImportMigrations(ctx, cmd.OutOrStdout(), s, summary.SourceID, opts.NoDefaultIdentity, state))
 	if err != nil {
 		var cacheErr error
 		if summary.SourceID != 0 {
-			cacheErr = rebuildCacheAfterWrite(dbPath, state)
+			cacheErr = rebuildCacheAfterWrite(ctx, dbPath, state)
 		}
 		if ctx.Err() != nil {
 			_, _ = fmt.Fprintln(cmd.OutOrStdout(), "\nImport interrupted. Re-run to continue.")
@@ -121,14 +122,14 @@ func runImportTelegram(cmd *cobra.Command, exportDir string, opts telegramCLIOpt
 	}
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Duration:         %s\n", summary.Duration.Round(time.Millisecond))
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Chats:            %d processed, %d skipped\n", summary.ChatsProcessed, summary.ChatsSkipped)
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Messages:         %d added, %d skipped\n", summary.MessagesAdded, summary.MessagesSkipped)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Messages:         %d added, %d updated, %d skipped\n", summary.MessagesAdded, summary.MessagesUpdated, summary.MessagesSkipped)
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Service skipped:  %d\n", summary.ServiceMessagesSkipped)
 	if summary.UnsupportedEntriesSkipped > 0 {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Unsupported skipped: %d\n", summary.UnsupportedEntriesSkipped)
 	}
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Participants:     %d\n", summary.ParticipantsResolved)
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Attachments:      %d stored, %d missing\n", summary.AttachmentsStored, summary.AttachmentsMissing)
-	return rebuildCacheAfterWrite(dbPath, state)
+	return rebuildCacheAfterWrite(ctx, dbPath, state)
 }
 
 func init() {

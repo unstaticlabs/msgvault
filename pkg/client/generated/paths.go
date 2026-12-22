@@ -86,6 +86,22 @@ func (r ResolveCardDAVConflictPath) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(r))
 }
 
+type CancelMicrosoftCardDAVAuthorizationPath struct {
+	State string `json:"state" validate:"required"`
+}
+
+func (c CancelMicrosoftCardDAVAuthorizationPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(c))
+}
+
+type GetMicrosoftCardDAVAuthorizationPath struct {
+	State string `json:"state" validate:"required"`
+}
+
+func (g GetMicrosoftCardDAVAuthorizationPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(g))
+}
+
 type UnpublishCardDAVPersonPath struct {
 	PersonID int64 `json:"person_id" validate:"gte=1"`
 }
@@ -151,6 +167,15 @@ type AddCLICollectionSourcesPath struct {
 
 func (a AddCLICollectionSourcesPath) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(a))
+}
+
+type CancelCLIRunPath struct {
+	// ID CLI run ID
+	ID string `json:"id" validate:"required"`
+}
+
+func (c CancelCLIRunPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(c))
 }
 
 type GetConversationPath struct {
@@ -355,8 +380,45 @@ func (l LinkKataEvidencePath) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(l))
 }
 
+type MarkLoopDonePath struct {
+	// MessageID ID of the message that anchors the loop
+	MessageID int64 `json:"message_id" validate:"gte=1"`
+}
+
+func (m MarkLoopDonePath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(m))
+}
+
+type ReopenLoopPath struct {
+	// MessageID ID of the message that anchors the loop
+	MessageID int64 `json:"message_id" validate:"gte=1"`
+}
+
+func (r ReopenLoopPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(r))
+}
+
+type SnoozeLoopPath struct {
+	// MessageID ID of the message that anchors the loop
+	MessageID int64 `json:"message_id" validate:"gte=1"`
+}
+
+func (s SnoozeLoopPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(s))
+}
+
 type GetMessagePath struct {
 	// ID Message ID
+	ID int64 `json:"id"`
+}
+
+type ArchiveMessagePath struct {
+	// ID Archived message ID
+	ID int `json:"id"`
+}
+
+type GetEmailFamilyPath struct {
+	// ID Live archived email message ID
 	ID int64 `json:"id"`
 }
 
@@ -714,6 +776,11 @@ func (s SetPersonFactPinPath) Validate() error {
 	return errors
 }
 
+type GetPersonFactSummaryPath struct {
+	// ID Durable person ID
+	ID int64 `json:"id"`
+}
+
 type SearchPersonFilesPath struct {
 	// ID Durable person ID
 	ID int64 `json:"id"`
@@ -795,6 +862,15 @@ type GetPersonTrackingPath struct {
 type SetPersonTrackingPath struct {
 	// ID Durable person ID
 	ID int64 `json:"id"`
+}
+
+type GetPersonCardPath struct {
+	// Ref Numeric person ID, person:<id>, participant:<id>, or email:<address>
+	Ref string `json:"ref" validate:"required"`
+}
+
+func (g GetPersonCardPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(g))
 }
 
 type DecidePersonMergeCandidatePath struct {
@@ -996,9 +1072,22 @@ func (p PutSettingsProviderCredentialPath) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(p))
 }
 
+type RepairAccountAttributionPath struct {
+	// SourceID Source ID
+	SourceID int64 `json:"source_id"`
+}
+
 type ListSourceIdentitiesPath struct {
 	// SourceID Source ID
 	SourceID int64 `json:"source_id"`
+}
+
+type GetSourceSyncSettingsPath struct {
+	SourceID int `json:"source_id"`
+}
+
+type PutSourceSyncSettingsPath struct {
+	SourceID int `json:"source_id"`
 }
 
 type TriggerSyncPath struct {

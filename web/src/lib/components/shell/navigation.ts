@@ -1,5 +1,6 @@
 import type { Component } from 'svelte';
 import Bookmark from '@lucide/svelte/icons/bookmark';
+import CalendarDays from '@lucide/svelte/icons/calendar-days';
 import Inbox from '@lucide/svelte/icons/inbox';
 import Paperclip from '@lucide/svelte/icons/paperclip';
 import Plug from '@lucide/svelte/icons/plug';
@@ -20,6 +21,7 @@ export const SIDEBAR_COLLAPSED_KEY = 'msgvault.sidebar.collapsed';
 /** The places a user goes to. Saved views nest under Messages and Files. */
 export const NAVIGATION_ITEMS: NavigationItem[] = [
   { id: 'everything', label: 'Messages', icon: Inbox },
+  { id: 'timeline', label: 'Timeline', icon: CalendarDays },
   { id: 'relationships', label: 'People', icon: Users },
   { id: 'files', label: 'Files', icon: Paperclip },
   { id: 'saved_views', label: 'Saved views', icon: Bookmark },
@@ -45,6 +47,8 @@ export function relationshipDestination(participantID: number) {
     peopleDuplicates: false,
     relationshipFiles: false,
     relationshipShowAll: false,
+    relationshipCadence: '' as const,
+    relationshipDueWithinDays: null,
     analysisTarget: null,
     selectedIdentifier: null,
     selectedRow: null,

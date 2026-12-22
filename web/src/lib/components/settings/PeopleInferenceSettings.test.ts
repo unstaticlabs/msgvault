@@ -62,6 +62,19 @@ async function checkAndConsent(controller: PeopleInferenceController): Promise<v
 }
 
 describe('PeopleInferenceSettings', () => {
+  it('mounts the fields kept updated list', async () => {
+    const { client } = fixture(status, request => {
+      const path = new URL(request.url).pathname;
+      if (path.endsWith('/attribute-definitions')) return Response.json({ definitions: [{ slug: 'favorite_plant', label: 'Favorite plant' }] });
+      if (path.endsWith('/person-fact-targets')) return Response.json({ targets: [{ kind: 'attribute', key: 'field:favorite_plant', slug: 'favorite_plant', description: 'A plant', sensitive: false }] });
+      return undefined;
+    });
+    const controller = new PeopleInferenceController(client);
+    await controller.load();
+    render(PeopleInferenceSettings, { client, controller });
+    expect(await screen.findByText('Favorite plant')).toBeDefined();
+  });
+
   it('checks host-managed environment profiles without offering a replacement key', async () => {
     const { client, requests } = fixture({ ...status,
       profiles: [{ ...profile, credential_source: 'env', credential_env: 'PEOPLE_API_KEY' }] });
@@ -110,7 +123,7 @@ describe('PeopleInferenceSettings', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Grant consent' }));
     await waitFor(() => expect((screen.getByRole('button', { name: 'Select and enable' }) as HTMLButtonElement).disabled).toBe(false));
     await fireEvent.click(screen.getByRole('button', { name: 'Select and enable' }));
-    expect((await screen.findByRole('status')).textContent).toContain('Restart the daemon');
+    expect((await screen.findByRole('status')).textContent).toContain('running daemon still uses no profile');
     const consent = requests.find((request) => request.url.endsWith('/consent'))!;
     await expect(consent.json()).resolves.toEqual({ fingerprint: 'fingerprint-routed', confirmed: true });
     expect(consent.headers.get('If-Match')).toBe('"config-a"');
@@ -135,8 +148,9 @@ describe('PeopleInferenceSettings', () => {
     await fireEvent.click(screen.getByLabelText('Allow sensitive content'));
     await fireEvent.click(screen.getByRole('button', { name: 'Create profile' }));
     await screen.findByText('Stored key');
-    await expect(requests[1]!.json()).resolves.toEqual(preset);
-    await expect(requests[2]!.json()).resolves.toEqual({ value: 'synthetic-secret' });
+    const writes = requests.filter(request => request.method !== 'GET');
+    await expect(writes[0]!.json()).resolves.toEqual(preset);
+    await expect(writes[1]!.json()).resolves.toEqual({ value: 'synthetic-secret' });
     expect((screen.getByLabelText('API key') as HTMLInputElement).value).toBe('');
   });
 
@@ -197,9 +211,12 @@ describe('PeopleInferenceSettings', () => {
 
   it('requires reload after a config conflict or a missing ETag', async () => {
     let missingETag = false;
+    let failedReload = false;
     const { client, requests } = fixture(status, (request) => {
       if (request.method !== 'GET') return Response.json({ message: 'Stale settings' }, { status: 412 });
       if (missingETag) return Response.json(status);
+      if (failedReload) return Response.json({ message: 'Refresh failed' }, { status: 500 });
+      return Response.json(status, { headers: { ETag: '"config-a"' } });
     });
     const controller = new PeopleInferenceController(client);
     await controller.load();
@@ -213,6 +230,13 @@ describe('PeopleInferenceSettings', () => {
     expect(controller.error).toContain('config ETag');
     await controller.disable();
     expect(requests).toHaveLength(3);
+    missingETag = false;
+    await controller.load();
+    failedReload = true;
+    await controller.load();
+    await controller.disable();
+    expect(controller.error).toBe('Reload people sweep settings before editing.');
+    expect(requests.filter(request => request.url.endsWith('/disable'))).toHaveLength(1);
   });
 
   it('uses credential revisions for key replacement and clears checked consent', async () => {

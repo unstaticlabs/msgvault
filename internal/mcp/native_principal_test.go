@@ -58,7 +58,7 @@ func TestNativeMCPKeepsNamedKeyRoleAndSources(t *testing.T) {
 	server := api.NewServerWithOptions(api.ServerOptions{Config: cfg, Engine: engine, Store: st, SavedViewStore: st, UserStore: st, Logger: slog.New(slog.DiscardHandler)})
 	t.Cleanup(func() {
 		requirements := require.New(t)
-		requirements.NoError(server.Shutdown(context.Background()))
+		requirements.NoError(server.Shutdown(context.WithoutCancel(t.Context())))
 	})
 	client, err := daemonclient.New(daemonclient.Config{URL: "http://msgvault.internal", APIKey: "synthetic-owner", AllowInsecure: true, HTTPClient: &http.Client{Transport: principalAPIRoundTripper{server.Router()}}})
 	requirements.NoError(err)
@@ -108,7 +108,7 @@ func TestNativeMCPKeepsNamedKeyRoleAndSources(t *testing.T) {
 					assertions.Equal(engine.Messages[int64(id)].ReadState, message.ReadState)
 					assertions.Equal(engine.Messages[int64(id)].CalendarState, message.CalendarState)
 					assertions.Equal(engine.Messages[int64(id)].BodyText, message.BodyText)
-					assertions.Equal("seg-v1", message.SegmentsVersion)
+					assertions.Equal("seg-v3", message.SegmentsVersion)
 					requirements.Len(message.Segments, 2)
 					assertions.Equal("authored", string(message.Segments[0].Kind))
 					assertions.Equal("quoted", string(message.Segments[1].Kind))

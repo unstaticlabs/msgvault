@@ -1,11 +1,88 @@
-import { fireEvent, render, screen } from '@testing-library/svelte';
-import { describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, within } from '@testing-library/svelte';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { MEDIA } from '@kenn-io/kit-ui';
+import { createRawSnippet } from 'svelte';
 
 import { createAPIClient } from '../../api/client';
 import ContextBar from './ContextBar.svelte';
 import { chooseSelectOption } from '../../../test/kit-ui';
 
 const sort = { options: [{ value: 'newest', label: 'Newest first' }], value: 'newest' };
+
+function mockCompact(compact: boolean): void {
+  const matchMedia = window.matchMedia.bind(window);
+  vi.spyOn(window, 'matchMedia').mockImplementation((query) => {
+    const list = matchMedia(query);
+    return {
+      media: list.media, matches: compact && query === MEDIA.compact, onchange: list.onchange,
+      addListener: list.addListener.bind(list), removeListener: list.removeListener.bind(list),
+      addEventListener: list.addEventListener.bind(list), removeEventListener: list.removeEventListener.bind(list),
+      dispatchEvent: list.dispatchEvent.bind(list)
+    };
+  });
+}
+
+describe('ContextBar extra controls', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each([true, false])('places extra controls in the Filter dialog only when compact is %s', async (compact) => {
+    mockCompact(compact);
+    const { container } = render(ContextBar, {
+      client: createAPIClient(vi.fn(async () => Response.json({ rows: [] }))),
+      messages: true, query: '', searchMode: 'full_text', filters: [], groupingChain: [], countLabel: '20 files', sort,
+      filterExtra: createRawSnippet(() => ({ render: () => '<span>Filename filter</span>' })),
+      extraControls: createRawSnippet(() => ({ render: () => '<button>Visual search</button>' })),
+      onAddGroup: vi.fn(), onRemoveGroup: vi.fn(), onClearFilters: vi.fn(), onFiltersChange: vi.fn()
+    });
+    expect(container.querySelector('.context-controls')?.textContent?.includes('Visual search')).toBe(!compact);
+    await fireEvent.click(screen.getByRole('button', { name: 'Filter' }));
+    const dialog = screen.getByRole('dialog', { name: 'Filter' });
+    expect(dialog.textContent).toContain('Filename filter');
+    expect(within(dialog).queryByRole('button', { name: 'Visual search' }) !== null).toBe(compact);
+  });
+});
+
+describe('ContextBar compact View menu', () => {
+  beforeEach(() => mockCompact(true));
+  afterEach(() => vi.restoreAllMocks());
+
+  it('offers presentation, grouping, and sort in View', async () => {
+    const onPresentationChange = vi.fn();
+    const onAddGroup = vi.fn();
+    const onchange = vi.fn();
+    render(ContextBar, {
+      client: createAPIClient(vi.fn()), query: '', searchMode: 'full_text', filters: [], groupingChain: [], countLabel: '20 items',
+      sort: { options: [...sort.options, { value: 'oldest', label: 'Oldest first' }], value: 'newest', note: 'Archive order', onchange },
+      onPresentationChange, onAddGroup, onRemoveGroup: vi.fn(), onClearFilters: vi.fn(), onFiltersChange: vi.fn()
+    });
+    expect(screen.queryByRole('combobox', { name: 'Show as: Table' })).toBeNull();
+    const view = screen.getByRole('button', { name: 'View' });
+    await fireEvent.click(view);
+    expect(screen.getByRole('menuitemradio', { name: 'Table' }).getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByRole('menuitem', { name: 'Labels (not available yet)' }).getAttribute('aria-disabled')).toBe('true');
+    expect(screen.getByRole('menuitemradio', { name: 'Archive order' }).getAttribute('aria-disabled')).toBe('true');
+    await fireEvent.click(screen.getByRole('menuitemradio', { name: 'Timeline' }));
+    expect(onPresentationChange).toHaveBeenCalledWith('timeline');
+    expect(screen.queryByRole('menu')).toBeNull();
+    await fireEvent.click(view);
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Year' }));
+    expect(onAddGroup).toHaveBeenCalledWith('year');
+    await fireEvent.click(view);
+    await fireEvent.click(screen.getByRole('menuitemradio', { name: 'Oldest first' }));
+    expect(onchange).toHaveBeenCalledWith('oldest');
+  });
+
+  it('keeps grouping choices when grouped without sort', async () => {
+    render(ContextBar, {
+      client: createAPIClient(vi.fn()), query: '', searchMode: 'full_text', filters: [], groupingChain: ['year'], countLabel: '2 groups',
+      onAddGroup: vi.fn(), onRemoveGroup: vi.fn(), onClearFilters: vi.fn(), onFiltersChange: vi.fn()
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'View' }));
+    expect(screen.getByRole('menuitem', { name: 'Month' })).toBeDefined();
+    expect(screen.queryByRole('group', { name: 'Sort' })).toBeNull();
+    expect(screen.queryByRole('menuitem', { name: 'Year' })).toBeNull();
+  });
+});
 
 describe('ContextBar presentation control', () => {
   it('shows presentation and sort choices and changes Table to Timeline', async () => {
@@ -24,7 +101,7 @@ describe('ContextBar presentation control', () => {
       .toBe('Sort: Newest first');
     await fireEvent.click(control);
     expect(screen.getAllByRole('option').map((option) => option.textContent?.trim()))
-      .toEqual(['Table', 'Timeline', 'Files']);
+      .toEqual(['Table', 'Conversations', 'Timeline', 'Files']);
     await fireEvent.click(screen.getByRole('option', { name: 'Timeline' }));
     expect(onPresentationChange).toHaveBeenCalledWith('timeline');
   });
@@ -146,44 +223,16 @@ describe('ContextBar grouping picker', () => {
   });
 });
 
-describe('Mailbox filters', () => {
-  it('keeps mailbox choices inside the native message Filter menu', async () => {
-    const onFiltersChange = vi.fn();
-    render(ContextBar, { countLabel: '0 items', messages: true,
-      client: createAPIClient(vi.fn<typeof fetch>(async () => Response.json({ sources: [], rows: [] }))),
-      query: '', searchMode: 'full_text', filters: [], groupingChain: [],
-      onAddGroup: vi.fn(), onRemoveGroup: vi.fn(), onClearFilters: vi.fn(), onFiltersChange,
-    });
-    await fireEvent.click(screen.getByRole('button', { name: 'Filter' }));
-    await chooseSelectOption(screen.getByRole('combobox', { name: 'Inbox: All inbox states' }), 'In inbox');
-    expect(onFiltersChange).toHaveBeenCalledWith([{ dimension: 'inbox_state', values: ['inbox'] }]);
-    expect(screen.getByRole('combobox', { name: 'Read status: All read states' })).toBeDefined();
+it('keeps provider chips named and removable', async () => {
+  const onRemoveFilter = vi.fn();
+  render(ContextBar, {
+    client: createAPIClient(vi.fn<typeof fetch>()), query: '', searchMode: 'full_text',
+    filters: [{ dimension: 'inbox_state', values: ['inbox'] }, { dimension: 'read_state', values: ['unread'] }],
+    groupingChain: [], countLabel: '3 items', onRemoveFilter,
+    onAddGroup: vi.fn(), onRemoveGroup: vi.fn(), onClearFilters: vi.fn(), onFiltersChange: vi.fn(),
   });
-  it('adds Inbox while retaining the account union and participant context', async () => {
-    const onFiltersChange = vi.fn();
-    render(ContextBar, { countLabel: '0 items',
-      client: createAPIClient(vi.fn<typeof fetch>()), query: '', searchMode: 'full_text',
-      filters: [{ dimension: 'source', values: ['1', '2', '3'] }, { dimension: 'participant', values: ['7'] }],
-      groupingChain: [], onAddGroup: vi.fn(), onRemoveGroup: vi.fn(), onClearFilters: vi.fn(), onFiltersChange
-    });
-    await fireEvent.click(screen.getByRole('button', { name: 'Filters' }));
-    await chooseSelectOption(screen.getByRole('combobox', { name: 'Inbox: All inbox states' }), 'In inbox');
-    expect(onFiltersChange).toHaveBeenCalledWith([
-      { dimension: 'source', values: ['1', '2', '3'] }, { dimension: 'participant', values: ['7'] },
-      { dimension: 'inbox_state', values: ['inbox'] }
-    ]);
-  });
-  it('opens persisted Inbox+Unread with readable labels and clears only read status', async () => {
-    const onFiltersChange = vi.fn();
-    render(ContextBar, { countLabel: '0 items',
-      client: createAPIClient(vi.fn<typeof fetch>()), query: '', searchMode: 'full_text',
-      filters: [{ dimension: 'inbox_state', values: ['inbox'] }, { dimension: 'read_state', values: ['unread'] }],
-      groupingChain: [], onAddGroup: vi.fn(), onRemoveGroup: vi.fn(), onClearFilters: vi.fn(), onFiltersChange
-    });
-    expect(screen.getByText('In inbox')).toBeTruthy();
-    expect(screen.getByText('Unread')).toBeTruthy();
-    await fireEvent.click(screen.getByRole('button', { name: 'Filters' }));
-    await chooseSelectOption(screen.getByRole('combobox', { name: 'Read status: Unread' }), 'All read states');
-    expect(onFiltersChange).toHaveBeenCalledWith([{ dimension: 'inbox_state', values: ['inbox'] }]);
-  });
+  expect(screen.getByText('Provider Inbox: In Inbox')).toBeTruthy();
+  expect(screen.getByText('Provider read status: Unread at provider')).toBeTruthy();
+  await fireEvent.click(screen.getByRole('button', { name: 'Remove Provider Inbox filter' }));
+  expect(onRemoveFilter).toHaveBeenCalledWith(0);
 });

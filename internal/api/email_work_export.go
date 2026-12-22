@@ -98,7 +98,7 @@ func (s *Server) handleEmailWorkExport(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = file.Close(); _ = os.Remove(file.Name()) }()
 	writer := zip.NewWriter(file)
 	defer func() { _ = writer.Close() }()
-	manifest := EmailWorkExportManifest{RequestedUID: request.UID, CacheRevision: request.CacheRevision, State: "complete", Copies: []EmailWorkExportCopy{}}
+	manifest := EmailWorkExportManifest{RequestedUID: request.UID, CacheRevision: request.CacheRevision, State: completeState, Copies: []EmailWorkExportCopy{}}
 	seen := map[string]bool{}
 	offset := 0
 	for {

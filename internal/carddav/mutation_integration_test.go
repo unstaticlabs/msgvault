@@ -197,6 +197,34 @@ func seededMutationService(t *testing.T, fixture *mutationFixture) (*Service, *s
 	return service, st, personID, book
 }
 
+func TestPublishedLegacyGroupRejectsWrites(t *testing.T) {
+	for _, operation := range []string{"update", "unpublish"} {
+		t.Run(operation, func(t *testing.T) {
+			fixture := &mutationFixture{}
+			service, st, personID, book := seededMutationService(t, fixture)
+			require.NoError(t, service.PublishPerson(t.Context(), personID))
+			group := []byte("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:person\r\nFN:Family\r\nKIND:group\r\nEND:VCARD\r\n")
+			fixture.body = group
+			_, err := st.DB().ExecContext(t.Context(), st.Rebind(`UPDATE carddav_resources SET remote_body = ? WHERE address_book_id = ?`), group, book.ID)
+			require.NoError(t, err)
+			puts, deletes := fixture.puts, fixture.deletes
+			if operation == "update" {
+				addProjectedEmail(t, st, personID)
+				err = service.PublishPerson(t.Context(), personID)
+			} else {
+				err = service.UnpublishPerson(t.Context(), personID)
+			}
+			require.ErrorIs(t, err, ErrGroupCard)
+			assert.Equal(t, puts, fixture.puts)
+			assert.Equal(t, deletes, fixture.deletes)
+			assert.Equal(t, group, fixture.body)
+			publication, err := st.GetCardDAVPublicationContext(t.Context(), personID)
+			require.NoError(t, err)
+			assert.Empty(t, publication.PendingOperation)
+		})
+	}
+}
+
 func TestPublishPersonCreatesConditionallyAndCommitsCanonicalCard(t *testing.T) {
 	t.Parallel()
 	assert := assert.New(t)
@@ -1053,4 +1081,285 @@ func addProjectedEmail(t *testing.T, st *store.Store, personID int64) {
 		Envelope: store.ValueEnvelopeInput{Source: store.ProvenanceUser},
 	})
 	require.NoError(t, err)
+}
+
+func TestUnpublishFromApprovedBookRefusesRepublishedPerson(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+
+	fixture := &mutationFixture{}
+	server := httptest.NewServer(fixture.handler(t))
+	t.Cleanup(server.Close)
+	service, st, personID, approved := seededMutationServiceForServer(t, server)
+	allowed := true
+	_, books, err := st.ReplaceCardDAVDiscoveryContext(t.Context(), store.CardDAVDiscoveryInput{
+		BaseURL: server.URL, Username: "alice", PrincipalURL: server.URL + "/principal/", HomeURL: server.URL + "/books/",
+		Books: []store.CardDAVDiscoveredBook{
+			{CanonicalURL: approved.CanonicalURL, DisplayName: "Personal", SupportsMultiget: true, CanCreate: &allowed},
+			{CanonicalURL: server.URL + "/books/work/", DisplayName: "Work", SupportsMultiget: true, CanCreate: &allowed},
+		},
+	})
+	require.NoError(err)
+	require.Len(books, 2)
+	require.Equal(approved.ID, books[0].ID)
+	require.NoError(service.PublishPerson(t.Context(), personID))
+
+	// The owner approves unpublishing from Personal. Meanwhile another client
+	// unpublishes, moves the write target to Work, and publishes there.
+	require.NoError(service.UnpublishPerson(t.Context(), personID))
+	require.NoError(st.SetCardDAVBookRolesContext(t.Context(), books[1].ID, store.CardDAVBookRoles{IsWriteTarget: true, IsSubscribed: true, IsLookupSource: true}, nil))
+	require.NoError(service.PublishPerson(t.Context(), personID))
+	fixture.mu.Lock()
+	deletes := fixture.deletes
+	fixture.mu.Unlock()
+
+	require.ErrorIs(service.UnpublishPersonFromBook(t.Context(), personID, approved.ID), store.ErrCardDAVPublicationChanged)
+	fixture.mu.Lock()
+	assert.Equal(deletes, fixture.deletes)
+	fixture.mu.Unlock()
+	publication, err := st.GetCardDAVPublicationContext(t.Context(), personID)
+	require.NoError(err)
+	assert.Equal(books[1].ID, publication.AddressBookID)
+	assert.True(publication.Desired)
+
+	require.NoError(service.UnpublishPersonFromBook(t.Context(), personID, books[1].ID))
+	fixture.mu.Lock()
+	assert.Equal(deletes+1, fixture.deletes)
+	fixture.mu.Unlock()
+}
+
+func TestUnpublishFromApprovedBookRefusesWriteTargetDrift(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+
+	fixture := &mutationFixture{}
+	server := httptest.NewServer(fixture.handler(t))
+	t.Cleanup(server.Close)
+	service, st, personID, approved := seededMutationServiceForServer(t, server)
+	allowed := true
+	_, books, err := st.ReplaceCardDAVDiscoveryContext(t.Context(), store.CardDAVDiscoveryInput{
+		BaseURL: server.URL, Username: "alice", PrincipalURL: server.URL + "/principal/", HomeURL: server.URL + "/books/",
+		Books: []store.CardDAVDiscoveredBook{
+			{CanonicalURL: approved.CanonicalURL, DisplayName: "Personal", SupportsMultiget: true, CanCreate: &allowed},
+			{CanonicalURL: server.URL + "/books/work/", DisplayName: "Work", SupportsMultiget: true, CanCreate: &allowed},
+		},
+	})
+	require.NoError(err)
+	require.Len(books, 2)
+	require.NoError(service.PublishPerson(t.Context(), personID))
+	publication, err := st.GetCardDAVPublicationContext(t.Context(), personID)
+	require.NoError(err)
+	require.Equal(approved.ID, publication.AddressBookID)
+
+	// The write target cannot move while the publication still names it.
+	require.ErrorIs(st.SetCardDAVBookRolesContext(t.Context(), books[1].ID, store.CardDAVBookRoles{IsWriteTarget: true, IsSubscribed: true, IsLookupSource: true}, nil), store.ErrCardDAVRoleChangePending)
+
+	// Below the service check, the locked prepare refuses an approval that
+	// names a book other than the publication's.
+	_, err = st.PrepareCardDAVPublicationContext(t.Context(), store.CardDAVPublicationPlan{
+		PersonID: personID, AddressBookID: approved.ID, Href: publication.Href, ExpectedAddressBookID: books[1].ID,
+	})
+	require.ErrorIs(err, store.ErrCardDAVPublicationChanged)
+	fixture.mu.Lock()
+	deletes := fixture.deletes
+	fixture.mu.Unlock()
+	require.NoError(service.UnpublishPersonFromBook(t.Context(), personID, approved.ID))
+	fixture.mu.Lock()
+	assert.Equal(deletes+1, fixture.deletes)
+	fixture.mu.Unlock()
+}
+
+func TestKeepLocalConflictResolutionRefusesStaleReviewRevisionWithoutRemoteWrite(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+
+	fixture := &mutationFixture{}
+	server := httptest.NewServer(fixture.handler(t))
+	t.Cleanup(server.Close)
+	service, st, personID, book := seededMutationServiceForServer(t, server)
+	require.NoError(service.PublishPerson(t.Context(), personID))
+	href := book.CanonicalURL + "person.vcf"
+	mapping, err := st.GetCardDAVResourceContext(t.Context(), book.ID, href)
+	require.NoError(err)
+	snapshot, err := st.LoadPersonVCardSnapshotContext(t.Context(), personID)
+	require.NoError(err)
+	localBody := []byte("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:person\r\nFN:Alice Local\r\nEND:VCARD\r\n")
+	remoteV1 := []byte("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:person\r\nFN:Alice Remote One\r\nEND:VCARD\r\n")
+	remoteV2 := []byte("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:person\r\nFN:Alice Remote Two\r\nEND:VCARD\r\n")
+	fixture.mu.Lock()
+	fixture.etag = `"remote-2"`
+	fixture.body = remoteV2
+	fixture.mu.Unlock()
+	capture := store.CardDAVConflictCapture{
+		AddressBookID: book.ID, Href: href, ExpectedMappingRevision: mapping.MappingRevision,
+		BaseLocalHash: mapping.LocalHash, LocalHash: snapshot.Fingerprint,
+		BaseRemoteHash: mapping.RemoteSemanticHash, BaseRemoteETag: mapping.RemoteETag,
+		RemoteETag: `"remote-1"`, LocalBody: localBody, RemoteBody: remoteV1,
+	}
+	approved, err := st.RecordCardDAVConflictContext(t.Context(), capture)
+	require.NoError(err)
+	capture.ExpectedMappingRevision = approved.MappingRevision
+	capture.RemoteETag = `"remote-2"`
+	capture.RemoteBody = remoteV2
+	current, err := st.RecordCardDAVConflictContext(t.Context(), capture)
+	require.NoError(err)
+	require.Equal(approved.ID, current.ID)
+	require.NotEqual(approved.ReviewRevision, current.ReviewRevision)
+
+	fixture.mu.Lock()
+	putsBefore, deletesBefore := fixture.puts, fixture.deletes
+	fixture.mu.Unlock()
+	err = service.ResolveConflictAtRevision(t.Context(), current.ID, ResolutionKeepLocal, &approved.ReviewRevision)
+	require.ErrorIs(err, store.ErrCardDAVConflictStale)
+	fixture.mu.Lock()
+	assert.Equal(putsBefore, fixture.puts)
+	assert.Equal(deletesBefore, fixture.deletes)
+	fixture.mu.Unlock()
+
+	require.NoError(service.ResolveConflictAtRevision(t.Context(), current.ID, ResolutionKeepLocal, &current.ReviewRevision))
+	fixture.mu.Lock()
+	assert.Equal(putsBefore+1, fixture.puts)
+	assert.Equal(deletesBefore, fixture.deletes)
+	fixture.mu.Unlock()
+}
+
+func TestPublishPromotedPersonIncludesBoundContacts(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	fixture := &mutationFixture{reportCurrent: true}
+	server := httptest.NewServer(fixture.handler(t))
+	t.Cleanup(server.Close)
+	service, st, _ := newPullService(t, server, false)
+	email, err := st.EnsureParticipant("alex@example.com", "Alex Example", "example.com")
+	require.NoError(t, err)
+	phone, err := st.EnsurePhoneParticipantContext(ctx, "+12025550100", "Alex Example")
+	require.NoError(t, err)
+	_, err = st.LinkParticipants(email, phone)
+	require.NoError(t, err)
+	person, _, err := st.CreatePersonFromParticipantContext(ctx, email)
+	require.NoError(t, err)
+
+	initial, err := st.LoadPersonVCardSnapshotContext(ctx, person.ID)
+	require.NoError(t, err)
+	preview, err := service.PreviewPublication(ctx, person.ID)
+	require.NoError(t, err)
+	assert.Contains(t, preview.VCard, "EMAIL:alex@example.com\r\n")
+	assert.Contains(t, preview.VCard, "TEL:+12025550100\r\n")
+	require.NoError(t, service.PublishReviewedPerson(ctx, person.ID, preview.ApprovalToken))
+	assert.Equal(t, preview.VCard, string(fixture.body))
+	published, err := st.LoadPersonVCardSnapshotContext(ctx, person.ID)
+	require.NoError(t, err)
+	assert.Equal(t, initial.Fingerprint, published.Fingerprint)
+	assert.Empty(t, published.Profile.ContactPoints)
+
+	// A later link cannot extend an already published card during reconciliation.
+	later, err := st.EnsureParticipant("later@example.com", "", "example.com")
+	require.NoError(t, err)
+	_, err = st.LinkParticipants(email, later)
+	require.NoError(t, err)
+	_, _, err = st.CreatePersonFromParticipantWithDisplayNameContext(ctx, later, nil)
+	require.NoError(t, err)
+	require.NoError(t, service.ReconcilePublications(ctx))
+	assert.NotContains(t, string(fixture.body), "later@example.com")
+
+	require.NoError(t, service.UnpublishPerson(ctx, person.ID))
+	require.NoError(t, service.PublishPerson(ctx, person.ID))
+	recreated := strings.ToLower(string(fixture.body))
+	assert.Equal(t, 1, strings.Count(recreated, "later@example.com"))
+	assert.Equal(t, 1, strings.Count(recreated, "+12025550100"))
+}
+
+func TestPublishedParticipantContactCanBeEditedRemotely(t *testing.T) {
+	const tel = "TEL:+12025550100\r\n"
+	for _, tc := range []struct {
+		name, replacement, savedValue string
+		conflict                      bool
+	}{
+		{name: "pull deletion"},
+		{name: "keep remote deletion", conflict: true},
+		{name: "reformatted phone", replacement: "TEL:+1 (202) 555-0100\r\n", savedValue: "+12025550100"},
+		{name: "unrelated edit", replacement: tel + "EMAIL:remote@example.com\r\n", savedValue: "remote@example.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			fixture := &mutationFixture{reportCurrent: true, exactGet: true}
+			server := httptest.NewServer(fixture.handler(t))
+			t.Cleanup(server.Close)
+			service, st, _ := newPullService(t, server, false)
+			id, err := st.EnsurePhoneParticipantContext(ctx, "+12025550100", "Alex Example")
+			require.NoError(t, err)
+			person, _, err := st.CreatePersonFromParticipantContext(ctx, id)
+			require.NoError(t, err)
+			require.NoError(t, service.PublishPerson(ctx, person.ID))
+			edited := bytes.Replace(fixture.body, []byte(tel), []byte(tc.replacement), 1)
+			require.NotEqual(t, fixture.body, edited)
+			fixture.setRemote(edited, `"remote-2"`)
+			if tc.conflict {
+				addProjectedEmail(t, st, person.ID)
+			}
+			_, err = service.Sync(ctx, SyncOptions{Full: true})
+			require.NoError(t, err)
+			conflicts, err := service.ListConflicts(ctx)
+			require.NoError(t, err)
+			if tc.conflict {
+				require.Len(t, conflicts, 1)
+				require.NoError(t, service.ResolveConflict(ctx, conflicts[0].ID, ResolutionKeepRemote))
+			} else {
+				require.Empty(t, conflicts)
+			}
+			preview, err := service.PreviewPublication(ctx, person.ID)
+			require.NoError(t, err)
+			if tc.replacement == "" {
+				assert.NotContains(t, preview.VCard, "TEL:")
+			} else {
+				assert.Equal(t, 1, strings.Count(preview.VCard, "TEL:"))
+				points, err := st.ListPersonContactPointsContext(ctx, person.ID, true)
+				require.NoError(t, err)
+				require.Len(t, points, 1)
+				assert.Equal(t, tc.savedValue, points[0].NormalizedValue)
+			}
+			saved, err := st.GetPersonContext(ctx, person.ID)
+			require.NoError(t, err)
+			assert.Equal(t, []int64{id}, saved.ParticipantIDs)
+		})
+	}
+}
+
+func TestPublishedParticipantContactComparedWithSavedEmail(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		uri  *string
+		want string
+	}{
+		{name: "matching address", want: "EMAIL;TYPE=work:Alex@example.test"},
+		{name: "different exported address", uri: new("mailto:other@example.test"), want: "EMAIL;TYPE=work:mailto:other@example.test"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			fixture := &mutationFixture{reportCurrent: true}
+			server := httptest.NewServer(fixture.handler(t))
+			t.Cleanup(server.Close)
+			service, st, _ := newPullService(t, server, false)
+			id, err := st.EnsureParticipant("alex@example.test", "Alex Example", "example.test")
+			require.NoError(t, err)
+			person, _, err := st.CreatePersonFromParticipantContext(ctx, id)
+			require.NoError(t, err)
+			require.NoError(t, service.PublishPerson(ctx, person.ID))
+			require.Contains(t, string(fixture.body), "EMAIL:alex@example.test")
+			_, err = st.AddPersonContactPointContext(ctx, person.ID, store.PersonContactPointInput{
+				AddressKind: store.ContactAddressEmail, OriginalValue: "Alex@example.test", URI: tc.uri,
+				Envelope: store.ValueEnvelopeInput{Source: store.ProvenanceUser, TypeTokens: []string{"work"}},
+			})
+			require.NoError(t, err)
+			require.NoError(t, service.ReconcilePublications(ctx))
+			body := string(fixture.body)
+			assert.Contains(t, body, tc.want)
+			assert.Equal(t, 1, strings.Count(strings.ToLower(body), "alex@example.test"))
+		})
+	}
 }

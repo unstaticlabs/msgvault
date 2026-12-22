@@ -23,8 +23,8 @@ import (
 	"go.kenn.io/msgvault/internal/apiprotocol"
 	"go.kenn.io/msgvault/internal/contentverify"
 	"go.kenn.io/msgvault/internal/deletion"
+	"go.kenn.io/msgvault/internal/opserr"
 	"go.kenn.io/msgvault/internal/query"
-	"go.kenn.io/msgvault/internal/search"
 	"go.kenn.io/msgvault/internal/store"
 	apiclient "go.kenn.io/msgvault/pkg/client"
 	"go.kenn.io/msgvault/pkg/client/generated"
@@ -61,7 +61,7 @@ func TestRunCLISyncStreamsWithoutAbsoluteClientTimeout(t *testing.T) {
 		st.httpClient.Timeout = 10 * time.Millisecond
 
 		var output strings.Builder
-		err = st.RunCLISync(context.Background(), CLISyncRequest{Full: true}, func(stream, data string) error {
+		err = st.RunCLISync(t.Context(), CLISyncRequest{Full: true}, func(stream, data string) error {
 			assert.Equal("stdout", stream, "stream")
 			_, _ = output.WriteString(data)
 			return nil
@@ -89,7 +89,7 @@ func TestLegacyAdapterUsesClientRootContext(t *testing.T) {
 		srv.Close()
 	})
 
-	root, cancel := context.WithCancel(context.Background())
+	root, cancel := context.WithCancel(t.Context())
 	c, err := New(Config{
 		URL: srv.URL, AllowInsecure: true, Context: root,
 		RequestMode: RequestModeCLI,
@@ -133,7 +133,7 @@ func TestRunCLISyncSendsIncrementalFolderFilters(t *testing.T) {
 	st, err := New(Config{URL: srv.URL, AllowInsecure: true, HTTPClient: srv.Client()})
 	require.NoError(err, "New")
 
-	err = st.RunCLISync(context.Background(), CLISyncRequest{
+	err = st.RunCLISync(t.Context(), CLISyncRequest{
 		Folders:     []string{"INBOX", "Archive"},
 		SkipFolders: []string{"Trash"},
 	}, func(string, string) error {
@@ -157,97 +157,9 @@ func TestRunCLISyncSendsExactSourceID(t *testing.T) {
 
 	st, err := New(Config{URL: srv.URL, AllowInsecure: true, HTTPClient: srv.Client()})
 	require.NoError(t, err)
-	require.NoError(t, st.RunCLISync(context.Background(), CLISyncRequest{
+	require.NoError(t, st.RunCLISync(t.Context(), CLISyncRequest{
 		SourceID: 42, SourceIDSet: true,
 	}, func(string, string) error { return nil }))
-}
-
-func TestRunCLISyncRejectsOldDaemonBeforeStartingSourceScopedSync(t *testing.T) {
-	syncCalls := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/health" {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"status":"ok","api_schema_version":"2.3.0"}`))
-			return
-		}
-		syncCalls++
-		w.Header().Set("Content-Type", "application/x-ndjson")
-		_, _ = w.Write([]byte(`{"type":"complete"}` + "\n"))
-	}))
-	t.Cleanup(srv.Close)
-
-	st, err := New(Config{URL: srv.URL, AllowInsecure: true, HTTPClient: srv.Client()})
-	require.NoError(t, err)
-	err = st.RunCLISync(context.Background(), CLISyncRequest{
-		SourceID: 42, SourceIDSet: true,
-	}, func(string, string) error { return nil })
-	require.ErrorContains(t, err, "requires daemon API schema 2.4.0")
-	assert.Zero(t, syncCalls, "source-scoped sync must not start on an older daemon")
-}
-
-func TestRunCLISyncCacheFlagsRequireCompatibleDaemon(t *testing.T) {
-	for _, mode := range []struct {
-		name string
-		full bool
-	}{
-		{name: "sync"},
-		{name: "sync-full", full: true},
-	} {
-		for _, test := range []struct {
-			name        string
-			version     string
-			build       bool
-			skip        bool
-			healthError bool
-			wantError   string
-		}{
-			{name: "default on older daemon", version: "2.30.0"},
-			{name: "build on older daemon", version: "2.30.0", build: true, wantError: "upgrade the daemon"},
-			{name: "skip on older daemon", version: "2.30.0", skip: true, wantError: "upgrade the daemon"},
-			{name: "build on supported daemon", version: "2.31.0", build: true},
-			{name: "skip on supported daemon", version: "2.31.0", skip: true},
-			{name: "health unavailable", build: true, healthError: true, wantError: "check daemon sync cache flags capability"},
-		} {
-			t.Run(mode.name+"/"+test.name, func(t *testing.T) {
-				assertions := assert.New(t)
-				requirements := require.New(t)
-				var syncCalls, healthCalls atomic.Int32
-				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if r.URL.Path == "/api/v1/health" {
-						healthCalls.Add(1)
-						if test.healthError {
-							http.Error(w, "health unavailable", http.StatusBadGateway)
-							return
-						}
-						writeJSONResponse(t, w, map[string]any{"status": "ok", "api_schema_version": test.version})
-						return
-					}
-					syncCalls.Add(1)
-					assertions.Equal("/api/v1/cli/"+mode.name, r.URL.Path)
-					assertions.Equal(http.MethodPost, r.Method)
-					assertions.Equal(test.build, r.URL.Query().Get("build-cache") == "true")
-					assertions.Equal(test.skip, r.URL.Query().Get("no-build-cache") == "true")
-					w.Header().Set("Content-Type", "application/x-ndjson")
-					_, _ = w.Write([]byte("{\"type\":\"complete\"}\n"))
-				}))
-				t.Cleanup(srv.Close)
-				st := newTestStore(srv, "")
-				err := st.RunCLISync(t.Context(), CLISyncRequest{
-					Full: mode.full, BuildCache: test.build, NoBuildCache: test.skip,
-				}, nil)
-				if test.wantError != "" {
-					requirements.ErrorContains(err, test.wantError)
-					assertions.Zero(syncCalls.Load(), "unsupported flags must fail before sync starts")
-				} else {
-					requirements.NoError(err)
-					assertions.Equal(int32(1), syncCalls.Load())
-				}
-				if !test.build && !test.skip {
-					assertions.Zero(healthCalls.Load(), "default sync needs no cache flag capability check")
-				}
-			})
-		}
-	}
 }
 
 func TestRunCLICommandStreamsOutput(t *testing.T) {
@@ -284,7 +196,7 @@ func TestRunCLICommandStreamsOutput(t *testing.T) {
 	var stdout strings.Builder
 	var stderr strings.Builder
 	err = st.RunCLICommand(
-		context.Background(),
+		t.Context(),
 		CLIRunRequest{
 			Args: []string{"remove-account", "alice@example.com", "--yes"},
 			Env:  map[string]string{"MSGVAULT_IMAP_PASSWORD": "secret"},
@@ -328,7 +240,7 @@ func TestRunCLICommandGrantDecisionUsesLocalDaemonProof(t *testing.T) {
 		URL: srv.URL, AllowInsecure: true, HTTPClient: srv.Client(), LocalDaemonToken: "runtime-secret",
 	})
 	require.NoError(err)
-	require.NoError(st.RunCLICommand(context.Background(), CLIRunRequest{
+	require.NoError(st.RunCLICommand(t.Context(), CLIRunRequest{
 		Args: []string{"add-account", "user@example.com", "--readonly"}, GrantDecided: true,
 	}, nil))
 	assert.Equal(1, requests)
@@ -338,7 +250,7 @@ func TestRunCLICommandGrantDecisionRequiresLocalDaemonProof(t *testing.T) {
 	st, err := New(Config{URL: "http://127.0.0.1:1", AllowInsecure: true})
 	require.NoError(t, err)
 
-	err = st.RunCLICommand(context.Background(), CLIRunRequest{
+	err = st.RunCLICommand(t.Context(), CLIRunRequest{
 		Args: []string{"add-account", "user@example.com", "--readonly"}, GrantDecided: true,
 	}, nil)
 
@@ -384,7 +296,7 @@ func TestPlanCLIAddCalendarUsesGeneratedClientAdapter(t *testing.T) {
 	st, err := New(Config{URL: srv.URL, AllowInsecure: true, HTTPClient: srv.Client()})
 	require.NoError(err, "New")
 
-	got, err := st.PlanCLIAddCalendar(context.Background(), CLIAddCalendarPlanRequest{
+	got, err := st.PlanCLIAddCalendar(t.Context(), CLIAddCalendarPlanRequest{
 		Email:            "alice@example.com",
 		OAuthApp:         "acme",
 		OAuthAppExplicit: true,
@@ -434,7 +346,7 @@ func TestPlanCLIEmbeddingsUsesGeneratedClientAdapter(t *testing.T) {
 	st, err := New(Config{URL: srv.URL, AllowInsecure: true, HTTPClient: srv.Client()})
 	require.NoError(err, "New")
 
-	got, err := st.PlanCLIEmbeddings(context.Background(), CLIEmbeddingsPlanRequest{
+	got, err := st.PlanCLIEmbeddings(t.Context(), CLIEmbeddingsPlanRequest{
 		Operation:    "activate",
 		GenerationID: 2,
 		Force:        true,
@@ -501,7 +413,7 @@ func TestPlanCLIDeleteStagedUsesGeneratedClientAdapter(t *testing.T) {
 	st, err := New(Config{URL: srv.URL, AllowInsecure: true, HTTPClient: srv.Client()})
 	require.NoError(err, "New")
 
-	got, err := st.PlanCLIDeleteStaged(context.Background(), CLIDeleteStagedPlanRequest{
+	got, err := st.PlanCLIDeleteStaged(t.Context(), CLIDeleteStagedPlanRequest{
 		BatchID:             "batch-123",
 		Permanent:           true,
 		Account:             "alice@example.com",
@@ -569,30 +481,11 @@ func TestCreateCLIDeletionManifestUsesGeneratedClientAdapter(t *testing.T) {
 		}
 	})
 
-	got, err := s.CreateCLIDeletionManifest(context.Background(), manifest)
+	got, err := s.CreateCLIDeletionManifest(t.Context(), manifest)
 	require.NoError(err, "CreateCLIDeletionManifest")
 	require.NotNil(got, "result")
 	assert.Equal(manifest.ID, got.ID, "id")
 	assert.Equal(2, got.MessageCount, "message count")
-}
-
-func TestCreateCLIDeletionManifestRejectsOldDaemonBeforeSubmittingVersionTwo(t *testing.T) {
-	manifestPosts := 0
-	s := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/health" {
-			writeJSONResponse(t, w, map[string]any{"status": "ok", "api_schema_version": "2.3.0"})
-			return
-		}
-		manifestPosts++
-		writeJSONResponse(t, w, map[string]any{"id": "unexpected", "message_count": 1})
-	})
-	manifest := deletion.NewManifestForSource("tui selection", []string{"gid1"}, deletion.SourceReference{
-		ID: 42, Type: "gmail", Identifier: "account@example.invalid",
-	})
-
-	_, err := s.CreateCLIDeletionManifest(context.Background(), manifest)
-	require.ErrorContains(t, err, "version-2 deletion manifests require daemon API schema 2.4.0")
-	assert.Zero(t, manifestPosts, "version-2 manifest must not be submitted to an older daemon")
 }
 
 func TestPlanCLIDeduplicateUsesGeneratedClientAdapter(t *testing.T) {
@@ -653,7 +546,7 @@ func TestPlanCLIDeduplicateUsesGeneratedClientAdapter(t *testing.T) {
 	st, err := New(Config{URL: srv.URL, AllowInsecure: true, HTTPClient: srv.Client()})
 	require.NoError(err, "New")
 
-	got, err := st.PlanCLIDeduplicate(context.Background(), CLIDeduplicatePlanRequest{
+	got, err := st.PlanCLIDeduplicate(t.Context(), CLIDeduplicatePlanRequest{
 		Account:                    "alice@example.com",
 		Prefer:                     "gmail,mbox",
 		ContentHash:                true,
@@ -672,25 +565,6 @@ func TestPlanCLIDeduplicateUsesGeneratedClientAdapter(t *testing.T) {
 	assert.Equal(int64(3), got.Items[0].PendingBackfillCount, "pending backfill count")
 	assert.Equal("fp-client", got.Items[0].PlanFingerprint, "fingerprint")
 	assert.True(got.Items[0].NeedsConfirmation, "needs confirmation")
-}
-
-func TestPlanCLIDeduplicateRejectsOldDaemonBeforeSubmittingPlan(t *testing.T) {
-	planPosts := 0
-	s := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/health" {
-			writeJSONResponse(t, w, map[string]any{
-				"status": "ok", "api_schema_version": "2.12.0",
-			})
-			return
-		}
-		planPosts++
-		writeJSONResponse(t, w, map[string]any{"items": []any{}})
-	})
-
-	_, err := s.PlanCLIDeduplicate(context.Background(), CLIDeduplicatePlanRequest{})
-
-	require.ErrorContains(t, err, "deduplicate planning requires daemon API schema 2.13.0")
-	assert.Zero(t, planPosts, "plan must not be submitted to an older daemon")
 }
 
 // newTestStore creates a Client pointing at the given httptest server.
@@ -793,7 +667,7 @@ func TestGetStatsRejectsEmptyGeneratedOKBody(t *testing.T) {
 	defer srv.Close()
 
 	s := newTestStore(srv, "key")
-	_, err := s.GetCLIStats(context.Background(), "", "")
+	_, err := s.GetCLIStats(t.Context(), "", "")
 
 	require.Error(t, err, "empty 200 JSON body must fail")
 	assert.NotContains(t, err.Error(), "API error (200)", "empty success decode failures are not API errors")
@@ -812,7 +686,7 @@ func TestCreateCLICollectionRejectsEmptyGeneratedOKBody(t *testing.T) {
 	defer srv.Close()
 
 	s := newTestStore(srv, "key")
-	_, err := s.CreateCLICollection(context.Background(), CLICollectionCreateRequest{Name: "archive"})
+	_, err := s.CreateCLICollection(t.Context(), CLICollectionCreateRequest{Name: "archive"})
 
 	require.Error(err, "empty 200 mutation body must fail")
 	assert.NotContains(err.Error(), "API error (200)", "empty success decode failures are not API errors")
@@ -979,7 +853,7 @@ func TestGetCLIStats_Success(t *testing.T) {
 	defer srv.Close()
 
 	s := newTestStore(srv, "key")
-	stats, err := s.GetCLIStats(context.Background(), "", "Important")
+	stats, err := s.GetCLIStats(t.Context(), "", "Important")
 	require.NoError(t, err, "GetCLIStats")
 
 	require.NotNil(t, stats.Stats, "Stats")
@@ -1022,7 +896,7 @@ func TestGetCLISearch_Success(t *testing.T) {
 
 	s := newTestStore(srv, "key")
 	resp, err := s.GetCLISearch(
-		context.Background(),
+		t.Context(),
 		CLISearchRequest{
 			Query:        "lunch",
 			Account:      "alice@example.com",
@@ -1038,72 +912,6 @@ func TestGetCLISearch_Success(t *testing.T) {
 	assert.Equal("Lunch", resp.Results[0].Subject, "result Subject")
 	assert.Equal("alice@example.com", resp.ScopeLabel, "ScopeLabel")
 	assert.Equal(1, resp.ScopeSourceCount, "ScopeSourceCount")
-}
-
-func TestGetCLISearch_DeletionScopeRequiresCompatibleDaemon(t *testing.T) {
-	tests := []struct {
-		name          string
-		schemaVersion string
-		deletionScope string
-		wantErr       bool
-		wantSearches  int
-	}{
-		{name: "older daemon rejects active", schemaVersion: "2.11.0", deletionScope: "active", wantErr: true},
-		{name: "older daemon rejects deleted", schemaVersion: "2.11.0", deletionScope: "deleted", wantErr: true},
-		{name: "compatible daemon accepts active", schemaVersion: "2.12.0", deletionScope: "active", wantSearches: 1},
-		{name: "compatible daemon accepts deleted", schemaVersion: "2.12.0", deletionScope: "deleted", wantSearches: 1},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			searches := 0
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				if r.URL.Path == "/api/v1/health" {
-					_, _ = fmt.Fprintf(w, `{"status":"ok","api_schema_version":%q}`, tt.schemaVersion)
-					return
-				}
-				searches++
-				assert.Equal(t, "/api/v1/cli/search", r.URL.Path)
-				assert.Equal(t, tt.deletionScope, r.URL.Query().Get("deletion_scope"))
-				_, _ = w.Write([]byte(`{"results":[]}`))
-			}))
-			t.Cleanup(srv.Close)
-
-			client := newTestStore(srv, "")
-			_, err := client.GetCLISearch(context.Background(), CLISearchRequest{
-				Query: "scope", DeletionScope: tt.deletionScope,
-			})
-			if tt.wantErr {
-				require.ErrorContains(t, err, "requires daemon API schema 2.12.0")
-			} else {
-				require.NoError(t, err)
-			}
-			assert.Equal(t, tt.wantSearches, searches,
-				"an incompatible daemon must not receive the scoped search")
-		})
-	}
-}
-
-func TestGetCLISearchRejectsListIDAgainstOlderDaemonBeforeRequest(t *testing.T) {
-	var searchRequests int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/health" {
-			writeJSONResponse(t, w, map[string]any{
-				"status":             "ok",
-				"api_schema_version": "2.13.0",
-			})
-			return
-		}
-		searchRequests++
-		http.Error(w, "unexpected search request", http.StatusInternalServerError)
-	}))
-	t.Cleanup(srv.Close)
-
-	_, err := newTestStore(srv, "").GetCLISearch(t.Context(), CLISearchRequest{
-		Query: "needle list:dev@example.test",
-	})
-	require.ErrorContains(t, err, "List-ID filter requires daemon API schema 2.14.0 or newer")
-	assert.Zero(t, searchRequests, "List-ID CLI search must not reach an older daemon")
 }
 
 func TestGetCLIHybridSearch_Success(t *testing.T) {
@@ -1189,7 +997,7 @@ func TestGetCLIHybridSearch_Success(t *testing.T) {
 	before := time.Date(2025, 3, 1, 0, 0, 0, 0, time.UTC)
 	sourceID := int64(77)
 	resp, err := s.GetCLIHybridSearch(
-		context.Background(),
+		t.Context(),
 		CLIHybridSearchRequest{
 			Query:          "lunch",
 			Collection:     "Important",
@@ -1288,7 +1096,7 @@ func TestGetCLIHybridSearchUsesGeneratedClientAdapter(t *testing.T) {
 	})
 
 	resp, err := s.GetCLIHybridSearch(
-		context.Background(),
+		t.Context(),
 		CLIHybridSearchRequest{
 			Query:        "lunch",
 			MessageTypes: []string{"sms", "mms"},
@@ -1299,29 +1107,6 @@ func TestGetCLIHybridSearchUsesGeneratedClientAdapter(t *testing.T) {
 	require.NoError(err, "GetCLIHybridSearch")
 	require.Len(resp.Results, 1, "Results")
 	assert.Equal("alice@example.com", resp.Results[0].FromEmail, "result FromEmail")
-}
-
-func TestGetCLIHybridSearchRejectsListIDAgainstOlderDaemonBeforeRequest(t *testing.T) {
-	var searchRequests int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/health" {
-			writeJSONResponse(t, w, map[string]any{
-				"status":             "ok",
-				"api_schema_version": "2.13.0",
-			})
-			return
-		}
-		searchRequests++
-		http.Error(w, "unexpected search request", http.StatusInternalServerError)
-	}))
-	t.Cleanup(srv.Close)
-
-	_, err := newTestStore(srv, "").GetCLIHybridSearch(t.Context(), CLIHybridSearchRequest{
-		Query: "needle list:dev@example.test",
-		Mode:  "hybrid",
-	})
-	require.ErrorContains(t, err, "List-ID filter requires daemon API schema 2.14.0 or newer")
-	assert.Zero(t, searchRequests, "List-ID hybrid search must not reach an older daemon")
 }
 
 func TestGetCLIAccounts_Success(t *testing.T) {
@@ -1338,7 +1123,8 @@ func TestGetCLIAccounts_Success(t *testing.T) {
 			"accounts": [{
 				"id": 7,
 				"email": "alice@example.com",
-				"type": "gmail",
+				"type": "imap",
+				"auth_method": "xoauth2",
 				"display_name": "Alice",
 				"alias": "archive",
 				"message_count": 1234,
@@ -1349,14 +1135,15 @@ func TestGetCLIAccounts_Success(t *testing.T) {
 	defer srv.Close()
 
 	s := newTestStore(srv, "key")
-	accounts, _, err := s.GetCLIAccounts(context.Background())
+	accounts, err := s.GetCLIAccounts(t.Context())
 	require.NoError(
 		err, "GetCLIAccounts")
 
 	require.Len(accounts, 1, "accounts")
 	assert.Equal(int64(7), accounts[0].ID, "ID")
 	assert.Equal("alice@example.com", accounts[0].Email, "Email")
-	assert.Equal("gmail", accounts[0].Type, "Type")
+	assert.Equal("imap", accounts[0].Type, "Type")
+	assert.Equal("xoauth2", accounts[0].AuthMethod)
 	assert.Equal("Alice", accounts[0].DisplayName, "DisplayName")
 	assert.Equal("archive", accounts[0].Alias, "Alias")
 	assert.Equal(int64(1234), accounts[0].MessageCount, "MessageCount")
@@ -1408,7 +1195,7 @@ func TestCLICollectionMutations(t *testing.T) {
 	defer srv.Close()
 
 	s := newTestStore(srv, "key")
-	createResult, err := s.CreateCLICollection(context.Background(), CLICollectionCreateRequest{
+	createResult, err := s.CreateCLICollection(t.Context(), CLICollectionCreateRequest{
 		Name:     collectionName,
 		Accounts: []string{"alice@example.com", "bob@example.com"},
 	})
@@ -1418,7 +1205,7 @@ func TestCLICollectionMutations(t *testing.T) {
 	assert.Equal(collectionName, createResult.Name, "create result name")
 	assert.Equal(2, createResult.SourceCount, "create source count")
 
-	addResult, err := s.AddCLICollectionSources(context.Background(), collectionName, CLICollectionSourcesRequest{
+	addResult, err := s.AddCLICollectionSources(t.Context(), collectionName, CLICollectionSourcesRequest{
 		Accounts: []string{"alice@example.com"},
 	})
 	require.NoError(
@@ -1427,7 +1214,7 @@ func TestCLICollectionMutations(t *testing.T) {
 	assert.Equal(collectionName, addResult.Name, "add result name")
 	assert.Equal(1, addResult.SourceCount, "add source count")
 
-	removeResult, err := s.RemoveCLICollectionSources(context.Background(), collectionName, CLICollectionSourcesRequest{
+	removeResult, err := s.RemoveCLICollectionSources(t.Context(), collectionName, CLICollectionSourcesRequest{
 		Accounts: []string{"bob@example.com"},
 	})
 	require.NoError(
@@ -1436,7 +1223,7 @@ func TestCLICollectionMutations(t *testing.T) {
 	assert.Equal(collectionName, removeResult.Name, "remove result name")
 	assert.Equal(1, removeResult.SourceCount, "remove source count")
 
-	deleteResult, err := s.DeleteCLICollection(context.Background(), collectionName)
+	deleteResult, err := s.DeleteCLICollection(t.Context(), collectionName)
 	require.NoError(
 		err, "DeleteCLICollection")
 
@@ -1457,7 +1244,7 @@ func TestGetCLICollection_NotFound(t *testing.T) {
 	defer srv.Close()
 
 	s := newTestStore(srv, "key")
-	collection, err := s.GetCLICollection(context.Background(), "missing")
+	collection, err := s.GetCLICollection(t.Context(), "missing")
 
 	require.ErrorIs(err, store.ErrCollectionNotFound, "GetCLICollection(missing)")
 	assert.Nil(collection, "collection")
@@ -1475,7 +1262,7 @@ func TestRebuildCLIFTSStreamsProgress(t *testing.T) {
 
 	s := newTestStore(srv, "secret")
 	var progress [][2]int64
-	indexed, err := s.RebuildCLIFTS(context.Background(), func(done, total int64) {
+	indexed, err := s.RebuildCLIFTS(t.Context(), func(done, total int64) {
 		progress = append(progress, [2]int64{done, total})
 	})
 
@@ -1496,7 +1283,7 @@ func TestRebuildCLIFTSIgnoresUnknownStreamEvents(t *testing.T) {
 
 	s := newTestStore(srv, "secret")
 	var progress [][2]int64
-	indexed, err := s.RebuildCLIFTS(context.Background(), func(done, total int64) {
+	indexed, err := s.RebuildCLIFTS(t.Context(), func(done, total int64) {
 		progress = append(progress, [2]int64{done, total})
 	})
 
@@ -1517,7 +1304,7 @@ func TestRunCLIRepairEncodingStreamsOutput(t *testing.T) {
 
 	s := newTestStore(srv, "secret")
 	var output []string
-	err := s.RunCLIRepairEncoding(context.Background(), func(stream, data string) error {
+	err := s.RunCLIRepairEncoding(t.Context(), func(stream, data string) error {
 		output = append(output, stream+":"+data)
 		return nil
 	})
@@ -1534,10 +1321,6 @@ func TestRunCLIRepairMessageUsesGeneratedRequestAndStreamsOutput(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.URL.Path)
 		switch r.URL.Path {
-		case "/api/v1/health":
-			writeJSONResponse(t, w, map[string]any{
-				"status": "ok", "api_schema_version": "2.15.0",
-			})
 		case "/api/v1/cli/repair-message":
 			assertions.Equal(http.MethodPost, r.Method)
 			assertions.Empty(r.URL.RawQuery, "repair request is encoded in the generated JSON body")
@@ -1569,7 +1352,7 @@ func TestRunCLIRepairMessageUsesGeneratedRequestAndStreamsOutput(t *testing.T) {
 	reference := "gmail-42"
 	sourceID := int64(7)
 	var output []string
-	err := s.RunCLIRepairMessage(context.Background(), generated.CLIRepairMessageRequest{
+	err := s.RunCLIRepairMessage(t.Context(), generated.CLIRepairMessageRequest{
 		Reference: &reference,
 		SourceID:  &sourceID,
 	}, func(stream, data string) error {
@@ -1578,22 +1361,16 @@ func TestRunCLIRepairMessageUsesGeneratedRequestAndStreamsOutput(t *testing.T) {
 	})
 
 	requirements.NoError(err)
-	assertions.Equal([]string{"/api/v1/health", "/api/v1/cli/repair-message"}, paths)
+	assertions.Equal([]string{"/api/v1/cli/repair-message"}, paths)
 	assertions.Equal([]string{"stdout:repaired\n", "stderr:repair warning\n"}, output)
 }
 
-func TestRunCLIRepairMessageWithPreflightChecksCapabilityBeforePreflightAndRequest(t *testing.T) {
+func TestRunCLIRepairMessageWithPreflightRunsPreflightBeforeRequest(t *testing.T) {
 	assert := assert.New(t)
 	var sequence atomic.Int32
-	var capabilityStep atomic.Int32
 	var repairStep atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/api/v1/health":
-			capabilityStep.Store(sequence.Add(1))
-			writeJSONResponse(t, w, map[string]any{
-				"status": "ok", "api_schema_version": "2.15.0",
-			})
 		case "/api/v1/cli/repair-message":
 			repairStep.Store(sequence.Add(1))
 			w.Header().Set("Content-Type", "application/x-ndjson")
@@ -1608,7 +1385,7 @@ func TestRunCLIRepairMessageWithPreflightChecksCapabilityBeforePreflightAndReque
 	reference := "gmail-42"
 	var preflightStep atomic.Int32
 	err := s.RunCLIRepairMessageWithPreflight(
-		context.Background(),
+		t.Context(),
 		generated.CLIRepairMessageRequest{Reference: &reference},
 		func(context.Context) error {
 			preflightStep.Store(sequence.Add(1))
@@ -1618,47 +1395,8 @@ func TestRunCLIRepairMessageWithPreflightChecksCapabilityBeforePreflightAndReque
 	)
 
 	require.NoError(t, err)
-	assert.Equal(int32(1), capabilityStep.Load())
-	assert.Equal(int32(2), preflightStep.Load())
-	assert.Equal(int32(3), repairStep.Load())
-}
-
-func TestRunCLIRepairMessageFailsClosedWithoutCompatibleSchema(t *testing.T) {
-	tests := []struct {
-		name          string
-		healthPayload string
-		wantVersion   string
-	}{
-		{name: "missing version", healthPayload: `{"status":"ok"}`, wantVersion: `daemon reports ""`},
-		{name: "malformed version", healthPayload: `{"status":"ok","api_schema_version":"2.13"}`, wantVersion: `daemon reports "2.13"`},
-		{name: "older version", healthPayload: `{"status":"ok","api_schema_version":"2.13.0"}`, wantVersion: `daemon reports "2.13.0"`},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			var nonHealthRequests atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/api/v1/health" {
-					w.Header().Set("Content-Type", "application/json")
-					_, _ = w.Write([]byte(test.healthPayload))
-					return
-				}
-				nonHealthRequests.Add(1)
-				w.Header().Set("Content-Type", "application/x-ndjson")
-				_, _ = w.Write([]byte(`{"type":"complete"}` + "\n"))
-			}))
-			t.Cleanup(srv.Close)
-
-			s := newTestStore(srv, "")
-			reference := "gmail-42"
-			err := s.RunCLIRepairMessage(context.Background(), generated.CLIRepairMessageRequest{
-				Reference: &reference,
-			}, nil)
-
-			require.ErrorContains(t, err, "requires daemon API schema 2.15.0")
-			require.ErrorContains(t, err, test.wantVersion)
-			assert.Zero(t, nonHealthRequests.Load(), "incompatible daemon must receive neither repair nor sync requests")
-		})
-	}
+	assert.Equal(int32(1), preflightStep.Load())
+	assert.Equal(int32(2), repairStep.Load())
 }
 
 func TestRunCLIRepairMessagePropagatesCancellation(t *testing.T) {
@@ -1684,7 +1422,7 @@ func TestRunCLIRepairMessagePropagatesCancellation(t *testing.T) {
 	})
 
 	s := newTestStore(srv, "")
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	audit := true
 	go func() {
@@ -1711,7 +1449,7 @@ func TestRebuildCLIFTSUsesGeneratedClientAdapter(t *testing.T) {
 		_, _ = w.Write([]byte(`{"type":"complete","indexed":5}` + "\n"))
 	})
 
-	indexed, err := s.RebuildCLIFTS(context.Background(), nil)
+	indexed, err := s.RebuildCLIFTS(t.Context(), nil)
 
 	require.NoError(err, "RebuildCLIFTS")
 	assert.Equal(int64(5), indexed, "indexed")
@@ -1748,7 +1486,7 @@ func TestGetCLIIdentities_Success(t *testing.T) {
 	defer srv.Close()
 
 	s := newTestStore(srv, "key")
-	rows, err := s.GetCLIIdentities(context.Background(), CLIIdentitiesRequest{
+	rows, err := s.GetCLIIdentities(t.Context(), CLIIdentitiesRequest{
 		Account:     "alice@example.com",
 		PrimaryOnly: true,
 	})
@@ -1803,7 +1541,7 @@ func TestGetCLIMessage_Success(t *testing.T) {
 	defer srv.Close()
 
 	s := newTestStore(srv, "key")
-	msg, err := s.GetCLIMessage(context.Background(), "remote-42")
+	msg, err := s.GetCLIMessage(t.Context(), "remote-42")
 	require.NoError(t, err, "GetCLIMessage")
 
 	require.NotNil(t, msg, "message")
@@ -1829,7 +1567,7 @@ func TestGetCLIMessage_NotFound(t *testing.T) {
 	defer srv.Close()
 
 	s := newTestStore(srv, "key")
-	_, err := s.GetCLIMessage(context.Background(), "missing")
+	_, err := s.GetCLIMessage(t.Context(), "missing")
 	require.ErrorIs(t, err, store.ErrMessageNotFound, "GetCLIMessage(missing)")
 	assert.Equal(t, int32(1), requests.Load(), "a missing message must not be retried")
 }
@@ -1869,7 +1607,7 @@ func TestGetCLIMessagePlainTextErrorBodies(t *testing.T) {
 			defer srv.Close()
 
 			s := newTestStore(srv, "key")
-			_, err := s.GetCLIMessage(context.Background(), "missing")
+			_, err := s.GetCLIMessage(t.Context(), "missing")
 			require.Error(t, err)
 			var decodeErr *runtime.ResponseDecodeError
 			assert.NotErrorAs(t, err, &decodeErr, "a plain-text error page is not a contract failure")
@@ -1962,65 +1700,6 @@ func TestGetCLIMessageRateLimitWaitIsBounded(t *testing.T) {
 	}
 }
 
-func TestGetCLIMessageRawUsesGeneratedClientAdapter(t *testing.T) {
-	assert := assert.New(t)
-	require := require.New(t)
-	raw := []byte("From: alice@example.com\r\nSubject: Raw\r\n\r\nBody")
-
-	s := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal("/api/v1/cli/message/raw", r.URL.Path, "path")
-		assert.Equal("gmail-42", r.URL.Query().Get("id"), "id query")
-		w.Header().Set("Content-Type", "message/rfc822")
-		w.Header().Set("X-Msgvault-Source-Message-Id", "gmail-42")
-		_, _ = w.Write(raw)
-	})
-
-	got, sourceMessageID, err := s.GetCLIMessageRaw(context.Background(), "gmail-42")
-	require.NoError(err, "GetCLIMessageRaw")
-	assert.Equal(raw, got, "raw")
-	assert.Equal("gmail-42", sourceMessageID, "SourceMessageID")
-}
-
-func TestGetCLIMessageRaw_NotFound(t *testing.T) {
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte(`{"error":"not_found","message":"Message not found"}`))
-	}))
-	defer srv.Close()
-
-	s := newTestStore(srv, "key")
-	_, _, err := s.GetCLIMessageRaw(context.Background(), "missing")
-	require.ErrorIs(t, err, store.ErrMessageNotFound, "GetCLIMessageRaw(missing)")
-}
-
-func TestGetCLIMessageRaw_NotFoundUsesStableErrorCode(t *testing.T) {
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte(`{"error":"message_not_found","message":"No message matched that id"}`))
-	}))
-	defer srv.Close()
-
-	s := newTestStore(srv, "key")
-	_, _, err := s.GetCLIMessageRaw(context.Background(), "missing")
-	require.ErrorIs(t, err, store.ErrMessageNotFound, "GetCLIMessageRaw(missing)")
-}
-
-func TestGetCLIMessageRaw_NotFoundPreservesGeneratedDecodeError(t *testing.T) {
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte(`{"error":`))
-	}))
-	defer srv.Close()
-
-	s := newTestStore(srv, "key")
-	_, _, err := s.GetCLIMessageRaw(context.Background(), "missing")
-
-	var decodeErr *runtime.ResponseDecodeError
-	require.ErrorAs(t, err, &decodeErr, "GetCLIMessageRaw malformed 404 should preserve generated decode error")
-	assert.NotContains(t, err.Error(), "API error (404)", "decode failures are contract errors, not daemon API messages")
-}
-
 func TestGetCLIAttachmentUsesGeneratedClientAdapter(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
@@ -2034,7 +1713,7 @@ func TestGetCLIAttachmentUsesGeneratedClientAdapter(t *testing.T) {
 		_, _ = w.Write(data)
 	})
 
-	got, err := s.GetCLIAttachment(context.Background(), contentHash)
+	got, err := s.GetCLIAttachment(t.Context(), contentHash)
 	require.NoError(err, "GetCLIAttachment")
 	assert.Equal(data, got, "data")
 }
@@ -2052,7 +1731,7 @@ func TestOpenCLIAttachmentUsesGeneratedClientAdapter(t *testing.T) {
 		_, _ = w.Write(data)
 	})
 
-	body, err := s.OpenCLIAttachment(context.Background(), contentHash)
+	body, err := s.OpenCLIAttachment(t.Context(), contentHash)
 	require.NoError(err, "OpenCLIAttachment")
 	defer func() { _ = body.Close() }()
 
@@ -2073,7 +1752,7 @@ func TestGetCLIAttachmentRejectsSameLengthCorruption(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	s := newTestStore(srv, "key")
-	_, err := s.GetCLIAttachment(context.Background(), contentHash)
+	_, err := s.GetCLIAttachment(t.Context(), contentHash)
 	require.ErrorIs(t, err, contentverify.ErrMismatch)
 }
 
@@ -2089,7 +1768,7 @@ func TestOpenCLIAttachmentRejectsSameLengthCorruption(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	s := newTestStore(srv, "key")
-	body, err := s.OpenCLIAttachment(context.Background(), contentHash)
+	body, err := s.OpenCLIAttachment(t.Context(), contentHash)
 	require.NoError(t, err)
 	_, readErr := io.ReadAll(body)
 	require.ErrorIs(t, readErr, contentverify.ErrMismatch)
@@ -2431,44 +2110,6 @@ func (rc *readCloserImpl) Close() error {
 	return nil
 }
 
-func TestGetCLISearchRejectsFilenameOnOlderDaemon(t *testing.T) {
-	for _, version := range []string{"3.3.0", "3.4.0", "3.5.0", "3.7.0", "3.8.0", "3.9.0", "3.10.0", "3.11.0", "3.12.0", "3.13.0", "3.14.0"} {
-		t.Run(version, func(t *testing.T) {
-			require := require.New(t)
-			var searches atomic.Int64
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/api/v1/health" {
-					writeJSONResponse(t, w, map[string]any{"status": "ok", "api_schema_version": version})
-					return
-				}
-				searches.Add(1)
-				writeJSONResponse(t, w, map[string]any{"results": []any{}, "messages": []any{}})
-			}))
-			t.Cleanup(srv.Close)
-			client := newTestStore(srv, "")
-			check := func(err error) {
-				t.Helper()
-				if version == "3.14.0" {
-					require.NoError(err)
-				} else {
-					require.ErrorContains(err, "filename filter requires daemon API schema 3.14.0")
-				}
-			}
-			_, err := client.GetCLISearch(t.Context(), CLISearchRequest{Query: "filename:plan.pdf"})
-			check(err)
-			_, err = client.GetCLIHybridSearch(t.Context(), CLIHybridSearchRequest{Query: "intent filename:plan.pdf", Mode: "hybrid"})
-			check(err)
-			_, err = NewEngineAdapter(client).Search(t.Context(), search.Parse("filename:plan.pdf"), 1, 0)
-			check(err)
-			if version == "3.14.0" {
-				assert.Equal(t, int64(3), searches.Load())
-			} else {
-				assert.Zero(t, searches.Load())
-			}
-		})
-	}
-}
-
 func TestGetCLIHybridSearchAttachmentMetadataAvailability(t *testing.T) {
 	zero, three := int64(0), int64(3)
 	for _, tc := range []struct {
@@ -2503,67 +2144,32 @@ func TestGetCLIHybridSearchAttachmentMetadataAvailability(t *testing.T) {
 	}
 }
 
-func TestVectorSearchAvailable(t *testing.T) {
-	tests := []struct {
-		name string
-		body string
-		want bool
+func TestRunCLICommandPreservesRecognizedStreamErrorCodes(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		eventErr  string
+		wantCode  string
+		wantError string
 	}{
-		{
-			name: "status initializing is capable",
-			body: `{"vector_status":"initializing"}`,
-			want: true,
-		},
-		{
-			name: "status ready is capable",
-			body: `{"vector_status":"ready","vector_search":{"enabled":true}}`,
-			want: true,
-		},
-		{
-			name: "status stale is capable",
-			body: `{"vector_status":"stale"}`,
-			want: true,
-		},
-		{
-			name: "status error is capable",
-			body: `{"vector_status":"error"}`,
-			want: true,
-		},
-		{
-			name: "status disabled is not capable",
-			body: `{"vector_status":"disabled"}`,
-			want: false,
-		},
-		{
-			name: "old daemon without status falls back to enabled flag",
-			body: `{"vector_search":{"enabled":true}}`,
-			want: true,
-		},
-		{
-			name: "old daemon without status and disabled flag is not capable",
-			body: `{"vector_search":{"enabled":false}}`,
-			want: false,
-		},
-		{
-			name: "old daemon without vector fields is not capable",
-			body: `{}`,
-			want: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				assert.Equal(t, "/api/v1/stats", r.URL.Path, "path")
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(tt.body))
-			}))
-			defer srv.Close()
-
-			s := newTestStore(srv, "key")
-			got, err := s.VectorSearchAvailableForMessageType(context.Background(), "email")
-			require.NoError(t, err, "VectorSearchAvailable")
-			assert.Equal(t, tt.want, got, "capable")
+		{name: "draft_not_found", eventErr: "draft_not_found", wantCode: "draft_not_found", wantError: "draft_not_found"},
+		{name: "revision_mismatch", eventErr: "revision_mismatch", wantCode: "revision_mismatch", wantError: "revision_mismatch"},
+		{name: "arbitrary prose stays unclassified", eventErr: "unexpected daemon failure", wantCode: "", wantError: "unexpected daemon failure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert := assert.New(t)
+			require := require.New(t)
+			s := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal("/api/v1/cli/run", r.URL.Path)
+				w.Header().Set("Content-Type", "application/x-ndjson")
+				_, _ = fmt.Fprintf(w, `{"type":"error","error":%q}`+"\n", tc.eventErr)
+			})
+			err := s.RunCLICommand(t.Context(), CLIRunRequest{Args: []string{"draft-get", "d1"}}, nil)
+			require.Error(err)
+			cliErr, ok := errors.AsType[*CLIRunError](err)
+			require.True(ok)
+			assert.Equal(tc.wantCode, cliErr.APIErrorCode())
+			assert.Equal(tc.wantError, cliErr.Error())
 		})
 	}
 }
@@ -2576,7 +2182,7 @@ func TestGetCLIAccountsPreservesCalendarCoverage(t *testing.T) {
 		_, _ = w.Write([]byte(`{"accounts":[{"id":8,"email":"calendar@example.com/primary","type":"gcal","display_name":"[QA] calendar","message_count":2,"source_deleted_count":0,"last_sync":null,"calendar_coverage":{"start":"2026-01-01T00:00:00Z","end":"2027-01-01T00:00:00Z","refreshed_at":"2026-10-13T00:00:00Z","attempted_at":"2026-10-13T00:00:00Z","complete":true,"status":"complete"}}]}`))
 	}))
 	defer srv.Close()
-	accounts, _, err := newTestStore(srv, "key").GetCLIAccounts(t.Context())
+	accounts, err := newTestStore(srv, "key").GetCLIAccounts(t.Context())
 	must.NoError(err)
 	must.Len(accounts, 1)
 	must.NotNil(accounts[0].CalendarCoverage)
@@ -2600,4 +2206,20 @@ func TestDaemonMessageDetailsPreserveCalendarHistoryState(t *testing.T) {
 	must.NotNil(detail.CalendarState)
 	check.Equal("confirmed", detail.CalendarState.SourceStatusBeforeSuperseded)
 	check.Equal("series", detail.CalendarState.RecurringEventID)
+}
+
+func TestOpenCLIAttachmentNotFoundKind(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+	hash := strings.Repeat("a", 64)
+	s := newGeneratedClientAdapterStore(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal("/api/v1/cli/attachment", r.URL.Path)
+		w.WriteHeader(http.StatusNotFound)
+	})
+	body, err := s.OpenCLIAttachment(t.Context(), hash)
+	require.Nil(body)
+	require.Error(err)
+	assert.Equal(opserr.KindNotFound, opserr.KindOf(err))
+	assert.Contains(err.Error(), hash)
 }

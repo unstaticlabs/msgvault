@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"unicode/utf8"
 
@@ -67,7 +70,7 @@ func TestSlackMediaFailureDetails(t *testing.T) {
 			assert.Equal(1, sum.Errors)
 			assert.Equal([]string{fileURL}, tc.transport.requests)
 			var state, reason, metadata string
-			require.NoError(st.DB().QueryRow(st.Rebind(`
+			require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 				SELECT attachment_state, attachment_skip_reason, COALESCE(CAST(attachment_metadata AS TEXT), '{}')
 				FROM attachments WHERE source_attachment_id = ?
 			`), "slack:F_FAILURE").Scan(&state, &reason, &metadata))
@@ -76,7 +79,7 @@ func TestSlackMediaFailureDetails(t *testing.T) {
 			var detail map[string]string
 			require.NoError(json.Unmarshal([]byte(metadata), &detail))
 			var itemError string
-			require.NoError(st.DB().QueryRow(`SELECT error_message FROM sync_run_items WHERE error_kind = 'slack_media_error'`).Scan(&itemError))
+			require.NoError(st.DB().QueryRowContext(t.Context(), `SELECT error_message FROM sync_run_items WHERE error_kind = 'slack_media_error'`).Scan(&itemError))
 			if tc.storageFailure {
 				assert.Contains(detail["fetch_error"], "\ufffd")
 				assert.True(utf8.ValidString(itemError))
@@ -96,7 +99,7 @@ func TestSlackMediaFailureDetails(t *testing.T) {
 				backfill, err := imp.BackfillMedia(t.Context(), opts)
 				require.NoError(err)
 				assert.Equal(1, backfill.AttachmentsDownloaded)
-				require.NoError(st.DB().QueryRow(st.Rebind(`
+				require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 					SELECT attachment_state, COALESCE(CAST(attachment_metadata AS TEXT), '{}')
 					FROM attachments WHERE source_attachment_id = ?
 				`), "slack:F_FAILURE").Scan(&state, &metadata))
@@ -110,7 +113,7 @@ func TestSlackMediaFailureDetails(t *testing.T) {
 			opts.NoMedia, opts.Full = true, true
 			_, err = imp.Import(t.Context(), opts)
 			require.NoError(err)
-			require.NoError(st.DB().QueryRow(st.Rebind(`
+			require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 				SELECT CAST(attachment_metadata AS TEXT) FROM attachments WHERE source_attachment_id = ?
 			`), "slack:F_FAILURE").Scan(&metadata))
 			assert.Contains(metadata, tc.reason, "deferring media keeps the last fetch reason")
@@ -118,7 +121,7 @@ func TestSlackMediaFailureDetails(t *testing.T) {
 			opts.MaxMediaBytes = 2
 			_, err = imp.BackfillMedia(t.Context(), opts)
 			require.NoError(err)
-			require.NoError(st.DB().QueryRow(st.Rebind(`
+			require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 				SELECT attachment_state, attachment_skip_reason, COALESCE(CAST(attachment_metadata AS TEXT), '{}')
 				FROM attachments WHERE source_attachment_id = ?
 			`), "slack:F_FAILURE").Scan(&state, &reason, &metadata))
@@ -161,28 +164,57 @@ func TestFetchableURLHostRestriction(t *testing.T) {
 type recordingTransport struct {
 	err      error
 	requests []string
-	body     string
+	// authHeaders records the Authorization header of each request, in the
+	// same order as requests, so tests can prove the token's exact reach.
+	authHeaders []string
+	body        string
 	// bodyByPath overrides body per URL path (distinct content hashes:
 	// the store dedupes same-hash rows per message).
 	bodyByPath map[string]string
 	redirect   string // when set, answer 302 to this location
-	status     int
+	// redirectOnce clears redirect after answering it, so a followed
+	// redirect reaches the body instead of looping.
+	redirectOnce bool
+	status       int
+	statusByPath map[string]int
+}
+
+type cancelSecondMediaTransport struct {
+	recording recordingTransport
+	cancel    context.CancelFunc
+}
+
+func (rt *cancelSecondMediaTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if len(rt.recording.requests) == 1 {
+		rt.recording.requests = append(rt.recording.requests, req.URL.String())
+		rt.cancel()
+		return nil, context.Canceled
+	}
+	return rt.recording.RoundTrip(req)
 }
 
 func (rt *recordingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	rt.requests = append(rt.requests, req.URL.String())
+	rt.authHeaders = append(rt.authHeaders, req.Header.Get("Authorization"))
 	if rt.err != nil {
 		return nil, rt.err
 	}
 	if rt.redirect != "" {
+		location := rt.redirect
+		if rt.redirectOnce {
+			rt.redirect = ""
+		}
 		return &http.Response{
 			StatusCode: http.StatusFound,
-			Header:     http.Header{"Location": {rt.redirect}},
+			Header:     http.Header{"Location": {location}},
 			Body:       io.NopCloser(strings.NewReader("")),
 			Request:    req,
 		}, nil
 	}
 	status := rt.status
+	if pathStatus, ok := rt.statusByPath[req.URL.Path]; ok {
+		status = pathStatus
+	}
 	if status == 0 {
 		status = http.StatusOK
 	}
@@ -198,7 +230,7 @@ func (rt *recordingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	}, nil
 }
 
-func TestDownloadFileRefusesOffHostAndRedirects(t *testing.T) {
+func TestDownloadFileRefusesOffHostAndFollowsRedirect(t *testing.T) {
 	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
@@ -207,34 +239,130 @@ func TestDownloadFileRefusesOffHostAndRedirects(t *testing.T) {
 	c.mediaTransport = rt
 
 	// Off-host: rejected before any request is made.
-	_, err := c.DownloadFile(context.Background(), "https://attacker.example/x", 100)
+	_, err := c.DownloadFile(t.Context(), "https://attacker.example/x", 100)
 	require.ErrorIs(err, errOffHost)
 	assert.Empty(rt.requests, "the token must never travel to an off-host URL")
 
-	// On-host succeeds.
-	data, err := c.DownloadFile(context.Background(), "https://files.slack.com/files-pri/T01-F01/a.png", 100)
+	// On-host succeeds and carries the token.
+	data, err := c.DownloadFile(t.Context(), "https://files.slack.com/files-pri/T01-F01/a.png", 100)
 	require.NoError(err)
 	assert.Equal("bytes", string(data))
 	require.Len(rt.requests, 1)
+	assert.Equal("Bearer xoxp-test", rt.authHeaders[0])
 
-	// A redirect — even one a compromised response injects — is refused.
-	for i, host := range []string{"attacker.example", "files.slack.com"} {
-		rt.redirect = "https://" + host + "/redirect"
-		_, err = c.DownloadFile(context.Background(), "https://files.slack.com/files-pri/T01-F02/b.png", 100)
-		require.ErrorContains(err, "slack file GET: refusing redirect to "+host)
-		assert.Len(rt.requests, i+2, "the redirect target must not be followed")
+	// Slack redirects file downloads to a signed URL on a delivery host. The
+	// hop is followed so the bytes arrive.
+	rt.requests, rt.authHeaders = nil, nil
+	rt.redirect = "https://slack-files.com/files-pri-safe/a.png?c=signed"
+	rt.redirectOnce = true
+	data, err = c.DownloadFile(t.Context(), "https://files.slack.com/files-pri/T01-F02/b.png", 100)
+	require.NoError(err)
+	assert.Equal("bytes", string(data), "the redirect target must serve the file")
+	require.Len(rt.requests, 2, "the redirect must be followed")
+
+	// A same-host redirect keeps the token: it never leaves files.slack.com.
+	rt.requests, rt.authHeaders = nil, nil
+	rt.redirect = "https://files.slack.com/files-pri/T01-F03/moved.png"
+	rt.redirectOnce = true
+	_, err = c.DownloadFile(t.Context(), "https://files.slack.com/files-pri/T01-F03/c.png", 100)
+	require.NoError(err)
+	require.Len(rt.authHeaders, 2)
+	assert.Equal("Bearer xoxp-test", rt.authHeaders[1])
+}
+
+// TestDownloadFileRequestsIdentityEncoding runs the real HTTP transport
+// against a TLS server standing in for both Slack hosts. The transport adds
+// "Accept-Encoding: gzip" on its own unless the request names an encoding, and
+// Slack's delivery host drops gzip downloads of large text files partway.
+func TestDownloadFileRequestsIdentityEncoding(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+
+	var mu sync.Mutex
+	encodings := map[string]string{}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		encodings[r.Host] = r.Header.Get("Accept-Encoding")
+		mu.Unlock()
+		if r.Host == mediaHost {
+			http.Redirect(w, r, "https://slack-files.com/files-pri-safe/a.html?c=signed", http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte("<html>saved page</html>"))
+	}))
+	t.Cleanup(srv.Close)
+
+	// Send both hostnames to the test server, whose certificate names
+	// example.com.
+	base, ok := srv.Client().Transport.(*http.Transport)
+	require.True(ok, "httptest client transport")
+	tr := base.Clone()
+	tr.TLSClientConfig.ServerName = "example.com"
+	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
 	}
+	c := NewClient("", "xoxp-test")
+	c.mediaTransport = tr
+
+	data, err := c.DownloadFile(t.Context(), "https://files.slack.com/files-pri/T01-F01/a.html", 100)
+	require.NoError(err)
+	assert.Equal("<html>saved page</html>", string(data))
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(map[string]string{
+		mediaHost:         "identity",
+		"slack-files.com": "identity",
+	}, encodings)
+}
+
+func TestDownloadFileRefusesCleartextRedirect(t *testing.T) {
+	t.Parallel()
+	// A same-host hop keeps the bearer token, so an http:// redirect to
+	// files.slack.com would send it in cleartext. The signed delivery URL is
+	// a credential too. Both are refused before the target is fetched.
+	for _, host := range []string{"files.slack.com", "slack-files.com"} {
+		t.Run(host, func(t *testing.T) {
+			t.Parallel()
+			rt := &recordingTransport{body: "bytes"}
+			rt.redirect = "http://" + host + "/files-pri/T01-F01/a.png"
+			rt.redirectOnce = true
+			c := NewClient("", "xoxp-test")
+			c.mediaTransport = rt
+
+			_, err := c.DownloadFile(t.Context(), "https://files.slack.com/files-pri/T01-F01/a.png", 100)
+			require.ErrorContains(t, err, "refusing non-HTTPS redirect")
+			assert.Equal(t, []string{"https://files.slack.com/files-pri/T01-F01/a.png"}, rt.requests,
+				"the cleartext redirect target must never be requested")
+		})
+	}
+}
+
+func TestDownloadFileStopsRedirectLoop(t *testing.T) {
+	t.Parallel()
+	rt := &recordingTransport{body: "bytes"}
+	// redirectOnce stays false, so the transport answers every request with
+	// another redirect.
+	rt.redirect = "https://slack-files.com/loop"
+	c := NewClient("", "xoxp-test")
+	c.mediaTransport = rt
+
+	_, err := c.DownloadFile(t.Context(), "https://files.slack.com/files-pri/T01-F01/a.png", 100)
+	require.ErrorContains(t, err, "stopped after")
+	assert.LessOrEqual(t, len(rt.requests), maxMediaRedirects+1,
+		"a redirect loop must not fetch without bound")
 }
 
 func TestDownloadFileSizeCap(t *testing.T) {
 	rt := &recordingTransport{body: strings.Repeat("x", 64)}
 	c := NewClient("", "xoxp-test")
 	c.mediaTransport = rt
-	_, err := c.DownloadFile(context.Background(), "https://files.slack.com/files-pri/T01-F01/a.png", 10)
+	_, err := c.DownloadFile(t.Context(), "https://files.slack.com/files-pri/T01-F01/a.png", 10)
 	require.ErrorIs(t, err, ErrAssetTooLarge)
 
 	rt.body = ""
-	_, err = c.DownloadFile(context.Background(), "https://files.slack.com/files-pri/T01-F01/a.png", 10)
+	_, err = c.DownloadFile(t.Context(), "https://files.slack.com/files-pri/T01-F01/a.png", 10)
 	assert.ErrorContains(t, err, "empty response body")
 }
 
@@ -288,7 +416,7 @@ func TestPersistFilesRecordsStreamedOversizeForRetryPolicy(t *testing.T) {
 	require.NoError(err)
 	assert.Equal(1, sum.AttachmentsSkipped)
 	var size int64
-	require.NoError(st.DB().QueryRow(`
+	require.NoError(st.DB().QueryRowContext(t.Context(), `
 		SELECT size FROM attachments WHERE source_attachment_id = 'slack:F_STREAM_BIG'
 	`).Scan(&size))
 	assert.Greater(size, int64(10))
@@ -328,10 +456,10 @@ func TestPersistFilesLinkRowsAndPendingMarkers(t *testing.T) {
 		TeamID: "T01", UserID: "UME",
 		AttachmentsDir: t.TempDir(), MaxMediaBytes: 1 << 20,
 	}
-	_, err := imp.Import(context.Background(), opts)
+	_, err := imp.Import(t.Context(), opts)
 	require.NoError(err)
 
-	rows, err := st.DB().Query(st.Rebind(`
+	rows, err := st.DB().QueryContext(t.Context(), st.Rebind(`
 		SELECT a.source_attachment_id, COALESCE(a.content_hash, ''), COALESCE(a.media_type, ''),
 		       a.attachment_role, a.role_source
 		FROM attachments a JOIN messages m ON m.id = a.message_id
@@ -368,7 +496,7 @@ func TestPersistFilesLinkRowsAndPendingMarkers(t *testing.T) {
 	// Raising the cap and backfilling re-evaluates and repairs the download (the
 	// declared size in the archived raw JSON no longer exceeds it).
 	opts.MaxMediaBytes = 1 << 50
-	sum, err := imp.BackfillMedia(context.Background(), opts)
+	sum, err := imp.BackfillMedia(t.Context(), opts)
 	require.NoError(err)
 	assert.Equal(1, sum.AttachmentsDownloaded)
 	pending, err = st.ListSlackPendingAttachmentMessages(src.ID)
@@ -401,7 +529,7 @@ func TestPersistFilesTreatsGoneDownloadsAsTerminalLinks(t *testing.T) {
 				TeamID: "T01", UserID: "UME",
 				NoMedia: true, AttachmentsDir: t.TempDir(), MaxMediaBytes: 1 << 20,
 			}
-			sum, err := imp.Import(context.Background(), opts)
+			sum, err := imp.Import(t.Context(), opts)
 			require.NoError(err)
 			require.Equal(1, sum.AttachmentsPending)
 
@@ -412,7 +540,7 @@ func TestPersistFilesTreatsGoneDownloadsAsTerminalLinks(t *testing.T) {
 			require.Len(pending, 1, "media-disabled import must create genuine pending debt")
 
 			opts.NoMedia = false
-			sum, err = imp.BackfillMedia(context.Background(), opts)
+			sum, err = imp.BackfillMedia(t.Context(), opts)
 			require.NoError(err)
 			assert.Zero(sum.AttachmentsPending)
 			assert.Zero(sum.Errors)
@@ -422,7 +550,7 @@ func TestPersistFilesTreatsGoneDownloadsAsTerminalLinks(t *testing.T) {
 			assert.Empty(pending, "a deleted Slack file must not remain pending")
 
 			var messageID int64
-			require.NoError(st.DB().QueryRow(st.Rebind(
+			require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(
 				`SELECT id FROM messages WHERE source_message_id = ?`), "C01:"+ts(6)).Scan(&messageID))
 			refs, err := st.MessageSlackAttachments(messageID)
 			require.NoError(err)
@@ -476,7 +604,7 @@ func TestPersistFilesPreservesTombstonedAndOmittedDownloads(t *testing.T) {
 		TeamID: "T01", UserID: "UME",
 		AttachmentsDir: t.TempDir(), MaxMediaBytes: 1 << 20,
 	}
-	_, err := imp.Import(context.Background(), opts)
+	_, err := imp.Import(t.Context(), opts)
 	require.NoError(err)
 
 	// The source deletes one downloaded file (tombstone) and an edit drops
@@ -492,10 +620,10 @@ func TestPersistFilesPreservesTombstonedAndOmittedDownloads(t *testing.T) {
 
 	full := opts
 	full.Full = true
-	_, err = imp.Import(context.Background(), full)
+	_, err = imp.Import(t.Context(), full)
 	require.NoError(err)
 
-	rows, err := st.DB().Query(st.Rebind(`
+	rows, err := st.DB().QueryContext(t.Context(), st.Rebind(`
 		SELECT a.source_attachment_id, COALESCE(a.content_hash, ''), COALESCE(a.media_type, '')
 		FROM attachments a JOIN messages m ON m.id = a.message_id
 		WHERE m.source_message_id = ?`), "C01:"+ts(6))
@@ -546,7 +674,7 @@ func TestPersistFilesKeepsAliasRowsForDuplicateContent(t *testing.T) {
 		TeamID: "T01", UserID: "UME",
 		AttachmentsDir: t.TempDir(), MaxMediaBytes: 1 << 20,
 	}
-	_, err := imp.Import(context.Background(), opts)
+	_, err := imp.Import(t.Context(), opts)
 	require.NoError(err)
 
 	// Both file IDs keep a row: one carries the hash, the duplicate is an
@@ -554,7 +682,7 @@ func TestPersistFilesKeepsAliasRowsForDuplicateContent(t *testing.T) {
 	src, err := st.GetOrCreateSource("slack", "T01:UME")
 	require.NoError(err)
 	var messageID int64
-	require.NoError(st.DB().QueryRow(st.Rebind(
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(
 		`SELECT id FROM messages WHERE source_message_id = ?`), "C01:"+ts(6)).Scan(&messageID))
 	refs, err := st.MessageSlackAttachments(messageID)
 	require.NoError(err)
@@ -570,7 +698,7 @@ func TestPersistFilesKeepsAliasRowsForDuplicateContent(t *testing.T) {
 
 	full := opts
 	full.Full = true
-	_, err = imp.Import(context.Background(), full)
+	_, err = imp.Import(t.Context(), full)
 	require.NoError(err)
 	assert.Len(rt.requests, 2, "a repair pass must not re-download duplicate-content files")
 	refs, err = st.MessageSlackAttachments(messageID)
@@ -600,7 +728,7 @@ func TestNoMediaDefersFilesAsPendingNotLinks(t *testing.T) {
 	// Sync with media disabled: the hosted file must become a PENDING
 	// marker — a link row would hide it from backfill forever.
 	opts := ImportOptions{TeamID: "T01", UserID: "UME", NoMedia: true, AttachmentsDir: t.TempDir()}
-	sum, err := imp.Import(context.Background(), opts)
+	sum, err := imp.Import(t.Context(), opts)
 	require.NoError(err)
 	assert.Equal(1, sum.AttachmentsPending)
 
@@ -610,18 +738,18 @@ func TestNoMediaDefersFilesAsPendingNotLinks(t *testing.T) {
 	require.NoError(err)
 	require.Len(pending, 1, "a --no-media deferred hosted file must stay discoverable")
 	var conversationID int64
-	require.NoError(st.DB().QueryRow(st.Rebind(
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(
 		`SELECT conversation_id FROM messages WHERE source_id = ? AND source_message_id = ?`,
 	), src.ID, "C01:"+ts(6)).Scan(&conversationID))
 	assert.Equal(conversationID, pending[0].ConversationID)
 
 	// Enabling media and backfilling downloads it.
 	opts.NoMedia = false
-	bsum, err := imp.BackfillMedia(context.Background(), opts)
+	bsum, err := imp.BackfillMedia(t.Context(), opts)
 	require.NoError(err)
 	assert.Equal(1, bsum.AttachmentsDownloaded)
 	var hash string
-	require.NoError(st.DB().QueryRow(st.Rebind(`
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 		SELECT COALESCE(a.content_hash,'') FROM attachments a
 		WHERE a.source_attachment_id = ?`), "slack:F_DEFER").Scan(&hash))
 	assert.NotEmpty(hash)
@@ -645,7 +773,7 @@ func TestMediaPolicySkipsChannelWithoutDownload(t *testing.T) {
 	st := testutil.NewTestStore(t)
 	imp := NewImporter(st, client, "T01")
 
-	sum, err := imp.Import(context.Background(), ImportOptions{
+	sum, err := imp.Import(t.Context(), ImportOptions{
 		TeamID: "T01", UserID: "UME", AttachmentsDir: t.TempDir(),
 		MediaPolicy: attachmentpolicy.Policy{Scope: attachmentpolicy.ScopeDirect, MaxBytes: 100 << 20},
 	})
@@ -654,7 +782,7 @@ func TestMediaPolicySkipsChannelWithoutDownload(t *testing.T) {
 	assert.Empty(transport.requests)
 
 	var state, reason string
-	require.NoError(st.DB().QueryRow(`
+	require.NoError(st.DB().QueryRowContext(t.Context(), `
 		SELECT attachment_state, attachment_skip_reason FROM attachments
 		WHERE source_attachment_id = 'slack:F_POLICY'
 	`).Scan(&state, &reason))
@@ -723,7 +851,7 @@ func TestBackfillMediaOverridesProviderMediaToggle(t *testing.T) {
 			assert.Len(transport.requests, tc.wantDownloads)
 
 			var contentHash, reason string
-			require.NoError(st.DB().QueryRow(st.Rebind(`
+			require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 				SELECT COALESCE(content_hash, ''), COALESCE(attachment_skip_reason, '')
 				FROM attachments WHERE source_attachment_id = ?
 			`), "slack:F_TOGGLE").Scan(&contentHash, &reason))
@@ -743,7 +871,7 @@ func membershipRecord(t *testing.T, st *store.Store) (count int, unknown bool) {
 	t.Helper()
 
 	var metadata string
-	require.NoError(t, st.DB().QueryRow(st.Rebind(`
+	require.NoError(t, st.DB().QueryRowContext(t.Context(), st.Rebind(`
 		SELECT COALESCE(CAST(metadata AS TEXT), '') FROM conversations
 		WHERE source_conversation_id = ?
 	`), "C01").Scan(&metadata))
@@ -789,7 +917,7 @@ func TestMediaPolicyFailsClosedOnLaterMembershipOutage(t *testing.T) {
 		},
 	}
 	fileOutcome := func() (state, contentHash string) {
-		require.NoError(st.DB().QueryRow(st.Rebind(`
+		require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 			SELECT COALESCE(attachment_state, ''), COALESCE(content_hash, '')
 			FROM attachments WHERE source_attachment_id = ?
 		`), "slack:F_LATER").Scan(&state, &contentHash))
@@ -876,7 +1004,7 @@ func TestMediaPolicyFailsClosedOnUnreadableMembership(t *testing.T) {
 	assert.Empty(transport.requests, "unknown membership must not read as a channel under the limit")
 
 	fileOutcome := func() (reason, contentHash string) {
-		require.NoError(st.DB().QueryRow(st.Rebind(`
+		require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`
 			SELECT COALESCE(attachment_skip_reason, ''), COALESCE(content_hash, '')
 			FROM attachments WHERE source_attachment_id = ?
 		`), "slack:F_ROSTER").Scan(&reason, &contentHash))
@@ -909,4 +1037,52 @@ func TestMediaPolicyFailsClosedOnUnreadableMembership(t *testing.T) {
 	assert.Empty(reason)
 	assert.NotEmpty(contentHash, "a readable roster releases the deferred download")
 	assert.Len(transport.requests, 1)
+}
+
+func TestInterruptedMediaPageProgressesAcrossRuns(t *testing.T) {
+	st := testutil.NewTestStore(t)
+	source, err := st.GetOrCreateSource("slack", "T01:UME")
+	require.NoError(t, err)
+	conv, err := st.EnsureConversation(t.Context(), source.ID, "C01", "test")
+	require.NoError(t, err)
+	cc := &convScope{sourceID: source.ID, convID: conv, channelID: "C01", opts: ImportOptions{AttachmentsDir: t.TempDir()}}
+	msgs := []Message{{Type: "message", TS: "100.000001", Raw: []byte(`{"type":"message"}`)}, {Type: "message", TS: "101.000001", Raw: []byte(`{"type":"message"}`)}}
+	for i, id := range []string{"first", "second", "third", "fourth"} {
+		msgs[i/2].Files = append(msgs[i/2].Files, File{ID: id, Name: id, Size: 5, URLPrivate: "https://files.slack.com/files-pri/" + id})
+	}
+	client := NewClient("", "xoxp-test")
+	var calls []string
+	for run := range 3 {
+		ctx, cancel := context.WithCancel(t.Context())
+		rt := &cancelSecondMediaTransport{recording: recordingTransport{body: "bytes"}, cancel: cancel}
+		client.mediaTransport = rt
+		imp := NewImporter(st, client, "T01")
+		sum := &ImportSummary{}
+		err := imp.processPage(ctx, cc, msgs, sum)
+		cancel()
+		require.ErrorIs(t, err, context.Canceled)
+		calls = append(calls, rt.recording.requests...)
+		ids, err := st.MessageExistsBatch(source.ID, []string{"C01:100.000001", "C01:101.000001"})
+		require.NoError(t, err)
+		assert.Len(t, ids, len(msgs))
+		if run == 0 {
+			refs, err := st.MessageSlackAttachments(ids["C01:100.000001"])
+			require.NoError(t, err)
+			assert.NotEmpty(t, refs["slack:first"].ContentHash)
+			assert.Equal(t, attachmentpolicy.StatePending, refs["slack:second"].State)
+			assert.Equal(t, 1, sum.AttachmentsDownloaded)
+			assert.Equal(t, 1, sum.AttachmentsPending)
+			pending, err := st.ListSlackPendingAttachmentMessages(source.ID)
+			require.NoError(t, err)
+			assert.Len(t, pending, 2, "unfinished files remain available to media backfill")
+		}
+	}
+	rt := &recordingTransport{body: "bytes"}
+	client.mediaTransport = rt
+	sum := &ImportSummary{}
+	require.NoError(t, NewImporter(st, client, "T01").processPage(t.Context(), cc, msgs, sum))
+	calls = append(calls, rt.requests...)
+	assert.Equal(t, []string{"https://files.slack.com/files-pri/first", "https://files.slack.com/files-pri/second", "https://files.slack.com/files-pri/second", "https://files.slack.com/files-pri/third", "https://files.slack.com/files-pri/third", "https://files.slack.com/files-pri/fourth", "https://files.slack.com/files-pri/fourth"}, calls)
+	assert.Equal(t, 1, sum.AttachmentsDownloaded)
+	assert.Zero(t, sum.AttachmentsPending)
 }

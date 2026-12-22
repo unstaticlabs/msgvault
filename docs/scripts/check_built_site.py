@@ -8,6 +8,8 @@ import re
 import sys
 import urllib.parse
 
+import changelog
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SITE = ROOT / "site"
 
@@ -92,9 +94,15 @@ REQUIRED_SITEMAP_URLS = [
     "https://msgvault.io/docs/web-ui/",
 ]
 
+WIDE_IMAGE = "https://msgvault.io/docs/assets/static/og-image.png"
+REQUIRED_OG_IMAGES = [
+    ("og:image", WIDE_IMAGE),
+    ("og:image:width", "1200"),
+    ("og:image:height", "630"),
+    ("og:image:alt", "msgvault. Your offline email and chat archive. Secure. Fast."),
+]
+
 REQUIRED_METADATA = [
-    '<meta property="og:image" content="https://msgvault.io/docs/assets/static/og-image.png">',
-    '<meta name="twitter:image" content="https://msgvault.io/docs/assets/static/og-image.png">',
     '<meta property="og:type" content="website">',
     '<meta property="og:site_name" content="msgvault">',
 ]
@@ -107,6 +115,8 @@ STATIC_ASSETS = [
     "oauth-multi-account.svg",
     "og-image.png",
     "og-image.svg",
+    "og-image-square.png",
+    "og-image-square.svg",
 ]
 
 GENERATED_ASSETS = [
@@ -257,6 +267,7 @@ def srcset_urls(value: str) -> list[str]:
 class LinkParser(html.parser.HTMLParser):
     def __init__(self) -> None:
         super().__init__()
+        self.meta: list[dict[str, str]] = []
         self.ids: set[str] = set()
         self.links: list[str] = []
         self.markdown_links: list[str] = []
@@ -272,6 +283,8 @@ class LinkParser(html.parser.HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr = {key: value or "" for key, value in attrs}
+        if tag == "meta":
+            self.meta.append(attr)
         if self._nav_label_href is not None:
             self._nav_label_depth += 1
         if "id" in attr:
@@ -433,6 +446,17 @@ def check_public_site_file_inventory(site: pathlib.Path = SITE) -> None:
                 fail(f"forbidden public site credential file: {rel.as_posix()}")
 
 
+def check_markdown_source(markdown_route: str, markdown_file: pathlib.Path) -> None:
+    source = ROOT / markdown_route.removeprefix("/docs/")
+    expected = (
+        changelog.render().encode("utf-8")
+        if markdown_route == "/docs/changelog.md"
+        else source.read_bytes()
+    )
+    if markdown_file.read_bytes() != expected:
+        fail(f"published Markdown differs from its source: {markdown_route}")
+
+
 def main() -> None:
     if not SITE.exists():
         fail("site directory does not exist. Run the Zensical build first.")
@@ -487,6 +511,19 @@ def main() -> None:
     parsed_by_file = {path.resolve(): parse_html(path) for path in html_files}
     llms_text = (SITE / "llms.txt").read_text(encoding="utf-8")
     for current, parser in parsed_by_file.items():
+        images = [
+            (meta["property"], meta.get("content"))
+            for meta in parser.meta
+            if meta.get("property", "").startswith("og:image")
+        ]
+        if images != REQUIRED_OG_IMAGES:
+            fail(f"expected one wide Open Graph image with dimensions and alt text in {current}, got {images}")
+        twitter = {meta.get("name"): meta.get("content") for meta in parser.meta}
+        if (
+            twitter.get("twitter:card") != "summary_large_image"
+            or twitter.get("twitter:image") != WIDE_IMAGE
+        ):
+            fail(f"expected a large Twitter card with the wide image in {current}")
         if current.name != "index.html":
             continue
         route = "/" + current.relative_to(SITE.resolve()).as_posix().removesuffix("index.html")
@@ -502,9 +539,7 @@ def main() -> None:
         if f"]({markdown_url})" not in llms_text:
             fail(f"llms.txt is missing Markdown page {markdown_url}")
         if markdown_route.startswith("/docs/"):
-            source = ROOT / markdown_route.removeprefix("/docs/")
-            if markdown_file.read_bytes() != source.read_bytes():
-                fail(f"published Markdown differs from its source: {markdown_route}")
+            check_markdown_source(markdown_route, markdown_file)
     docs_index = SITE / "docs" / "index.html"
     index_parser = parsed_by_file[docs_index.resolve()]
     web_ui_route = route_to_file("/docs/web-ui/").resolve()

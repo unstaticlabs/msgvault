@@ -63,6 +63,8 @@ type GetAttachmentContentErrorResponse = ErrorResponse
 
 type GetAttachmentContentErrorResponseJSON = ErrorResponse
 
+type GetAttachmentContentErrorResponseJSON403 = ErrorResponse
+
 type GetAttachmentContentErrorResponseJSON404 = ErrorResponse
 
 type GetAttachmentContentErrorResponseJSON500 = ErrorResponse
@@ -291,6 +293,44 @@ type CompleteGoogleCardDAVAuthorizationErrorResponseJSON = ErrorResponse
 
 type CompleteGoogleCardDAVAuthorizationErrorResponseJSONDefault = ErrorResponse
 
+type StartGoogleCardDAVSignInResponse = []byte
+
+type StartGoogleCardDAVSignInErrorResponse = ErrorResponse
+
+type BeginMicrosoftCardDAVAuthorizationResponse = CardDAVMicrosoftAuthorizeResponse
+
+type BeginMicrosoftCardDAVAuthorizationErrorResponse = ErrorResponse
+
+type BeginMicrosoftCardDAVAuthorizationErrorResponseJSON = ErrorResponse
+
+type BeginMicrosoftCardDAVAuthorizationErrorResponseJSONDefault = ErrorResponse
+
+type CancelMicrosoftCardDAVAuthorizationResponse = StatusMessageResponse
+
+type CancelMicrosoftCardDAVAuthorizationErrorResponse = ErrorResponse
+
+type CancelMicrosoftCardDAVAuthorizationErrorResponseJSON = ErrorResponse
+
+type CancelMicrosoftCardDAVAuthorizationErrorResponseJSONDefault = ErrorResponse
+
+type GetMicrosoftCardDAVAuthorizationResponse = CardDAVMicrosoftAuthorizationStatus
+
+type GetMicrosoftCardDAVAuthorizationErrorResponse = ErrorResponse
+
+type GetMicrosoftCardDAVAuthorizationErrorResponseJSON = ErrorResponse
+
+type GetMicrosoftCardDAVAuthorizationErrorResponseJSONDefault = ErrorResponse
+
+type ReconcileCardDAVParticipantBindingsResponse = CardDAVParticipantBindingResult
+
+type ReconcileCardDAVParticipantBindingsErrorResponse = ErrorResponse
+
+type ReconcileCardDAVParticipantBindingsErrorResponseJSON = ErrorResponse
+
+type ReconcileCardDAVParticipantBindingsErrorResponseJSON503 = ErrorResponse
+
+type ReconcileCardDAVParticipantBindingsErrorResponseJSONDefault = ErrorResponse
+
 type UnpublishCardDAVPersonResponse = CardDAVPublicationResponse
 
 type UnpublishCardDAVPersonErrorResponse = ErrorResponse
@@ -447,6 +487,8 @@ type GetCLIAttachmentErrorResponse = ErrorResponse
 
 type GetCLIAttachmentErrorResponseJSON = ErrorResponse
 
+type GetCLIAttachmentErrorResponseJSON403 = ErrorResponse
+
 type GetCLIAttachmentErrorResponseJSON404 = ErrorResponse
 
 type GetCLIAttachmentErrorResponseJSON413 = ErrorResponse
@@ -468,6 +510,10 @@ type GetCLICacheStatsErrorResponse = ErrorResponse
 type GetCLICollectionResponse = CliCollectionEnvelope
 
 type GetCLICollectionErrorResponse = ErrorResponse
+
+type GetCLICollectionMembersResponse = CliCollectionMembersResponse
+
+type GetCLICollectionMembersErrorResponse = ErrorResponse
 
 type ListCLICollectionsResponse = CliCollectionsResponse
 
@@ -560,6 +606,30 @@ type PlanCLIDeleteStagedErrorResponse = ErrorResponse
 type CreateCLIDeletionManifestResponse = CLIDeletionManifestResponse
 
 type CreateCLIDeletionManifestErrorResponse = ErrorResponse
+
+type ExecuteCLIDeletionPurgeResponse = CliDeletionPurgeExecuteResponse
+
+type ExecuteCLIDeletionPurgeErrorResponse = APIHTTPError
+
+type ExecuteCLIDeletionPurgeErrorResponseJSON = APIHTTPError
+
+type ExecuteCLIDeletionPurgeErrorResponseJSON422 = APIHTTPError
+
+type ExecuteCLIDeletionPurgeErrorResponseJSON500 = APIHTTPError
+
+type ExecuteCLIDeletionPurgeErrorResponseJSON503 = APIHTTPError
+
+type PlanCLIDeletionPurgeResponse = CliDeletionPurgePlanResponse
+
+type PlanCLIDeletionPurgeErrorResponse = APIHTTPError
+
+type PlanCLIDeletionPurgeErrorResponseJSON = APIHTTPError
+
+type PlanCLIDeletionPurgeErrorResponseJSON422 = APIHTTPError
+
+type PlanCLIDeletionPurgeErrorResponseJSON500 = APIHTTPError
+
+type PlanCLIDeletionPurgeErrorResponseJSON503 = APIHTTPError
 
 type PlanCLIEmbeddingsResponse = CLIEmbeddingsPlanResponse
 
@@ -665,6 +735,22 @@ type GetCLIMessageThreadErrorResponseJSON503 = ErrorResponse
 
 type GetCLIMessageThreadErrorResponseJSONDefault = ErrorResponse
 
+type ExportCLIMessagesResponse = []byte
+
+type ExportCLIMessagesErrorResponse = ErrorResponse
+
+type ExportCLIMessagesErrorResponseJSON = ErrorResponse
+
+type ExportCLIMessagesErrorResponseJSON403 = ErrorResponse
+
+type ExportCLIMessagesErrorResponseJSON404 = ErrorResponse
+
+type ExportCLIMessagesErrorResponseJSON500 = ErrorResponse
+
+type ExportCLIMessagesErrorResponseJSON503 = ErrorResponse
+
+type ExportCLIMessagesErrorResponseJSONDefault = ErrorResponse
+
 type RebuildCLIFTSResponse = []byte
 
 type RebuildCLIFTSErrorResponse = ErrorResponse
@@ -680,6 +766,10 @@ type RepairMessageCLIErrorResponse = ErrorResponse
 type RunCLIResponse = []byte
 
 type RunCLIErrorResponse = ErrorResponse
+
+type CancelCLIRunResponse = CliRunStopResponse
+
+type CancelCLIRunErrorResponse = ErrorResponse
 
 type SearchCLIResponse = CliSearchResponse
 
@@ -818,58 +908,6 @@ type CancelDeletionErrorResponse = ErrorResponse
 type GetDeletionResponse = DeletionManifestDetail
 
 type GetDeletionErrorResponse = ErrorResponse
-
-type SearchDocumentsResponse = DocumentSearchResponse
-
-type SearchDocumentsErrorResponse = ErrorResponse
-
-type SearchDocumentsErrorResponseJSON = ErrorResponse
-
-type SearchDocumentsErrorResponseJSON404 = ErrorResponse
-
-type SearchDocumentsErrorResponseJSON409 = ErrorResponse
-
-type SearchDocumentsErrorResponseJSON429 = ErrorResponse
-
-type SearchDocumentsErrorResponseJSON503 = ErrorResponse
-
-type SearchDocumentsErrorResponseJSONDefault = ErrorResponse
-
-type GetDocumentIndexStatusResponse = DocumentIndexStatusResponse
-
-type GetDocumentIndexStatusErrorResponse = ErrorResponse
-
-type GetDocumentIndexStatusErrorResponseJSON = ErrorResponse
-
-type GetDocumentIndexStatusErrorResponseJSON429 = ErrorResponse
-
-type GetDocumentIndexStatusErrorResponseJSON503 = ErrorResponse
-
-type GetDocumentIndexStatusErrorResponseJSONDefault = ErrorResponse
-
-type GetCurrentDocumentIndexStatusResponse = DocumentIndexStatusResponse
-
-type GetCurrentDocumentIndexStatusErrorResponse = ErrorResponse
-
-type GetCurrentDocumentIndexStatusErrorResponseJSON = ErrorResponse
-
-type GetCurrentDocumentIndexStatusErrorResponseJSON429 = ErrorResponse
-
-type GetCurrentDocumentIndexStatusErrorResponseJSON503 = ErrorResponse
-
-type GetCurrentDocumentIndexStatusErrorResponseJSONDefault = ErrorResponse
-
-type GetDocumentVectorStatusResponse = DocumentVectorOperationsResponse
-
-type GetDocumentVectorStatusErrorResponse = ErrorResponse
-
-type GetDocumentVectorStatusErrorResponseJSON = ErrorResponse
-
-type GetDocumentVectorStatusErrorResponseJSON429 = ErrorResponse
-
-type GetDocumentVectorStatusErrorResponseJSON503 = ErrorResponse
-
-type GetDocumentVectorStatusErrorResponseJSONDefault = ErrorResponse
 
 type SearchDomainsResponse = DomainSearchHTTPResponse
 
@@ -1100,6 +1138,22 @@ func (g *GetDomainTimelineErrorResponseJSON503) UnmarshalJSON(data []byte) error
 }
 
 type GetDomainTimelineErrorResponseJSONDefault = ErrorResponse
+
+type GetLocalEmbeddingsResponse = LocalEmbeddingsStatus
+
+type GetLocalEmbeddingsErrorResponse = ErrorResponse
+
+type GetLocalEmbeddingsErrorResponseJSON = ErrorResponse
+
+type GetLocalEmbeddingsErrorResponseJSONDefault = ErrorResponse
+
+type EnableLocalEmbeddingsResponse = LocalEmbeddingsStatus
+
+type EnableLocalEmbeddingsErrorResponse = ErrorResponse
+
+type EnableLocalEmbeddingsErrorResponseJSON = ErrorResponse
+
+type EnableLocalEmbeddingsErrorResponseJSONDefault = ErrorResponse
 
 type GetEmbeddingStatusResponse = EmbeddingStatus
 
@@ -1649,6 +1703,12 @@ type GetHealthResponse = HealthResponse
 
 type GetHealthErrorResponse = ErrorResponse
 
+type RefreshIdentityCacheResponse = IdentityLinkResponse
+
+type RefreshIdentityCacheErrorResponse = ErrorResponse
+
+type RefreshIdentityCacheErrorResponseJSON = ErrorResponse
+
 type LinkIdentityParticipantsResponse = IdentityLinkResponse
 
 type LinkIdentityParticipantsErrorResponse struct {
@@ -1817,11 +1877,27 @@ type UnlinkIdentityParticipantsResponse = IdentityLinkResponse
 
 type UnlinkIdentityParticipantsErrorResponse = ErrorResponse
 
+type ImportHexResponse = HexRemoteResult
+
+type ImportHexResponseJSON = HexRemoteResult
+
+type ImportHexErrorResponse = ErrorResponse
+
+type ImportHexRecordingResponse = HexRemoteResult
+
+type ImportHexRecordingErrorResponse = ErrorResponse
+
 type ImportMeetingResponse = MeetingImportResponse
 
 type ImportMeetingResponseJSON = MeetingImportResponse
 
 type ImportMeetingErrorResponse = ErrorResponse
+
+type ImportMessageResponse = MessageImportResponse
+
+type ImportMessageResponseJSON = MessageImportResponse
+
+type ImportMessageErrorResponse = ErrorResponse
 
 type ImportMuesliResponse = MuesliRemoteResult
 
@@ -1973,6 +2049,20 @@ type LinkKataEvidenceErrorResponseJSON503 = ErrorResponse
 
 type LinkKataEvidenceErrorResponseJSONDefault = ErrorResponse
 
+type ListOpenKataIssuesResponse = KataIssueListResponse
+
+type ListOpenKataIssuesErrorResponse = ErrorResponse
+
+type ListOpenKataIssuesErrorResponseJSON = ErrorResponse
+
+type ListOpenKataIssuesErrorResponseJSON404 = ErrorResponse
+
+type ListOpenKataIssuesErrorResponseJSON422 = ErrorResponse
+
+type ListOpenKataIssuesErrorResponseJSON503 = ErrorResponse
+
+type ListOpenKataIssuesErrorResponseJSONDefault = ErrorResponse
+
 type GetKataIntegrationStatusResponse = TaskIntegrationStatusResponse
 
 type GetKataIntegrationStatusErrorResponse = ErrorResponse
@@ -1988,6 +2078,110 @@ type GetTaskIntegrationStatusErrorResponse = ErrorResponse
 type TestTaskIntegrationResponse = TaskIntegrationStatusResponse
 
 type TestTaskIntegrationErrorResponse = ErrorResponse
+
+type ListLoopsResponse = LoopListResponse
+
+type ListLoopsErrorResponse = ErrorResponse
+
+type ListLoopsErrorResponseJSON = ErrorResponse
+
+type ListLoopsErrorResponseJSON403 = ErrorResponse
+
+type ListLoopsErrorResponseJSON500 = ErrorResponse
+
+type ListLoopsErrorResponseJSON503 = ErrorResponse
+
+type ListLoopsErrorResponseJSONDefault = ErrorResponse
+
+type MarkLoopDoneResponse = LoopDecisionResponse
+
+type MarkLoopDoneErrorResponse = ErrorResponse
+
+type MarkLoopDoneErrorResponseJSON = ErrorResponse
+
+type MarkLoopDoneErrorResponseJSON403 = ErrorResponse
+
+type MarkLoopDoneErrorResponseJSON404 = ErrorResponse
+
+type MarkLoopDoneErrorResponseJSON413 = ErrorResponse
+
+type MarkLoopDoneErrorResponseJSON415 = ErrorResponse
+
+type MarkLoopDoneErrorResponseJSON500 = ErrorResponse
+
+type MarkLoopDoneErrorResponseJSON503 = ErrorResponse
+
+type MarkLoopDoneErrorResponseJSONDefault = ErrorResponse
+
+type ReopenLoopResponse = LoopDecisionResponse
+
+type ReopenLoopErrorResponse = ErrorResponse
+
+type ReopenLoopErrorResponseJSON = ErrorResponse
+
+type ReopenLoopErrorResponseJSON403 = ErrorResponse
+
+type ReopenLoopErrorResponseJSON404 = ErrorResponse
+
+type ReopenLoopErrorResponseJSON413 = ErrorResponse
+
+type ReopenLoopErrorResponseJSON415 = ErrorResponse
+
+type ReopenLoopErrorResponseJSON500 = ErrorResponse
+
+type ReopenLoopErrorResponseJSON503 = ErrorResponse
+
+type ReopenLoopErrorResponseJSONDefault = ErrorResponse
+
+type SnoozeLoopResponse = LoopDecisionResponse
+
+type SnoozeLoopErrorResponse = ErrorResponse
+
+type SnoozeLoopErrorResponseJSON = ErrorResponse
+
+type SnoozeLoopErrorResponseJSON403 = ErrorResponse
+
+type SnoozeLoopErrorResponseJSON404 = ErrorResponse
+
+type SnoozeLoopErrorResponseJSON413 = ErrorResponse
+
+type SnoozeLoopErrorResponseJSON415 = ErrorResponse
+
+type SnoozeLoopErrorResponseJSON500 = ErrorResponse
+
+type SnoozeLoopErrorResponseJSON503 = ErrorResponse
+
+type SnoozeLoopErrorResponseJSONDefault = ErrorResponse
+
+type ListMailFilesResponse = MailFilesResponse
+
+type ListMailFilesErrorResponse = ErrorResponse
+
+type ListMailFilesErrorResponseJSON = ErrorResponse
+
+type ListMailFilesErrorResponseJSONDefault = ErrorResponse
+
+type GetMailSignInResponse = MailSignInStatus
+
+type GetMailSignInErrorResponse = ErrorResponse
+
+type GetMailSignInErrorResponseJSON = ErrorResponse
+
+type GetMailSignInErrorResponseJSON500 = ErrorResponse
+
+type GetMailSignInErrorResponseJSONDefault = ErrorResponse
+
+type StartMailSignInResponse = []byte
+
+type StartMailSignInErrorResponse = ErrorResponse
+
+type McpEventsSubscribeResponse = MCPEventsSubscribeResult
+
+type McpEventsSubscribeErrorResponse = ErrorResponse
+
+type McpEventsUnsubscribeResponse = MCPEventsUnsubscribeResult
+
+type McpEventsUnsubscribeErrorResponse = ErrorResponse
 
 type GetMCPCapabilitiesResponse = MCPCapabilities
 
@@ -2061,6 +2255,26 @@ type GetMeetingContextErrorResponseJSON503 = ErrorResponse
 
 type GetMeetingContextErrorResponseJSONDefault = ErrorResponse
 
+type DecideMeetingLinkResponse = MeetingLinkDecisionResult
+
+type DecideMeetingLinkErrorResponse = ErrorResponse
+
+type DecideMeetingLinkErrorResponseJSON = ErrorResponse
+
+type DecideMeetingLinkErrorResponseJSON404 = ErrorResponse
+
+type DecideMeetingLinkErrorResponseJSON409 = ErrorResponse
+
+type DecideMeetingLinkErrorResponseJSON413 = ErrorResponse
+
+type DecideMeetingLinkErrorResponseJSON415 = ErrorResponse
+
+type DecideMeetingLinkErrorResponseJSON500 = ErrorResponse
+
+type DecideMeetingLinkErrorResponseJSON503 = ErrorResponse
+
+type DecideMeetingLinkErrorResponseJSONDefault = ErrorResponse
+
 type GetMeetingMetricsResponse = Metrics
 
 type GetMeetingMetricsErrorResponse = ErrorResponse
@@ -2081,6 +2295,38 @@ type GetMeetingMetricsErrorResponseJSON503 = ErrorResponse
 
 type GetMeetingMetricsErrorResponseJSONDefault = ErrorResponse
 
+type GetMeetingRecordResponse = MeetingRecord
+
+type GetMeetingRecordErrorResponse = ErrorResponse
+
+type GetMeetingRecordErrorResponseJSON = ErrorResponse
+
+type GetMeetingRecordErrorResponseJSON403 = ErrorResponse
+
+type GetMeetingRecordErrorResponseJSON404 = ErrorResponse
+
+type GetMeetingRecordErrorResponseJSON500 = ErrorResponse
+
+type GetMeetingRecordErrorResponseJSON503 = ErrorResponse
+
+type GetMeetingRecordErrorResponseJSONDefault = ErrorResponse
+
+type SuggestMeetingLinksResponse = MeetingSuggestionPage
+
+type SuggestMeetingLinksErrorResponse = ErrorResponse
+
+type SuggestMeetingLinksErrorResponseJSON = ErrorResponse
+
+type SuggestMeetingLinksErrorResponseJSON403 = ErrorResponse
+
+type SuggestMeetingLinksErrorResponseJSON404 = ErrorResponse
+
+type SuggestMeetingLinksErrorResponseJSON500 = ErrorResponse
+
+type SuggestMeetingLinksErrorResponseJSON503 = ErrorResponse
+
+type SuggestMeetingLinksErrorResponseJSONDefault = ErrorResponse
+
 type ListMessagesResponse = MessageListResponse
 
 type ListMessagesErrorResponse = ErrorResponse
@@ -2090,6 +2336,14 @@ type ListChangedMessagesResponse = ChangesResponse
 type ListChangedMessagesErrorResponse = ErrorResponse
 
 type ListChangedMessagesErrorResponseJSON = ErrorResponse
+
+type ListChangedMessagesErrorResponseJSON403 = ErrorResponse
+
+type ListChangedMessagesErrorResponseJSON404 = ErrorResponse
+
+type ListChangedMessagesErrorResponseJSON409 = ErrorResponse
+
+type ListChangedMessagesErrorResponseJSON422 = ErrorResponse
 
 type ListChangedMessagesErrorResponseJSON429 = ErrorResponse
 
@@ -2110,6 +2364,40 @@ type GetGmailIDsByFilterErrorResponse = ErrorResponse
 type GetMessageResponse = MessageDetail
 
 type GetMessageErrorResponse = ErrorResponse
+
+type ArchiveMessageResponse = ArchiveResult
+
+type ArchiveMessageErrorResponse = MessageTagError
+
+type ArchiveMessageErrorResponseJSON = MessageTagError
+
+type ArchiveMessageErrorResponseJSON404 = MessageTagError
+
+type ArchiveMessageErrorResponseJSON409 = MessageTagError
+
+type ArchiveMessageErrorResponseJSON500 = MessageTagError
+
+type ArchiveMessageErrorResponseJSON501 = MessageTagError
+
+type ArchiveMessageErrorResponseJSON502 = MessageTagError
+
+type ArchiveMessageErrorResponseJSON503 = MessageTagError
+
+type ArchiveMessageErrorResponseJSONDefault = ErrorResponse
+
+type GetEmailFamilyResponse = EmailFamily
+
+type GetEmailFamilyErrorResponse = ErrorResponse
+
+type GetEmailFamilyErrorResponseJSON = ErrorResponse
+
+type GetEmailFamilyErrorResponseJSON403 = ErrorResponse
+
+type GetEmailFamilyErrorResponseJSON404 = ErrorResponse
+
+type GetEmailFamilyErrorResponseJSON503 = ErrorResponse
+
+type GetEmailFamilyErrorResponseJSONDefault = ErrorResponse
 
 type GetMessageInlinePartResponse = runtime.File
 
@@ -2711,6 +2999,48 @@ type FindContactCandidatesErrorResponseJSON503 = ErrorResponse
 
 type FindContactCandidatesErrorResponseJSONDefault = ErrorResponse
 
+type CreateStandalonePersonResponse = Person
+
+type CreateStandalonePersonResponseJSON = Person
+
+type CreateStandalonePersonErrorResponse = ErrorResponse
+
+type CreateStandalonePersonErrorResponseJSON = PersonCreateErrorResponse
+
+type CreateStandalonePersonErrorResponseJSON503 = ErrorResponse
+
+type CreateStandalonePersonErrorResponseJSONDefault = ErrorResponse
+
+type GetDeliveryPolicyResponse = DeliveryPolicyState
+
+type GetDeliveryPolicyErrorResponse = ErrorResponse
+
+type GetDeliveryPolicyErrorResponseJSON = ErrorResponse
+
+type GetDeliveryPolicyErrorResponseJSON403 = ErrorResponse
+
+type GetDeliveryPolicyErrorResponseJSON404 = ErrorResponse
+
+type GetDeliveryPolicyErrorResponseJSON503 = ErrorResponse
+
+type GetDeliveryPolicyErrorResponseJSONDefault = ErrorResponse
+
+type WriteDeliveryPolicyResponse = DeliveryPolicyReceipt
+
+type WriteDeliveryPolicyErrorResponse = ErrorResponse
+
+type WriteDeliveryPolicyErrorResponseJSON = ErrorResponse
+
+type WriteDeliveryPolicyErrorResponseJSON403 = ErrorResponse
+
+type WriteDeliveryPolicyErrorResponseJSON404 = ErrorResponse
+
+type WriteDeliveryPolicyErrorResponseJSON409 = ErrorResponse
+
+type WriteDeliveryPolicyErrorResponseJSON503 = ErrorResponse
+
+type WriteDeliveryPolicyErrorResponseJSONDefault = ErrorResponse
+
 type ListDirectoryPeopleResponse = DirectoryPeopleResponse
 
 type ListDirectoryPeopleErrorResponse = ErrorResponse
@@ -2943,6 +3273,8 @@ type RejectPersonBriefErrorResponse = ErrorResponse
 
 type RejectPersonBriefErrorResponseJSON = ErrorResponse
 
+type RejectPersonBriefErrorResponseJSON409 = ErrorResponse
+
 type RejectPersonBriefErrorResponseJSON503 = ErrorResponse
 
 type RejectPersonBriefErrorResponseJSONDefault = ErrorResponse
@@ -3076,6 +3408,16 @@ type SetPersonFactPinErrorResponseJSON409 = ErrorResponse
 type SetPersonFactPinErrorResponseJSON503 = ErrorResponse
 
 type SetPersonFactPinErrorResponseJSONDefault = ErrorResponse
+
+type GetPersonFactSummaryResponse = FactSummary
+
+type GetPersonFactSummaryErrorResponse = ErrorResponse
+
+type GetPersonFactSummaryErrorResponseJSON = ErrorResponse
+
+type GetPersonFactSummaryErrorResponseJSON503 = ErrorResponse
+
+type GetPersonFactSummaryErrorResponseJSONDefault = ErrorResponse
 
 type SearchPersonFilesResponse = PersonFileSearchHTTPResponse
 
@@ -3298,6 +3640,22 @@ type SetPersonTrackingErrorResponseJSON = ErrorResponse
 type SetPersonTrackingErrorResponseJSON503 = ErrorResponse
 
 type SetPersonTrackingErrorResponseJSONDefault = ErrorResponse
+
+type GetPersonCardResponse = PersonCardResult
+
+type GetPersonCardErrorResponse = ErrorResponse
+
+type GetPersonCardErrorResponseJSON = ErrorResponse
+
+type GetPersonCardErrorResponseJSON403 = ErrorResponse
+
+type GetPersonCardErrorResponseJSON404 = ErrorResponse
+
+type GetPersonCardErrorResponseJSON500 = ErrorResponse
+
+type GetPersonCardErrorResponseJSON503 = ErrorResponse
+
+type GetPersonCardErrorResponseJSONDefault = ErrorResponse
 
 type ListPersonFactTargetsResponse = Catalog
 
@@ -3743,7 +4101,9 @@ func (s *SearchMessagesResponse) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-type SearchMessagesErrorResponse = ErrorResponse
+type SearchMessagesErrorResponse = SearchErrorResponse
+
+type SearchMessagesErrorResponseJSON = ErrorResponse
 
 type SearchVisualAttachmentsResponse = SearchResponse
 
@@ -3815,7 +4175,9 @@ type FastSearchErrorResponse = ErrorResponse
 
 type FindSimilarMessagesResponse = SimilarSearchResponse
 
-type FindSimilarMessagesErrorResponse = ErrorResponse
+type FindSimilarMessagesErrorResponse = SearchErrorResponse
+
+type FindSimilarMessagesErrorResponseJSON = ErrorResponse
 
 type GetSettingsResponse = SettingsResponse
 
@@ -4129,6 +4491,38 @@ type ListSourceIdentitiesResponse = SourceIdentitiesResponse
 
 type ListSourceIdentitiesErrorResponse = ErrorResponse
 
+type GetSourceSyncSettingsResponse = MailSyncSettings
+
+type GetSourceSyncSettingsErrorResponse = ErrorResponse
+
+type GetSourceSyncSettingsErrorResponseJSON = ErrorResponse
+
+type GetSourceSyncSettingsErrorResponseJSON409 = ErrorResponse
+
+type GetSourceSyncSettingsErrorResponseJSON412 = ErrorResponse
+
+type GetSourceSyncSettingsErrorResponseJSON422 = ErrorResponse
+
+type GetSourceSyncSettingsErrorResponseJSON428 = ErrorResponse
+
+type GetSourceSyncSettingsErrorResponseJSONDefault = ErrorResponse
+
+type PutSourceSyncSettingsResponse = MailSyncSettings
+
+type PutSourceSyncSettingsErrorResponse = ErrorResponse
+
+type PutSourceSyncSettingsErrorResponseJSON = ErrorResponse
+
+type PutSourceSyncSettingsErrorResponseJSON409 = ErrorResponse
+
+type PutSourceSyncSettingsErrorResponseJSON412 = ErrorResponse
+
+type PutSourceSyncSettingsErrorResponseJSON422 = ErrorResponse
+
+type PutSourceSyncSettingsErrorResponseJSON428 = ErrorResponse
+
+type PutSourceSyncSettingsErrorResponseJSONDefault = ErrorResponse
+
 type GetStatsResponse = StatsResponse
 
 type GetStatsErrorResponse = ErrorResponse
@@ -4140,6 +4534,18 @@ type GetTotalStatsErrorResponse = ErrorResponse
 type TriggerSyncResponseJSON = TriggerSyncResponse
 
 type TriggerSyncErrorResponse = ErrorResponse
+
+type ListTelegramChatsResponse = TelegramChatsResponse
+
+type ListTelegramChatsErrorResponse = ErrorResponse
+
+type ListTelegramChatsErrorResponseJSON = ErrorResponse
+
+type RefreshTelegramChatsResponse = TelegramChatsResponse
+
+type RefreshTelegramChatsErrorResponse = ErrorResponse
+
+type RefreshTelegramChatsErrorResponseJSON = ErrorResponse
 
 type CaptureTelemetryEventResponse = TelemetryEventResponse
 
@@ -4162,6 +4568,22 @@ type SearchTextMessagesErrorResponse = ErrorResponse
 type GetTextStatsResponse = TotalStatsResponse
 
 type GetTextStatsErrorResponse = ErrorResponse
+
+type GetTimelineResponse = TimelineResult
+
+type GetTimelineErrorResponse = ErrorResponse
+
+type GetTimelineErrorResponseJSON = ErrorResponse
+
+type GetTimelineErrorResponseJSON403 = ErrorResponse
+
+type GetTimelineErrorResponseJSON409 = TimelineAmbiguityResponse
+
+type GetTimelineErrorResponseJSON500 = ErrorResponse
+
+type GetTimelineErrorResponseJSON503 = ErrorResponse
+
+type GetTimelineErrorResponseJSONDefault = ErrorResponse
 
 type ListUsersResponse = UserListResponse
 
@@ -4304,6 +4726,7 @@ type GetAttachmentContentResp struct {
 	StatusCode   int
 	JSON400      *GetAttachmentContentErrorResponse
 	JSON401      *GetAttachmentContentErrorResponseJSON
+	JSON403      *GetAttachmentContentErrorResponseJSON403
 	JSON404      *GetAttachmentContentErrorResponseJSON404
 	JSON500      *GetAttachmentContentErrorResponseJSON500
 	JSON503      *GetAttachmentContentErrorResponseJSON503
@@ -4617,6 +5040,64 @@ type CompleteGoogleCardDAVAuthorizationResp struct {
 	JSONDefault  *CompleteGoogleCardDAVAuthorizationErrorResponseJSONDefault
 }
 
+type StartGoogleCardDAVSignInResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSONDefault  *StartGoogleCardDAVSignInErrorResponse
+}
+
+type BeginMicrosoftCardDAVAuthorizationResp503Headers struct {
+	RetryAfter string `header:"Retry-After"`
+}
+
+type BeginMicrosoftCardDAVAuthorizationResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *BeginMicrosoftCardDAVAuthorizationResponse
+	JSON400      *BeginMicrosoftCardDAVAuthorizationErrorResponse
+	JSON503      *BeginMicrosoftCardDAVAuthorizationErrorResponseJSON
+	Headers503   *BeginMicrosoftCardDAVAuthorizationResp503Headers
+	JSONDefault  *BeginMicrosoftCardDAVAuthorizationErrorResponseJSONDefault
+}
+
+type CancelMicrosoftCardDAVAuthorizationResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *CancelMicrosoftCardDAVAuthorizationResponse
+	JSON404      *CancelMicrosoftCardDAVAuthorizationErrorResponse
+	JSON503      *CancelMicrosoftCardDAVAuthorizationErrorResponseJSON
+	JSONDefault  *CancelMicrosoftCardDAVAuthorizationErrorResponseJSONDefault
+}
+
+type GetMicrosoftCardDAVAuthorizationResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *GetMicrosoftCardDAVAuthorizationResponse
+	JSON404      *GetMicrosoftCardDAVAuthorizationErrorResponse
+	JSON503      *GetMicrosoftCardDAVAuthorizationErrorResponseJSON
+	JSONDefault  *GetMicrosoftCardDAVAuthorizationErrorResponseJSONDefault
+}
+
+type ReconcileCardDAVParticipantBindingsResp503Headers struct {
+	RetryAfter string `header:"Retry-After"`
+}
+
+type ReconcileCardDAVParticipantBindingsResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ReconcileCardDAVParticipantBindingsResponse
+	JSON400      *ReconcileCardDAVParticipantBindingsErrorResponse
+	JSON500      *ReconcileCardDAVParticipantBindingsErrorResponseJSON
+	JSON503      *ReconcileCardDAVParticipantBindingsErrorResponseJSON503
+	Headers503   *ReconcileCardDAVParticipantBindingsResp503Headers
+	JSONDefault  *ReconcileCardDAVParticipantBindingsErrorResponseJSONDefault
+}
+
 type UnpublishCardDAVPersonResp503Headers struct {
 	RetryAfter string `header:"Retry-After"`
 }
@@ -4805,6 +5286,7 @@ type GetCLIAttachmentResp struct {
 	StatusCode   int
 	JSON400      *GetCLIAttachmentErrorResponse
 	JSON401      *GetCLIAttachmentErrorResponseJSON
+	JSON403      *GetCLIAttachmentErrorResponseJSON403
 	JSON404      *GetCLIAttachmentErrorResponseJSON404
 	JSON413      *GetCLIAttachmentErrorResponseJSON413
 	JSON500      *GetCLIAttachmentErrorResponseJSON500
@@ -4833,6 +5315,14 @@ type GetCLICollectionResp struct {
 	StatusCode   int
 	JSON200      *GetCLICollectionResponse
 	JSONDefault  *GetCLICollectionErrorResponse
+}
+
+type GetCLICollectionMembersResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *GetCLICollectionMembersResponse
+	JSONDefault  *GetCLICollectionMembersErrorResponse
 }
 
 type ListCLICollectionsResp struct {
@@ -4939,6 +5429,30 @@ type CreateCLIDeletionManifestResp struct {
 	StatusCode   int
 	JSON200      *CreateCLIDeletionManifestResponse
 	JSONDefault  *CreateCLIDeletionManifestErrorResponse
+}
+
+type ExecuteCLIDeletionPurgeResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ExecuteCLIDeletionPurgeResponse
+	JSON400      *ExecuteCLIDeletionPurgeErrorResponse
+	JSON409      *ExecuteCLIDeletionPurgeErrorResponseJSON
+	JSON422      *ExecuteCLIDeletionPurgeErrorResponseJSON422
+	JSON500      *ExecuteCLIDeletionPurgeErrorResponseJSON500
+	JSON503      *ExecuteCLIDeletionPurgeErrorResponseJSON503
+}
+
+type PlanCLIDeletionPurgeResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *PlanCLIDeletionPurgeResponse
+	JSON400      *PlanCLIDeletionPurgeErrorResponse
+	JSON409      *PlanCLIDeletionPurgeErrorResponseJSON
+	JSON422      *PlanCLIDeletionPurgeErrorResponseJSON422
+	JSON500      *PlanCLIDeletionPurgeErrorResponseJSON500
+	JSON503      *PlanCLIDeletionPurgeErrorResponseJSON503
 }
 
 type PlanCLIEmbeddingsResp struct {
@@ -5057,6 +5571,19 @@ type GetCLIMessageThreadResp struct {
 	JSONDefault  *GetCLIMessageThreadErrorResponseJSONDefault
 }
 
+type ExportCLIMessagesResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON400      *ExportCLIMessagesErrorResponse
+	JSON401      *ExportCLIMessagesErrorResponseJSON
+	JSON403      *ExportCLIMessagesErrorResponseJSON403
+	JSON404      *ExportCLIMessagesErrorResponseJSON404
+	JSON500      *ExportCLIMessagesErrorResponseJSON500
+	JSON503      *ExportCLIMessagesErrorResponseJSON503
+	JSONDefault  *ExportCLIMessagesErrorResponseJSONDefault
+}
+
 type RebuildCLIFTSResp struct {
 	HTTPResponse *http.Response
 	Body         []byte
@@ -5083,6 +5610,14 @@ type RunCLIResp struct {
 	Body         []byte
 	StatusCode   int
 	JSONDefault  *RunCLIErrorResponse
+}
+
+type CancelCLIRunResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON202      *CancelCLIRunResponse
+	JSONDefault  *CancelCLIRunErrorResponse
 }
 
 type SearchCLIResp struct {
@@ -5169,6 +5704,12 @@ type GetConversationResp struct {
 	StatusCode   int
 	JSON200      *GetConversationResponse
 	JSONDefault  *GetConversationErrorResponse
+}
+
+type RestartDaemonResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
 }
 
 type DeleteDayEntryResp struct {
@@ -5258,56 +5799,6 @@ type GetDeletionResp struct {
 	JSONDefault  *GetDeletionErrorResponse
 }
 
-type SearchDocumentsResp struct {
-	HTTPResponse *http.Response
-	Body         []byte
-	StatusCode   int
-	JSON200      *SearchDocumentsResponse
-	JSON400      *SearchDocumentsErrorResponse
-	JSON403      *SearchDocumentsErrorResponseJSON
-	JSON404      *SearchDocumentsErrorResponseJSON404
-	JSON409      *SearchDocumentsErrorResponseJSON409
-	JSON429      *SearchDocumentsErrorResponseJSON429
-	JSON503      *SearchDocumentsErrorResponseJSON503
-	JSONDefault  *SearchDocumentsErrorResponseJSONDefault
-}
-
-type GetDocumentIndexStatusResp struct {
-	HTTPResponse *http.Response
-	Body         []byte
-	StatusCode   int
-	JSON200      *GetDocumentIndexStatusResponse
-	JSON400      *GetDocumentIndexStatusErrorResponse
-	JSON403      *GetDocumentIndexStatusErrorResponseJSON
-	JSON429      *GetDocumentIndexStatusErrorResponseJSON429
-	JSON503      *GetDocumentIndexStatusErrorResponseJSON503
-	JSONDefault  *GetDocumentIndexStatusErrorResponseJSONDefault
-}
-
-type GetCurrentDocumentIndexStatusResp struct {
-	HTTPResponse *http.Response
-	Body         []byte
-	StatusCode   int
-	JSON200      *GetCurrentDocumentIndexStatusResponse
-	JSON400      *GetCurrentDocumentIndexStatusErrorResponse
-	JSON403      *GetCurrentDocumentIndexStatusErrorResponseJSON
-	JSON429      *GetCurrentDocumentIndexStatusErrorResponseJSON429
-	JSON503      *GetCurrentDocumentIndexStatusErrorResponseJSON503
-	JSONDefault  *GetCurrentDocumentIndexStatusErrorResponseJSONDefault
-}
-
-type GetDocumentVectorStatusResp struct {
-	HTTPResponse *http.Response
-	Body         []byte
-	StatusCode   int
-	JSON200      *GetDocumentVectorStatusResponse
-	JSON400      *GetDocumentVectorStatusErrorResponse
-	JSON403      *GetDocumentVectorStatusErrorResponseJSON
-	JSON429      *GetDocumentVectorStatusErrorResponseJSON429
-	JSON503      *GetDocumentVectorStatusErrorResponseJSON503
-	JSONDefault  *GetDocumentVectorStatusErrorResponseJSONDefault
-}
-
 type SearchDomainsResp struct {
 	HTTPResponse *http.Response
 	Body         []byte
@@ -5359,6 +5850,26 @@ type GetDomainTimelineResp struct {
 	JSON409      *GetDomainTimelineErrorResponseJSON
 	JSON503      *GetDomainTimelineErrorResponseJSON503
 	JSONDefault  *GetDomainTimelineErrorResponseJSONDefault
+}
+
+type GetLocalEmbeddingsResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *GetLocalEmbeddingsResponse
+	JSON401      *GetLocalEmbeddingsErrorResponse
+	JSON503      *GetLocalEmbeddingsErrorResponseJSON
+	JSONDefault  *GetLocalEmbeddingsErrorResponseJSONDefault
+}
+
+type EnableLocalEmbeddingsResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON202      *EnableLocalEmbeddingsResponse
+	JSON401      *EnableLocalEmbeddingsErrorResponse
+	JSON503      *EnableLocalEmbeddingsErrorResponseJSON
+	JSONDefault  *EnableLocalEmbeddingsErrorResponseJSONDefault
 }
 
 type GetEmbeddingStatusResp struct {
@@ -5641,6 +6152,15 @@ type GetHealthResp struct {
 	JSONDefault  *GetHealthErrorResponse
 }
 
+type RefreshIdentityCacheResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *RefreshIdentityCacheResponse
+	JSON503      *RefreshIdentityCacheErrorResponse
+	JSONDefault  *RefreshIdentityCacheErrorResponseJSON
+}
+
 type LinkIdentityParticipantsResp struct {
 	HTTPResponse *http.Response
 	Body         []byte
@@ -5753,6 +6273,23 @@ type UnlinkIdentityParticipantsResp struct {
 	JSONDefault  *UnlinkIdentityParticipantsErrorResponse
 }
 
+type ImportHexResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ImportHexResponse
+	JSON201      *ImportHexResponseJSON
+	JSONDefault  *ImportHexErrorResponse
+}
+
+type ImportHexRecordingResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ImportHexRecordingResponse
+	JSONDefault  *ImportHexRecordingErrorResponse
+}
+
 type ImportMeetingResp struct {
 	HTTPResponse *http.Response
 	Body         []byte
@@ -5760,6 +6297,15 @@ type ImportMeetingResp struct {
 	JSON200      *ImportMeetingResponse
 	JSON201      *ImportMeetingResponseJSON
 	JSONDefault  *ImportMeetingErrorResponse
+}
+
+type ImportMessageResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ImportMessageResponse
+	JSON201      *ImportMessageResponseJSON
+	JSONDefault  *ImportMessageErrorResponse
 }
 
 type ImportMuesliResp struct {
@@ -5915,6 +6461,19 @@ type LinkKataEvidenceResp struct {
 	JSONDefault  *LinkKataEvidenceErrorResponseJSONDefault
 }
 
+type ListOpenKataIssuesResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ListOpenKataIssuesResponse
+	JSON400      *ListOpenKataIssuesErrorResponse
+	JSON401      *ListOpenKataIssuesErrorResponseJSON
+	JSON404      *ListOpenKataIssuesErrorResponseJSON404
+	JSON422      *ListOpenKataIssuesErrorResponseJSON422
+	JSON503      *ListOpenKataIssuesErrorResponseJSON503
+	JSONDefault  *ListOpenKataIssuesErrorResponseJSONDefault
+}
+
 type GetKataIntegrationStatusResp struct {
 	HTTPResponse *http.Response
 	Body         []byte
@@ -5945,6 +6504,126 @@ type TestTaskIntegrationResp struct {
 	StatusCode   int
 	JSON200      *TestTaskIntegrationResponse
 	JSONDefault  *TestTaskIntegrationErrorResponse
+}
+
+type ListLoopsResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ListLoopsResponse
+	JSON400      *ListLoopsErrorResponse
+	JSON401      *ListLoopsErrorResponseJSON
+	JSON403      *ListLoopsErrorResponseJSON403
+	JSON500      *ListLoopsErrorResponseJSON500
+	JSON503      *ListLoopsErrorResponseJSON503
+	JSONDefault  *ListLoopsErrorResponseJSONDefault
+}
+
+type MarkLoopDoneResp503Headers struct {
+	RetryAfter string `header:"Retry-After"`
+}
+
+type MarkLoopDoneResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *MarkLoopDoneResponse
+	JSON400      *MarkLoopDoneErrorResponse
+	JSON401      *MarkLoopDoneErrorResponseJSON
+	JSON403      *MarkLoopDoneErrorResponseJSON403
+	JSON404      *MarkLoopDoneErrorResponseJSON404
+	JSON413      *MarkLoopDoneErrorResponseJSON413
+	JSON415      *MarkLoopDoneErrorResponseJSON415
+	JSON500      *MarkLoopDoneErrorResponseJSON500
+	JSON503      *MarkLoopDoneErrorResponseJSON503
+	Headers503   *MarkLoopDoneResp503Headers
+	JSONDefault  *MarkLoopDoneErrorResponseJSONDefault
+}
+
+type ReopenLoopResp503Headers struct {
+	RetryAfter string `header:"Retry-After"`
+}
+
+type ReopenLoopResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ReopenLoopResponse
+	JSON400      *ReopenLoopErrorResponse
+	JSON401      *ReopenLoopErrorResponseJSON
+	JSON403      *ReopenLoopErrorResponseJSON403
+	JSON404      *ReopenLoopErrorResponseJSON404
+	JSON413      *ReopenLoopErrorResponseJSON413
+	JSON415      *ReopenLoopErrorResponseJSON415
+	JSON500      *ReopenLoopErrorResponseJSON500
+	JSON503      *ReopenLoopErrorResponseJSON503
+	Headers503   *ReopenLoopResp503Headers
+	JSONDefault  *ReopenLoopErrorResponseJSONDefault
+}
+
+type SnoozeLoopResp503Headers struct {
+	RetryAfter string `header:"Retry-After"`
+}
+
+type SnoozeLoopResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *SnoozeLoopResponse
+	JSON400      *SnoozeLoopErrorResponse
+	JSON401      *SnoozeLoopErrorResponseJSON
+	JSON403      *SnoozeLoopErrorResponseJSON403
+	JSON404      *SnoozeLoopErrorResponseJSON404
+	JSON413      *SnoozeLoopErrorResponseJSON413
+	JSON415      *SnoozeLoopErrorResponseJSON415
+	JSON500      *SnoozeLoopErrorResponseJSON500
+	JSON503      *SnoozeLoopErrorResponseJSON503
+	Headers503   *SnoozeLoopResp503Headers
+	JSONDefault  *SnoozeLoopErrorResponseJSONDefault
+}
+
+type ListMailFilesResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ListMailFilesResponse
+	JSON401      *ListMailFilesErrorResponse
+	JSON500      *ListMailFilesErrorResponseJSON
+	JSONDefault  *ListMailFilesErrorResponseJSONDefault
+}
+
+type GetMailSignInResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *GetMailSignInResponse
+	JSON400      *GetMailSignInErrorResponse
+	JSON401      *GetMailSignInErrorResponseJSON
+	JSON500      *GetMailSignInErrorResponseJSON500
+	JSONDefault  *GetMailSignInErrorResponseJSONDefault
+}
+
+type StartMailSignInResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSONDefault  *StartMailSignInErrorResponse
+}
+
+type McpEventsSubscribeResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *McpEventsSubscribeResponse
+	JSONDefault  *McpEventsSubscribeErrorResponse
+}
+
+type McpEventsUnsubscribeResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *McpEventsUnsubscribeResponse
+	JSONDefault  *McpEventsUnsubscribeErrorResponse
 }
 
 type GetMCPCapabilitiesResp struct {
@@ -6019,6 +6698,22 @@ type GetMeetingContextResp struct {
 	JSONDefault  *GetMeetingContextErrorResponseJSONDefault
 }
 
+type DecideMeetingLinkResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *DecideMeetingLinkResponse
+	JSON400      *DecideMeetingLinkErrorResponse
+	JSON401      *DecideMeetingLinkErrorResponseJSON
+	JSON404      *DecideMeetingLinkErrorResponseJSON404
+	JSON409      *DecideMeetingLinkErrorResponseJSON409
+	JSON413      *DecideMeetingLinkErrorResponseJSON413
+	JSON415      *DecideMeetingLinkErrorResponseJSON415
+	JSON500      *DecideMeetingLinkErrorResponseJSON500
+	JSON503      *DecideMeetingLinkErrorResponseJSON503
+	JSONDefault  *DecideMeetingLinkErrorResponseJSONDefault
+}
+
 type GetMeetingMetricsResp struct {
 	HTTPResponse *http.Response
 	Body         []byte
@@ -6033,6 +6728,34 @@ type GetMeetingMetricsResp struct {
 	JSON500      *GetMeetingMetricsErrorResponseJSON500
 	JSON503      *GetMeetingMetricsErrorResponseJSON503
 	JSONDefault  *GetMeetingMetricsErrorResponseJSONDefault
+}
+
+type GetMeetingRecordResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *GetMeetingRecordResponse
+	JSON400      *GetMeetingRecordErrorResponse
+	JSON401      *GetMeetingRecordErrorResponseJSON
+	JSON403      *GetMeetingRecordErrorResponseJSON403
+	JSON404      *GetMeetingRecordErrorResponseJSON404
+	JSON500      *GetMeetingRecordErrorResponseJSON500
+	JSON503      *GetMeetingRecordErrorResponseJSON503
+	JSONDefault  *GetMeetingRecordErrorResponseJSONDefault
+}
+
+type SuggestMeetingLinksResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *SuggestMeetingLinksResponse
+	JSON400      *SuggestMeetingLinksErrorResponse
+	JSON401      *SuggestMeetingLinksErrorResponseJSON
+	JSON403      *SuggestMeetingLinksErrorResponseJSON403
+	JSON404      *SuggestMeetingLinksErrorResponseJSON404
+	JSON500      *SuggestMeetingLinksErrorResponseJSON500
+	JSON503      *SuggestMeetingLinksErrorResponseJSON503
+	JSONDefault  *SuggestMeetingLinksErrorResponseJSONDefault
 }
 
 type ListMessagesResp struct {
@@ -6050,6 +6773,10 @@ type ListChangedMessagesResp struct {
 	JSON200      *ListChangedMessagesResponse
 	JSON400      *ListChangedMessagesErrorResponse
 	JSON401      *ListChangedMessagesErrorResponseJSON
+	JSON403      *ListChangedMessagesErrorResponseJSON403
+	JSON404      *ListChangedMessagesErrorResponseJSON404
+	JSON409      *ListChangedMessagesErrorResponseJSON409
+	JSON422      *ListChangedMessagesErrorResponseJSON422
 	JSON429      *ListChangedMessagesErrorResponseJSON429
 	JSON500      *ListChangedMessagesErrorResponseJSON500
 	JSON503      *ListChangedMessagesErrorResponseJSON503
@@ -6078,6 +6805,35 @@ type GetMessageResp struct {
 	StatusCode   int
 	JSON200      *GetMessageResponse
 	JSONDefault  *GetMessageErrorResponse
+}
+
+type ArchiveMessageResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ArchiveMessageResponse
+	JSON400      *ArchiveMessageErrorResponse
+	JSON403      *ArchiveMessageErrorResponseJSON
+	JSON404      *ArchiveMessageErrorResponseJSON404
+	JSON409      *ArchiveMessageErrorResponseJSON409
+	JSON500      *ArchiveMessageErrorResponseJSON500
+	JSON501      *ArchiveMessageErrorResponseJSON501
+	JSON502      *ArchiveMessageErrorResponseJSON502
+	JSON503      *ArchiveMessageErrorResponseJSON503
+	JSONDefault  *ArchiveMessageErrorResponseJSONDefault
+}
+
+type GetEmailFamilyResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *GetEmailFamilyResponse
+	JSON400      *GetEmailFamilyErrorResponse
+	JSON401      *GetEmailFamilyErrorResponseJSON
+	JSON403      *GetEmailFamilyErrorResponseJSON403
+	JSON404      *GetEmailFamilyErrorResponseJSON404
+	JSON503      *GetEmailFamilyErrorResponseJSON503
+	JSONDefault  *GetEmailFamilyErrorResponseJSONDefault
 }
 
 type GetMessageInlinePartResp struct {
@@ -6541,6 +7297,55 @@ type FindContactCandidatesResp struct {
 	JSONDefault  *FindContactCandidatesErrorResponseJSONDefault
 }
 
+type CreateStandalonePersonResp200Headers struct {
+	ETag string `header:"ETag"`
+}
+
+type CreateStandalonePersonResp201Headers struct {
+	ETag string `header:"ETag"`
+}
+
+type CreateStandalonePersonResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *CreateStandalonePersonResponse
+	Headers200   *CreateStandalonePersonResp200Headers
+	JSON201      *CreateStandalonePersonResponseJSON
+	Headers201   *CreateStandalonePersonResp201Headers
+	JSON400      *CreateStandalonePersonErrorResponse
+	JSON409      *CreateStandalonePersonErrorResponseJSON
+	JSON503      *CreateStandalonePersonErrorResponseJSON503
+	JSONDefault  *CreateStandalonePersonErrorResponseJSONDefault
+}
+
+type GetDeliveryPolicyResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *GetDeliveryPolicyResponse
+	JSON400      *GetDeliveryPolicyErrorResponse
+	JSON401      *GetDeliveryPolicyErrorResponseJSON
+	JSON403      *GetDeliveryPolicyErrorResponseJSON403
+	JSON404      *GetDeliveryPolicyErrorResponseJSON404
+	JSON503      *GetDeliveryPolicyErrorResponseJSON503
+	JSONDefault  *GetDeliveryPolicyErrorResponseJSONDefault
+}
+
+type WriteDeliveryPolicyResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *WriteDeliveryPolicyResponse
+	JSON400      *WriteDeliveryPolicyErrorResponse
+	JSON401      *WriteDeliveryPolicyErrorResponseJSON
+	JSON403      *WriteDeliveryPolicyErrorResponseJSON403
+	JSON404      *WriteDeliveryPolicyErrorResponseJSON404
+	JSON409      *WriteDeliveryPolicyErrorResponseJSON409
+	JSON503      *WriteDeliveryPolicyErrorResponseJSON503
+	JSONDefault  *WriteDeliveryPolicyErrorResponseJSONDefault
+}
+
 type ListDirectoryPeopleResp struct {
 	HTTPResponse *http.Response
 	Body         []byte
@@ -6785,6 +7590,7 @@ type RejectPersonBriefResp struct {
 	JSON200      *RejectPersonBriefResponse
 	JSON400      *RejectPersonBriefErrorResponse
 	JSON404      *RejectPersonBriefErrorResponseJSON
+	JSON409      *RejectPersonBriefErrorResponseJSON409
 	JSON503      *RejectPersonBriefErrorResponseJSON503
 	JSONDefault  *RejectPersonBriefErrorResponseJSONDefault
 }
@@ -6918,6 +7724,17 @@ type SetPersonFactPinResp struct {
 	JSON409      *SetPersonFactPinErrorResponseJSON409
 	JSON503      *SetPersonFactPinErrorResponseJSON503
 	JSONDefault  *SetPersonFactPinErrorResponseJSONDefault
+}
+
+type GetPersonFactSummaryResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *GetPersonFactSummaryResponse
+	JSON400      *GetPersonFactSummaryErrorResponse
+	JSON404      *GetPersonFactSummaryErrorResponseJSON
+	JSON503      *GetPersonFactSummaryErrorResponseJSON503
+	JSONDefault  *GetPersonFactSummaryErrorResponseJSONDefault
 }
 
 type SearchPersonFilesResp struct {
@@ -7127,6 +7944,20 @@ type SetPersonTrackingResp struct {
 	JSON404      *SetPersonTrackingErrorResponseJSON
 	JSON503      *SetPersonTrackingErrorResponseJSON503
 	JSONDefault  *SetPersonTrackingErrorResponseJSONDefault
+}
+
+type GetPersonCardResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *GetPersonCardResponse
+	JSON400      *GetPersonCardErrorResponse
+	JSON401      *GetPersonCardErrorResponseJSON
+	JSON403      *GetPersonCardErrorResponseJSON403
+	JSON404      *GetPersonCardErrorResponseJSON404
+	JSON500      *GetPersonCardErrorResponseJSON500
+	JSON503      *GetPersonCardErrorResponseJSON503
+	JSONDefault  *GetPersonCardErrorResponseJSONDefault
 }
 
 type ListPersonFactTargetsResp struct {
@@ -7478,7 +8309,8 @@ type SearchMessagesResp struct {
 	Body         []byte
 	StatusCode   int
 	JSON200      *SearchMessagesResponse
-	JSONDefault  *SearchMessagesErrorResponse
+	JSON503      *SearchMessagesErrorResponse
+	JSONDefault  *SearchMessagesErrorResponseJSON
 }
 
 type SearchVisualAttachmentsResp struct {
@@ -7532,7 +8364,8 @@ type FindSimilarMessagesResp struct {
 	Body         []byte
 	StatusCode   int
 	JSON200      *FindSimilarMessagesResponse
-	JSONDefault  *FindSimilarMessagesErrorResponse
+	JSON503      *FindSimilarMessagesErrorResponse
+	JSONDefault  *FindSimilarMessagesErrorResponseJSON
 }
 
 type GetSettingsResp200Headers struct {
@@ -7892,12 +8725,56 @@ type ListSourceStatusResp struct {
 	JSONDefault  *ListSourceStatusErrorResponse
 }
 
+type RepairAccountAttributionResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+}
+
 type ListSourceIdentitiesResp struct {
 	HTTPResponse *http.Response
 	Body         []byte
 	StatusCode   int
 	JSON200      *ListSourceIdentitiesResponse
 	JSONDefault  *ListSourceIdentitiesErrorResponse
+}
+
+type GetSourceSyncSettingsResp200Headers struct {
+	ETag string `header:"ETag"`
+}
+
+type GetSourceSyncSettingsResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *GetSourceSyncSettingsResponse
+	Headers200   *GetSourceSyncSettingsResp200Headers
+	JSON400      *GetSourceSyncSettingsErrorResponse
+	JSON404      *GetSourceSyncSettingsErrorResponseJSON
+	JSON409      *GetSourceSyncSettingsErrorResponseJSON409
+	JSON412      *GetSourceSyncSettingsErrorResponseJSON412
+	JSON422      *GetSourceSyncSettingsErrorResponseJSON422
+	JSON428      *GetSourceSyncSettingsErrorResponseJSON428
+	JSONDefault  *GetSourceSyncSettingsErrorResponseJSONDefault
+}
+
+type PutSourceSyncSettingsResp200Headers struct {
+	ETag string `header:"ETag"`
+}
+
+type PutSourceSyncSettingsResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *PutSourceSyncSettingsResponse
+	Headers200   *PutSourceSyncSettingsResp200Headers
+	JSON400      *PutSourceSyncSettingsErrorResponse
+	JSON404      *PutSourceSyncSettingsErrorResponseJSON
+	JSON409      *PutSourceSyncSettingsErrorResponseJSON409
+	JSON412      *PutSourceSyncSettingsErrorResponseJSON412
+	JSON422      *PutSourceSyncSettingsErrorResponseJSON422
+	JSON428      *PutSourceSyncSettingsErrorResponseJSON428
+	JSONDefault  *PutSourceSyncSettingsErrorResponseJSONDefault
 }
 
 type GetStatsResp struct {
@@ -7922,6 +8799,24 @@ type TriggerSyncResp struct {
 	StatusCode   int
 	JSON202      *TriggerSyncResponseJSON
 	JSONDefault  *TriggerSyncErrorResponse
+}
+
+type ListTelegramChatsResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ListTelegramChatsResponse
+	JSON503      *ListTelegramChatsErrorResponse
+	JSONDefault  *ListTelegramChatsErrorResponseJSON
+}
+
+type RefreshTelegramChatsResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *RefreshTelegramChatsResponse
+	JSON503      *RefreshTelegramChatsErrorResponse
+	JSONDefault  *RefreshTelegramChatsErrorResponseJSON
 }
 
 type CaptureTelemetryEventResp struct {
@@ -7969,6 +8864,20 @@ type GetTextStatsResp struct {
 	StatusCode   int
 	JSON200      *GetTextStatsResponse
 	JSONDefault  *GetTextStatsErrorResponse
+}
+
+type GetTimelineResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *GetTimelineResponse
+	JSON400      *GetTimelineErrorResponse
+	JSON401      *GetTimelineErrorResponseJSON
+	JSON403      *GetTimelineErrorResponseJSON403
+	JSON409      *GetTimelineErrorResponseJSON409
+	JSON500      *GetTimelineErrorResponseJSON500
+	JSON503      *GetTimelineErrorResponseJSON503
+	JSONDefault  *GetTimelineErrorResponseJSONDefault
 }
 
 type ListUsersResp struct {

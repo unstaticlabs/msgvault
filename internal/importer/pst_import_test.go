@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	pstreader "go.kenn.io/msgvault/internal/pst"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/testutil"
 )
@@ -65,7 +66,7 @@ func TestImportPst_MissingFile(t *testing.T) {
 	st := openTestStorePst(t)
 	mock := &mockIngestFunc{}
 
-	_, err := ImportPst(context.Background(), st, "/nonexistent/path.pst", PstImportOptions{
+	_, err := ImportPst(t.Context(), st, "/nonexistent/path.pst", PstImportOptions{
 		Identifier: "user@example.com",
 		NoResume:   true,
 		IngestFunc: mock.fn,
@@ -77,7 +78,7 @@ func TestImportPst_MissingFile(t *testing.T) {
 // TestImportPst_RequiresIdentifier verifies that ImportPst rejects an empty identifier.
 func TestImportPst_RequiresIdentifier(t *testing.T) {
 	st := openTestStorePst(t)
-	_, err := ImportPst(context.Background(), st, "any.pst", PstImportOptions{
+	_, err := ImportPst(t.Context(), st, "any.pst", PstImportOptions{
 		Identifier: "",
 	})
 	require.Error(t, err, "expected error for empty identifier")
@@ -150,4 +151,19 @@ func TestPstArchiveFingerprint(t *testing.T) {
 	fpC, err := pstArchiveFingerprint(pathC)
 	require.NoError(err, "fingerprint C")
 	assert.Equal(fpA, fpC, "same bytes should fingerprint the same")
+}
+
+func TestPstFolderItemIDsKeepFolderOmissionsApart(t *testing.T) {
+	// A folder named "A/B" and a folder "B" inside "A" share a path.
+	named := pstreader.FolderEntry{Path: "Top/A/B", ID: 8354}
+	nested := pstreader.FolderEntry{Path: "Top/A/B", ID: 8386}
+	if pstFolderItemID("pst-folder-x-", named, "") == pstFolderItemID("pst-folder-x-", nested, "") {
+		t.Fatal("both folders' omissions use one ID")
+	}
+	// A "#" in a name can't pass for a suffix.
+	hashed := pstreader.FolderEntry{Path: "Top/A#subfolders", ID: 8418}
+	parent := pstreader.FolderEntry{Path: "Top/A", ID: 8450}
+	if pstFolderItemID("pst-folder-x-", hashed, "") == pstFolderItemID("pst-folder-x-", parent, "#subfolders") {
+		t.Fatal("a folder's messages and another's subfolders use one ID")
+	}
 }

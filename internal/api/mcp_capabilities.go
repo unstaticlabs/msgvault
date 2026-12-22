@@ -16,17 +16,18 @@ func (s *Server) registerMCPCapabilitiesRoute(root, apiV1 huma.API) {
 		"getMCPCapabilities", http.MethodGet, "/mcp/capabilities",
 		"Describe supported MCP daemon operations", func(w http.ResponseWriter, _ *http.Request) {
 			response := MCPCapabilitiesResponse{
-				Version: 1,
-				Routes:  mcpRouteDescriptors(root.OpenAPI()),
+				Version:      1,
+				Routes:       mcpRouteDescriptors(root.OpenAPI(), s.mcpEventsEnabled()),
+				CLIContracts: []string{apiprotocol.MCPCLIContractPeopleSweep},
 			}
 			writeJSON(w, http.StatusOK, response)
 		})
 }
 
-func mcpRouteDescriptors(doc *huma.OpenAPI) []apiprotocol.MCPRouteDescriptor {
+func mcpRouteDescriptors(doc *huma.OpenAPI, mcpEventsEnabled bool) []apiprotocol.MCPRouteDescriptor {
 	descriptors := make([]apiprotocol.MCPRouteDescriptor, 0)
 	for _, operation := range documentOperations(doc) {
-		if !mcpOperationDescribed(operation.OperationID) {
+		if !mcpOperationDescribed(operation.OperationID, mcpEventsEnabled) {
 			continue
 		}
 		descriptor := apiprotocol.MCPRouteDescriptor{
@@ -59,13 +60,33 @@ func mcpRouteDescriptors(doc *huma.OpenAPI) []apiprotocol.MCPRouteDescriptor {
 	return descriptors
 }
 
-// Advertise only routes consumed by the source and profile MCP tools, and only
-// when their real routes are registered.
-func mcpOperationDescribed(operationID string) bool {
+// Advertise only routes consumed by MCP tools, and only when their real routes
+// are registered.
+func mcpOperationDescribed(operationID string, mcpEventsEnabled bool) bool {
+	if mcpEventsEnabled && (operationID == "mcpEventsSubscribe" || operationID == "mcpEventsUnsubscribe") {
+		return true
+	}
 	switch operationID {
-	case "listCalendarEvents", "listSourceStatus", "listSourceIdentities", "getSchedulerStatus", "triggerSync",
-		"getSettings", "patchSettings", "getParticipant", "getCacheBuildStatus",
-		"getPersonProfile", "patchPerson", "createPerson":
+	case "listCalendarEvents", "listChangedMessages", "listCLICollections", "getCLICollectionMembers", "listSourceStatus", "runCLI", "listSourceIdentities", "getSchedulerStatus", "triggerSync",
+		"getSettings", "patchSettings", "putSettingsPersonEnrichmentProvider", "getParticipant", "getCacheBuildStatus",
+		"getPersonProfile", "patchPerson", "createPerson", "enableLocalEmbeddings",
+		"listDeletions", "getDeletion", "explore", "preflightExploreSelection", "stageDeletion",
+		"createImportJob", "getImportJob",
+		"listCardDAVConnections", "listCardDAVBooks", "listCardDAVRuns", "getCardDAVStatus", "syncCardDAV",
+		"listCardDAVConflicts", "getCardDAVConflict", "updateCardDAVBookRoles", "resolveCardDAVConflict", "unpublishCardDAVPerson", "getCardDAVPublication",
+		"listLoops", "markLoopDone", "snoozeLoop", "reopenLoop",
+		"listPersonAttributes", "setPersonAttribute", "clearPersonAttribute",
+		"listAttributeDefinitions", "getAttributeDefinition", "createAttributeDefinition",
+		"patchAttributeDefinition", "deleteAttributeDefinition",
+		"getPersonStructuredProfile", "patchPersonStructuredProfile", "getPersonProfileHistory", "getPersonProfileMediaContent",
+		"getOperationStatus", "listOperationRuns", "getOperationRun",
+		"getDocbankAttachmentStatus",
+		"listPersonBriefVersions", "getPersonBriefEnrollment", "setPersonBriefEnrollment",
+		"listPersonFactTargets", "listPersonFactEvidence", "listPersonFactClaims", "listPersonFactDecisions", "listPersonFactPins", "setPersonFactPin", "setPersonTracking",
+		"listRelationshipTypes", "getRelationshipType", "getPersonRelationship", "createRelationshipType", "patchRelationshipType", "deleteRelationshipType",
+		"createPersonRelationship", "patchPersonRelationship", "deletePersonRelationship",
+		"listPersonRelationships", "listPersonRelationshipReviews", "getPersonNetwork",
+		"listPersonMerges", "getPersonMerge", "decidePersonMergeCandidate", "splitPersonMerge":
 		return true
 	default:
 		return false

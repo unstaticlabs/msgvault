@@ -33,7 +33,9 @@ func TestListCalendarOccurrences(t *testing.T) {
 	requirements.Len(page.Occurrences, 3)
 	assertions.Empty(page.Unexpandable)
 	assertions.Equal(master, page.Occurrences[0].MessageID)
+	assertions.Equal(fmt.Sprintf("evt:%d@20270302T170000Z", master), page.Occurrences[0].Ref)
 	assertions.Equal(single, page.Occurrences[1].MessageID)
+	assertions.Equal(fmt.Sprintf("evt:%d", single), page.Occurrences[1].Ref)
 	assertions.Equal("cancelled", page.Occurrences[2].Status)
 	assertions.Equal(master, page.Occurrences[2].SeriesMessageID)
 	assertions.Equal(cancelled, page.Occurrences[2].MessageID)
@@ -45,6 +47,7 @@ func TestListCalendarOccurrences(t *testing.T) {
 	requirements.Len(page.Occurrences, 1)
 	assertions.Equal(master, page.Occurrences[0].SeriesMessageID)
 	assertions.Equal(moved, page.Occurrences[0].MessageID)
+	assertions.Equal(fmt.Sprintf("evt:%d@20270316T170000Z", master), page.Occurrences[0].Ref)
 	assertions.Equal("2027-04-02T19:00:00Z", page.Occurrences[0].Start.Format(time.RFC3339))
 }
 func TestListCalendarOccurrencesStandaloneMovedToRetainedOriginal(t *testing.T) {
@@ -362,7 +365,7 @@ func TestListCalendarOccurrencesAllDayQueryZone(t *testing.T) {
 				recurrence = `,"recurrence":["RRULE:FREQ=DAILY;COUNT=2"]`
 			}
 			data, id := calendarFixture(t, st, "all-day", `{"id":"all-day","start":{"date":"2027-03-02"},"end":{"date":"2027-03-03"}`+recurrence+`}`)
-			requirements.NoError(st.UpdateSourceSyncConfig(data.Message.SourceID, `{"time_zone":"Pacific/Auckland"}`))
+			requirements.NoError(st.UpdateSourceSyncConfig(t.Context(), data.Message.SourceID, `{"time_zone":"Pacific/Auckland"}`))
 			zone, err := time.LoadLocation("America/Los_Angeles")
 			requirements.NoError(err)
 			from := time.Date(2027, 3, 1, 0, 0, 0, 0, zone)
@@ -487,7 +490,7 @@ func TestListCalendarOccurrencesExceptionZone(t *testing.T) {
 			data, master := calendarFixture(t, st, "master", `{"id":"weekly","start":{"dateTime":"2027-03-02T09:00:00-05:00","timeZone":"America/New_York"},"end":{"dateTime":"2027-03-02T10:00:00-05:00","timeZone":"America/New_York"},"recurrence":["RRULE:FREQ=WEEKLY;COUNT=2"]}`)
 			_, exception := calendarFixture(t, st, "exception", fmt.Sprintf(`{"id":"exception","recurringEventId":"weekly","originalStartTime":{"dateTime":"2027-03-09T09:00:00-05:00"},%s}`, tc.bounds))
 			_, single := calendarFixture(t, st, "single", `{"id":"single","start":{"dateTime":"2027-03-09T03:00:00Z"},"end":{"dateTime":"2027-03-09T04:00:00Z"}}`)
-			requirements.NoError(st.UpdateSourceSyncConfig(data.Message.SourceID, `{"time_zone":"Asia/Tokyo"}`))
+			requirements.NoError(st.UpdateSourceSyncConfig(t.Context(), data.Message.SourceID, `{"time_zone":"Asia/Tokyo"}`))
 			if tc.wantAllDay {
 				rows := calendarRows(t, st, exception)
 				requirements.Len(rows, 1)
@@ -527,7 +530,7 @@ func TestListCalendarOccurrencesSparseCancellationZone(t *testing.T) {
 			st := newRFC822IDBackfillBackendStore(t)
 			data, master := calendarFixture(t, st, "master", fmt.Sprintf(`{"id":"weekly","start":%s,"end":%s,"recurrence":["RRULE:FREQ=WEEKLY;COUNT=2"]}`, tc.start, tc.end))
 			_, cancelled := calendarFixture(t, st, "cancelled", fmt.Sprintf(`{"id":"cancelled","recurringEventId":"weekly","originalStartTime":%s,"status":"cancelled"}`, tc.original))
-			requirements.NoError(st.UpdateSourceSyncConfig(data.Message.SourceID, `{"time_zone":"Asia/Tokyo"}`))
+			requirements.NoError(st.UpdateSourceSyncConfig(t.Context(), data.Message.SourceID, `{"time_zone":"Asia/Tokyo"}`))
 			from := time.Date(2027, 3, 9, 0, 0, 0, 0, time.UTC)
 			page, err := st.ListCalendarOccurrencesContext(t.Context(), from, from.AddDate(0, 0, 1))
 			requirements.NoError(err)
@@ -598,7 +601,7 @@ func TestListCalendarOccurrencesCancelledSinglesWithoutBounds(t *testing.T) {
 		calendarFixture(t, st, fmt.Sprintf("cancelled-%d", i), fmt.Sprintf(`{"id":"cancelled-%d","status":"cancelled"}`, i))
 	}
 	from := time.Date(2031, 1, 1, 0, 0, 0, 0, time.UTC)
-	rows, err := calendarEventRowsInWindow(t.Context(), st.db, st.dialect, from, from.AddDate(0, 0, 1))
+	rows, err := calendarEventRowsInWindow(t.Context(), st.meetingSQLReader(t.Context()), st.dialect, from, from.AddDate(0, 0, 1))
 	requirements.NoError(err)
 	assertions.Empty(rows, "tombstones must consume no request budget")
 	page, err := st.ListCalendarOccurrencesContext(t.Context(), from, from.AddDate(0, 0, 1))
@@ -609,6 +612,28 @@ func TestListCalendarOccurrencesCancelledSinglesWithoutBounds(t *testing.T) {
 	page, err = st.ListCalendarOccurrencesContext(t.Context(), from, from.AddDate(0, 0, 1))
 	requirements.NoError(err)
 	assertions.Equal([]CalendarUnexpandable{{MessageID: unknown, Reason: "missing event bounds"}}, page.Unexpandable)
+	for _, tc := range []struct{ name, bound, recurrence string }{
+		{"end timed", `"end":{"dateTime":"2027-03-14T11:00:00Z"}`, ""},
+		{"supported-end", `"end":{"dateTime":"2027-03-15T11:00:00Z"}`, "RRULE:FREQ=WEEKLY;COUNT=2"},
+		{"unsupported-end", `"end":{"dateTime":"2027-03-15T11:00:00Z"}`, "RRULE:FREQ=YEARLY;BYWEEKNO=20"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert, require := assert.New(t), require.New(t)
+			st := newRFC822IDBackfillBackendStore(t)
+			extra := ""
+			if tc.recurrence != "" {
+				calendarFixture(t, st, "master", fmt.Sprintf(`{"id":"series","start":{"dateTime":"2027-03-14T10:00:00Z"},"end":{"dateTime":"2027-03-14T11:00:00Z"},"recurrence":[%q]}`, tc.recurrence))
+				extra = `,"recurringEventId":"series"`
+			}
+			_, event := calendarFixture(t, st, "partial", fmt.Sprintf(`{"id":"partial","status":"cancelled",%s%s}`, tc.bound, extra))
+			window := time.Date(2027, 3, 14, 0, 0, 0, 0, time.UTC)
+			page, err := st.ListCalendarOccurrencesContext(t.Context(), window, window.AddDate(0, 0, 2))
+			require.NoError(err)
+			for _, occurrence := range page.Occurrences {
+				assert.NotEqual(event, occurrence.MessageID)
+			}
+		})
+	}
 }
 
 func TestListCalendarOccurrencesExceptionMessageIDZero(t *testing.T) {
@@ -690,7 +715,7 @@ func TestListCalendarOccurrencesDeletedSeriesKeepsOnlyExceptions(t *testing.T) {
 	ctx, release, err := st.BeginReadSnapshotContext(t.Context())
 	require.NoError(err)
 	defer release()
-	rows, err := calendarEventRowsInWindow(ctx, st.db, st.dialect, later, later.AddDate(0, 0, 14))
+	rows, err := calendarEventRowsInWindow(ctx, st.meetingSQLReader(ctx), st.dialect, later, later.AddDate(0, 0, 14))
 	require.NoError(err)
 	assert.Empty(rows)
 	page, err = st.ListCalendarOccurrencesContext(t.Context(), later, later.AddDate(0, 0, 14))

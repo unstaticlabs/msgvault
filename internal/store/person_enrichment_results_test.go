@@ -1145,7 +1145,7 @@ func TestCommitEnrichmentClaimsPostgresSerializesTwoPersonProviderIdentityOwners
 
 func reopenPostgresStore(t *testing.T, current *Store) *Store {
 	t.Helper()
-	st, err := OpenForTest(current.dbPath)
+	st, err := OpenForTest(t.Context(), current.dbPath)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	return st
@@ -1288,15 +1288,6 @@ func TestExternalEvidenceAlignerRejectsMismatchedAndUnsafeEvidence(t *testing.T)
 		checks.False(result.Accepted)
 		requirements.NotNil(result.Failure)
 		checks.Equal(personfacts.DecisionInvalid, result.Failure.Action)
-	}
-}
-
-func TestPersonEnrichmentResultMetadataStructsDoNotExposeSecretsOrRawIdentifiers(t *testing.T) {
-	citation := PersonEnrichmentCitation{}
-	encoded, err := json.Marshal(citation)
-	require.NoError(t, err)
-	for _, forbidden := range []string{"credential", "suppression_key", "raw_identifier", "normalized_identifier"} {
-		assert.NotContains(t, string(encoded), forbidden)
 	}
 }
 

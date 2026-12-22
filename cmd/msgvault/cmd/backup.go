@@ -8,11 +8,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
 	"text/tabwriter"
 
+	"github.com/gofrs/flock"
 	"github.com/spf13/cobra"
 	"go.kenn.io/kit/backup"
 	"go.kenn.io/kit/packstore"
@@ -20,6 +22,7 @@ import (
 	"go.kenn.io/msgvault/internal/backupapp"
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/daemonclient"
+	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/store"
 )
 
@@ -44,6 +47,7 @@ var (
 	backupRestoreRepo             string
 	backupRestoreTarget           string
 	backupRestoreOverwrite        bool
+	backupRestorePermissionsOnly  bool
 	backupRestoreForceUnlock      bool
 	backupRestoreJobs             int
 	backupRestoreLooseAttachments bool
@@ -206,7 +210,7 @@ func runBackupVerify(cmd *cobra.Command, args []string) error {
 	// only admits "backup create"), so cmd.OutOrStdout() here is always the
 	// real end-user process's own stdout: auto-detection is safe without a
 	// --progress flag to route it through a subprocess boundary.
-	renderer := newBackupProgressRenderer(cmd.OutOrStdout(), progressModeAuto)
+	renderer := newBackupVerifyProgressRenderer(cmd.OutOrStdout())
 	// An error mid-stage leaves the in-place TTY line open; close it so the
 	// error prints on its own row.
 	defer renderer.finish()
@@ -249,8 +253,32 @@ func runBackupRestore(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("opening backup repository: %w", err)
 	}
+	if backupRestorePermissionsOnly {
+		if backupRestoreTarget == "" {
+			return errors.New("backup: restore target directory is required")
+		}
+		for _, name := range []string{"overwrite", "jobs", "integrity-check", "loose-attachments"} {
+			if cmd.Flags().Changed(name) {
+				return fmt.Errorf("--%s cannot be used with --permissions-only", name)
+			}
+		}
+		if len(args) == 0 || args[0] == "" {
+			return errors.New("--permissions-only requires an explicit snapshot ID")
+		}
+		if runtime.GOOS != "windows" {
+			return errors.New("--permissions-only is available only on Windows")
+		}
+	}
 	if err := refuseRestoreIntoLiveDaemonHome(backupRestoreTarget, cfg); err != nil {
 		return err
+	}
+	if backupRestorePermissionsOnly {
+		count, err := secureRestoredTokens(cmd.Context(), r, args[0], backupRestoreTarget, backupRestoreForceUnlock)
+		if err != nil {
+			return fmt.Errorf("securing restored credentials: %w", err)
+		}
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "secured token files: %d\n", count)
+		return nil
 	}
 	if backupRestoreAfterDaemonPreflight != nil {
 		backupRestoreAfterDaemonPreflight()
@@ -283,10 +311,18 @@ func runBackupRestore(cmd *cobra.Command, args []string) error {
 		PackedContent:      backupRestorePackedContentTarget(looseAttachments),
 		TargetCoordinator:  targetCoordinatorOption,
 		AuxiliaryTarget:    backupapp.NewDocumentAuxiliaryTarget(),
-		BeforePublication:  backupapp.InvalidateRestoredDocumentVectors,
 	})
 	if err != nil {
 		return fmt.Errorf("restoring snapshot: %w", err)
+	}
+	if _, err := secureRestoredTokens(cmd.Context(), r, res.SnapshotID, backupRestoreTarget, false); err != nil {
+		renderer.finish()
+		summaryErr := printBackupRestoreSummary(cmd.OutOrStdout(), backupRestoreTarget, res, looseAttachments)
+		permissionErr := fmt.Errorf("securing restored credentials failed: %w; retry in PowerShell with: msgvault backup restore %s --repo %s --target %s --permissions-only", err, escapeRestoreArg(res.SnapshotID), escapeRestoreArg(repo), escapeRestoreArg(backupRestoreTarget))
+		if summaryErr != nil {
+			permissionErr = fmt.Errorf("snapshot %s was restored to %s, but %w", res.SnapshotID, backupRestoreTarget, permissionErr)
+		}
+		return errors.Join(summaryErr, permissionErr)
 	}
 	return printBackupRestoreSummary(cmd.OutOrStdout(), backupRestoreTarget, res, looseAttachments)
 }
@@ -364,10 +400,7 @@ func backupRestoreTargetCoordinator(
 		}
 	}
 	if !mayNeedCoordination {
-		if overwrite {
-			return coordinator, false, nil
-		}
-		return nil, false, nil
+		return coordinator, true, nil
 	}
 	if overwrite && configuredVectorPath != "" {
 		restoredDatabasePath := filepath.Join(target, backupapp.New(Version).DBFileName())
@@ -414,93 +447,181 @@ func (c *daemonRestoreTargetCoordinator) AcquireRestoreTarget(
 	if err != nil {
 		return nil, err
 	}
+	if targetKind == pinnedRestoreTargetUnrelated {
+		// Check before creating lock artifacts, while accepting artifacts left by
+		// an earlier attempt so an interrupted restore can be retried.
+		if err := c.validateRestoreTargetContents(root, true); err != nil {
+			return nil, err
+		}
+	}
 	lease, err := c.newRestoreTargetLease(root, targetKind)
 	if err != nil {
 		return nil, err
 	}
-	if targetKind == pinnedRestoreTargetUnrelated {
-		if err := c.validateRestoreTargetContents(root, false); err != nil {
-			return nil, err
-		}
-		return lease, nil
-	}
 
-	lockRoot := root
-	closeLockRoot := false
-	if targetKind != pinnedRestoreTargetDataDir {
-		if err := os.MkdirAll(c.dataDir, 0o700); err != nil {
-			return nil, fmt.Errorf("create configured data directory for restore exclusion: %w", err)
-		}
-		lockRoot, err = os.OpenRoot(c.dataDir)
-		if err != nil {
-			return nil, fmt.Errorf("pin configured data directory for restore exclusion: %w", err)
-		}
-		closeLockRoot = true
-		defer func() {
-			if closeLockRoot {
-				_ = lockRoot.Close()
-			}
-		}()
-	}
-	for _, name := range []string{daemonOwnerLockFile, writeOwnerLockFile} {
-		lockFile, err := lockRoot.OpenFile(name, os.O_CREATE|os.O_RDWR, 0o600)
-		if err != nil {
-			return nil, fmt.Errorf("create restore exclusion lock %s: %w", name, err)
-		}
-		if err := lockFile.Close(); err != nil {
-			return nil, fmt.Errorf("close restore exclusion lock file %s: %w", name, err)
-		}
-	}
-	// Match daemon startup's global lock order so restore cannot deadlock
-	// against another process that needs both ownership protocols.
-	lease.daemonOwner, err = tryAcquireDaemonOwnerLock(c.dataDir)
-	if err != nil {
-		return nil, fmt.Errorf("acquire daemon exclusion for restore: %w", err)
-	}
+	var configuredRoot *os.Root
 	success := false
 	defer func() {
+		if configuredRoot != nil {
+			_ = configuredRoot.Close()
+		}
 		if !success {
+			lease.targetRoot = nil // No restore was published by this lease.
 			_ = lease.Release()
 		}
 	}()
-	lease.writeOwner, err = tryAcquireWriteOwnerLock(c.dataDir)
+
+	if targetKind != pinnedRestoreTargetUnrelated && targetKind != pinnedRestoreTargetDataDir {
+		if err := os.MkdirAll(c.dataDir, 0o700); err != nil {
+			return nil, fmt.Errorf("create configured data directory for restore exclusion: %w", err)
+		}
+		configuredRoot, err = os.OpenRoot(c.dataDir)
+		if err != nil {
+			return nil, fmt.Errorf("pin configured data directory for restore exclusion: %w", err)
+		}
+		lease.daemonOwner, lease.writeOwner, err = acquireRestoreExclusionLocks(configuredRoot, c.dataDir)
+		if err != nil {
+			return nil, err
+		}
+	}
+	lockDir := c.target
+	if targetKind == pinnedRestoreTargetDataDir {
+		lockDir = c.dataDir
+	}
+	lease.targetDaemonOwner, lease.targetWriteOwner, err = acquireRestoreExclusionLocks(root, lockDir)
 	if err != nil {
-		return nil, fmt.Errorf("acquire direct-writer exclusion for restore: %w", err)
-	}
-	locks := []struct {
-		name string
-		path string
-	}{
-		{name: daemonOwnerLockFile, path: daemonOwnerLockPath(c.dataDir)},
-		{name: writeOwnerLockFile, path: writeOwnerLockPath(c.dataDir)},
-	}
-	for _, lock := range locks {
-		rootLockInfo, statErr := lockRoot.Stat(lock.name)
-		if statErr != nil {
-			return nil, fmt.Errorf("inspect pinned restore exclusion lock %s: %w", lock.name, statErr)
-		}
-		pathLockInfo, statErr := os.Stat(lock.path)
-		if statErr != nil {
-			return nil, fmt.Errorf("inspect configured restore exclusion lock %s: %w", lock.path, statErr)
-		}
-		if !os.SameFile(rootLockInfo, pathLockInfo) {
-			return nil, fmt.Errorf(
-				"configured archive home changed while acquiring restore exclusion lock %s",
-				lock.name,
-			)
-		}
-	}
-	if closeLockRoot {
-		if err := lockRoot.Close(); err != nil {
-			return nil, fmt.Errorf("close configured data-directory root after lock verification: %w", err)
-		}
-		closeLockRoot = false
-	}
-	if err := c.validateRestoreTargetContents(root, targetKind == pinnedRestoreTargetDataDir); err != nil {
 		return nil, err
+	}
+	if err := c.validateRestoreTargetContents(root, true); err != nil {
+		return nil, err
+	}
+	// An external database directory can also be its own archive. Invalidate
+	// both caches only after we hold both homes' exclusion locks.
+	if targetKind != pinnedRestoreTargetDatabaseDir || c.overwrite {
+		if err := lease.invalidateRestoreCache(ctx, root); err != nil {
+			return nil, err
+		}
+	}
+	if configuredRoot != nil {
+		err := lease.invalidateRestoreCache(ctx, configuredRoot)
+		closeErr := configuredRoot.Close()
+		configuredRoot = nil
+		if err != nil || closeErr != nil {
+			return nil, errors.Join(err, closeErr)
+		}
 	}
 	success = true
 	return lease, nil
+}
+
+// acquireRestoreExclusionLocks follows daemon startup's lock order and verifies
+// that pathname-based locks refer to the files in the pinned directory.
+func acquireRestoreExclusionLocks(root *os.Root, dir string) (daemonLock *daemonOwnerLock, writeLock *writeOwnerLock, err error) {
+	defer func() {
+		if err != nil {
+			_ = writeLock.Close()
+			_ = daemonLock.Close()
+			daemonLock, writeLock = nil, nil
+		}
+	}()
+	for _, name := range []string{daemonOwnerLockFile, writeOwnerLockFile} {
+		file, openErr := root.OpenFile(name, os.O_CREATE|os.O_RDWR, 0o600)
+		if openErr != nil {
+			return nil, nil, fmt.Errorf("create restore exclusion lock %s: %w", name, openErr)
+		}
+		if closeErr := file.Close(); closeErr != nil {
+			return nil, nil, fmt.Errorf("close restore exclusion lock file %s: %w", name, closeErr)
+		}
+	}
+	daemonLock, err = tryAcquireDaemonOwnerLock(dir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("acquire daemon exclusion for restore: %w", err)
+	}
+	writeLock, err = tryAcquireWriteOwnerLock(dir)
+	if err != nil {
+		return daemonLock, nil, fmt.Errorf("acquire direct-writer exclusion for restore: %w", err)
+	}
+	for _, lock := range []struct{ name, path string }{
+		{daemonOwnerLockFile, daemonOwnerLockPath(dir)},
+		{writeOwnerLockFile, writeOwnerLockPath(dir)},
+	} {
+		rootInfo, statErr := root.Stat(lock.name)
+		if statErr != nil {
+			return daemonLock, writeLock, fmt.Errorf("inspect pinned restore exclusion lock %s: %w", lock.name, statErr)
+		}
+		pathInfo, statErr := os.Stat(lock.path)
+		if statErr != nil {
+			return daemonLock, writeLock, fmt.Errorf("inspect restore exclusion lock %s: %w", lock.path, statErr)
+		}
+		if !os.SameFile(rootInfo, pathInfo) {
+			return daemonLock, writeLock, fmt.Errorf("restore lock directory changed while acquiring exclusion lock %s", lock.name)
+		}
+	}
+	return daemonLock, writeLock, nil
+}
+
+// Invalidate before Kit can publish the database. A failed restore may leave
+// the old database with an invalidated cache, which can safely be rebuilt.
+func (l *daemonRestoreTargetLease) invalidateRestoreCache(ctx context.Context, root *os.Root) error {
+	const cache = "analytics"
+	// A first build stages beside analytics and creates it only at publication.
+	// Leave fresh targets empty only when there's no builder to wait for either.
+	if _, err := root.Lstat(cache); errors.Is(err, os.ErrNotExist) {
+		if _, err := root.Lstat(cacheBuilderLockPath(cache)); errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+	}
+
+	pinnedInfo, err := root.Stat(".")
+	if err != nil {
+		return err
+	}
+	pathInfo, err := os.Stat(root.Name())
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(pinnedInfo, pathInfo) {
+		return errors.New("restore cache directory changed")
+	}
+
+	// Lock files are siblings of analytics. Create them through the pinned
+	// root and verify the path-based flock acquired the same inodes.
+	for _, name := range []string{cacheBuilderLockPath(cache), query.CacheBuildLockPath(cache)} {
+		f, err := root.OpenFile(name, os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			return fmt.Errorf("open pinned cache lock: %w", err)
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+	}
+	analyticsDir := filepath.Join(root.Name(), cache)
+	builder, err := acquireCacheBuildLock(ctx, analyticsDir)
+	if err != nil {
+		return err
+	}
+	l.cacheBuilders = append(l.cacheBuilders, builder)
+	return invalidateCacheWithPublicationLock(ctx, analyticsDir, func(publication *flock.Flock) error {
+		for _, lock := range []*flock.Flock{builder, publication} {
+			name := filepath.Base(lock.Path())
+			pinned, err := root.Stat(name)
+			if err != nil {
+				return err
+			}
+			held, err := lock.Stat()
+			if err != nil {
+				return fmt.Errorf("inspect held restore cache lock %s: %w", name, err)
+			}
+			if !os.SameFile(pinned, held) {
+				return fmt.Errorf("restore cache lock %s changed", name)
+			}
+		}
+		err := root.Remove(query.CacheStatePath(cache))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	})
 }
 
 func (c *daemonRestoreTargetCoordinator) newRestoreTargetLease(
@@ -599,7 +720,13 @@ func (c *daemonRestoreTargetCoordinator) validateRestoreTargetContents(
 	}
 	for _, entry := range entries {
 		if allowLockFiles && (entry.Name() == daemonOwnerLockFile || entry.Name() == writeOwnerLockFile) {
-			continue
+			info, err := entry.Info()
+			if err != nil {
+				return fmt.Errorf("inspect restore target entry %s: %w", entry.Name(), err)
+			}
+			if info.Mode().IsRegular() && info.Size() == 0 {
+				continue
+			}
 		}
 		return fmt.Errorf(
 			"restore target %s is not empty (use --overwrite to restore into it anyway)",
@@ -612,12 +739,15 @@ func (c *daemonRestoreTargetCoordinator) validateRestoreTargetContents(
 type daemonRestoreTargetLease struct {
 	daemonOwner          *daemonOwnerLock
 	writeOwner           *writeOwnerLock
+	targetDaemonOwner    *daemonOwnerLock
+	targetWriteOwner     *writeOwnerLock
 	targetRoot           *os.Root
 	databaseFileName     string
 	databaseInfo         fs.FileInfo
 	databaseExisted      bool
 	resetTargetVector    bool
 	configuredVectorPath string
+	cacheBuilders        []*flock.Flock
 }
 
 func (l *daemonRestoreTargetLease) Release() error {
@@ -627,13 +757,20 @@ func (l *daemonRestoreTargetLease) Release() error {
 	writeOwner := l.writeOwner
 	daemonOwner := l.daemonOwner
 	targetRoot := l.targetRoot
+	targetWriteOwner := l.targetWriteOwner
+	targetDaemonOwner := l.targetDaemonOwner
+	l.targetWriteOwner = nil
+	l.targetDaemonOwner = nil
 	l.writeOwner = nil
 	l.daemonOwner = nil
 	l.targetRoot = nil
 	cleanupErr := l.removePublishedVectorBackends(targetRoot)
-	writeErr := writeOwner.Close()
-	daemonErr := daemonOwner.Close()
-	return errors.Join(cleanupErr, writeErr, daemonErr)
+	for _, builder := range l.cacheBuilders {
+		cleanupErr = errors.Join(cleanupErr, builder.Unlock())
+	}
+	l.cacheBuilders = nil
+	return errors.Join(cleanupErr, targetWriteOwner.Close(), targetDaemonOwner.Close(),
+		writeOwner.Close(), daemonOwner.Close())
 }
 
 func (l *daemonRestoreTargetLease) removePublishedVectorBackends(root *os.Root) error {
@@ -721,12 +858,12 @@ func printBackupRestoreSummary(w io.Writer, target string, res *backup.RestoreRe
 	return nil
 }
 
-// refuseRestoreIntoLiveDaemonHome rejects a restore target that is the
-// configured archive home while a daemon is running there — the daemon owns
-// that SQLite database, and writing under it would corrupt a live archive
-// (docs/architecture/backup-format.md, Restore). Any responding daemon or
-// held daemon ownership lease counts, including a daemon whose API version or
-// process identity this client cannot verify — it owns the database all the
+// refuseRestoreIntoLiveDaemonHome rejects a restore target while a daemon is
+// running in that target or in the caller's configured archive home — the
+// daemon owns that SQLite database, and writing under it would corrupt a live
+// archive (docs/architecture/backup-format.md, Restore). Any responding daemon
+// or held daemon ownership lease counts, including a daemon whose API version
+// or process identity this client cannot verify — it owns the database all the
 // same. A stopped daemon's home is still non-empty and so requires --overwrite
 // like any other directory. Target and home are compared as filesystem
 // objects, not path strings, so a case-variant or symlinked spelling of the
@@ -736,21 +873,48 @@ func refuseRestoreIntoLiveDaemonHome(target string, cfg *config.Config) error {
 	if err != nil {
 		return err
 	}
+	// The restore caller may be configured for a different archive. The target
+	// can still be a live home owned by another daemon, so inspect the target's
+	// own runtime and ownership lease before allowing any publication there.
+	if target != "" {
+		if err := refuseRestoreIntoDaemonHome(target, target); err != nil {
+			return err
+		}
+	}
 	if !configuredHome {
 		return nil
 	}
-	if rt := findAnyDaemonRuntime(cfg.Data.DataDir); rt != nil {
+	if cfg != nil && cfg.Data.DataDir != "" {
+		sameDir, err := restorePathsEquivalent(target, cfg.Data.DataDir)
+		if err != nil {
+			return fmt.Errorf("backup restore: compare target with configured data directory: %w", err)
+		}
+		if sameDir {
+			return nil
+		}
+		if err := refuseRestoreIntoDaemonHome(target, cfg.Data.DataDir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func refuseRestoreIntoDaemonHome(target, dataDir string) error {
+	if dataDir == "" {
+		return nil
+	}
+	if rt := findAnyDaemonRuntime(dataDir); rt != nil {
 		return fmt.Errorf(
-			"backup restore: target %s is the live archive home of a running daemon; stop the daemon first (msgvault daemon stop) or restore elsewhere",
+			"backup restore: target %s is the live archive home of a running daemon; stop the destination daemon first or restore elsewhere",
 			target)
 	}
-	ownershipHeld, err := daemonOwnerLockHeld(cfg.Data.DataDir)
+	ownershipHeld, err := daemonOwnerLockHeld(dataDir)
 	if err != nil {
 		return fmt.Errorf("backup restore: inspect daemon ownership: %w", err)
 	}
 	if ownershipHeld {
 		return fmt.Errorf(
-			"backup restore: target %s is the live archive home of a running daemon; stop the daemon first (msgvault daemon stop) or restore elsewhere",
+			"backup restore: target %s is the live archive home of a running daemon; stop the destination daemon first or restore elsewhere",
 			target)
 	}
 	return nil
@@ -1019,7 +1183,7 @@ func newBackupFreezer(ctx context.Context, cfg *config.Config) (backup.FreezeCoo
 	if err := cfg.ResolveServerKey(); err != nil {
 		return nil, func() {}, err
 	}
-	rt := findDaemonRuntime(cfg.Data.DataDir)
+	rt := findDaemonRuntime(ctx, cfg.Data.DataDir)
 	if rt == nil {
 		return nil, func() {}, errors.New(
 			"backup create: no running msgvault daemon found; refusing to back up an unfrozen archive")
@@ -1083,6 +1247,7 @@ func init() {
 	backupRestoreCmd.Flags().StringVar(&backupRestoreRepo, "repo", "", "Backup repository directory")
 	backupRestoreCmd.Flags().StringVar(&backupRestoreTarget, "target", "", "Directory to restore into (required)")
 	_ = backupRestoreCmd.MarkFlagRequired("target")
+	backupRestoreCmd.Flags().BoolVar(&backupRestorePermissionsOnly, "permissions-only", false, "Retry credential permissions for a snapshot and report the file count (Windows only)")
 	backupRestoreCmd.Flags().BoolVar(&backupRestoreOverwrite, "overwrite", false, "Allow restoring into a non-empty target directory")
 	backupRestoreCmd.Flags().BoolVar(&backupRestoreForceUnlock, "force-unlock", false, "Break a stale exclusive repository lock before restoring")
 	backupRestoreCmd.Flags().IntVar(&backupRestoreJobs, "jobs", 0, "Concurrent pack readers (default: one per CPU; use 1 for serial reads on spinning disks or NAS shares)")

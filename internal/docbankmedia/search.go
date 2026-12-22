@@ -17,6 +17,15 @@ type SearchFence struct {
 	ContentVersionIDs []string `json:"content_version_ids"`
 }
 
+type SearchScopeFilters struct {
+	UnderPath string `json:"under_path,omitempty"`
+}
+
+type SearchScope struct {
+	Kind    string              `json:"kind"`
+	Filters *SearchScopeFilters `json:"filters,omitempty"`
+}
+
 type SearchRequest struct {
 	Query        string                `json:"query"`
 	Mode         string                `json:"mode"`
@@ -24,6 +33,7 @@ type SearchRequest struct {
 	Profile      string                `json:"profile"`
 	ContentFirst bool                  `json:"content_first"`
 	Fence        *SearchFence          `json:"fence,omitempty"`
+	Scope        *SearchScope          `json:"scope,omitempty"`
 	MediaSources []SearchMediaSelector `json:"media_sources,omitempty"`
 }
 
@@ -47,7 +57,7 @@ type SearchMediaSelection struct {
 	Completeness    string `json:"completeness"`
 }
 
-func validSearchTranscript(origin, input, completeness string) bool {
+func ValidSearchTranscript(origin, input, completeness string) bool {
 	return (completeness == "complete" || completeness == "partial" || completeness == "degraded_provenance") &&
 		(origin == "generated" && input == "" || origin == "supplied" && input != "")
 }
@@ -84,17 +94,18 @@ type SearchReport struct {
 	Coverage             SearchCoverage         `json:"coverage"`
 	Results              []SearchHit            `json:"results"`
 	Truncated            bool                   `json:"truncated"`
+	Degradations         []string               `json:"degradations"`
 }
 
 func validSearchRequest(request SearchRequest) bool {
 	return strings.TrimSpace(request.Query) != "" &&
-		request.Mode == "lexical" && request.Profile != "" && request.ContentFirst &&
+		(request.Mode == "lexical" || request.Mode == "semantic" || request.Mode == "hybrid") && request.Profile != "" && request.ContentFirst &&
 		request.Limit > 0 && request.Limit <= MaxSearchResults
 }
 
 // ValidateSearch checks an empty local scope without submitting an empty fence.
 func (c *Client) ValidateSearch(ctx context.Context, request SearchRequest) error {
-	if !validSearchRequest(request) || request.Fence != nil || len(request.MediaSources) != 0 {
+	if !validSearchRequest(request) || request.Fence != nil || request.Scope != nil || len(request.MediaSources) != 0 {
 		return ErrInvalidRequest
 	}
 	var response struct {
@@ -110,7 +121,7 @@ func (c *Client) ValidateSearch(ctx context.Context, request SearchRequest) erro
 }
 
 func (c *Client) Search(ctx context.Context, request SearchRequest) (SearchReport, error) {
-	if !validSearchRequest(request) || request.Fence == nil || request.Fence.VaultUID == "" || len(request.MediaSources) == 0 {
+	if !validSearchRequest(request) || request.Fence == nil || request.Scope != nil || request.Fence.VaultUID == "" || len(request.MediaSources) == 0 {
 		return SearchReport{}, ErrInvalidRequest
 	}
 	ids := make(map[string]bool, len(request.Fence.ContentVersionIDs))
@@ -132,7 +143,7 @@ func (c *Client) Search(ctx context.Context, request SearchRequest) (SearchRepor
 	for _, selection := range report.MediaSelections {
 		source, known := sources[selection.SearchMediaSource]
 		_, duplicate := selections[selection.SearchMediaSource]
-		if !known || duplicate || !validSearchTranscript(selection.Origin, selection.SuppliedInputID, selection.Completeness) ||
+		if !known || duplicate || !ValidSearchTranscript(selection.Origin, selection.SuppliedInputID, selection.Completeness) ||
 			(selection.Origin == "supplied" && source.SuppliedInputIDs != nil && !slices.Contains(source.SuppliedInputIDs, selection.SuppliedInputID)) {
 			return SearchReport{}, ErrInvalidReceipt
 		}
@@ -142,29 +153,39 @@ func (c *Client) Search(ctx context.Context, request SearchRequest) (SearchRepor
 	builds := make(map[[2]string]bool)
 	for i := range report.Results {
 		hit := &report.Results[i]
-		if !validSearchHit(*hit, request.Fence.VaultUID, ids) || len(hit.Evidence) != 1 {
+		// A hybrid hit can carry lexical and embedding evidence for one build.
+		// The first evidence supplies the excerpt, timing and sources.
+		if !validSearchHit(*hit, request.Fence.VaultUID, ids) || len(hit.Evidence) == 0 || len(hit.Evidence) > 2 {
 			return SearchReport{}, ErrInvalidReceipt
 		}
-		for _, evidence := range hit.Evidence {
-			if evidence.Kind != "rendition_segment" || evidence.BuildID == "" || evidence.SegmentID == "" ||
-				len(evidence.MediaSources) == 0 {
+		first := hit.Evidence[0]
+		key := [2]string{hit.ContentVersionID, first.BuildID}
+		if builds[key] {
+			return SearchReport{}, ErrInvalidReceipt
+		}
+		builds[key] = true
+		for j, evidence := range hit.Evidence {
+			lexical := evidence.Kind == "rendition_segment" && evidence.SegmentID != ""
+			semantic := evidence.Kind == "embedding" && request.Mode != "lexical"
+			if (!lexical && !semantic) || evidence.BuildID == "" || evidence.BuildID != first.BuildID ||
+				len(evidence.MediaSources) == 0 || (j > 0 && evidence.Kind == first.Kind) {
 				return SearchReport{}, ErrInvalidReceipt
-			}
-			key := [2]string{hit.ContentVersionID, evidence.BuildID}
-			if builds[key] {
-				return SearchReport{}, ErrInvalidReceipt
-			}
-			builds[key] = true
-			for _, source := range evidence.MediaSources {
-				_, known := selections[source]
-				if !known || selected[source] || source.ContentVersionID != hit.ContentVersionID {
-					return SearchReport{}, ErrInvalidReceipt
-				}
-				selected[source] = true
 			}
 			if evidence.TimeSpan != nil && (evidence.TimeSpan.StartMS < 0 || evidence.TimeSpan.EndMS <= evidence.TimeSpan.StartMS) {
 				return SearchReport{}, ErrInvalidReceipt
 			}
+			for _, source := range evidence.MediaSources {
+				if !slices.Contains(first.MediaSources, source) {
+					return SearchReport{}, ErrInvalidReceipt
+				}
+			}
+		}
+		for _, source := range first.MediaSources {
+			_, known := selections[source]
+			if !known || selected[source] || source.ContentVersionID != hit.ContentVersionID {
+				return SearchReport{}, ErrInvalidReceipt
+			}
+			selected[source] = true
 		}
 		hit.Excerpt = plainExcerpt(hit.Excerpt)
 	}
@@ -177,7 +198,11 @@ func (c *Client) searchReport(ctx context.Context, request SearchRequest) (Searc
 	if err := c.jsonRequestLimits(ctx, http.MethodPost, "/api/v1/search", request, &report, maxSearchBytes, maxSearchBytes); err != nil {
 		return SearchReport{}, err
 	}
-	if report.ActualMode != "lexical" || report.RequestedMode != "lexical" || report.Results == nil || len(report.Results) > request.Limit ||
+	// Hybrid may fall back to lexical. Semantic falls back only when Docbank
+	// says the embeddings are unavailable, as selected recording search does.
+	downgraded := report.ActualMode == "lexical" &&
+		(request.Mode == "hybrid" || request.Mode == "semantic" && slices.Contains(report.Degradations, "semantic_unavailable"))
+	if (report.ActualMode != request.Mode && !downgraded) || report.RequestedMode != request.Mode || report.Results == nil || len(report.Results) > request.Limit ||
 		report.Coverage.State == "" || report.Coverage.ScopedDocuments < 0 || report.Coverage.CompleteDocuments < 0 ||
 		report.Coverage.CompleteDocuments > report.Coverage.ScopedDocuments {
 		return SearchReport{}, ErrInvalidReceipt
@@ -192,6 +217,17 @@ func plainExcerpt(excerpt string) string {
 
 func validSearchHit(hit SearchHit, vault string, ids map[string]bool) bool {
 	return hit.VaultUID == vault && ids[hit.ContentVersionID] && hit.NodeID > 0 && hit.Rank > 0 && len(hit.Excerpt) <= 2048
+}
+
+func validScopedSearchHit(hit SearchHit, vault *string) bool {
+	if hit.VaultUID == "" || hit.ContentVersionID == "" || hit.NodeID <= 0 || hit.Rank <= 0 || len(hit.Excerpt) > 2048 {
+		return false
+	}
+	if *vault == "" {
+		*vault = hit.VaultUID
+		return true
+	}
+	return hit.VaultUID == *vault
 }
 
 // VaultFence fences versions to Docbank's vault via an empty filtered
@@ -210,25 +246,44 @@ func (c *Client) VaultFence(ctx context.Context, versions []string) (SearchFence
 	return SearchFence{VaultUID: response.Fence.VaultUID, ContentVersionIDs: versions}, nil
 }
 
-// SearchDocuments searches exact mirrored versions without transcript selectors.
+// SearchDocuments searches mirrored documents using either an explicit version
+// fence or an all_live folder scope, without transcript selectors.
 func (c *Client) SearchDocuments(ctx context.Context, request SearchRequest) (SearchReport, error) {
-	ids := make(map[string]bool, len(request.Fence.ContentVersionIDs))
-	for _, id := range request.Fence.ContentVersionIDs {
-		ids[id] = true
+	hasFence := request.Fence != nil
+	hasScope := request.Scope != nil
+	if !validSearchRequest(request) || len(request.MediaSources) != 0 || hasFence == hasScope {
+		return SearchReport{}, ErrInvalidRequest
+	}
+	var ids map[string]bool
+	if hasFence {
+		if request.Fence.VaultUID == "" || len(request.Fence.ContentVersionIDs) == 0 {
+			return SearchReport{}, ErrInvalidRequest
+		}
+		ids = make(map[string]bool, len(request.Fence.ContentVersionIDs))
+		for _, id := range request.Fence.ContentVersionIDs {
+			ids[id] = true
+		}
+	} else if request.Scope.Kind != "all_live" || request.Scope.Filters == nil || !strings.HasPrefix(request.Scope.Filters.UnderPath, "/") {
+		return SearchReport{}, ErrInvalidRequest
 	}
 	report, err := c.searchReport(ctx, request)
 	if err != nil {
 		return SearchReport{}, err
 	}
 	results := make([]SearchHit, 0, len(report.Results))
+	scopedVault := ""
 	for _, hit := range report.Results {
-		if !validSearchHit(hit, request.Fence.VaultUID, ids) {
+		if hasFence {
+			if !validSearchHit(hit, request.Fence.VaultUID, ids) {
+				return SearchReport{}, ErrInvalidReceipt
+			}
+		} else if !validScopedSearchHit(hit, &scopedVault) {
 			return SearchReport{}, ErrInvalidReceipt
 		}
 		content := false
 		for _, evidence := range hit.Evidence {
 			switch evidence.Kind {
-			case "content_blob", "rendition_segment":
+			case "content_blob", "rendition_segment", "embedding":
 				content = true
 			case "node_name":
 			default:

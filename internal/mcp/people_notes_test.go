@@ -234,8 +234,8 @@ func TestMCPPeopleCapabilityAndWritePolicy(t *testing.T) {
 		assert.Contains(writable, name)
 	}
 	assert.Equal([]string{"cursor", "limit", "query"}, toolPropertyNames(t, writable[ToolSearchPeople]))
-	assert.Equal([]string{"address", "category", "contact_state", "cursor", "last_contact_after", "last_contact_before", "limit", "organization", "primary_channel", "query", "sort"}, toolPropertyNames(t, writable[ToolListDirectoryPeople]))
-	assert.Equal([]any{"name", "last_contact_desc", "last_contact_asc"}, toolInputProperty(t, writable[ToolListDirectoryPeople], "sort")["enum"])
+	assert.Equal([]string{"address", "cadence", "category", "contact_state", "cursor", "due_within_days", "last_contact_after", "last_contact_before", "limit", "organization", "organization_id", "primary_channel", "query", "sort"}, toolPropertyNames(t, writable[ToolListDirectoryPeople]))
+	assert.Equal([]any{"name", "last_contact_desc", "last_contact_asc", "most_overdue", "next_due"}, toolInputProperty(t, writable[ToolListDirectoryPeople], "sort")["enum"])
 	assert.Equal([]any{"active", "inactive"}, toolInputProperty(t, writable[ToolListDirectoryPeople], "contact_state")["enum"])
 	assert.InDelta(float64(store.DefaultDirectoryPeopleLimit), toolInputProperty(t, writable[ToolListDirectoryPeople], "limit")["default"], 0)
 	assert.Equal([]string{"person_id"}, toolPropertyNames(t, writable[ToolGetPersonNotes]))
@@ -268,7 +268,7 @@ func TestMCPGetPersonRelationshipReturnsSummaryAndOptionalCalendar(t *testing.T)
 	}
 	calendar := &query.RelationshipCalendarResponse{
 		CanonicalID: 7, Year: 2025, Timezone: "America/New_York",
-		Days:            []query.RelationshipCalendarDay{{Date: "2025-01-02", Total: 4}},
+		Days:            []query.RelationshipCalendarDay{{Date: "2025-01-02", Meetings: 1, Total: 4}},
 		PeakTemperature: 87, PeakYear: 2018, ScoringTimezone: "UTC",
 		ScoreVersion: 1, EffectiveDate: "2026-08-22", CacheRevision: "cache-8", IdentityRevision: 12,
 	}
@@ -293,6 +293,11 @@ func TestMCPGetPersonRelationshipReturnsSummaryAndOptionalCalendar(t *testing.T)
 	assert.InDelta(float64(12), structured["identity_revision"], 0)
 	assert.InDelta(float64(2025), structured["year"], 0)
 	assert.Len(structured["days"], 1)
+	days, ok := structured["days"].([]any)
+	require.True(t, ok)
+	day, ok := days[0].(map[string]any)
+	require.True(t, ok)
+	assert.InDelta(float64(1), day["meetings"], 0)
 
 	backend.calendarRequest = peoplebrowser.CalendarRequest{}
 	result = rawCallTool(t, peopleToolOptions(backend), ToolGetPersonRelationship, map[string]any{
@@ -665,4 +670,96 @@ func TestMCPPersonNotesStdioRetainsTrustedWrites(t *testing.T) {
 	require.Nil(t, response.Error)
 	assert.NotEqual(t, true, response.Result["isError"], "result: %#v", response.Result)
 	assert.Equal(t, int64(11), backend.promoteParticipantID)
+}
+
+type summaryReaderPeopleBackend struct {
+	*perIDPeopleBackend
+
+	summaryCalls int
+	contactCalls int
+}
+
+func (b *summaryReaderPeopleBackend) GetContact(ctx context.Context, participantID int64) (*query.PersonSummary, error) {
+	b.contactCalls++
+	return b.perIDPeopleBackend.GetContact(ctx, participantID)
+}
+
+func (b *summaryReaderPeopleBackend) GetContactSummary(_ context.Context, participantID int64) (*query.PersonSummary, error) {
+	b.summaryCalls++
+	return b.contacts[participantID], nil
+}
+
+func TestMCPSearchPeopleUsesSummaryWithoutSenderCeilings(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	now := time.Date(2026, 8, 20, 12, 30, 0, 0, time.UTC)
+	contact := &query.PersonSummary{
+		SenderCeilingReadout: store.SenderCeiling("contact"),
+		ID:                   11,
+		DisplayLabel:         "Alice Example",
+		Identifiers:          []query.PersonIdentifier{{Type: "email", Value: "alice@example.test"}},
+		ActivityCount:        3,
+		SourceCounts:         []query.SourceCount{},
+		CacheRevision:        "cache-1",
+	}
+	base := &perIDPeopleBackend{
+		recordingPeopleBackend: &recordingPeopleBackend{
+			profiles: []store.Person{{
+				ID: 7, VCardUID: "person-7", DisplayName: new("Alice Example"), Revision: 1,
+				ParticipantIDs: []int64{11}, CreatedAt: now, UpdatedAt: now,
+			}},
+			searchPage: &peoplebrowser.SearchPage{Rows: []query.PersonSummary{}, TotalCount: 0, CacheRevision: "cache-1"},
+		},
+		contacts: map[int64]*query.PersonSummary{11: contact},
+	}
+	backend := &summaryReaderPeopleBackend{perIDPeopleBackend: base}
+
+	tools := toolsByName(t, rawListTools(t, peopleToolOptions(backend), false))
+	outputSchema, ok := tools[ToolSearchPeople]["outputSchema"].(map[string]any)
+	require.True(ok)
+	props, ok := outputSchema["properties"].(map[string]any)
+	require.True(ok)
+	rowsSchema, ok := props["rows"].(map[string]any)
+	require.True(ok)
+	rowItems, ok := rowsSchema["items"].(map[string]any)
+	require.True(ok)
+	rowProps, ok := rowItems["properties"].(map[string]any)
+	require.True(ok)
+	assert.NotContains(rowProps, "sender_class_ceiling")
+	assert.NotContains(rowProps, "sender_class_ceiling_basis")
+
+	result := rawCallTool(t, peopleToolOptions(backend), ToolSearchPeople, map[string]any{"query": "Alice"})
+	require.NotEqual(true, result["isError"], "result: %#v", result)
+	assert.Equal(1, backend.summaryCalls)
+	assert.Zero(backend.contactCalls)
+	structured := toolStructuredContent(t, result)
+	rows, ok := structured["rows"].([]any)
+	require.True(ok)
+	require.Len(rows, 1)
+	row, ok := rows[0].(map[string]any)
+	require.True(ok)
+	assert.NotContains(row, "sender_class_ceiling")
+	assert.NotContains(row, "sender_class_ceiling_basis")
+
+	// Even when a backend does not implement ContactSummaryReader and returns
+	// ceilings on GetContact, search_people omits them from rows.
+	legacyResult := rawCallTool(t, peopleToolOptions(base), ToolSearchPeople, map[string]any{"query": "Alice"})
+	require.NotEqual(true, legacyResult["isError"], "result: %#v", legacyResult)
+	legacyRows, ok := toolStructuredContent(t, legacyResult)["rows"].([]any)
+	require.True(ok)
+	require.Len(legacyRows, 1)
+	legacyRow, ok := legacyRows[0].(map[string]any)
+	require.True(ok)
+	assert.NotContains(legacyRow, "sender_class_ceiling")
+	assert.NotContains(legacyRow, "sender_class_ceiling_basis")
+
+	// Explicit relationship reads continue to call GetContact and preserve ceilings.
+	base.contact = contact
+	base.calendar = &query.RelationshipCalendarResponse{CanonicalID: 11}
+	relResult := rawCallTool(t, peopleToolOptions(backend), ToolGetPersonRelationship, map[string]any{"participant_id": 11})
+	require.NotEqual(true, relResult["isError"], "result: %#v", relResult)
+	assert.Equal(1, backend.contactCalls)
+	rel := toolStructuredContent(t, relResult)
+	assert.Equal("contact", rel["sender_class_ceiling"])
+	assert.Equal("curated_person", rel["sender_class_ceiling_basis"])
 }

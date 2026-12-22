@@ -24,6 +24,7 @@ func TestSyncStateMerge(t *testing.T) {
 	base := NewSyncState()
 	base.EnsureChat("!a:x").Newest = "10"
 	base.EnsureChat("!a:x").Oldest = "5"
+	base.EnsureChat("!a:x").PendingReplies = [][2]string{{"reply", "parent"}}
 	base.EnsureChat("!keep:x").Newest = "77"
 	base.ListWatermark = "2026-01-01T00:00:00Z"
 	base.Anchors = []AnchorProbe{{ChatID: "!a:x", MessageID: "1"}}
@@ -41,10 +42,20 @@ func TestSyncStateMerge(t *testing.T) {
 	assert.Equal("20", base.Chats["!a:x"].Newest, "checkpoint cursor wins")
 	assert.Equal("5", base.Chats["!a:x"].Oldest, "empty checkpoint field keeps baseline")
 	assert.True(base.Chats["!a:x"].Done, "the checkpoint completion state wins")
+	assert.Empty(base.Chats["!a:x"].PendingReplies, "the checkpoint cleared repaired replies")
 	assert.Equal("77", base.Chats["!keep:x"].Newest, "untouched chats survive")
 	assert.Equal("3", base.Chats["!new:x"].Oldest, "new chats copied")
 	assert.Equal("2026-02-01T00:00:00Z", base.ListWatermark, "later watermark wins")
 	assert.Equal("1", base.Anchors[0].MessageID, "existing anchors are never replaced")
+}
+
+func TestSyncStateMergeClearsRosterWork(t *testing.T) {
+	state := NewSyncState()
+	state.EnsureChat("room").RosterWork = &rosterWork{Signature: "snapshot", Phase: "matching", Next: 1, Verified: true}
+	checkpoint := NewSyncState()
+	checkpoint.EnsureChat("room")
+	state.Merge(checkpoint)
+	assert.Nil(t, state.Chats["room"].RosterWork)
 }
 
 func TestSyncStateMergePreservesExplicitDoneReset(t *testing.T) {

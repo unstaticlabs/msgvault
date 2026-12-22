@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"bytes"
-	"context"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -25,8 +24,6 @@ import (
 	"go.kenn.io/kit/telemetry/posthog"
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/daemonclient"
-	"go.kenn.io/msgvault/internal/store"
-	"go.kenn.io/msgvault/internal/telemetry"
 )
 
 func clearTelemetryVetoEnvironment(t *testing.T) {
@@ -40,8 +37,8 @@ func clearTelemetryVetoEnvironment(t *testing.T) {
 func TestCLIActionOwnersReportSuccessAndSuppressHooksAndFailures(t *testing.T) {
 	t.Setenv("CODEX_THREAD_ID", "")
 	t.Setenv("CLAUDECODE", "")
-	t.Setenv(telemetry.EnabledEnv, "1")
-	t.Setenv(posthog.GenericEnabledEnv, "")
+	t.Setenv(posthog.PrefixedEnabledEnv("MSGVAULT"), "")
+	t.Setenv(posthog.GenericEnabledEnv, "1")
 	clearTelemetryVetoEnvironment(t)
 	terminal := cliActionTerminal
 	cliActionTerminal = func(uintptr) bool { return true }
@@ -56,13 +53,10 @@ func TestCLIActionOwnersReportSuccessAndSuppressHooksAndFailures(t *testing.T) {
 			return search.RunE(cmd, []string{"needle"})
 		},
 		"show-message": func(cmd *cobra.Command) error { return showHTTPMessage(cmd, "1") },
-		"documents": func(cmd *cobra.Command) error {
-			return runSearchDocuments(cmd, store.DocumentSearchRequest{Query: "needle", SearchMode: " Hybrid "}, true, defaultDocumentsCommandDeps())
-		},
-		"visual": func(cmd *cobra.Command) error { return multimodalSearchCmd.RunE(cmd, []string{"needle"}) },
-		"vector": func(cmd *cobra.Command) error { return runHybridSearch(cmd, "needle", cmd.Name(), false) },
-		"hybrid": func(cmd *cobra.Command) error { return runHybridSearch(cmd, "needle", cmd.Name(), false) },
-		"sync":   func(cmd *cobra.Command) error { return runSyncHTTP(cmd, daemonclient.CLISyncRequest{}) },
+		"visual":       func(cmd *cobra.Command) error { return multimodalSearchCmd.RunE(cmd, []string{"needle"}) },
+		"vector":       func(cmd *cobra.Command) error { return runHybridSearch(cmd, "needle", cmd.Name(), false) },
+		"hybrid":       func(cmd *cobra.Command) error { return runHybridSearch(cmd, "needle", cmd.Name(), false) },
+		"sync":         func(cmd *cobra.Command) error { return runSyncHTTP(cmd, daemonclient.CLISyncRequest{}) },
 		"muesli-hook": func(cmd *cobra.Command) error {
 			return muesliHookCmd.RunE(cmd, nil)
 		},
@@ -92,7 +86,7 @@ func TestCLIActionOwnersReportSuccessAndSuppressHooksAndFailures(t *testing.T) {
 			{name: "body output failure", outputFails: true, body: true},
 		} {
 			fails, outputFails := outcome.fails, outcome.outputFails
-			if outcome.nonempty && action != "search" && action != "media" && action != "documents" && action != "visual" && action != "vector" && action != "hybrid" {
+			if outcome.nonempty && action != "search" && action != "media" && action != "visual" && action != "vector" && action != "hybrid" {
 				continue
 			}
 			if outcome.indexState != "" && action != "search" {
@@ -139,8 +133,6 @@ func TestCLIActionOwnersReportSuccessAndSuppressHooksAndFailures(t *testing.T) {
 						_, _ = fmt.Fprintf(w, `{"results":%s,"index_state":%q}`, results, outcome.indexState)
 					case "show-message":
 						_, _ = w.Write([]byte(`{"id":1,"message_type":"email"}`))
-					case "documents":
-						_, _ = fmt.Fprintf(w, `{"results":%s,"effective_mode":"hybrid"}`, results)
 					case "sync-omi":
 						w.Header().Set("Content-Type", "application/x-ndjson")
 						_, _ = fmt.Fprintln(w, `{"type":"stdout","data":"Omi sync output"}`)
@@ -195,7 +187,7 @@ func TestCLIActionOwnersReportSuccessAndSuppressHooksAndFailures(t *testing.T) {
 				} else {
 					require.NoError(err, "telemetry failures leave the action successful")
 				}
-				kind := map[string]string{"search": "text", "media": "text", "show-message": "", "documents": "hybrid", "visual": "semantic", "vector": "semantic", "hybrid": "hybrid"}[action]
+				kind := map[string]string{"search": "text", "media": "text", "show-message": "", "visual": "semantic", "vector": "semantic", "hybrid": "hybrid"}[action]
 				if action == "sync-omi" && !fails {
 					output, ok := cmd.OutOrStdout().(*bytes.Buffer)
 					require.True(ok)
@@ -231,8 +223,8 @@ func TestCLIActionOwnersReportSuccessAndSuppressHooksAndFailures(t *testing.T) {
 func TestCLIActionDeliveryDeadline(t *testing.T) {
 	t.Setenv("CODEX_THREAD_ID", "")
 	t.Setenv("CLAUDECODE", "")
-	t.Setenv(telemetry.EnabledEnv, "1")
-	t.Setenv(posthog.GenericEnabledEnv, "")
+	t.Setenv(posthog.PrefixedEnabledEnv("MSGVAULT"), "")
+	t.Setenv(posthog.GenericEnabledEnv, "1")
 	clearTelemetryVetoEnvironment(t)
 	terminal := cliActionTerminal
 	cliActionTerminal = func(uintptr) bool { return true }
@@ -285,7 +277,7 @@ func TestCLIActionDeliveryDeadline(t *testing.T) {
 				root.SetOut(io.Discard)
 				root.SetErr(io.Discard)
 				root.SetIn(os.Stdin)
-				require.NoError(executeRootContext(context.Background(), root))
+				require.NoError(executeRootContext(t.Context(), root))
 				elapsed := time.Since(exitStart)
 				synctest.Wait()
 				assert.Equal(tc.want, elapsed)
@@ -349,7 +341,7 @@ func TestCLIActionLocallyDisabledSendsNothing(t *testing.T) {
 	clearTelemetryVetoEnvironment(t)
 	t.Setenv("CODEX_THREAD_ID", "")
 	t.Setenv("CLAUDECODE", "")
-	t.Setenv(telemetry.EnabledEnv, "")
+	t.Setenv(posthog.PrefixedEnabledEnv("MSGVAULT"), "")
 	t.Setenv(posthog.GenericEnabledEnv, "")
 	terminal := cliActionTerminal
 	cliActionTerminal = func(uintptr) bool { return true }
@@ -361,8 +353,9 @@ func TestCLIActionLocallyDisabledSendsNothing(t *testing.T) {
 	require.NoError(t, err)
 	cmd := &cobra.Command{Use: "search"}
 	cfg := config.NewDefaultConfig()
-	enabled := false
-	cfg.Telemetry.Enabled = &enabled
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	cmd.SetContext(testInvocationContext(t.Context(), cfg, invocationOptions{}))
 	reportCLIAction(cmd, client, "search_run", "search_type", "text")
 	invocationFromCommand(cmd).sends.Wait(time.Second)

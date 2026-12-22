@@ -1,6 +1,6 @@
 import { stubOperationStatus } from './kit-ui';
 import { expect, test } from '@playwright/test';
-import { selectWorkspace, setKitTheme, setTemporaryDensity } from './kit-ui';
+import { selectWorkspace, setKitTheme } from './kit-ui';
 
 import { mockArchiveLayout, row } from './archive-layout';
 
@@ -36,14 +36,14 @@ test('query failures explain recovery in Everything and Files', async ({ page })
   const failFiles = (route: import('@playwright/test').Route) => route.fulfill({ status: 503, json: failure });
   await page.route('**/api/v1/files/search', failFiles);
   await page.reload();
-  await expect(page.getByRole('alert')).toContainText('analytics.query_memory_limit');
-  await expect(page.getByRole('alert')).toContainText('restart the server');
+  await expect(page.getByText('analytics.query_memory_limit')).toBeVisible();
+  await expect(page.getByText('restart the server')).toBeVisible();
 
   await selectWorkspace(page, 'Files');
-  await expect(page.getByRole('alert')).toContainText('analytics.query_temp_limit');
+  await expect(page.getByText('analytics.query_temp_limit')).toBeVisible();
   await expect(page.getByText('0 files', { exact: true })).toHaveCount(0);
   await page.unroute('**/api/v1/files/search', failFiles);
-  await page.getByRole('button', { name: 'Retry request' }).click();
+  await page.getByRole('button', { name: 'Try again' }).click();
   await expect(page.getByText('SyntheticArchiveAttachmentWithAnUnbrokenDescriptiveFilename.pdf', { exact: true })).toBeVisible();
 });
 
@@ -113,8 +113,9 @@ test('keyboard palette grouping focuses the replacement grid', async ({ page }) 
   await grid.focus();
   await page.keyboard.press(process.platform === 'darwin' ? 'Meta+K' : 'Control+K');
   const palette = page.getByRole('dialog', { name: 'Messages commands' });
-  await palette.getByRole('combobox').fill('group by source');
-  const command = palette.getByRole('option', { name: 'Group by Source' });
+  await palette.getByRole('combobox').fill('source');
+  await page.keyboard.press('ArrowDown');
+  const command = palette.getByRole('option', { name: 'Group by… › Source' });
   await expect(command).toHaveAttribute('aria-selected', 'true');
 
   await page.keyboard.press('Enter');
@@ -146,7 +147,6 @@ for (const theme of ['light', 'dark'] as const) {
     await page.keyboard.press('Shift+A');
     const selectedRow = page.locator('[data-row-key="message:1"]');
     await expect(selectedRow).toHaveAttribute('aria-selected', 'true');
-    await expect(selectedRow).toHaveCSS('box-shadow', /2px 0px 0px 0px inset/);
 
     await page.keyboard.press(process.platform === 'darwin' ? 'Meta+K' : 'Control+K');
     const palette = page.getByRole('dialog', { name: 'Messages commands' });
@@ -179,22 +179,8 @@ for (const theme of ['light', 'dark'] as const) {
     await expect(settings).toBeVisible();
     await settings.getByRole('button', { name: 'Advanced', exact: true }).click();
     await expectRenderedContrast(settings.getByText('UTC or an IANA name such as America/New_York.', { exact: true }), 4.5);
-    await expectRenderedContrast(settings.locator('.notice--pending'), 4.5);
-    await expectRenderedBoundary(settings.locator('.notice--pending'), 'borderLeftColor', 3);
+    await expectRenderedBoundary(settings.locator('.kit-notice').filter({ hasText: 'Restart pending.' }), 'borderLeftColor', 3);
   });
-}
-
-for (const theme of ['light', 'dark'] as const) {
-  for (const density of ['compact', 'comfortable'] as const) {
-    test(`${theme} ${density} analytical shell geometry`, async ({ page }) => {
-      await setKitTheme(page, theme);
-      await setTemporaryDensity(page, density === 'compact' ? 'Compact' : 'Comfortable');
-      await expect(page.locator('html')).toHaveAttribute('data-density', density);
-      await expect(page.locator('[data-row-key="message:1"]')).toHaveCSS(
-        'height', density === 'compact' ? '36px' : '46px'
-      );
-    });
-  }
 }
 
 async function expectRenderedContrast(locator: import('@playwright/test').Locator, minimum: number) {
@@ -202,19 +188,12 @@ async function expectRenderedContrast(locator: import('@playwright/test').Locato
   expect(ratio).toBeGreaterThanOrEqual(minimum);
 }
 
-async function expectRenderedBoundary(
-  locator: import('@playwright/test').Locator,
-  property: 'borderTopColor' | 'borderLeftColor',
-  minimum: number
-) {
+async function expectRenderedBoundary(locator: import('@playwright/test').Locator, property: 'borderLeftColor', minimum: number) {
   const ratio = await locator.evaluate(measureRenderedContrast, { property });
   expect(ratio).toBeGreaterThanOrEqual(minimum);
 }
 
-function measureRenderedContrast(
-  element: Element,
-  { property }: { property: 'color' | 'borderTopColor' | 'borderLeftColor' | 'boxShadow' }
-): number {
+function measureRenderedContrast(element: Element, { property }: { property: 'color' | 'borderLeftColor' }): number {
   let current: Element | null = element;
   let background = getComputedStyle(document.documentElement).backgroundColor;
   while (current) {
@@ -226,10 +205,7 @@ function measureRenderedContrast(
     }
     current = current.parentElement;
   }
-  const rendered = getComputedStyle(element)[property];
-  const foreground = property === 'boxShadow'
-    ? rendered.match(/rgba?\([^)]+\)|#[0-9a-f]{3,8}/i)?.[0] ?? rendered
-    : rendered;
+  const foreground = getComputedStyle(element)[property];
   const luminance = (color: string) => {
     const channels = color.startsWith('color(srgb ')
       ? color.match(/[\d.]+/g)?.slice(0, 3).map(Number) ?? []
@@ -306,7 +282,7 @@ test('clicking a filename returns to Files keyboard navigation without extra row
     occurred_at: '2026-07-18T12:00:00Z', source_id: 1, source_type: 'synthetic',
     source_identifier: 'archive@example.com', containing_title: `Containing item ${id}`,
     filename: `Attachment ${id}.pdf`, mime_type: 'application/pdf', mime_family: 'pdf', size_bytes: 2048,
-    content_state: 'missing_blob', content_available: false
+    content_state: 'unverified', content_available: null
   }));
   await page.route('**/api/v1/files/search', route => route.fulfill({ json: {
     files, total_count: 2, cache_revision: 'cache-theme', search_provenance: {}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.kenn.io/msgvault/internal/identityindex"
+	"go.kenn.io/msgvault/internal/store"
 )
 
 const (
@@ -98,6 +99,8 @@ type PersonSearchRequest struct {
 }
 
 type PersonSummary struct {
+	store.SenderCeilingReadout
+
 	ID                             int64              `json:"id"`
 	DisplayLabel                   string             `json:"display_label"`
 	DisplayName                    string             `json:"display_name,omitempty"`
@@ -352,7 +355,7 @@ func (e *DuckDBEngine) searchPeopleLegacy(
 	if err != nil {
 		return nil, err
 	}
-	conditions, args := buildExploreConditions(request.Explore)
+	conditions, args := e.exploreConditions(request.Explore)
 	conditions, err = e.sentIdentityConditions(conditions)
 	if err != nil {
 		return nil, err
@@ -362,6 +365,9 @@ func (e *DuckDBEngine) searchPeopleLegacy(
 		return nil, logicalErr
 	}
 	defer cleanup()
+	if exactID != nil && len(clusterMemberIDs) == 0 {
+		clusterMemberIDs = []int64{*exactID}
+	}
 	entriesCTE, entryArgs := personEntriesCTE(exactID, clusterMemberIDs, request.Explore.Context.RowUnit == RowUnitEmailWork,
 		e.parquetPath(datasetParticipantClusters))
 	args = append(args, entryArgs...)
@@ -369,8 +375,7 @@ func (e *DuckDBEngine) searchPeopleLegacy(
 	// Listing/search rows are canonical identities, so the label evaluates
 	// every member of the row's cluster (resolved through the canon CTE that
 	// personEntriesCTE emits), exactly as the ranked relationships list does.
-	// Exact-ID lookups have no canon CTE: with a caller-supplied cluster the
-	// members bind as placeholders here, before the personWhere and
+	// With a caller-supplied cluster the members bind as placeholders here, before the personWhere and
 	// identifier args, matching their position inside person_population;
 	// otherwise the row participant's own name applies.
 	// Curated-name member args follow observed-name args in person_population.
@@ -403,8 +408,12 @@ func (e *DuckDBEngine) searchPeopleLegacy(
 		populationFrom = "FROM participants p LEFT JOIN person_entries pe ON pe.person_id = p.id"
 	}
 	if exactID != nil {
-		personWhere = append(personWhere, "person_id = ?")
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(clusterMemberIDs)), ",")
+		personWhere = append(personWhere, "person_id = ?", "EXISTS (SELECT 1 FROM participants eligible WHERE eligible.id IN ("+placeholders+") AND NOT "+identityindex.RoomDomainSQL("lower(coalesce(eligible.domain, ''))")+")")
 		args = append(args, *exactID)
+		for _, memberID := range clusterMemberIDs {
+			args = append(args, memberID)
+		}
 	}
 	if searchText := strings.TrimSpace(request.Query); searchText != "" {
 		// Listing/search rows key on the canonical identity, so a term must
@@ -475,10 +484,11 @@ func (e *DuckDBEngine) searchPeopleLegacy(
 		` + overrideExpr + ` AS person_display_name,
 		` + sqlPersonIdentifierFallbackExpr("p") + ` AS fallback_label,
 		COUNT(pe.person_id)::BIGINT AS activity_count,
-		COUNT(*) FILTER (WHERE pe.message_type = 'meeting_transcript')::BIGINT AS meeting_count,
+		COUNT(DISTINCT coalesce(g.group_id, pe.anchor_message_id)) FILTER (WHERE pe.message_type = 'meeting_transcript')::BIGINT AS meeting_count,
 		COALESCE(SUM(pe.attachment_count), 0)::BIGINT AS file_count,
 		MIN(pe.occurred_at) AS first_at, MAX(pe.occurred_at) AS last_at
 	` + populationFrom + `
+	LEFT JOIN read_parquet('` + quoteIdentitySQLPath(e.parquetPath(identityindex.DatasetMeetingGroups)) + `') g ON g.message_id = pe.anchor_message_id
 	GROUP BY p.id, p.display_name, p.email_address, p.phone_number
 ), filtered_people AS (
 	SELECT *, COALESCE(person_display_name, best_display_name, fallback_label) AS display_label,
@@ -546,8 +556,8 @@ FROM counted ORDER BY ` + order + ` LIMIT ? OFFSET ?`
 // than once, so DuckDB materializes it, and carrying logical_entries.* would
 // materialize every wide list/text column per row.
 //
-// For exact-ID lookups, memberIDs (the identity cluster GetPerson resolved;
-// empty means the requested ID alone) widens membership so an entry owned by
+// For exact-ID lookups, memberIDs is the caller's live cluster, defaulted to
+// the requested ID alone. It widens membership so an entry owned by
 // any linked alias counts once toward the requested person's metrics — every
 // matched entry projects exactID as its person_id, so the aggregates and the
 // participants join downstream still key on the requested row.
@@ -564,13 +574,10 @@ func personEntriesCTE(exactID *int64, memberIDs []int64, work bool, clustersGlob
 ), canon AS (
 	SELECT p.id AS participant_id, COALESCE(c.canonical_id, p.id) AS canonical_id
 	FROM participants p LEFT JOIN clusters c ON c.participant_id = p.id
-), person_entries AS (`, clustersGlob) +
+), person_entries AS (`, quoteIdentitySQLPath(clustersGlob)) +
 			sqlActivityEntryEdges(
-				"a.canonical_id AS person_id, le.occurred_at, le.message_type, le.attachment_count, le.source_type",
+				"a.canonical_id AS person_id, le.anchor_message_id, le.occurred_at, le.message_type, le.attachment_count, le.source_type",
 				"a.is_direct", "(a.is_direct OR a.is_conversation_member)"), nil
-	}
-	if len(memberIDs) == 0 {
-		memberIDs = []int64{*exactID}
 	}
 	if work {
 		// Membership resolves through relationship_activity's baked
@@ -591,7 +598,7 @@ func personEntriesCTE(exactID *int64, memberIDs []int64, work bool, clustersGlob
 		}
 		return `
 ), person_entries AS (
-	SELECT ?::BIGINT AS person_id, occurred_at, message_type, attachment_count, source_type
+	SELECT ?::BIGINT AS person_id, anchor_message_id, occurred_at, message_type, attachment_count, source_type
 	FROM logical_entries
 	WHERE entry_key IN (
 		SELECT edge.entry_key FROM (` +
@@ -620,7 +627,7 @@ func personEntriesCTE(exactID *int64, memberIDs []int64, work bool, clustersGlob
 	SELECT f.conversation_id FROM classified f
 	WHERE f.is_chat AND f.message_id IN (SELECT message_id FROM person_message_ids)
 ), person_entries AS (
-	SELECT ?::BIGINT AS person_id, occurred_at, message_type, attachment_count, source_type
+	SELECT ?::BIGINT AS person_id, anchor_message_id, occurred_at, message_type, attachment_count, source_type
 	FROM logical_entries le
 	WHERE (le.entry_kind <> 'conversation'
 	       AND le.anchor_message_id IN (SELECT message_id FROM person_message_ids))
@@ -637,11 +644,42 @@ func (e *DuckDBEngine) GetDomain(ctx context.Context, domain string, analyticalC
 	if domain == "" {
 		return nil, fmt.Errorf("%w: domain is required", ErrInvalidExploreRequest)
 	}
+	if identityRequestIsUnfiltered(ExploreRequest{Context: analyticalContext}) && len(analyticalContext.MailingLists) == 0 && len(analyticalContext.AdditionalMailingListGroups) == 0 {
+		return e.indexedDomainSummary(ctx, domain)
+	}
 	result, err := e.searchDomainsLegacy(ctx, DomainSearchRequest{Explore: ExploreRequest{Context: analyticalContext}, Page: PageSpec{Limit: 1}}, domain)
 	if err != nil || len(result.Rows) == 0 {
 		return nil, err
 	}
 	return &result.Rows[0], nil
+}
+
+func (e *DuckDBEngine) indexedDomainSummary(ctx context.Context, domain string) (*DomainSummary, error) {
+	if e.analyticsDir == "" {
+		return nil, &CacheUnavailableError{Readiness: CacheAbsent}
+	}
+	release, err := e.acquireCacheRead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	state, err := ReadCacheSyncState(e.analyticsDir)
+	if err != nil {
+		return nil, fmt.Errorf("read committed cache state: %w", err)
+	}
+	rows, err := e.db.QueryContext(ctx, e.unfilteredDomainsSQL("domain = ?", "domain ASC"), domain, 1, 0)
+	if err != nil {
+		return nil, fmt.Errorf("read indexed domain: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	if !rows.Next() {
+		return nil, rows.Err()
+	}
+	row, _, err := scanIndexedDomain(rows, state.Revision())
+	if err != nil {
+		return nil, err
+	}
+	return &row, nil
 }
 
 // GetDomainSummary returns contextual metrics for one exact normalized domain.
@@ -684,7 +722,7 @@ func (e *DuckDBEngine) searchDomainsLegacy(ctx context.Context, request DomainSe
 	if err != nil {
 		return nil, err
 	}
-	conditions, args := buildExploreConditions(request.Explore)
+	conditions, args := e.exploreConditions(request.Explore)
 	conditions, err = e.sentIdentityConditions(conditions)
 	if err != nil {
 		return nil, err

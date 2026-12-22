@@ -100,7 +100,7 @@ jobs:
       image: ubuntu:22.04
 
     steps:
-      - uses: kenn-io/kit/.github/actions/kit-retry@v0.47.5
+      - uses: kenn-io/kit/.github/actions/kit-retry@v0.71.0
 
       - name: Install build tools
         env:
@@ -434,7 +434,7 @@ jobs:
     needs: [build-web, build-linux, build-darwin, build-windows]
     runs-on: ubuntu-latest
     steps:
-      - uses: kenn-io/kit/.github/actions/kit-retry@v0.47.5
+      - uses: kenn-io/kit/.github/actions/kit-retry@v0.71.0
 
       - uses: actions/checkout@v7.0.0
         with:

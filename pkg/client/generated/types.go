@@ -252,6 +252,7 @@ func (a Address) Validate() error {
 
 type AgentTokenIssueRequest struct {
 	ExpiresAt        *time.Time          `json:"expires_at,omitempty"`
+	IncomingSenders  map[string][]string `json:"incoming_senders,omitempty"`
 	Label            string              `json:"label" validate:"required"`
 	Permissions      []string            `json:"permissions" validate:"required"`
 	SenderSelections map[string][]string `json:"sender_selections,omitempty"`
@@ -332,10 +333,11 @@ func (a AgentTokenListResponse) Validate() error {
 }
 
 type AgentTokenSourceView struct {
-	ID         int64    `json:"id"`
-	Identifier string   `json:"identifier" validate:"required"`
-	SenderKeys []string `json:"sender_keys" validate:"required"`
-	Type       string   `json:"type" validate:"required"`
+	ID              int64    `json:"id"`
+	Identifier      string   `json:"identifier" validate:"required"`
+	IncomingSenders []string `json:"incoming_senders" validate:"required"`
+	SenderKeys      []string `json:"sender_keys" validate:"required"`
+	Type            string   `json:"type" validate:"required"`
 }
 
 func (a AgentTokenSourceView) Validate() error {
@@ -484,6 +486,22 @@ func (a AppendPersonNoteRequest) Validate() error {
 	return errors
 }
 
+type ArchiveChange struct {
+	Archived  bool  `json:"archived"`
+	DryRun    *bool `json:"dry_run,omitempty"`
+	WholeChat *bool `json:"whole_chat,omitempty"`
+}
+
+type ArchiveResult struct {
+	Archived  bool    `json:"archived"`
+	Changed   bool    `json:"changed"`
+	ChatID    *string `json:"chat_id,omitzero"`
+	DryRun    bool    `json:"dry_run"`
+	MessageID int64   `json:"message_id"`
+	SourceID  int64   `json:"source_id"`
+	Verified  bool    `json:"verified"`
+}
+
 type AttachmentInfo struct {
 	ContentHash *string                `json:"content_hash,omitzero"`
 	Docbank     []DocbankAttachmentRef `json:"docbank,omitempty"`
@@ -570,6 +588,22 @@ type Attendee struct {
 }
 
 func (a Attendee) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(a))
+}
+
+type AttentionSourceHealth struct {
+	ConsecutiveFailures *int64     `json:"consecutive_failures,omitempty"`
+	FailingSince        *time.Time `json:"failing_since,omitempty"`
+	Hint                *string    `json:"hint,omitzero"`
+	Identifier          string     `json:"identifier" validate:"required"`
+	LastError           *string    `json:"last_error,omitzero"`
+	LastSuccessAt       *time.Time `json:"last_success_at,omitempty"`
+	Reason              string     `json:"reason" validate:"required"`
+	SourceID            int64      `json:"source_id"`
+	SourceType          string     `json:"source_type" validate:"required"`
+}
+
+func (a AttentionSourceHealth) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(a))
 }
 
@@ -1055,9 +1089,10 @@ func (c CLIRunEvent) Validate() error {
 }
 
 type CLIRunRequest struct {
-	Args []string          `json:"args" validate:"required"`
-	Cwd  *string           `json:"cwd,omitzero"`
-	Env  map[string]string `json:"env,omitempty"`
+	Args  []string          `json:"args" validate:"required"`
+	Cwd   *string           `json:"cwd,omitzero"`
+	Env   map[string]string `json:"env,omitempty"`
+	RunID *string           `json:"run_id,omitzero"`
 }
 
 func (c CLIRunRequest) Validate() error {
@@ -1216,6 +1251,7 @@ type CalendarOccurrence struct {
 	End               time.Time  `json:"end" validate:"required"`
 	EndDate           string     `json:"end_date" validate:"omitempty"`
 	MessageID         int64      `json:"message_id"`
+	Ref               *string    `json:"ref,omitzero"`
 	SeriesMessageID   int64      `json:"series_message_id"`
 	SourceID          int64      `json:"source_id"`
 	Start             time.Time  `json:"start" validate:"required"`
@@ -1674,7 +1710,7 @@ type CardDAVBinding struct {
 	Connection    string `json:"connection" validate:"required"`
 	Href          string `json:"href" validate:"required"`
 	MappingStatus string `json:"mapping_status" validate:"required"`
-	RemoteUID     string `json:"remote_uid" validate:"required"`
+	RemoteUID     string `json:"remote_uid"`
 }
 
 func (c CardDAVBinding) Validate() error {
@@ -1697,10 +1733,38 @@ func (c CardDAVBookResponse) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(c))
 }
 
-type CardDAVBookRolesRequest struct {
+type CardDAVBookRolesExpectation struct {
 	LookupSource bool `json:"lookup_source"`
 	Subscribed   bool `json:"subscribed"`
-	WriteTarget  bool `json:"write_target"`
+
+	// WriteTargetBookID Current write-target book ID, or 0 when there is none
+	WriteTargetBookID int64 `json:"write_target_book_id" validate:"gte=0"`
+}
+
+func (c CardDAVBookRolesExpectation) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(c))
+}
+
+type CardDAVBookRolesRequest struct {
+	Expected     *CardDAVBookRolesExpectation `json:"expected,omitempty"`
+	LookupSource bool                         `json:"lookup_source"`
+	Subscribed   bool                         `json:"subscribed"`
+	WriteTarget  bool                         `json:"write_target"`
+}
+
+func (c CardDAVBookRolesRequest) Validate() error {
+	var errors runtime.ValidationErrors
+	if c.Expected != nil {
+		if v, ok := any(c.Expected).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Expected", err)
+			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
 }
 
 type CardDAVBooksResponse struct {
@@ -1735,8 +1799,11 @@ type CardDAVConflictDetailResponse struct {
 	Remote             CardDAVContactSummaryResponse                     `json:"remote"`
 	Resolution         *CardDAVConflictDetailResponseResolution          `json:"resolution,omitempty"`
 	ResolvedAt         *time.Time                                        `json:"resolved_at,omitempty"`
-	Status             CardDAVConflictDetailResponseStatus               `json:"status" validate:"required"`
-	UpdatedAt          time.Time                                         `json:"updated_at" validate:"required"`
+
+	// ReviewRevision Advances when a sync replaces this conflict's contents; send it as expected_review_revision when resolving
+	ReviewRevision int64                               `json:"review_revision" validate:"gte=0"`
+	Status         CardDAVConflictDetailResponseStatus `json:"status" validate:"required"`
+	UpdatedAt      time.Time                           `json:"updated_at" validate:"required"`
 }
 
 func (c CardDAVConflictDetailResponse) Validate() error {
@@ -1783,6 +1850,9 @@ func (c CardDAVConflictDetailResponse) Validate() error {
 				errors = errors.Append("Resolution", err)
 			}
 		}
+	}
+	if err := typesValidator.Var(c.ReviewRevision, "gte=0"); err != nil {
+		errors = errors.Append("ReviewRevision", err)
 	}
 	if v, ok := any(c.Status).(runtime.Validator); ok {
 		if err := v.Validate(); err != nil {
@@ -2005,6 +2075,106 @@ func (c CardDAVGoogleCallbackRequest) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(c))
 }
 
+type CardDAVGoogleSignInRequest struct {
+	Connection *string `json:"connection,omitzero"`
+	Email      string  `json:"email" validate:"required"`
+	OauthApp   *string `json:"oauth_app,omitzero"`
+}
+
+func (c CardDAVGoogleSignInRequest) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(c))
+}
+
+type CardDAVMicrosoftAuthorizationStatus struct {
+	Message *string                                   `json:"message,omitzero"`
+	Status  CardDAVMicrosoftAuthorizationStatusStatus `json:"status" validate:"required"`
+}
+
+func (c CardDAVMicrosoftAuthorizationStatus) Validate() error {
+	var errors runtime.ValidationErrors
+	if v, ok := any(c.Status).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Status", err)
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type CardDAVMicrosoftAuthorizeRequest struct {
+	Email string `json:"email" validate:"required"`
+}
+
+func (c CardDAVMicrosoftAuthorizeRequest) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(c))
+}
+
+type CardDAVMicrosoftAuthorizeResponse struct {
+	ExpiresAt       time.Time `json:"expires_at" validate:"required"`
+	State           string    `json:"state" validate:"required"`
+	UserCode        string    `json:"user_code" validate:"required"`
+	VerificationURI string    `json:"verification_uri" validate:"required"`
+}
+
+func (c CardDAVMicrosoftAuthorizeResponse) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(c))
+}
+
+type CardDAVParticipantBindingConflict struct {
+	ParticipantID int64                                   `json:"participant_id"`
+	PersonIds     []int64                                 `json:"person_ids" validate:"required"`
+	Reason        CardDAVParticipantBindingConflictReason `json:"reason" validate:"required"`
+}
+
+func (c CardDAVParticipantBindingConflict) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(c.PersonIds, "required"); err != nil {
+		errors = errors.Append("PersonIds", err)
+	}
+	if v, ok := any(c.Reason).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Reason", err)
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type CardDAVParticipantBindingOptions struct {
+	DryRun bool `json:"dry_run"`
+	Undo   bool `json:"undo"`
+}
+
+type CardDAVParticipantBindingResult struct {
+	CardsScanned        int64                               `json:"cards_scanned"`
+	ConflictDetails     []CardDAVParticipantBindingConflict `json:"conflict_details" validate:"required"`
+	Conflicts           int64                               `json:"conflicts"`
+	ParticipantsBound   int64                               `json:"participants_bound"`
+	ParticipantsUnbound int64                               `json:"participants_unbound"`
+}
+
+func (c CardDAVParticipantBindingResult) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(c.ConflictDetails, "required"); err != nil {
+		errors = errors.Append("ConflictDetails", err)
+	}
+	for i, item := range c.ConflictDetails {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("ConflictDetails[%d]", i), err)
+			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
 type CardDAVPublicationApprovalRequest struct {
 	ApprovalToken string `json:"approval_token" validate:"required,min=1"`
 }
@@ -2101,7 +2271,8 @@ func (c CardDAVPublicationResponse) Validate() error {
 }
 
 type CardDAVResolveRequest struct {
-	Choice CardDAVResolveRequestChoice `json:"choice" validate:"required"`
+	Choice                 CardDAVResolveRequestChoice `json:"choice" validate:"required"`
+	ExpectedReviewRevision *int64                      `json:"expected_review_revision,omitempty" validate:"omitempty,gte=0"`
 }
 
 func (c CardDAVResolveRequest) Validate() error {
@@ -2111,6 +2282,11 @@ func (c CardDAVResolveRequest) Validate() error {
 			errors = errors.Append("Choice", err)
 		}
 	}
+	if c.ExpectedReviewRevision != nil {
+		if err := typesValidator.Var(c.ExpectedReviewRevision, "omitempty,gte=0"); err != nil {
+			errors = errors.Append("ExpectedReviewRevision", err)
+		}
+	}
 	if len(errors) == 0 {
 		return nil
 	}
@@ -2118,20 +2294,23 @@ func (c CardDAVResolveRequest) Validate() error {
 }
 
 type CardDAVRunResponse struct {
-	AccountID    int64                        `json:"account_id"`
-	Books        int64                        `json:"books"`
-	Connection   *string                      `json:"connection,omitzero"`
-	Created      int64                        `json:"created"`
-	ErrorCode    *CardDAVRunResponseErrorCode `json:"error_code,omitempty"`
-	ErrorMessage *string                      `json:"error_message,omitzero"`
-	FinishedAt   *time.Time                   `json:"finished_at,omitempty"`
-	Full         bool                         `json:"full"`
-	ID           int64                        `json:"id"`
-	Removed      int64                        `json:"removed"`
-	StartedAt    time.Time                    `json:"started_at" validate:"required"`
-	State        CardDAVRunResponseState      `json:"state" validate:"required"`
-	Trigger      CardDAVRunResponseTrigger    `json:"trigger" validate:"required"`
-	Updated      int64                        `json:"updated"`
+	AccountID int64 `json:"account_id"`
+
+	// BindingConflicts CardDAV binding conflicts archive-wide at this run.
+	BindingConflicts *int64                       `json:"binding_conflicts,omitempty"`
+	Books            int64                        `json:"books"`
+	Connection       *string                      `json:"connection,omitzero"`
+	Created          int64                        `json:"created"`
+	ErrorCode        *CardDAVRunResponseErrorCode `json:"error_code,omitempty"`
+	ErrorMessage     *string                      `json:"error_message,omitzero"`
+	FinishedAt       *time.Time                   `json:"finished_at,omitempty"`
+	Full             bool                         `json:"full"`
+	ID               int64                        `json:"id"`
+	Removed          int64                        `json:"removed"`
+	StartedAt        time.Time                    `json:"started_at" validate:"required"`
+	State            CardDAVRunResponseState      `json:"state" validate:"required"`
+	Trigger          CardDAVRunResponseTrigger    `json:"trigger" validate:"required"`
+	Updated          int64                        `json:"updated"`
 }
 
 func (c CardDAVRunResponse) Validate() error {
@@ -2412,6 +2591,7 @@ func (c ChoiceDescriptor) Validate() error {
 
 type CliAccountResponse struct {
 	Alias              *string           `json:"alias" validate:"required"`
+	AuthMethod         *string           `json:"auth_method,omitzero"`
 	CalendarCoverage   *CalendarCoverage `json:"calendar_coverage,omitempty"`
 	DisplayName        string            `json:"display_name" validate:"required"`
 	Email              string            `json:"email" validate:"required"`
@@ -2472,9 +2652,6 @@ func (c CliAccountResponse) Validate() error {
 
 type CliAccountsResponse struct {
 	Accounts                   []CliAccountResponse `json:"accounts" validate:"required"`
-	AsOf                       *time.Time           `json:"as_of,omitempty"`
-	CountsPending              *bool                `json:"counts_pending,omitempty"`
-	Stale                      *bool                `json:"stale,omitempty"`
 	VirtualAccountsUnavailable *bool                `json:"virtual_accounts_unavailable,omitempty"`
 }
 
@@ -2511,6 +2688,15 @@ func (c CliCollectionEnvelope) Validate() error {
 		return nil
 	}
 	return errors
+}
+
+type CliCollectionMembersResponse struct {
+	Name      string  `json:"name" validate:"required"`
+	SourceIds []int64 `json:"source_ids" validate:"required"`
+}
+
+func (c CliCollectionMembersResponse) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(c))
 }
 
 type CliCollectionResponse struct {
@@ -2648,6 +2834,75 @@ func (c CliDeleteDedupedPlanResponse) Validate() error {
 	return errors
 }
 
+type CliDeletionPurgeExecuteRequest struct {
+	ExpectedDigest *string  `json:"expected_digest,omitzero"`
+	ExpectedTotal  *int64   `json:"expected_total,omitempty"`
+	IncludeSynced  *bool    `json:"include_synced,omitempty"`
+	Labels         []string `json:"labels,omitempty"`
+	MessageIds     []int64  `json:"message_ids,omitempty"`
+	NoBackup       *bool    `json:"no_backup,omitempty"`
+	SourceID       *int64   `json:"source_id,omitempty"`
+}
+
+type CliDeletionPurgeExecuteResponse struct {
+	BackupPath        *string `json:"backup_path,omitzero"`
+	Deleted           int64   `json:"deleted"`
+	LooseSweepError   *string `json:"loose_sweep_error,omitzero"`
+	RemovedLooseBlobs int64   `json:"removed_loose_blobs"`
+}
+
+type CliDeletionPurgePlanRequest struct {
+	Labels     []string `json:"labels,omitempty"`
+	MessageIds []int64  `json:"message_ids,omitempty"`
+	SourceID   *int64   `json:"source_id,omitempty"`
+}
+
+type CliDeletionPurgePlanResponse struct {
+	Digest            string                           `json:"digest" validate:"required"`
+	EstimatedBytes    int64                            `json:"estimated_bytes"`
+	Labels            []string                         `json:"labels,omitempty"`
+	MissingIds        *int64                           `json:"missing_ids,omitempty"`
+	Sources           []CliDeletionPurgeSourceResponse `json:"sources" validate:"required"`
+	SyncedActiveCount *int64                           `json:"synced_active_count,omitempty"`
+	Total             int64                            `json:"total"`
+}
+
+func (c CliDeletionPurgePlanResponse) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(c.Digest, "required"); err != nil {
+		errors = errors.Append("Digest", err)
+	}
+	if err := typesValidator.Var(c.Sources, "required"); err != nil {
+		errors = errors.Append("Sources", err)
+	}
+	for i, item := range c.Sources {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Sources[%d]", i), err)
+			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type CliDeletionPurgeSourceResponse struct {
+	ActiveCount        int64  `json:"active_count"`
+	DedupHiddenCount   int64  `json:"dedup_hidden_count"`
+	EstimatedBytes     int64  `json:"estimated_bytes"`
+	Identifier         string `json:"identifier" validate:"required"`
+	SourceDeletedCount int64  `json:"source_deleted_count"`
+	SourceID           int64  `json:"source_id"`
+	SourceType         string `json:"source_type" validate:"required"`
+	Synced             bool   `json:"synced"`
+}
+
+func (c CliDeletionPurgeSourceResponse) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(c))
+}
+
 type CliIdentitiesResponse struct {
 	Rows []CliIdentityRowResponse `json:"rows" validate:"required"`
 }
@@ -2746,35 +3001,46 @@ func (c CliMessageAttachment) Validate() error {
 }
 
 type CliMessageResponse struct {
-	Attachments          []CliMessageAttachment        `json:"attachments" validate:"required"`
-	Bcc                  []CliMessageAddress           `json:"bcc" validate:"required"`
-	BodyHTML             string                        `json:"body_html" validate:"required"`
-	BodyText             string                        `json:"body_text" validate:"required"`
-	Calendar             *CalendarProjection           `json:"calendar,omitempty"`
-	CalendarState        *CalendarEventState           `json:"calendar_state,omitempty"`
-	Cc                   []CliMessageAddress           `json:"cc" validate:"required"`
-	ConversationID       int64                         `json:"conversation_id"`
-	DeletedAt            *time.Time                    `json:"deleted_at" validate:"required"`
-	From                 []CliMessageAddress           `json:"from" validate:"required"`
-	HasAttachments       bool                          `json:"has_attachments"`
-	HiddenTextPresent    bool                          `json:"hidden_text_present"`
-	ID                   int64                         `json:"id"`
-	InboxState           *CliMessageResponseInboxState `json:"inbox_state,omitempty"`
-	Labels               []string                      `json:"labels" validate:"required"`
-	MessageType          *string                       `json:"message_type,omitzero"`
-	ReadState            *CliMessageResponseReadState  `json:"read_state,omitempty"`
-	ReceivedAt           *time.Time                    `json:"received_at" validate:"required"`
-	RelatedMessageID     *int64                        `json:"related_message_id,omitempty"`
-	Rfc822MessageID      *string                       `json:"rfc822_message_id,omitzero"`
-	SenderAuth           *SenderAuthVerdict            `json:"sender_auth,omitempty"`
-	SentAt               time.Time                     `json:"sent_at" validate:"required"`
-	SizeEstimate         int64                         `json:"size_estimate"`
-	Snippet              string                        `json:"snippet" validate:"required"`
-	SourceConversationID string                        `json:"source_conversation_id" validate:"required"`
-	SourceID             *int64                        `json:"source_id,omitempty"`
-	SourceMessageID      string                        `json:"source_message_id" validate:"required"`
-	Subject              string                        `json:"subject" validate:"required"`
-	To                   []CliMessageAddress           `json:"to" validate:"required"`
+	Attachments       []CliMessageAttachment        `json:"attachments" validate:"required"`
+	Bcc               []CliMessageAddress           `json:"bcc" validate:"required"`
+	BodyHTML          string                        `json:"body_html" validate:"required"`
+	BodyText          string                        `json:"body_text" validate:"required"`
+	Calendar          *CalendarProjection           `json:"calendar,omitempty"`
+	CalendarState     *CalendarEventState           `json:"calendar_state,omitempty"`
+	Cc                []CliMessageAddress           `json:"cc" validate:"required"`
+	ConversationID    int64                         `json:"conversation_id"`
+	DeletedAt         *time.Time                    `json:"deleted_at" validate:"required"`
+	From              []CliMessageAddress           `json:"from" validate:"required"`
+	HasAttachments    bool                          `json:"has_attachments"`
+	HiddenTextPresent bool                          `json:"hidden_text_present"`
+	ID                int64                         `json:"id"`
+	ImportedRecords   []ImportedRecord              `json:"imported_records,omitempty"`
+	InboxState        *CliMessageResponseInboxState `json:"inbox_state,omitempty"`
+	Labels            []string                      `json:"labels" validate:"required"`
+	LinkedMessageIds  []int64                       `json:"linked_message_ids,omitempty"`
+	MessageType       *string                       `json:"message_type,omitzero"`
+	ReadState         *CliMessageResponseReadState  `json:"read_state,omitempty"`
+	ReceivedAt        *time.Time                    `json:"received_at" validate:"required"`
+	RelatedMessageID  *int64                        `json:"related_message_id,omitempty"`
+	Rfc822MessageID   *string                       `json:"rfc822_message_id,omitzero"`
+	SenderAuth        *SenderAuthVerdict            `json:"sender_auth,omitempty"`
+
+	// SenderClass Authentication-gated sender identity class, derived at read time.
+	SenderClass *CliMessageResponseSenderClass `json:"sender_class,omitempty"`
+
+	// SenderClassBasis Why sender_class was returned.
+	SenderClassBasis *CliMessageResponseSenderClassBasis `json:"sender_class_basis,omitempty"`
+
+	// SenderRelationship Exact-mailbox relationship to the archive owner, independent of authentication. Omitted when evidence is unavailable.
+	SenderRelationship   *CliMessageResponseSenderRelationship `json:"sender_relationship,omitempty"`
+	SentAt               time.Time                             `json:"sent_at" validate:"required"`
+	SizeEstimate         int64                                 `json:"size_estimate"`
+	Snippet              string                                `json:"snippet" validate:"required"`
+	SourceConversationID string                                `json:"source_conversation_id" validate:"required"`
+	SourceID             *int64                                `json:"source_id,omitempty"`
+	SourceMessageID      string                                `json:"source_message_id" validate:"required"`
+	Subject              string                                `json:"subject" validate:"required"`
+	To                   []CliMessageAddress                   `json:"to" validate:"required"`
 }
 
 func (c CliMessageResponse) Validate() error {
@@ -2844,6 +3110,13 @@ func (c CliMessageResponse) Validate() error {
 			}
 		}
 	}
+	for i, item := range c.ImportedRecords {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("ImportedRecords[%d]", i), err)
+			}
+		}
+	}
 	if c.InboxState != nil {
 		if v, ok := any(c.InboxState).(runtime.Validator); ok {
 			if err := v.Validate(); err != nil {
@@ -2870,6 +3143,27 @@ func (c CliMessageResponse) Validate() error {
 		if v, ok := any(c.SenderAuth).(runtime.Validator); ok {
 			if err := v.Validate(); err != nil {
 				errors = errors.Append("SenderAuth", err)
+			}
+		}
+	}
+	if c.SenderClass != nil {
+		if v, ok := any(c.SenderClass).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("SenderClass", err)
+			}
+		}
+	}
+	if c.SenderClassBasis != nil {
+		if v, ok := any(c.SenderClassBasis).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("SenderClassBasis", err)
+			}
+		}
+	}
+	if c.SenderRelationship != nil {
+		if v, ok := any(c.SenderRelationship).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("SenderRelationship", err)
 			}
 		}
 	}
@@ -2937,7 +3231,17 @@ func (c CliRebuildFTSEvent) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(c))
 }
 
+type CliRunStopResponse struct {
+	Status string `json:"status" validate:"required"`
+}
+
+func (c CliRunStopResponse) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(c))
+}
+
 type CliSearchResponse struct {
+	HasMore          *bool                    `json:"has_more,omitempty"`
+	Hints            []SearchHint             `json:"hints,omitempty"`
 	HybridAvailable  *bool                    `json:"hybrid_available,omitempty"`
 	IndexBuilt       *bool                    `json:"index_built,omitempty"`
 	IndexState       *string                  `json:"index_state,omitzero"`
@@ -2949,6 +3253,13 @@ type CliSearchResponse struct {
 
 func (c CliSearchResponse) Validate() error {
 	var errors runtime.ValidationErrors
+	for i, item := range c.Hints {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Hints[%d]", i), err)
+			}
+		}
+	}
 	if err := typesValidator.Var(c.Results, "required"); err != nil {
 		errors = errors.Append("Results", err)
 	}
@@ -3158,28 +3469,49 @@ func (c ContactPointPage) Validate() error {
 }
 
 type ContactState struct {
-	CadenceDueAt        *time.Time `json:"cadence_due_at,omitempty"`
-	CadenceStatus       string     `json:"cadence_status" validate:"required"`
-	ComputedAt          time.Time  `json:"computed_at" validate:"required"`
-	FirstContactAt      *time.Time `json:"first_contact_at,omitempty"`
-	FirstContactRef     *string    `json:"first_contact_ref,omitzero"`
-	InferredChannel     *string    `json:"inferred_channel,omitzero"`
-	InteractionCount    int64      `json:"interaction_count"`
-	LastContactAt       *time.Time `json:"last_contact_at,omitempty"`
-	LastContactChannel  *string    `json:"last_contact_channel,omitzero"`
-	LastContactOwner    *string    `json:"last_contact_owner,omitzero"`
-	LastContactRef      *string    `json:"last_contact_ref,omitzero"`
-	LastContactSourceID *int64     `json:"last_contact_source_id,omitempty"`
-	LastInboundAt       *time.Time `json:"last_inbound_at,omitempty"`
-	LastInboundRef      *string    `json:"last_inbound_ref,omitzero"`
-	LastOutboundAt      *time.Time `json:"last_outbound_at,omitempty"`
-	LastOutboundRef     *string    `json:"last_outbound_ref,omitzero"`
-	PersonID            int64      `json:"person_id"`
-	Stale               bool       `json:"stale"`
+	CadenceDueAt        *time.Time              `json:"cadence_due_at,omitempty"`
+	CadenceStatus       string                  `json:"cadence_status" validate:"required"`
+	ComputedAt          time.Time               `json:"computed_at" validate:"required"`
+	FirstContactAt      *time.Time              `json:"first_contact_at,omitempty"`
+	FirstContactKind    *string                 `json:"first_contact_kind,omitzero"`
+	FirstContactRef     *string                 `json:"first_contact_ref,omitzero"`
+	FirstSeenAt         *time.Time              `json:"first_seen_at,omitempty"`
+	FirstSeenRef        *string                 `json:"first_seen_ref,omitzero"`
+	InferredChannel     *string                 `json:"inferred_channel,omitzero"`
+	InteractionCount    int64                   `json:"interaction_count"`
+	Introducer          *FirstContactIntroducer `json:"introducer,omitempty"`
+	LastContactAt       *time.Time              `json:"last_contact_at,omitempty"`
+	LastContactChannel  *string                 `json:"last_contact_channel,omitzero"`
+	LastContactOwner    *string                 `json:"last_contact_owner,omitzero"`
+	LastContactRef      *string                 `json:"last_contact_ref,omitzero"`
+	LastContactSourceID *int64                  `json:"last_contact_source_id,omitempty"`
+	LastInboundAt       *time.Time              `json:"last_inbound_at,omitempty"`
+	LastInboundRef      *string                 `json:"last_inbound_ref,omitzero"`
+	LastOutboundAt      *time.Time              `json:"last_outbound_at,omitempty"`
+	LastOutboundRef     *string                 `json:"last_outbound_ref,omitzero"`
+	PersonID            int64                   `json:"person_id"`
+	Stale               bool                    `json:"stale"`
 }
 
 func (c ContactState) Validate() error {
-	return runtime.ConvertValidatorError(typesValidator.Struct(c))
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(c.CadenceStatus, "required"); err != nil {
+		errors = errors.Append("CadenceStatus", err)
+	}
+	if err := typesValidator.Var(c.ComputedAt, "required"); err != nil {
+		errors = errors.Append("ComputedAt", err)
+	}
+	if c.Introducer != nil {
+		if v, ok := any(c.Introducer).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Introducer", err)
+			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
 }
 
 type ContextPassage struct {
@@ -3699,13 +4031,131 @@ func (d DeletionTarget) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(d))
 }
 
+type DeliveryPolicyAudit struct {
+	Actor          string    `json:"actor" validate:"required"`
+	AfterPolicy    *string   `json:"after_policy,omitzero"`
+	BeforePolicy   *string   `json:"before_policy,omitzero"`
+	ContactPointID *int64    `json:"contact_point_id,omitempty"`
+	CreatedAt      time.Time `json:"created_at" validate:"required"`
+	Reason         string    `json:"reason" validate:"required"`
+	Scope          string    `json:"scope" validate:"required"`
+}
+
+func (d DeliveryPolicyAudit) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(d))
+}
+
+type DeliveryPolicyQuery struct {
+	Endpoint  *string `json:"endpoint,omitzero"`
+	PersonUID string  `json:"person_uid" validate:"required"`
+}
+
+func (d DeliveryPolicyQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(d))
+}
+
+type DeliveryPolicyReceipt struct {
+	After  DeliveryPolicyState  `json:"after"`
+	Audit  *DeliveryPolicyAudit `json:"audit,omitempty"`
+	Before DeliveryPolicyState  `json:"before"`
+}
+
+func (d DeliveryPolicyReceipt) Validate() error {
+	var errors runtime.ValidationErrors
+	if v, ok := any(d.After).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("After", err)
+		}
+	}
+	if d.Audit != nil {
+		if v, ok := any(d.Audit).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Audit", err)
+			}
+		}
+	}
+	if v, ok := any(d.Before).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Before", err)
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type DeliveryPolicyState struct {
+	EffectivePolicy   string  `json:"effective_policy" validate:"required"`
+	Endpoint          *string `json:"endpoint,omitzero"`
+	InheritanceSource string  `json:"inheritance_source" validate:"required"`
+	PersonUID         string  `json:"person_uid" validate:"required"`
+	Reason            string  `json:"reason" validate:"required"`
+	Revision          int64   `json:"revision"`
+	StoredPolicy      *string `json:"stored_policy,omitzero"`
+}
+
+func (d DeliveryPolicyState) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(d))
+}
+
+type DeliveryPolicyWrite struct {
+	Clear                *bool   `json:"clear,omitempty"`
+	Endpoint             *string `json:"endpoint,omitzero"`
+	ExpectedRevision     int64   `json:"expected_revision"`
+	PersonUID            string  `json:"person_uid" validate:"required"`
+	Policy               *string `json:"policy,omitzero"`
+	Reason               string  `json:"reason" validate:"required"`
+	ScopeAcknowledgement *string `json:"scope_acknowledgement,omitzero"`
+}
+
+func (d DeliveryPolicyWrite) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(d))
+}
+
+type DirectoryCadence struct {
+	DaysOverdue   *int64     `json:"days_overdue,omitempty"`
+	DueAt         *time.Time `json:"due_at,omitempty"`
+	FrequencyDays *int64     `json:"frequency_days,omitempty"`
+	List          *string    `json:"list,omitzero"`
+	Stale         bool       `json:"stale"`
+	Status        string     `json:"status" validate:"required"`
+}
+
+func (d DirectoryCadence) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(d))
+}
+
+type DirectoryCadenceCoverage struct {
+	NoList    int64 `json:"no_list"`
+	Scheduled int64 `json:"scheduled"`
+	Total     int64 `json:"total"`
+	Unknown   int64 `json:"unknown"`
+}
+
 type DirectoryPeopleResponse struct {
-	NextCursor *string                  `json:"next_cursor,omitzero"`
-	People     []DirectoryPersonSummary `json:"people" validate:"required"`
+	CadenceCoverage *DirectoryCadenceCoverage `json:"cadence_coverage,omitempty"`
+	CadencePresets  []Preset                  `json:"cadence_presets,omitempty"`
+	NextCursor      *string                   `json:"next_cursor,omitzero"`
+	People          []DirectoryPersonSummary  `json:"people" validate:"required"`
 }
 
 func (d DirectoryPeopleResponse) Validate() error {
 	var errors runtime.ValidationErrors
+	if d.CadenceCoverage != nil {
+		if v, ok := any(d.CadenceCoverage).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("CadenceCoverage", err)
+			}
+		}
+	}
+	for i, item := range d.CadencePresets {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("CadencePresets[%d]", i), err)
+			}
+		}
+	}
 	if err := typesValidator.Var(d.People, "required"); err != nil {
 		errors = errors.Append("People", err)
 	}
@@ -3723,20 +4173,30 @@ func (d DirectoryPeopleResponse) Validate() error {
 }
 
 type DirectoryPersonSummary struct {
-	CarddavBindings []CardDAVBinding `json:"carddav_bindings" validate:"required"`
-	Categories      []string         `json:"categories" validate:"required"`
-	ContactState    string           `json:"contact_state" validate:"required"`
-	DisplayName     *string          `json:"display_name,omitzero"`
-	ID              int64            `json:"id"`
-	LastContactAt   *time.Time       `json:"last_contact_at,omitempty"`
-	Organizations   []string         `json:"organizations" validate:"required"`
-	PrimaryChannel  *string          `json:"primary_channel,omitzero"`
-	Revision        int64            `json:"revision"`
-	VcardUID        string           `json:"vcard_uid" validate:"required"`
+	Cadence            *DirectoryCadence         `json:"cadence,omitempty"`
+	CarddavBindings    []CardDAVBinding          `json:"carddav_bindings" validate:"required"`
+	Categories         []string                  `json:"categories" validate:"required"`
+	ContactState       string                    `json:"contact_state" validate:"required"`
+	DisplayName        *string                   `json:"display_name,omitzero"`
+	ID                 int64                     `json:"id"`
+	LastContactAt      *time.Time                `json:"last_contact_at,omitempty"`
+	LastContactChannel *string                   `json:"last_contact_channel,omitzero"`
+	Organizations      []string                  `json:"organizations" validate:"required"`
+	PrimaryChannel     *string                   `json:"primary_channel,omitzero"`
+	ReachOutContext    *DirectoryReachOutContext `json:"reach_out_context,omitempty"`
+	Revision           int64                     `json:"revision"`
+	VcardUID           string                    `json:"vcard_uid" validate:"required"`
 }
 
 func (d DirectoryPersonSummary) Validate() error {
 	var errors runtime.ValidationErrors
+	if d.Cadence != nil {
+		if v, ok := any(d.Cadence).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Cadence", err)
+			}
+		}
+	}
 	if err := typesValidator.Var(d.CarddavBindings, "required"); err != nil {
 		errors = errors.Append("CarddavBindings", err)
 	}
@@ -3756,6 +4216,13 @@ func (d DirectoryPersonSummary) Validate() error {
 	if err := typesValidator.Var(d.Organizations, "required"); err != nil {
 		errors = errors.Append("Organizations", err)
 	}
+	if d.ReachOutContext != nil {
+		if v, ok := any(d.ReachOutContext).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("ReachOutContext", err)
+			}
+		}
+	}
 	if err := typesValidator.Var(d.VcardUID, "required"); err != nil {
 		errors = errors.Append("VcardUID", err)
 	}
@@ -3763,6 +4230,14 @@ func (d DirectoryPersonSummary) Validate() error {
 		return nil
 	}
 	return errors
+}
+
+type DirectoryReachOutContext struct {
+	AwaitingReplyCount *int64  `json:"awaiting_reply_count,omitempty"`
+	NeedsReplyCount    *int64  `json:"needs_reply_count,omitempty"`
+	OpenLoopsStale     *bool   `json:"open_loops_stale,omitempty"`
+	SignalsStale       *bool   `json:"signals_stale,omitempty"`
+	SuggestedList      *string `json:"suggested_list,omitzero"`
 }
 
 type Disclosure struct {
@@ -3911,6 +4386,18 @@ func (d DocbankAttachmentBackfillResponse) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(d))
 }
 
+type DocbankAttachmentProcessingSummary struct {
+	Extracted int64            `json:"extracted"`
+	Outcomes  map[string]int64 `json:"outcomes"`
+	Profile   string           `json:"profile" validate:"required"`
+	Requested int64            `json:"requested"`
+	Waiting   int64            `json:"waiting"`
+}
+
+func (d DocbankAttachmentProcessingSummary) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(d))
+}
+
 type DocbankAttachmentRef struct {
 	BlobHash  string `json:"blob_hash" validate:"required"`
 	Endpoint  string `json:"endpoint" validate:"required"`
@@ -3924,10 +4411,12 @@ func (d DocbankAttachmentRef) Validate() error {
 }
 
 type DocbankAttachmentStatus struct {
-	Counts        *DocbankAttachmentSummary    `json:"counts,omitempty"`
-	Folder        string                       `json:"folder" validate:"required"`
-	State         DocbankAttachmentStatusState `json:"state" validate:"required"`
-	UploadConsent bool                         `json:"upload_consent"`
+	Counts        *DocbankAttachmentSummary           `json:"counts,omitempty"`
+	Folder        string                              `json:"folder" validate:"required"`
+	LastError     *string                             `json:"last_error,omitzero"`
+	Processing    *DocbankAttachmentProcessingSummary `json:"processing,omitempty"`
+	State         DocbankAttachmentStatusState        `json:"state" validate:"required"`
+	UploadConsent bool                                `json:"upload_consent"`
 }
 
 func (d DocbankAttachmentStatus) Validate() error {
@@ -3941,6 +4430,13 @@ func (d DocbankAttachmentStatus) Validate() error {
 	}
 	if err := typesValidator.Var(d.Folder, "required"); err != nil {
 		errors = errors.Append("Folder", err)
+	}
+	if d.Processing != nil {
+		if v, ok := any(d.Processing).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Processing", err)
+			}
+		}
 	}
 	if v, ok := any(d.State).(runtime.Validator); ok {
 		if err := v.Validate(); err != nil {
@@ -3977,96 +4473,6 @@ func (d DocbankReference) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(d))
 }
 
-type DocumentFailureDiagnostic struct {
-	CanonicalBlobHash string  `json:"canonical_blob_hash" validate:"required"`
-	Detail            *string `json:"detail,omitzero"`
-	ReasonCode        string  `json:"reason_code" validate:"required"`
-	State             string  `json:"state" validate:"required"`
-}
-
-func (d DocumentFailureDiagnostic) Validate() error {
-	return runtime.ConvertValidatorError(typesValidator.Struct(d))
-}
-
-type DocumentIndexRebuildStatus struct {
-	RemainingOwners int64 `json:"remaining_owners"`
-	SnapshotOwners  int64 `json:"snapshot_owners"`
-}
-
-type DocumentIndexStatus struct {
-	AverageProviderLatencyMillis float64                     `json:"average_provider_latency_millis"`
-	EligibleBytes                int64                       `json:"eligible_bytes"`
-	EligibleOccurrences          int64                       `json:"eligible_occurrences"`
-	EligibleOwners               int64                       `json:"eligible_owners"`
-	ExactConsent                 bool                        `json:"exact_consent"`
-	ExtractionAttempts           int64                       `json:"extraction_attempts"`
-	FailedAttempts               int64                       `json:"failed_attempts"`
-	Failures                     []DocumentFailureDiagnostic `json:"failures" validate:"required"`
-	FailuresExhausted            bool                        `json:"failures_exhausted"`
-	IneligibleRoleOccurrences    int64                       `json:"ineligible_role_occurrences"`
-	MissingOwners                int64                       `json:"missing_owners"`
-	MissingProviderByteReports   int64                       `json:"missing_provider_byte_reports"`
-	ProcessedProviderUnits       int64                       `json:"processed_provider_units"`
-	ProfileEnabled               bool                        `json:"profile_enabled"`
-	ProfileExists                bool                        `json:"profile_exists"`
-	ProviderLatencyMillis        int64                       `json:"provider_latency_millis"`
-	ProviderRequests             int64                       `json:"provider_requests"`
-	ProviderRetries              int64                       `json:"provider_retries"`
-	ReadyOwners                  int64                       `json:"ready_owners"`
-	ReportedProviderBytes        int64                       `json:"reported_provider_bytes"`
-	RetryOwners                  int64                       `json:"retry_owners"`
-	StagingOwners                int64                       `json:"staging_owners"`
-	StoredPlaintextChunks        int64                       `json:"stored_plaintext_chunks"`
-	StoredPlaintextRanges        int64                       `json:"stored_plaintext_ranges"`
-	SuccessfulAttempts           int64                       `json:"successful_attempts"`
-	TerminalOwners               int64                       `json:"terminal_owners"`
-	UnknownRoleOccurrences       int64                       `json:"unknown_role_occurrences"`
-	VerifiedUploadBytes          int64                       `json:"verified_upload_bytes"`
-}
-
-func (d DocumentIndexStatus) Validate() error {
-	var errors runtime.ValidationErrors
-	if err := typesValidator.Var(d.Failures, "required"); err != nil {
-		errors = errors.Append("Failures", err)
-	}
-	for i, item := range d.Failures {
-		if v, ok := any(item).(runtime.Validator); ok {
-			if err := v.Validate(); err != nil {
-				errors = errors.Append(fmt.Sprintf("Failures[%d]", i), err)
-			}
-		}
-	}
-	if len(errors) == 0 {
-		return nil
-	}
-	return errors
-}
-
-type DocumentIndexStatusResponse struct {
-	ActiveRebuild *DocumentIndexRebuildStatus `json:"active_rebuild,omitempty"`
-	Status        DocumentIndexStatus         `json:"status"`
-}
-
-func (d DocumentIndexStatusResponse) Validate() error {
-	var errors runtime.ValidationErrors
-	if d.ActiveRebuild != nil {
-		if v, ok := any(d.ActiveRebuild).(runtime.Validator); ok {
-			if err := v.Validate(); err != nil {
-				errors = errors.Append("ActiveRebuild", err)
-			}
-		}
-	}
-	if v, ok := any(d.Status).(runtime.Validator); ok {
-		if err := v.Validate(); err != nil {
-			errors = errors.Append("Status", err)
-		}
-	}
-	if len(errors) == 0 {
-		return nil
-	}
-	return errors
-}
-
 type DocumentReference struct {
 	CanonicalBlobHash string `json:"canonical_blob_hash" validate:"required"`
 	ChunkChecksum     string `json:"chunk_checksum" validate:"required"`
@@ -4078,331 +4484,6 @@ type DocumentReference struct {
 }
 
 func (d DocumentReference) Validate() error {
-	return runtime.ConvertValidatorError(typesValidator.Struct(d))
-}
-
-type DocumentSearchResponse struct {
-	EffectiveMode               *string                `json:"effective_mode,omitzero"`
-	NextCursor                  *string                `json:"next_cursor,omitzero"`
-	Results                     []DocumentSearchResult `json:"results" validate:"required"`
-	Revision                    int64                  `json:"revision"`
-	Truncated                   *bool                  `json:"truncated,omitempty"`
-	VectorGenerationFingerprint *string                `json:"vector_generation_fingerprint,omitzero"`
-	VectorGenerationID          *int64                 `json:"vector_generation_id,omitempty"`
-}
-
-func (d DocumentSearchResponse) Validate() error {
-	var errors runtime.ValidationErrors
-	if err := typesValidator.Var(d.Results, "required"); err != nil {
-		errors = errors.Append("Results", err)
-	}
-	for i, item := range d.Results {
-		if v, ok := any(item).(runtime.Validator); ok {
-			if err := v.Validate(); err != nil {
-				errors = errors.Append(fmt.Sprintf("Results[%d]", i), err)
-			}
-		}
-	}
-	if len(errors) == 0 {
-		return nil
-	}
-	return errors
-}
-
-type DocumentSearchResult struct {
-	AttachmentID                int64       `json:"attachment_id"`
-	CanonicalBlobHash           string      `json:"canonical_blob_hash" validate:"required"`
-	ChunkKey                    string      `json:"chunk_key" validate:"required"`
-	ChunkOrdinal                int64       `json:"chunk_ordinal"`
-	ContainingTitle             *string     `json:"containing_title,omitzero"`
-	ConversationID              int64       `json:"conversation_id"`
-	Excerpt                     string      `json:"excerpt" validate:"required"`
-	ExcerptStartRune            int64       `json:"excerpt_start_rune"`
-	ExtractionID                string      `json:"extraction_id" validate:"required"`
-	Filename                    *string     `json:"filename,omitzero"`
-	FirstUnitIndex              int64       `json:"first_unit_index"`
-	FusionScore                 *float64    `json:"fusion_score,omitempty"`
-	HeadingPath                 []string    `json:"heading_path,omitempty"`
-	HighlightEnd                int64       `json:"highlight_end"`
-	HighlightStart              int64       `json:"highlight_start"`
-	LastUnitIndex               int64       `json:"last_unit_index"`
-	LexicalRank                 *int64      `json:"lexical_rank,omitempty"`
-	MatchedSignals              []string    `json:"matched_signals" validate:"required"`
-	MessageID                   int64       `json:"message_id"`
-	MimeType                    *string     `json:"mime_type,omitzero"`
-	Model                       string      `json:"model" validate:"required"`
-	OccurredAt                  *time.Time  `json:"occurred_at,omitempty"`
-	OccurrenceKey               string      `json:"occurrence_key" validate:"required"`
-	OtherLiveCopies             int64       `json:"other_live_copies"`
-	PersonProvenance            *Provenance `json:"person_provenance,omitempty"`
-	ProfileID                   string      `json:"profile_id" validate:"required"`
-	Provider                    string      `json:"provider" validate:"required"`
-	Rank                        int64       `json:"rank"`
-	SemanticRank                *int64      `json:"semantic_rank,omitempty"`
-	SemanticScore               *float64    `json:"semantic_score,omitempty"`
-	SourceID                    int64       `json:"source_id"`
-	SourceMessageID             *string     `json:"source_message_id,omitzero"`
-	SourcePartKey               *string     `json:"source_part_key,omitzero"`
-	Truncated                   bool        `json:"truncated"`
-	VectorDimension             *int64      `json:"vector_dimension,omitempty"`
-	VectorEmbeddingProfile      *string     `json:"vector_embedding_profile,omitzero"`
-	VectorGenerationFingerprint *string     `json:"vector_generation_fingerprint,omitzero"`
-	VectorGenerationID          *int64      `json:"vector_generation_id,omitempty"`
-	VectorModel                 *string     `json:"vector_model,omitzero"`
-	VectorToken                 *string     `json:"vector_token,omitzero"`
-}
-
-func (d DocumentSearchResult) Validate() error {
-	var errors runtime.ValidationErrors
-	if err := typesValidator.Var(d.CanonicalBlobHash, "required"); err != nil {
-		errors = errors.Append("CanonicalBlobHash", err)
-	}
-	if err := typesValidator.Var(d.ChunkKey, "required"); err != nil {
-		errors = errors.Append("ChunkKey", err)
-	}
-	if err := typesValidator.Var(d.Excerpt, "required"); err != nil {
-		errors = errors.Append("Excerpt", err)
-	}
-	if err := typesValidator.Var(d.ExtractionID, "required"); err != nil {
-		errors = errors.Append("ExtractionID", err)
-	}
-	if err := typesValidator.Var(d.MatchedSignals, "required"); err != nil {
-		errors = errors.Append("MatchedSignals", err)
-	}
-	if err := typesValidator.Var(d.Model, "required"); err != nil {
-		errors = errors.Append("Model", err)
-	}
-	if err := typesValidator.Var(d.OccurrenceKey, "required"); err != nil {
-		errors = errors.Append("OccurrenceKey", err)
-	}
-	if d.PersonProvenance != nil {
-		if v, ok := any(d.PersonProvenance).(runtime.Validator); ok {
-			if err := v.Validate(); err != nil {
-				errors = errors.Append("PersonProvenance", err)
-			}
-		}
-	}
-	if err := typesValidator.Var(d.ProfileID, "required"); err != nil {
-		errors = errors.Append("ProfileID", err)
-	}
-	if err := typesValidator.Var(d.Provider, "required"); err != nil {
-		errors = errors.Append("Provider", err)
-	}
-	if len(errors) == 0 {
-		return nil
-	}
-	return errors
-}
-
-type DocumentVectorConsent struct {
-	ConsentedAt               time.Time `json:"consented_at" validate:"required"`
-	Dimension                 int64     `json:"dimension"`
-	EgressFingerprint         string    `json:"egress_fingerprint" validate:"required"`
-	EmbeddingProfile          string    `json:"embedding_profile" validate:"required"`
-	Fingerprint               string    `json:"fingerprint" validate:"required"`
-	Model                     string    `json:"model" validate:"required"`
-	Purpose                   string    `json:"purpose" validate:"required"`
-	TargetExtractionProfileID string    `json:"target_extraction_profile_id" validate:"required"`
-}
-
-func (d DocumentVectorConsent) Validate() error {
-	return runtime.ConvertValidatorError(typesValidator.Struct(d))
-}
-
-type DocumentVectorCoverage struct {
-	Ready    int64 `json:"ready"`
-	Required int64 `json:"required"`
-}
-
-type DocumentVectorFailureDiagnostic struct {
-	AttemptCount int64      `json:"attempt_count"`
-	ErrorCode    string     `json:"error_code" validate:"required"`
-	NextRetryAt  *time.Time `json:"next_retry_at,omitempty"`
-	Terminal     bool       `json:"terminal"`
-	Token        string     `json:"token" validate:"required"`
-}
-
-func (d DocumentVectorFailureDiagnostic) Validate() error {
-	return runtime.ConvertValidatorError(typesValidator.Struct(d))
-}
-
-type DocumentVectorGeneration struct {
-	ActivatedAt               *time.Time `json:"activated_at,omitempty"`
-	CreatedAt                 time.Time  `json:"created_at" validate:"required"`
-	Dimension                 int64      `json:"dimension"`
-	EmbeddingProfile          string     `json:"embedding_profile" validate:"required"`
-	Fingerprint               string     `json:"fingerprint" validate:"required"`
-	ID                        int64      `json:"id"`
-	Model                     string     `json:"model" validate:"required"`
-	RetiredAt                 *time.Time `json:"retired_at,omitempty"`
-	State                     string     `json:"state" validate:"required"`
-	TargetExtractionProfileID string     `json:"target_extraction_profile_id" validate:"required"`
-}
-
-func (d DocumentVectorGeneration) Validate() error {
-	return runtime.ConvertValidatorError(typesValidator.Struct(d))
-}
-
-type DocumentVectorGenerationSpec struct {
-	Dimension                 int64  `json:"dimension"`
-	EmbeddingProfile          string `json:"embedding_profile" validate:"required"`
-	Fingerprint               string `json:"fingerprint" validate:"required"`
-	Model                     string `json:"model" validate:"required"`
-	TargetExtractionProfileID string `json:"target_extraction_profile_id" validate:"required"`
-}
-
-func (d DocumentVectorGenerationSpec) Validate() error {
-	return runtime.ConvertValidatorError(typesValidator.Struct(d))
-}
-
-type DocumentVectorGenerationStatus struct {
-	Blocked                  bool                              `json:"blocked"`
-	CleanupPending           int64                             `json:"cleanup_pending"`
-	FailureAfterGenerationID *int64                            `json:"failure_after_generation_id,omitempty"`
-	FailureAfterToken        *string                           `json:"failure_after_token,omitzero"`
-	Failures                 []DocumentVectorFailureDiagnostic `json:"failures" validate:"required"`
-	FailuresExhausted        bool                              `json:"failures_exhausted"`
-	GenerationID             int64                             `json:"generation_id"`
-	Pending                  int64                             `json:"pending"`
-	ReadyLive                int64                             `json:"ready_live"`
-	Retryable                int64                             `json:"retryable"`
-	StaleObsolete            int64                             `json:"stale_obsolete"`
-	State                    string                            `json:"state" validate:"required"`
-	Terminal                 int64                             `json:"terminal"`
-}
-
-func (d DocumentVectorGenerationStatus) Validate() error {
-	var errors runtime.ValidationErrors
-	if err := typesValidator.Var(d.Failures, "required"); err != nil {
-		errors = errors.Append("Failures", err)
-	}
-	for i, item := range d.Failures {
-		if v, ok := any(item).(runtime.Validator); ok {
-			if err := v.Validate(); err != nil {
-				errors = errors.Append(fmt.Sprintf("Failures[%d]", i), err)
-			}
-		}
-	}
-	if err := typesValidator.Var(d.State, "required"); err != nil {
-		errors = errors.Append("State", err)
-	}
-	if len(errors) == 0 {
-		return nil
-	}
-	return errors
-}
-
-type DocumentVectorOperationsResponse struct {
-	Configured                           bool                            `json:"configured"`
-	Enabled                              bool                            `json:"enabled"`
-	ScheduledRegistrationRequiresRestart *bool                           `json:"scheduled_registration_requires_restart,omitempty"`
-	Status                               *DocumentVectorOperationsStatus `json:"status,omitempty"`
-}
-
-func (d DocumentVectorOperationsResponse) Validate() error {
-	var errors runtime.ValidationErrors
-	if d.Status != nil {
-		if v, ok := any(d.Status).(runtime.Validator); ok {
-			if err := v.Validate(); err != nil {
-				errors = errors.Append("Status", err)
-			}
-		}
-	}
-	if len(errors) == 0 {
-		return nil
-	}
-	return errors
-}
-
-type DocumentVectorOperationsStatus struct {
-	Active                              *DocumentVectorGeneration       `json:"active,omitempty"`
-	Building                            *DocumentVectorGeneration       `json:"building,omitempty"`
-	ConfiguredDocumentEgressFingerprint string                          `json:"configured_document_egress_fingerprint" validate:"required"`
-	ConfiguredQueryEgressFingerprint    string                          `json:"configured_query_egress_fingerprint" validate:"required"`
-	ConfiguredSpec                      DocumentVectorGenerationSpec    `json:"configured_spec"`
-	Coverage                            *DocumentVectorCoverage         `json:"coverage,omitempty"`
-	DocumentConsent                     *DocumentVectorConsent          `json:"document_consent,omitempty"`
-	QueryConsent                        *DocumentVectorConsent          `json:"query_consent,omitempty"`
-	Selected                            *DocumentVectorGenerationStatus `json:"selected,omitempty"`
-	Usage                               DocumentVectorProviderUsage     `json:"usage"`
-}
-
-func (d DocumentVectorOperationsStatus) Validate() error {
-	var errors runtime.ValidationErrors
-	if d.Active != nil {
-		if v, ok := any(d.Active).(runtime.Validator); ok {
-			if err := v.Validate(); err != nil {
-				errors = errors.Append("Active", err)
-			}
-		}
-	}
-	if d.Building != nil {
-		if v, ok := any(d.Building).(runtime.Validator); ok {
-			if err := v.Validate(); err != nil {
-				errors = errors.Append("Building", err)
-			}
-		}
-	}
-	if err := typesValidator.Var(d.ConfiguredDocumentEgressFingerprint, "required"); err != nil {
-		errors = errors.Append("ConfiguredDocumentEgressFingerprint", err)
-	}
-	if err := typesValidator.Var(d.ConfiguredQueryEgressFingerprint, "required"); err != nil {
-		errors = errors.Append("ConfiguredQueryEgressFingerprint", err)
-	}
-	if v, ok := any(d.ConfiguredSpec).(runtime.Validator); ok {
-		if err := v.Validate(); err != nil {
-			errors = errors.Append("ConfiguredSpec", err)
-		}
-	}
-	if d.Coverage != nil {
-		if v, ok := any(d.Coverage).(runtime.Validator); ok {
-			if err := v.Validate(); err != nil {
-				errors = errors.Append("Coverage", err)
-			}
-		}
-	}
-	if d.DocumentConsent != nil {
-		if v, ok := any(d.DocumentConsent).(runtime.Validator); ok {
-			if err := v.Validate(); err != nil {
-				errors = errors.Append("DocumentConsent", err)
-			}
-		}
-	}
-	if d.QueryConsent != nil {
-		if v, ok := any(d.QueryConsent).(runtime.Validator); ok {
-			if err := v.Validate(); err != nil {
-				errors = errors.Append("QueryConsent", err)
-			}
-		}
-	}
-	if d.Selected != nil {
-		if v, ok := any(d.Selected).(runtime.Validator); ok {
-			if err := v.Validate(); err != nil {
-				errors = errors.Append("Selected", err)
-			}
-		}
-	}
-	if v, ok := any(d.Usage).(runtime.Validator); ok {
-		if err := v.Validate(); err != nil {
-			errors = errors.Append("Usage", err)
-		}
-	}
-	if len(errors) == 0 {
-		return nil
-	}
-	return errors
-}
-
-type DocumentVectorProviderUsage struct {
-	Fingerprint        string     `json:"fingerprint" validate:"required"`
-	ProviderCalls      int64      `json:"provider_calls"`
-	ProviderChunks     int64      `json:"provider_chunks"`
-	ProviderDocuments  int64      `json:"provider_documents"`
-	ProviderInputChars int64      `json:"provider_input_chars"`
-	UpdatedAt          *time.Time `json:"updated_at,omitempty"`
-}
-
-func (d DocumentVectorProviderUsage) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(d))
 }
 
@@ -4539,6 +4620,51 @@ func (d DurationTotals) Validate() error {
 		return nil
 	}
 	return errors
+}
+
+type EmailFamily struct {
+	AnchorMessageID int64               `json:"anchor_message_id"`
+	Members         []EmailFamilyMember `json:"members" validate:"required"`
+	PendingLinkage  bool                `json:"pending_linkage"`
+	Truncated       bool                `json:"truncated"`
+	TruncatedReason *string             `json:"truncated_reason,omitzero"`
+}
+
+func (e EmailFamily) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(e.Members, "required"); err != nil {
+		errors = errors.Append("Members", err)
+	}
+	for i, item := range e.Members {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Members[%d]", i), err)
+			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type EmailFamilyMember struct {
+	AccountAddress   *string    `json:"account_address,omitzero"`
+	AccountPath      *string    `json:"account_path,omitzero"`
+	ConversationID   int64      `json:"conversation_id"`
+	Draft            bool       `json:"draft"`
+	Evidence         string     `json:"evidence" validate:"required"`
+	LinkageOutcome   string     `json:"linkage_outcome" validate:"required"`
+	MessageID        int64      `json:"message_id"`
+	SentAt           *time.Time `json:"sent_at,omitempty"`
+	SourceID         int64      `json:"source_id"`
+	SourceIdentifier string     `json:"source_identifier" validate:"required"`
+	SourceType       string     `json:"source_type" validate:"required"`
+	Subject          *string    `json:"subject,omitzero"`
+}
+
+func (e EmailFamilyMember) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(e))
 }
 
 type EmailLinkageBackfill struct {
@@ -5383,15 +5509,18 @@ func (e EndEmploymentBody) Validate() error {
 }
 
 type EntryRow struct {
-	AnchorMessageID            *int64              `json:"anchor_message_id,omitempty"`
-	AttachmentCount            int64               `json:"attachment_count"`
-	AttachmentSize             int64               `json:"attachment_size"`
-	ConversationID             *int64              `json:"conversation_id,omitempty"`
-	ConversationType           string              `json:"conversation_type" validate:"required"`
-	CounterpartParticipantID   *int64              `json:"counterpart_participant_id,omitempty"`
-	DeletedFromSource          bool                `json:"deleted_from_source"`
-	EmailWork                  *EmailWorkSummary   `json:"email_work,omitempty"`
-	HasAttachments             bool                `json:"has_attachments"`
+	AnchorMessageID          *int64            `json:"anchor_message_id,omitempty"`
+	AttachmentCount          int64             `json:"attachment_count"`
+	AttachmentSize           int64             `json:"attachment_size"`
+	ConversationID           *int64            `json:"conversation_id,omitempty"`
+	ConversationType         string            `json:"conversation_type" validate:"required"`
+	CounterpartLabel         *string           `json:"counterpart_label,omitzero"`
+	CounterpartParticipantID *int64            `json:"counterpart_participant_id,omitempty"`
+	DeletedFromSource        bool              `json:"deleted_from_source"`
+	EmailWork                *EmailWorkSummary `json:"email_work,omitempty"`
+	HasAttachments           bool              `json:"has_attachments"`
+
+	// InboxState Provider Inbox membership last observed by sync; missing observations are unknown.
 	InboxState                 *EntryRowInboxState `json:"inbox_state,omitempty"`
 	Key                        string              `json:"key" validate:"required"`
 	Kind                       string              `json:"kind" validate:"required"`
@@ -5404,11 +5533,14 @@ type EntryRow struct {
 	ParticipantIds             []int64             `json:"participant_ids,omitempty"`
 	ParticipantLabels          []string            `json:"participant_labels,omitempty"`
 	Preview                    string              `json:"preview" validate:"required"`
-	ReadState                  *EntryRowReadState  `json:"read_state,omitempty"`
-	SourceID                   int64               `json:"source_id"`
-	SourceIdentifier           string              `json:"source_identifier" validate:"required"`
-	SourceType                 string              `json:"source_type" validate:"required"`
-	Title                      string              `json:"title" validate:"required"`
+
+	// ReadState Provider read status last observed by sync; separate from msgvault local read state.
+	ReadState        *EntryRowReadState `json:"read_state,omitempty"`
+	SenderLabel      *string            `json:"sender_label,omitzero"`
+	SourceID         int64              `json:"source_id"`
+	SourceIdentifier string             `json:"source_identifier" validate:"required"`
+	SourceType       string             `json:"source_type" validate:"required"`
+	Title            string             `json:"title" validate:"required"`
 }
 
 func (e EntryRow) Validate() error {
@@ -5682,6 +5814,62 @@ func (e ExploreFilter) Validate() error {
 	return errors
 }
 
+type ExploreGroupActivity struct {
+	Bucket string `json:"bucket" validate:"required"`
+	Count  int64  `json:"count"`
+}
+
+func (e ExploreGroupActivity) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(e))
+}
+
+type ExploreGroupCoParticipant struct {
+	Count int64  `json:"count"`
+	Key   string `json:"key" validate:"required"`
+	Label string `json:"label" validate:"required"`
+}
+
+func (e ExploreGroupCoParticipant) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(e))
+}
+
+type ExploreGroupOverview struct {
+	Activity       []ExploreGroupActivity      `json:"activity" validate:"required"`
+	CoParticipants []ExploreGroupCoParticipant `json:"co_participants" validate:"required"`
+	FirstAt        time.Time                   `json:"first_at" validate:"required"`
+}
+
+func (e ExploreGroupOverview) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(e.Activity, "required"); err != nil {
+		errors = errors.Append("Activity", err)
+	}
+	for i, item := range e.Activity {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Activity[%d]", i), err)
+			}
+		}
+	}
+	if err := typesValidator.Var(e.CoParticipants, "required"); err != nil {
+		errors = errors.Append("CoParticipants", err)
+	}
+	for i, item := range e.CoParticipants {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("CoParticipants[%d]", i), err)
+			}
+		}
+	}
+	if err := typesValidator.Var(e.FirstAt, "required"); err != nil {
+		errors = errors.Append("FirstAt", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
 type ExploreGroupRow struct {
 	Count          int64                 `json:"count"`
 	EstimatedBytes int64                 `json:"estimated_bytes"`
@@ -5689,6 +5877,7 @@ type ExploreGroupRow struct {
 	Label          string                `json:"label" validate:"required"`
 	LatestAt       time.Time             `json:"latest_at" validate:"required"`
 	Level          *ExploreGroupRowLevel `json:"level,omitempty"`
+	TotalItems     *int64                `json:"total_items,omitempty"`
 }
 
 func (e ExploreGroupRow) Validate() error {
@@ -5758,7 +5947,7 @@ type ExploreGroupsHTTPRequest struct {
 	SentOnly *bool              `json:"sent_only,omitempty"`
 	Sort     []ExploreGroupSort `json:"sort,omitempty"`
 
-	// Timezone IANA timezone for day grouping; defaults to UTC
+	// Timezone IANA timezone for day, month, and year grouping; defaults to UTC
 	Timezone *string `json:"timezone,omitzero"`
 }
 
@@ -5826,20 +6015,28 @@ func (e ExploreGroupsHTTPRequest) Validate() error {
 }
 
 type ExploreGroupsHTTPResponse struct {
-	CacheRevision       string            `json:"cache_revision" validate:"required"`
-	CandidateSnapshotID *string           `json:"candidate_snapshot_id,omitzero"`
-	NextCursor          *string           `json:"next_cursor,omitzero"`
-	Rows                []ExploreGroupRow `json:"rows" validate:"required"`
-	SearchDeletionScope *string           `json:"search_deletion_scope,omitzero"`
-	SearchProvenance    SearchProvenance  `json:"search_provenance"`
-	TotalCount          int64             `json:"total_count"`
-	Warnings            []string          `json:"warnings,omitempty"`
+	CacheRevision       string                `json:"cache_revision" validate:"required"`
+	CandidateSnapshotID *string               `json:"candidate_snapshot_id,omitzero"`
+	NextCursor          *string               `json:"next_cursor,omitzero"`
+	Overview            *ExploreGroupOverview `json:"overview,omitempty"`
+	Rows                []ExploreGroupRow     `json:"rows" validate:"required"`
+	SearchDeletionScope *string               `json:"search_deletion_scope,omitzero"`
+	SearchProvenance    SearchProvenance      `json:"search_provenance"`
+	TotalCount          int64                 `json:"total_count"`
+	Warnings            []string              `json:"warnings,omitempty"`
 }
 
 func (e ExploreGroupsHTTPResponse) Validate() error {
 	var errors runtime.ValidationErrors
 	if err := typesValidator.Var(e.CacheRevision, "required"); err != nil {
 		errors = errors.Append("CacheRevision", err)
+	}
+	if e.Overview != nil {
+		if v, ok := any(e.Overview).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Overview", err)
+			}
+		}
 	}
 	if err := typesValidator.Var(e.Rows, "required"); err != nil {
 		errors = errors.Append("Rows", err)
@@ -6143,6 +6340,7 @@ func (e ExploreSelection) Validate() error {
 }
 
 type ExploreSort struct {
+	// Direction Semantic and hybrid search rank by relevance and accept only desc
 	Direction ExploreSortDirection `json:"direction" validate:"required"`
 	Field     ExploreSortField     `json:"field" validate:"required"`
 }
@@ -6172,6 +6370,34 @@ type ExploreUnavailableAction struct {
 
 func (e ExploreUnavailableAction) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(e))
+}
+
+type FactSummary struct {
+	ClaimedFields int64 `json:"claimed_fields"`
+
+	// HasFactHistory Whether claims, evidence, or pin events are stored
+	HasFactHistory bool `json:"has_fact_history"`
+
+	// HasValues Whether attribute values or employments are stored
+	HasValues     bool       `json:"has_values"`
+	LatestClaimAt *time.Time `json:"latest_claim_at" validate:"omitempty"`
+}
+
+func (f FactSummary) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(f))
+}
+
+type FailingSourceHealth struct {
+	ConsecutiveFailures int64      `json:"consecutive_failures"`
+	FailingSince        time.Time  `json:"failing_since" validate:"required"`
+	Identifier          string     `json:"identifier" validate:"required"`
+	LastError           string     `json:"last_error" validate:"required"`
+	LastSuccessAt       *time.Time `json:"last_success_at,omitempty"`
+	SourceType          string     `json:"source_type" validate:"required"`
+}
+
+func (f FailingSourceHealth) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(f))
 }
 
 type FieldDescriptor struct {
@@ -6278,18 +6504,21 @@ func (f FileGroupsHTTPResponse) Validate() error {
 }
 
 type FileMetadataResponse struct {
-	ContentAvailable bool                             `json:"content_available"`
-	ContentHash      *string                          `json:"content_hash,omitzero"`
-	ContentState     FileMetadataResponseContentState `json:"content_state" validate:"required"`
-	ConversationID   int64                            `json:"conversation_id"`
-	Docbank          []DocbankAttachmentRef           `json:"docbank,omitempty"`
-	EntryKey         string                           `json:"entry_key" validate:"required"`
-	Filename         *string                          `json:"filename" validate:"required"`
-	ID               int64                            `json:"id"`
-	MessageID        int64                            `json:"message_id"`
-	MimeType         *string                          `json:"mime_type" validate:"required"`
-	SizeBytes        int64                            `json:"size_bytes"`
-	URL              *string                          `json:"url,omitzero"`
+	ContentAvailable bool    `json:"content_available"`
+	ContentHash      *string `json:"content_hash,omitzero"`
+
+	// ContentState File details check whether content can be opened; read or integrity errors can still occur.
+	ContentState   FileMetadataResponseContentState `json:"content_state" validate:"required"`
+	ConversationID int64                            `json:"conversation_id"`
+	Docbank        []DocbankAttachmentRef           `json:"docbank,omitempty"`
+	EntryKey       string                           `json:"entry_key" validate:"required"`
+	Filename       *string                          `json:"filename" validate:"required"`
+	ID             int64                            `json:"id"`
+	MessageID      int64                            `json:"message_id"`
+	MessageType    string                           `json:"message_type" validate:"required"`
+	MimeType       *string                          `json:"mime_type" validate:"required"`
+	SizeBytes      int64                            `json:"size_bytes"`
+	URL            *string                          `json:"url,omitzero"`
 }
 
 func (f FileMetadataResponse) Validate() error {
@@ -6311,6 +6540,9 @@ func (f FileMetadataResponse) Validate() error {
 	}
 	if err := typesValidator.Var(f.Filename, "required"); err != nil {
 		errors = errors.Append("Filename", err)
+	}
+	if err := typesValidator.Var(f.MessageType, "required"); err != nil {
+		errors = errors.Append("MessageType", err)
 	}
 	if err := typesValidator.Var(f.MimeType, "required"); err != nil {
 		errors = errors.Append("MimeType", err)
@@ -6397,8 +6629,12 @@ func (f FileSearchHTTPResponse) Validate() error {
 }
 
 type FileSearchRow struct {
-	ContainingTitle    string                    `json:"containing_title" validate:"required"`
-	ContentAvailable   bool                      `json:"content_available"`
+	ContainingTitle string `json:"containing_title" validate:"required"`
+
+	// ContentAvailable Null means availability has not been checked.
+	ContentAvailable *bool `json:"content_available" validate:"omitempty"`
+
+	// ContentState List availability is based on metadata; file details check whether storage can be opened.
 	ContentState       FileSearchRowContentState `json:"content_state" validate:"required"`
 	ConversationID     int64                     `json:"conversation_id"`
 	EntryKey           string                    `json:"entry_key" validate:"required"`
@@ -6413,6 +6649,7 @@ type FileSearchRow struct {
 	ParticipantIds     []int64                   `json:"participant_ids,omitempty"`
 	ParticipantLabels  []string                  `json:"participant_labels,omitempty"`
 	SearchExplain      *FileSearchExplain        `json:"search_explain,omitempty"`
+	SenderLabel        *string                   `json:"sender_label,omitzero"`
 	SizeBytes          int64                     `json:"size_bytes"`
 	SourceID           int64                     `json:"source_id"`
 	SourceIdentifier   string                    `json:"source_identifier" validate:"required"`
@@ -6423,6 +6660,11 @@ func (f FileSearchRow) Validate() error {
 	var errors runtime.ValidationErrors
 	if err := typesValidator.Var(f.ContainingTitle, "required"); err != nil {
 		errors = errors.Append("ContainingTitle", err)
+	}
+	if v, ok := any(f.ContentAvailable).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("ContentAvailable", err)
+		}
 	}
 	if v, ok := any(f.ContentState).(runtime.Validator); ok {
 		if err := v.Validate(); err != nil {
@@ -6552,22 +6794,30 @@ func (f FileSuggestionHTTPResponse) Validate() error {
 }
 
 type FileSuggestionRow struct {
-	ContentAvailable bool                           `json:"content_available"`
-	ContentState     FileSuggestionRowContentState  `json:"content_state" validate:"required"`
-	ConversationID   int64                          `json:"conversation_id"`
-	Filename         string                         `json:"filename" validate:"required"`
-	FilenameMatch    FileSuggestionRowFilenameMatch `json:"filename_match" validate:"required"`
-	ID               int64                          `json:"id"`
-	MessageID        int64                          `json:"message_id"`
-	MimeFamily       FileSuggestionRowMimeFamily    `json:"mime_family" validate:"required"`
-	MimeType         *string                        `json:"mime_type" validate:"required"`
-	OccurredAt       *time.Time                     `json:"occurred_at" validate:"omitempty"`
-	SizeBytes        int64                          `json:"size_bytes"`
-	SourceID         int64                          `json:"source_id"`
+	// ContentAvailable Null means availability has not been checked.
+	ContentAvailable *bool `json:"content_available" validate:"omitempty"`
+
+	// ContentState Suggestion availability is based on metadata; file details check whether storage can be opened.
+	ContentState   FileSuggestionRowContentState  `json:"content_state" validate:"required"`
+	ConversationID int64                          `json:"conversation_id"`
+	Filename       string                         `json:"filename" validate:"required"`
+	FilenameMatch  FileSuggestionRowFilenameMatch `json:"filename_match" validate:"required"`
+	ID             int64                          `json:"id"`
+	MessageID      int64                          `json:"message_id"`
+	MimeFamily     FileSuggestionRowMimeFamily    `json:"mime_family" validate:"required"`
+	MimeType       *string                        `json:"mime_type" validate:"required"`
+	OccurredAt     *time.Time                     `json:"occurred_at" validate:"omitempty"`
+	SizeBytes      int64                          `json:"size_bytes"`
+	SourceID       int64                          `json:"source_id"`
 }
 
 func (f FileSuggestionRow) Validate() error {
 	var errors runtime.ValidationErrors
+	if v, ok := any(f.ContentAvailable).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("ContentAvailable", err)
+		}
+	}
 	if v, ok := any(f.ContentState).(runtime.Validator); ok {
 		if err := v.Validate(); err != nil {
 			errors = errors.Append("ContentState", err)
@@ -6637,6 +6887,16 @@ type Filters struct {
 	Recipients    []string `json:"recipients,omitempty"`
 	SenderDomains []string `json:"sender_domains,omitempty"`
 	Senders       []string `json:"senders,omitempty"`
+}
+
+type FirstContactIntroducer struct {
+	DisplayName   string `json:"display_name" validate:"required"`
+	ParticipantID int64  `json:"participant_id"`
+	PersonID      *int64 `json:"person_id,omitempty"`
+}
+
+func (f FirstContactIntroducer) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(f))
 }
 
 type FormatCoverage struct {
@@ -6970,15 +7230,31 @@ func (g GmailIDsResponse) Validate() error {
 }
 
 type HealthResponse struct {
-	AnalyticsEngine  *string          `json:"analytics_engine,omitzero"`
-	APISchemaVersion *string          `json:"api_schema_version,omitzero"`
-	Operation        *OperationHealth `json:"operation,omitempty"`
-	Status           string           `json:"status" validate:"required"`
-	Vector           *VectorHealth    `json:"vector,omitempty"`
+	AnalyticsEngine  *string                 `json:"analytics_engine,omitzero"`
+	APISchemaVersion *string                 `json:"api_schema_version,omitzero"`
+	AttentionSources []AttentionSourceHealth `json:"attention_sources,omitempty"`
+	FailingSources   []FailingSourceHealth   `json:"failing_sources,omitempty"`
+	Operation        *OperationHealth        `json:"operation,omitempty"`
+	Status           string                  `json:"status" validate:"required"`
+	Vector           *VectorHealth           `json:"vector,omitempty"`
 }
 
 func (h HealthResponse) Validate() error {
 	var errors runtime.ValidationErrors
+	for i, item := range h.AttentionSources {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("AttentionSources[%d]", i), err)
+			}
+		}
+	}
+	for i, item := range h.FailingSources {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("FailingSources[%d]", i), err)
+			}
+		}
+	}
 	if h.Operation != nil {
 		if v, ok := any(h.Operation).(runtime.Validator); ok {
 			if err := v.Validate(); err != nil {
@@ -6994,6 +7270,187 @@ func (h HealthResponse) Validate() error {
 			if err := v.Validate(); err != nil {
 				errors = errors.Append("Vector", err)
 			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type HexCalendar struct {
+	Attendees []string `json:"attendees,omitempty"`
+	Title     string   `json:"title" validate:"required"`
+}
+
+func (h HexCalendar) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(h))
+}
+
+type HexChapter struct {
+	StartMs int64   `json:"start_ms"`
+	Summary *string `json:"summary,omitzero"`
+	Title   string  `json:"title" validate:"required"`
+}
+
+func (h HexChapter) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(h))
+}
+
+type HexEntry struct {
+	EndMs   int64  `json:"end_ms"`
+	Source  string `json:"source" validate:"required"`
+	StartMs int64  `json:"start_ms"`
+	Text    string `json:"text" validate:"required"`
+}
+
+func (h HexEntry) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(h))
+}
+
+type HexManifest struct {
+	App              *string      `json:"app,omitzero"`
+	Calendar         *HexCalendar `json:"calendar,omitempty"`
+	Chapters         []HexChapter `json:"chapters,omitempty"`
+	CreatedAtMs      int64        `json:"created_at_ms"`
+	DurationMs       *int64       `json:"duration_ms,omitempty"`
+	EndedAtMs        *int64       `json:"ended_at_ms,omitempty"`
+	ID               string       `json:"id" validate:"required"`
+	Imported         *bool        `json:"imported,omitempty"`
+	Notes            *HexNotes    `json:"notes,omitempty"`
+	ProvisionalTitle *string      `json:"provisional_title,omitzero"`
+	SchemaVersion    int64        `json:"schema_version"`
+	Status           string       `json:"status" validate:"required"`
+	Title            string       `json:"title" validate:"required"`
+	TitleSource      *string      `json:"title_source,omitzero"`
+}
+
+func (h HexManifest) Validate() error {
+	var errors runtime.ValidationErrors
+	if h.Calendar != nil {
+		if v, ok := any(h.Calendar).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Calendar", err)
+			}
+		}
+	}
+	for i, item := range h.Chapters {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Chapters[%d]", i), err)
+			}
+		}
+	}
+	if err := typesValidator.Var(h.ID, "required"); err != nil {
+		errors = errors.Append("ID", err)
+	}
+	if h.Notes != nil {
+		if v, ok := any(h.Notes).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Notes", err)
+			}
+		}
+	}
+	if err := typesValidator.Var(h.Status, "required"); err != nil {
+		errors = errors.Append("Status", err)
+	}
+	if err := typesValidator.Var(h.Title, "required"); err != nil {
+		errors = errors.Append("Title", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type HexMeeting struct {
+	Entries             []HexEntry  `json:"entries,omitempty"`
+	Manifest            HexManifest `json:"manifest"`
+	NotesFile           *string     `json:"notes_file,omitzero"`
+	TitleSourceInferred *bool       `json:"title_source_inferred,omitempty"`
+	TranscriptPartial   *bool       `json:"transcript_partial,omitempty"`
+	TranscriptState     string      `json:"transcript_state" validate:"required"`
+}
+
+func (h HexMeeting) Validate() error {
+	var errors runtime.ValidationErrors
+	for i, item := range h.Entries {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Entries[%d]", i), err)
+			}
+		}
+	}
+	if v, ok := any(h.Manifest).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Manifest", err)
+		}
+	}
+	if err := typesValidator.Var(h.TranscriptState, "required"); err != nil {
+		errors = errors.Append("TranscriptState", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type HexNotes struct {
+	Summary string `json:"summary" validate:"required"`
+	Title   string `json:"title" validate:"required"`
+}
+
+func (h HexNotes) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(h))
+}
+
+type HexRemoteRequest struct {
+	Action       HexRemoteRequestAction `json:"action" validate:"required"`
+	BuildCache   *bool                  `json:"build_cache,omitempty"`
+	Full         *bool                  `json:"full,omitempty"`
+	Meeting      *HexMeeting            `json:"meeting,omitempty"`
+	NoBuildCache *bool                  `json:"no_build_cache,omitempty"`
+	Source       Source                 `json:"source"`
+}
+
+func (h HexRemoteRequest) Validate() error {
+	var errors runtime.ValidationErrors
+	if v, ok := any(h.Action).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Action", err)
+		}
+	}
+	if h.Meeting != nil {
+		if v, ok := any(h.Meeting).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Meeting", err)
+			}
+		}
+	}
+	if v, ok := any(h.Source).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Source", err)
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type HexRemoteResult struct {
+	Changed   bool                  `json:"changed"`
+	MessageID *int64                `json:"message_id,omitempty"`
+	SourceID  int64                 `json:"source_id"`
+	Status    HexRemoteResultStatus `json:"status" validate:"required"`
+	Warnings  *int64                `json:"warnings,omitempty"`
+}
+
+func (h HexRemoteResult) Validate() error {
+	var errors runtime.ValidationErrors
+	if v, ok := any(h.Status).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Status", err)
 		}
 	}
 	if len(errors) == 0 {
@@ -7046,9 +7503,6 @@ type HybridSearchItem struct {
 
 func (h HybridSearchItem) Validate() error {
 	var errors runtime.ValidationErrors
-	if err := typesValidator.Var(h.From, "required"); err != nil {
-		errors = errors.Append("From", err)
-	}
 	if h.InboxState != nil {
 		if v, ok := any(h.InboxState).(runtime.Validator); ok {
 			if err := v.Validate(); err != nil {
@@ -7083,12 +7537,6 @@ func (h HybridSearchItem) Validate() error {
 	if err := typesValidator.Var(h.SentAt, "required"); err != nil {
 		errors = errors.Append("SentAt", err)
 	}
-	if err := typesValidator.Var(h.Snippet, "required"); err != nil {
-		errors = errors.Append("Snippet", err)
-	}
-	if err := typesValidator.Var(h.Subject, "required"); err != nil {
-		errors = errors.Append("Subject", err)
-	}
 	if err := typesValidator.Var(h.To, "required"); err != nil {
 		errors = errors.Append("To", err)
 	}
@@ -7110,18 +7558,20 @@ func (h HybridSearchMatch) Validate() error {
 }
 
 type HybridSearchResponse struct {
-	Accelerator      *string                 `json:"accelerator,omitzero"`
-	Generation       HybridGenerationSummary `json:"generation"`
-	HasMore          bool                    `json:"has_more"`
-	Mode             string                  `json:"mode" validate:"required"`
-	PoolSaturated    bool                    `json:"pool_saturated"`
-	Query            string                  `json:"query" validate:"required"`
-	Results          []HybridSearchItem      `json:"results" validate:"required"`
-	Returned         int64                   `json:"returned"`
-	ScopeLabel       *string                 `json:"scope_label,omitzero"`
-	ScopeSourceCount *int64                  `json:"scope_source_count,omitempty"`
-	Timings          HybridSearchTimings     `json:"timings"`
-	TookMs           int64                   `json:"took_ms"`
+	Accelerator           *string                 `json:"accelerator,omitzero"`
+	CandidateLimitReached *int64                  `json:"candidate_limit_reached,omitempty"`
+	Generation            HybridGenerationSummary `json:"generation"`
+	HasMore               bool                    `json:"has_more"`
+	Mode                  string                  `json:"mode" validate:"required"`
+	PoolSaturated         bool                    `json:"pool_saturated"`
+	Query                 string                  `json:"query" validate:"required"`
+	RankingLimitReached   *int64                  `json:"ranking_limit_reached,omitempty"`
+	Results               []HybridSearchItem      `json:"results" validate:"required"`
+	Returned              int64                   `json:"returned"`
+	ScopeLabel            *string                 `json:"scope_label,omitzero"`
+	ScopeSourceCount      *int64                  `json:"scope_source_count,omitempty"`
+	Timings               HybridSearchTimings     `json:"timings"`
+	TookMs                int64                   `json:"took_ms"`
 }
 
 func (h HybridSearchResponse) Validate() error {
@@ -7533,7 +7983,8 @@ type ImportJobRequest struct {
 	Noresume *bool   `json:"noresume,omitempty"`
 
 	// Query Gmail search query; not supported for IMAP sources
-	Query *string `json:"query,omitzero"`
+	Query    *string `json:"query,omitzero"`
+	SourceID *int64  `json:"source_id,omitempty" validate:"omitempty,gte=1"`
 }
 
 func (i ImportJobRequest) Validate() error {
@@ -7550,6 +8001,11 @@ func (i ImportJobRequest) Validate() error {
 	if i.Limit != nil {
 		if err := typesValidator.Var(i.Limit, "omitempty,gte=0"); err != nil {
 			errors = errors.Append("Limit", err)
+		}
+	}
+	if i.SourceID != nil {
+		if err := typesValidator.Var(i.SourceID, "omitempty,gte=1"); err != nil {
+			errors = errors.Append("SourceID", err)
 		}
 	}
 	if len(errors) == 0 {
@@ -7680,6 +8136,111 @@ func (i ImportResult) Validate() error {
 	}
 	if err := typesValidator.Var(i.Signal, "required"); err != nil {
 		errors = errors.Append("Signal", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type ImportedMessage struct {
+	BodyHTML     *string                   `json:"body_html,omitzero"`
+	BodyMarkdown *string                   `json:"body_markdown,omitzero"`
+	BodyText     *string                   `json:"body_text,omitzero"`
+	Conversation MessageImportConversation `json:"conversation"`
+
+	// ExternalID Stable ID of the message in its source; with source.identifier it is the idempotency key
+	ExternalID string `json:"external_id" validate:"required,max=256"`
+
+	// MessageType Caller-chosen type such as feed_item; lowercase letters, digits and underscores, starting with a letter
+	MessageType string         `json:"message_type" validate:"required,max=64"`
+	Metadata    map[string]any `json:"metadata,omitempty"`
+
+	// Records Transactional claims supplied by the importer
+	Records []ImportedRecord `json:"records,omitempty"`
+
+	// Related Mail Message-IDs or source identifier and external ID of another import to link in both directions
+	Related []MessageImportReference `json:"related,omitempty"`
+	Sender  MessageImportSender      `json:"sender"`
+	SentAt  string                   `json:"sent_at" validate:"required"`
+	Title   *string                  `json:"title,omitzero" validate:"omitempty,max=4096"`
+
+	// URL Canonical URL of the message
+	URL *string `json:"url,omitzero" validate:"omitempty,max=4096"`
+}
+
+func (i ImportedMessage) Validate() error {
+	var errors runtime.ValidationErrors
+	if v, ok := any(i.Conversation).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Conversation", err)
+		}
+	}
+	if err := typesValidator.Var(i.ExternalID, "required,max=256"); err != nil {
+		errors = errors.Append("ExternalID", err)
+	}
+	if err := typesValidator.Var(i.MessageType, "required,max=64"); err != nil {
+		errors = errors.Append("MessageType", err)
+	}
+	if err := runtime.ValidatePattern(i.MessageType, `^[a-z][a-z0-9_]*$`); err != nil {
+		errors = errors.Append("MessageType", err)
+	}
+	if len(i.Records) > 20 {
+		errors = errors.Add("Records", fmt.Sprintf("must have at most 20 items, got %d", len(i.Records)))
+	}
+	for i, item := range i.Records {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Records[%d]", i), err)
+			}
+		}
+	}
+	for i, item := range i.Related {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Related[%d]", i), err)
+			}
+		}
+	}
+	if v, ok := any(i.Sender).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Sender", err)
+		}
+	}
+	if err := typesValidator.Var(i.SentAt, "required"); err != nil {
+		errors = errors.Append("SentAt", err)
+	}
+	if i.Title != nil {
+		if err := typesValidator.Var(i.Title, "omitempty,max=4096"); err != nil {
+			errors = errors.Append("Title", err)
+		}
+	}
+	if i.URL != nil {
+		if err := typesValidator.Var(i.URL, "omitempty,max=4096"); err != nil {
+			errors = errors.Append("URL", err)
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type ImportedRecord struct {
+	// Fields Nonempty set of the type's allowed fields, with string values, including decimals and dates
+	Fields map[string]string  `json:"fields"`
+	Type   ImportedRecordType `json:"type" validate:"required"`
+}
+
+func (i ImportedRecord) Validate() error {
+	var errors runtime.ValidationErrors
+	if len(i.Fields) < 1 {
+		errors = errors.Add("Fields", fmt.Sprintf("must have at least 1 properties, got %d", len(i.Fields)))
+	}
+	if v, ok := any(i.Type).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Type", err)
+		}
 	}
 	if len(errors) == 0 {
 		return nil
@@ -7918,7 +8479,7 @@ func (k KataIssueCreateRequest) Validate() error {
 type KataIssueListResponse struct {
 	Issues []KataIssueReceipt `json:"issues" validate:"required"`
 
-	// Truncated The list may omit issues that cite this source: more matched than were returned, or some issues could not be checked
+	// Truncated The list may omit matching issues: more matched than were returned, or some citations could not be checked
 	Truncated bool `json:"truncated"`
 }
 
@@ -7997,9 +8558,154 @@ func (l ListDeletionsResponse) Validate() error {
 	return errors
 }
 
+type LocalEmbeddingsStatus struct {
+	DoneBytes     int64                      `json:"done_bytes"`
+	DownloadBytes int64                      `json:"download_bytes"`
+	Enabled       bool                       `json:"enabled"`
+	ErrorData     *string                    `json:"error,omitzero"`
+	Host          string                     `json:"host" validate:"required"`
+	Phase         LocalEmbeddingsStatusPhase `json:"phase" validate:"required"`
+	Provider      string                     `json:"provider" validate:"required"`
+	Running       *bool                      `json:"running,omitempty"`
+	Server        *string                    `json:"server,omitzero"`
+	TotalBytes    int64                      `json:"total_bytes"`
+}
+
+func (l LocalEmbeddingsStatus) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(l.Host, "required"); err != nil {
+		errors = errors.Append("Host", err)
+	}
+	if v, ok := any(l.Phase).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Phase", err)
+		}
+	}
+	if err := typesValidator.Var(l.Provider, "required"); err != nil {
+		errors = errors.Append("Provider", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type LoopCounterparty struct {
+	Address       string `json:"address"`
+	DisplayName   string `json:"display_name"`
+	ParticipantID int64  `json:"participant_id"`
+	PersonID      *int64 `json:"person_id,omitempty"`
+}
+
+func (l LoopCounterparty) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(l))
+}
+
+type LoopDecisionResponse struct {
+	AnchorMessageID int64                     `json:"anchor_message_id"`
+	SnoozedUntil    *time.Time                `json:"snoozed_until,omitempty"`
+	State           LoopDecisionResponseState `json:"state" validate:"required"`
+}
+
+func (l LoopDecisionResponse) Validate() error {
+	var errors runtime.ValidationErrors
+	if v, ok := any(l.State).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("State", err)
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type LoopItem struct {
+	// AnchorMessageID The message that started the wait. Done and snooze use it as the loop ID.
+	AnchorMessageID int64            `json:"anchor_message_id"`
+	Channel         LoopItemChannel  `json:"channel" validate:"required"`
+	ConversationID  int64            `json:"conversation_id"`
+	Counterparty    LoopCounterparty `json:"counterparty"`
+
+	// Kind reply_owed waits on you; awaiting_reply waits on them
+	Kind           LoopItemKind `json:"kind" validate:"required"`
+	LastActivityAt time.Time    `json:"last_activity_at" validate:"required"`
+	OwedSinceAt    time.Time    `json:"owed_since_at" validate:"required"`
+
+	// QuestionMessageIds The questions this loop covers, oldest first. Pass them to done or snooze so a question that appeared later stays open.
+	QuestionMessageIds []int64 `json:"question_message_ids" validate:"required"`
+	SourceID           int64   `json:"source_id"`
+
+	// Summary The email subject, or the chat message text
+	Summary string `json:"summary" validate:"required"`
+}
+
+func (l LoopItem) Validate() error {
+	var errors runtime.ValidationErrors
+	if v, ok := any(l.Channel).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Channel", err)
+		}
+	}
+	if v, ok := any(l.Counterparty).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Counterparty", err)
+		}
+	}
+	if v, ok := any(l.Kind).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Kind", err)
+		}
+	}
+	if err := typesValidator.Var(l.LastActivityAt, "required"); err != nil {
+		errors = errors.Append("LastActivityAt", err)
+	}
+	if err := typesValidator.Var(l.OwedSinceAt, "required"); err != nil {
+		errors = errors.Append("OwedSinceAt", err)
+	}
+	if err := typesValidator.Var(l.QuestionMessageIds, "required"); err != nil {
+		errors = errors.Append("QuestionMessageIds", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type LoopListResponse struct {
+	// CoverageIncomplete True when more history remains after checking 1,000 uncached messages; another request reuses saved evidence to continue
+	CoverageIncomplete bool       `json:"coverage_incomplete"`
+	Items              []LoopItem `json:"items" validate:"required"`
+
+	// SkippedUnparseable Stored originals that failed to parse and were passed over; a reply in one may have settled a listed loop
+	SkippedUnparseable int64 `json:"skipped_unparseable"`
+
+	// Truncated True when more loops are open than limit returned
+	Truncated bool `json:"truncated"`
+}
+
+func (l LoopListResponse) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(l.Items, "required"); err != nil {
+		errors = errors.Append("Items", err)
+	}
+	for i, item := range l.Items {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Items[%d]", i), err)
+			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
 type MCPCapabilities struct {
-	Routes  []MCPRouteDescriptor `json:"routes" validate:"required"`
-	Version int64                `json:"version"`
+	CliContracts []string             `json:"cli_contracts,omitempty"`
+	Routes       []MCPRouteDescriptor `json:"routes" validate:"required"`
+	Version      int64                `json:"version"`
 }
 
 func (m MCPCapabilities) Validate() error {
@@ -8020,6 +8726,87 @@ func (m MCPCapabilities) Validate() error {
 	return errors
 }
 
+type MCPEventsArguments struct {
+	ConversationID int64 `json:"conversation_id"`
+	IncomingOnly   *bool `json:"incoming_only,omitempty"`
+}
+
+type MCPEventsDelivery struct {
+	Mode   *string `json:"mode,omitzero"`
+	Secret *string `json:"secret,omitzero"`
+	URL    string  `json:"url" validate:"required"`
+}
+
+func (m MCPEventsDelivery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(m))
+}
+
+type MCPEventsSubscribeRequest struct {
+	Arguments MCPEventsArguments `json:"arguments"`
+	Delivery  MCPEventsDelivery  `json:"delivery"`
+	Name      string             `json:"name" validate:"required"`
+	TTLMs     *int64             `json:"ttlMs,omitempty"`
+}
+
+func (m MCPEventsSubscribeRequest) Validate() error {
+	var errors runtime.ValidationErrors
+	if v, ok := any(m.Arguments).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Arguments", err)
+		}
+	}
+	if v, ok := any(m.Delivery).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Delivery", err)
+		}
+	}
+	if err := typesValidator.Var(m.Name, "required"); err != nil {
+		errors = errors.Append("Name", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type MCPEventsSubscribeResult struct {
+	ID            string    `json:"id" validate:"required"`
+	RefreshBefore time.Time `json:"refreshBefore" validate:"required"`
+}
+
+func (m MCPEventsSubscribeResult) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(m))
+}
+
+type MCPEventsUnsubscribeRequest struct {
+	Arguments MCPEventsArguments `json:"arguments"`
+	Delivery  MCPEventsDelivery  `json:"delivery"`
+	Name      string             `json:"name" validate:"required"`
+}
+
+func (m MCPEventsUnsubscribeRequest) Validate() error {
+	var errors runtime.ValidationErrors
+	if v, ok := any(m.Arguments).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Arguments", err)
+		}
+	}
+	if v, ok := any(m.Delivery).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Delivery", err)
+		}
+	}
+	if err := typesValidator.Var(m.Name, "required"); err != nil {
+		errors = errors.Append("Name", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type MCPEventsUnsubscribeResult = map[string]any
+
 type MCPRouteDescriptor struct {
 	Method            string   `json:"method" validate:"required"`
 	OperationID       string   `json:"operation_id" validate:"required"`
@@ -8030,6 +8817,104 @@ type MCPRouteDescriptor struct {
 
 func (m MCPRouteDescriptor) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(m))
+}
+
+type MailFile struct {
+	Name      string `json:"name" validate:"required"`
+	Path      string `json:"path" validate:"required"`
+	SizeBytes int64  `json:"size_bytes"`
+}
+
+func (m MailFile) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(m))
+}
+
+type MailFilesResponse struct {
+	Files []MailFile `json:"files" validate:"required"`
+}
+
+func (m MailFilesResponse) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(m.Files, "required"); err != nil {
+		errors = errors.Append("Files", err)
+	}
+	for i, item := range m.Files {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Files[%d]", i), err)
+			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type MailSignInEvent struct {
+	ErrorData *string `json:"error,omitzero"`
+	Readonly  *bool   `json:"readonly,omitempty"`
+	Type      string  `json:"type" validate:"required"`
+	URL       *string `json:"url,omitzero"`
+}
+
+func (m MailSignInEvent) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(m))
+}
+
+type MailSignInRequest struct {
+	ClientID   *string                   `json:"client_id,omitzero"`
+	ClientJSON *string                   `json:"client_json,omitzero"`
+	Email      string                    `json:"email" validate:"required"`
+	Provider   MailSignInRequestProvider `json:"provider" validate:"required"`
+}
+
+func (m MailSignInRequest) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(m.Email, "required"); err != nil {
+		errors = errors.Append("Email", err)
+	}
+	if v, ok := any(m.Provider).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Provider", err)
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type MailSignInStatus struct {
+	GoogleClient         bool   `json:"google_client"`
+	GoogleServiceAccount bool   `json:"google_service_account"`
+	MicrosoftClient      bool   `json:"microsoft_client"`
+	MicrosoftRedirectURI string `json:"microsoft_redirect_uri" validate:"required"`
+}
+
+func (m MailSignInStatus) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(m))
+}
+
+type MailSyncSettings struct {
+	Enabled        bool     `json:"enabled"`
+	NextSyncAt     *string  `json:"next_sync_at,omitzero"`
+	PendingRestart bool     `json:"pending_restart"`
+	Schedule       string   `json:"schedule" validate:"required"`
+	SharedSchedule []string `json:"shared_schedule,omitempty"`
+	SkipFolders    []string `json:"skip_folders,omitempty"`
+	SkipSpamTrash  *bool    `json:"skip_spam_trash,omitempty"`
+}
+
+func (m MailSyncSettings) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(m))
+}
+
+type MailSyncUpdate struct {
+	Enabled       *bool    `json:"enabled,omitempty"`
+	Schedule      *string  `json:"schedule,omitzero"`
+	SkipFolders   []string `json:"skip_folders,omitzero"`
+	SkipSpamTrash *bool    `json:"skip_spam_trash,omitempty"`
 }
 
 type Manifest struct {
@@ -8116,7 +9001,7 @@ type MediaAttachmentResult struct {
 	AttachmentID    int64      `json:"attachment_id"`
 	ContainingTitle string     `json:"containing_title" validate:"omitempty"`
 	ConversationID  int64      `json:"conversation_id"`
-	Excerpt         string     `json:"excerpt" validate:"required"`
+	Excerpt         string     `json:"excerpt" validate:"omitempty"`
 	Filename        string     `json:"filename" validate:"omitempty"`
 	MessageID       int64      `json:"message_id"`
 	OccurredAt      *time.Time `json:"occurred_at,omitempty"`
@@ -8127,19 +9012,38 @@ func (m MediaAttachmentResult) Validate() error {
 }
 
 type MediaAttachmentSearch struct {
-	ErrorData *ErrorResponse          `json:"error,omitempty"`
-	Results   []MediaAttachmentResult `json:"results" validate:"required"`
-	Truncated bool                    `json:"truncated"`
+	ActualMode    string                  `json:"actual_mode" validate:"required"`
+	Coverage      SearchCoverage          `json:"coverage"`
+	Degradations  []string                `json:"degradations" validate:"required"`
+	ErrorData     *ErrorResponse          `json:"error,omitempty"`
+	Partial       bool                    `json:"partial"`
+	RequestedMode string                  `json:"requested_mode" validate:"required"`
+	Results       []MediaAttachmentResult `json:"results" validate:"required"`
+	Truncated     bool                    `json:"truncated"`
 }
 
 func (m MediaAttachmentSearch) Validate() error {
 	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(m.ActualMode, "required"); err != nil {
+		errors = errors.Append("ActualMode", err)
+	}
+	if v, ok := any(m.Coverage).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Coverage", err)
+		}
+	}
+	if err := typesValidator.Var(m.Degradations, "required"); err != nil {
+		errors = errors.Append("Degradations", err)
+	}
 	if m.ErrorData != nil {
 		if v, ok := any(m.ErrorData).(runtime.Validator); ok {
 			if err := v.Validate(); err != nil {
 				errors = errors.Append("ErrorData", err)
 			}
 		}
+	}
+	if err := typesValidator.Var(m.RequestedMode, "required"); err != nil {
+		errors = errors.Append("RequestedMode", err)
 	}
 	if err := typesValidator.Var(m.Results, "required"); err != nil {
 		errors = errors.Append("Results", err)
@@ -8158,11 +9062,16 @@ func (m MediaAttachmentSearch) Validate() error {
 }
 
 type MediaSearchResponse struct {
+	// ActualMode Recording mode Docbank ran: lexical, semantic, hybrid, or unavailable when no recording search ran
+	ActualMode  string                 `json:"actual_mode" validate:"required"`
 	Attachments *MediaAttachmentSearch `json:"attachments,omitempty"`
 
 	// AttributionUnavailable Current recording occurrences whose selected transcript cannot be attributed, including searches with no hits
 	AttributionUnavailable int64          `json:"attribution_unavailable"`
 	Coverage               SearchCoverage `json:"coverage"`
+
+	// Degradations Why recording search ran below the requested mode, such as semantic_unconfigured or semantic_unavailable
+	Degradations []string `json:"degradations" validate:"required"`
 
 	// Partial Coverage or occurrence attribution is incomplete, even with no matching excerpts
 	Partial                bool                `json:"partial"`
@@ -8175,6 +9084,9 @@ type MediaSearchResponse struct {
 
 func (m MediaSearchResponse) Validate() error {
 	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(m.ActualMode, "required"); err != nil {
+		errors = errors.Append("ActualMode", err)
+	}
 	if m.Attachments != nil {
 		if v, ok := any(m.Attachments).(runtime.Validator); ok {
 			if err := v.Validate(); err != nil {
@@ -8186,6 +9098,9 @@ func (m MediaSearchResponse) Validate() error {
 		if err := v.Validate(); err != nil {
 			errors = errors.Append("Coverage", err)
 		}
+	}
+	if err := typesValidator.Var(m.Degradations, "required"); err != nil {
+		errors = errors.Append("Degradations", err)
 	}
 	if m.RecordingsError != nil {
 		if v, ok := any(m.RecordingsError).(runtime.Validator); ok {
@@ -8216,7 +9131,7 @@ type MediaSearchResult struct {
 	ConversationID  int64   `json:"conversation_id"`
 	EndMs           *int64  `json:"end_ms,omitempty"`
 
-	// Excerpt Plain transcript excerpt without search highlight markers
+	// Excerpt Plain text excerpt without search highlight markers
 	Excerpt    string                  `json:"excerpt" validate:"required"`
 	Filename   *string                 `json:"filename,omitzero"`
 	MessageID  int64                   `json:"message_id"`
@@ -8447,6 +9362,31 @@ func (m MeetingContextRequest) Validate() error {
 	return errors
 }
 
+type MeetingDecisionRequest struct {
+	Decision MeetingDecisionRequestDecision `json:"decision" validate:"required"`
+	Left     string                         `json:"left" validate:"required"`
+	Right    string                         `json:"right" validate:"required"`
+}
+
+func (m MeetingDecisionRequest) Validate() error {
+	var errors runtime.ValidationErrors
+	if v, ok := any(m.Decision).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Decision", err)
+		}
+	}
+	if err := typesValidator.Var(m.Left, "required"); err != nil {
+		errors = errors.Append("Left", err)
+	}
+	if err := typesValidator.Var(m.Right, "required"); err != nil {
+		errors = errors.Append("Right", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
 type MeetingExploreScope struct {
 	CacheRevision       string             `json:"cache_revision" validate:"required"`
 	CandidateSnapshotID *string            `json:"candidate_snapshot_id,omitzero"`
@@ -8521,6 +9461,29 @@ func (m MeetingImportResponse) Validate() error {
 	return errors
 }
 
+type MeetingLink struct {
+	DeletedFromSource bool       `json:"deleted_from_source"`
+	End               *time.Time `json:"end"`
+	Ref               string     `json:"ref" validate:"required"`
+	Start             *time.Time `json:"start"`
+	Status            string     `json:"status" validate:"required"`
+	Subject           *string    `json:"subject,omitzero"`
+}
+
+func (m MeetingLink) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(m))
+}
+
+type MeetingLinkDecisionResult struct {
+	Left  string `json:"left" validate:"required"`
+	Right string `json:"right" validate:"required"`
+	State string `json:"state" validate:"required"`
+}
+
+func (m MeetingLinkDecisionResult) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(m))
+}
+
 type MeetingMetricsRequest struct {
 	Explore *MeetingExploreScope `json:"explore,omitempty"`
 	Scope   *MeetingScopeRequest `json:"scope,omitempty"`
@@ -8561,6 +9524,43 @@ type MeetingPerson struct {
 
 func (m MeetingPerson) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(m))
+}
+
+type MeetingRecord struct {
+	Links        []MeetingLink          `json:"links" validate:"required"`
+	MessageIds   []int64                `json:"message_ids" validate:"required"`
+	Unexpandable []CalendarUnexpandable `json:"unexpandable" validate:"required"`
+}
+
+func (m MeetingRecord) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(m.Links, "required"); err != nil {
+		errors = errors.Append("Links", err)
+	}
+	for i, item := range m.Links {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Links[%d]", i), err)
+			}
+		}
+	}
+	if err := typesValidator.Var(m.MessageIds, "required"); err != nil {
+		errors = errors.Append("MessageIds", err)
+	}
+	if err := typesValidator.Var(m.Unexpandable, "required"); err != nil {
+		errors = errors.Append("Unexpandable", err)
+	}
+	for i, item := range m.Unexpandable {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Unexpandable[%d]", i), err)
+			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
 }
 
 type MeetingRef struct {
@@ -8649,6 +9649,60 @@ func (m MeetingScopeRequest) Validate() error {
 	return errors
 }
 
+type MeetingSuggestion struct {
+	// MemberMessageID Meeting note ID; the suggestion when the seed is an event
+	MemberMessageID int64 `json:"member_message_id"`
+	OverlapMinutes  int64 `json:"overlap_minutes"`
+
+	// Ref Calendar event reference; the suggestion when the seed is a note
+	Ref             string `json:"ref" validate:"required"`
+	SharedAttendees int64  `json:"shared_attendees"`
+
+	// Start Start of the suggested event or note
+	Start time.Time `json:"start" validate:"required"`
+
+	// Title Title of the suggested event or note
+	Title       string `json:"title" validate:"required"`
+	TitleTokens int64  `json:"title_tokens"`
+}
+
+func (m MeetingSuggestion) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(m))
+}
+
+type MeetingSuggestionPage struct {
+	Suggestions  []MeetingSuggestion    `json:"suggestions" validate:"required"`
+	Unexpandable []CalendarUnexpandable `json:"unexpandable" validate:"required"`
+}
+
+func (m MeetingSuggestionPage) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(m.Suggestions, "required"); err != nil {
+		errors = errors.Append("Suggestions", err)
+	}
+	for i, item := range m.Suggestions {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Suggestions[%d]", i), err)
+			}
+		}
+	}
+	if err := typesValidator.Var(m.Unexpandable, "required"); err != nil {
+		errors = errors.Append("Unexpandable", err)
+	}
+	for i, item := range m.Unexpandable {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Unexpandable[%d]", i), err)
+			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
 type MergeOrganizationBody struct {
 	LosingOrganizationID int64 `json:"losing_organization_id"`
 	LosingRevision       int64 `json:"losing_revision"`
@@ -8688,25 +9742,43 @@ type MessageDetail struct {
 	FromName          *string `json:"from_name,omitzero"`
 
 	// FromParticipantID Sender participant ID, populated for conversation windows.
-	FromParticipantID *int64                   `json:"from_participant_id,omitempty"`
-	FromPhone         *string                  `json:"from_phone,omitzero"`
-	HasAttachments    bool                     `json:"has_attachments"`
-	HiddenTextPresent bool                     `json:"hidden_text_present"`
-	ID                int64                    `json:"id"`
-	InboxState        *MessageDetailInboxState `json:"inbox_state,omitempty"`
-	IsFromMe          *bool                    `json:"is_from_me,omitempty"`
-	Labels            []string                 `json:"labels" validate:"required"`
-	MessageType       *string                  `json:"message_type,omitzero"`
-	ReadState         *MessageDetailReadState  `json:"read_state,omitempty"`
-	RelatedMessageID  *int64                   `json:"related_message_id,omitempty"`
-	SenderAuth        *SenderAuthVerdict       `json:"sender_auth,omitempty"`
-	SentAt            string                   `json:"sent_at" validate:"required"`
-	SizeBytes         int64                    `json:"size_bytes"`
-	Snippet           string                   `json:"snippet" validate:"required"`
-	SourceID          *int64                   `json:"source_id,omitempty"`
-	SourceMessageID   *string                  `json:"source_message_id,omitzero"`
-	Subject           string                   `json:"subject" validate:"required"`
-	To                []string                 `json:"to" validate:"required"`
+	FromParticipantID *int64  `json:"from_participant_id,omitempty"`
+	FromPhone         *string `json:"from_phone,omitzero"`
+	HasAttachments    bool    `json:"has_attachments"`
+	HiddenTextPresent bool    `json:"hidden_text_present"`
+	ID                int64   `json:"id"`
+
+	// ImportedRecords Explicit transactional claims supplied with an imported message
+	ImportedRecords []ImportedRecord         `json:"imported_records,omitempty"`
+	InboxState      *MessageDetailInboxState `json:"inbox_state,omitempty"`
+	IsFromMe        *bool                    `json:"is_from_me,omitempty"`
+	Labels          []string                 `json:"labels" validate:"required"`
+
+	// LinkedMessageIds Visible messages explicitly linked from either side of an import
+	LinkedMessageIds []int64                 `json:"linked_message_ids,omitempty"`
+	MessageType      *string                 `json:"message_type,omitzero"`
+	ReadState        *MessageDetailReadState `json:"read_state,omitempty"`
+	RelatedMessageID *int64                  `json:"related_message_id,omitempty"`
+	SenderAuth       *SenderAuthVerdict      `json:"sender_auth,omitempty"`
+
+	// SenderClass Authentication-gated sender identity class, derived at read time.
+	SenderClass *MessageDetailSenderClass `json:"sender_class,omitempty"`
+
+	// SenderClassBasis Why sender_class was returned.
+	SenderClassBasis *MessageDetailSenderClassBasis `json:"sender_class_basis,omitempty"`
+
+	// SenderRelationship Exact-mailbox relationship to the archive owner, independent of authentication. Omitted when evidence is unavailable.
+	SenderRelationship *MessageDetailSenderRelationship `json:"sender_relationship,omitempty"`
+	SentAt             string                           `json:"sent_at" validate:"required"`
+	SizeBytes          int64                            `json:"size_bytes"`
+	Snippet            string                           `json:"snippet" validate:"required"`
+	SourceID           *int64                           `json:"source_id,omitempty"`
+	SourceMessageID    *string                          `json:"source_message_id,omitzero"`
+	Subject            string                           `json:"subject" validate:"required"`
+
+	// TabTitle Title suitable for a browser tab; empty when unavailable.
+	TabTitle string   `json:"tab_title" validate:"omitempty"`
+	To       []string `json:"to" validate:"required"`
 
 	// ToParticipants Recipient participants, populated for conversation windows.
 	ToParticipants []ConversationParticipant `json:"to_participants,omitempty"`
@@ -8744,6 +9816,13 @@ func (m MessageDetail) Validate() error {
 	if err := typesValidator.Var(m.From, "required"); err != nil {
 		errors = errors.Append("From", err)
 	}
+	for i, item := range m.ImportedRecords {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("ImportedRecords[%d]", i), err)
+			}
+		}
+	}
 	if m.InboxState != nil {
 		if v, ok := any(m.InboxState).(runtime.Validator); ok {
 			if err := v.Validate(); err != nil {
@@ -8765,6 +9844,27 @@ func (m MessageDetail) Validate() error {
 		if v, ok := any(m.SenderAuth).(runtime.Validator); ok {
 			if err := v.Validate(); err != nil {
 				errors = errors.Append("SenderAuth", err)
+			}
+		}
+	}
+	if m.SenderClass != nil {
+		if v, ok := any(m.SenderClass).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("SenderClass", err)
+			}
+		}
+	}
+	if m.SenderClassBasis != nil {
+		if v, ok := any(m.SenderClassBasis).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("SenderClassBasis", err)
+			}
+		}
+	}
+	if m.SenderRelationship != nil {
+		if v, ok := any(m.SenderRelationship).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("SenderRelationship", err)
 			}
 		}
 	}
@@ -8791,6 +9891,129 @@ func (m MessageDetail) Validate() error {
 		return nil
 	}
 	return errors
+}
+
+type MessageImportConversation struct {
+	// ExternalID Stable ID of the conversation in its source
+	ExternalID string  `json:"external_id" validate:"required,max=256"`
+	Title      *string `json:"title,omitzero" validate:"omitempty,max=4096"`
+}
+
+func (m MessageImportConversation) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(m))
+}
+
+type MessageImportReference struct {
+	ExternalID       *string `json:"external_id,omitzero" validate:"omitempty,max=256"`
+	Rfc822MessageID  *string `json:"rfc822_message_id,omitzero" validate:"omitempty,max=514"`
+	SourceIdentifier *string `json:"source_identifier,omitzero" validate:"omitempty,max=128"`
+}
+
+func (m MessageImportReference) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(m))
+}
+
+type MessageImportRequest struct {
+	Message ImportedMessage     `json:"message"`
+	Source  MessageImportSource `json:"source"`
+}
+
+func (m MessageImportRequest) Validate() error {
+	var errors runtime.ValidationErrors
+	if v, ok := any(m.Message).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Message", err)
+		}
+	}
+	if v, ok := any(m.Source).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Source", err)
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type MessageImportResponse struct {
+	MessageID       int64                       `json:"message_id"`
+	SourceID        int64                       `json:"source_id"`
+	SourceMessageID string                      `json:"source_message_id" validate:"required"`
+	Status          MessageImportResponseStatus `json:"status" validate:"required"`
+}
+
+func (m MessageImportResponse) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(m.SourceMessageID, "required"); err != nil {
+		errors = errors.Append("SourceMessageID", err)
+	}
+	if v, ok := any(m.Status).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Status", err)
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type MessageImportSender struct {
+	Email *runtime.Email `json:"email,omitempty"`
+
+	// ID Stable identifier for this sender in the import source
+	ID   *string `json:"id,omitzero" validate:"omitempty,max=200"`
+	Name *string `json:"name,omitzero" validate:"omitempty,max=256"`
+
+	// Phone International phone number starting with + or 00; normalized to E.164
+	Phone *string `json:"phone,omitzero" validate:"omitempty,max=64"`
+	URL   *string `json:"url,omitzero" validate:"omitempty,max=4096"`
+}
+
+func (m MessageImportSender) Validate() error {
+	var errors runtime.ValidationErrors
+	if m.Email != nil {
+		if v, ok := any(m.Email).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Email", err)
+			}
+		}
+	}
+	if m.ID != nil {
+		if err := typesValidator.Var(m.ID, "omitempty,max=200"); err != nil {
+			errors = errors.Append("ID", err)
+		}
+	}
+	if m.Name != nil {
+		if err := typesValidator.Var(m.Name, "omitempty,max=256"); err != nil {
+			errors = errors.Append("Name", err)
+		}
+	}
+	if m.Phone != nil {
+		if err := typesValidator.Var(m.Phone, "omitempty,max=64"); err != nil {
+			errors = errors.Append("Phone", err)
+		}
+	}
+	if m.URL != nil {
+		if err := typesValidator.Var(m.URL, "omitempty,max=4096"); err != nil {
+			errors = errors.Append("URL", err)
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type MessageImportSource struct {
+	AccountEmail string  `json:"account_email" validate:"required"`
+	DisplayName  *string `json:"display_name,omitzero" validate:"omitempty,max=256"`
+	Identifier   string  `json:"identifier" validate:"required,max=128"`
+}
+
+func (m MessageImportSource) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(m))
 }
 
 type MessageListResponse struct {
@@ -8924,9 +10147,6 @@ type MessageSummary struct {
 
 func (m MessageSummary) Validate() error {
 	var errors runtime.ValidationErrors
-	if err := typesValidator.Var(m.From, "required"); err != nil {
-		errors = errors.Append("From", err)
-	}
 	if m.InboxState != nil {
 		if v, ok := any(m.InboxState).(runtime.Validator); ok {
 			if err := v.Validate(); err != nil {
@@ -8946,12 +10166,6 @@ func (m MessageSummary) Validate() error {
 	}
 	if err := typesValidator.Var(m.SentAt, "required"); err != nil {
 		errors = errors.Append("SentAt", err)
-	}
-	if err := typesValidator.Var(m.Snippet, "required"); err != nil {
-		errors = errors.Append("Snippet", err)
-	}
-	if err := typesValidator.Var(m.Subject, "required"); err != nil {
-		errors = errors.Append("Subject", err)
 	}
 	if err := typesValidator.Var(m.To, "required"); err != nil {
 		errors = errors.Append("To", err)
@@ -10728,6 +11942,23 @@ type PartialDate struct {
 	Year  *int64 `json:"year,omitempty"`
 }
 
+type ParticipantAddress struct {
+	DisplayValue           string `json:"display_value" validate:"omitempty"`
+	IdentityKey            string `json:"identity_key" validate:"required"`
+	ParticipantDisplayName string `json:"participant_display_name" validate:"omitempty"`
+	ParticipantID          int64  `json:"participant_id"`
+	ScopeKind              string `json:"scope_kind" validate:"omitempty"`
+	ScopeValue             string `json:"scope_value" validate:"omitempty"`
+	ServiceLabel           string `json:"service_label" validate:"omitempty"`
+	ServiceSlug            string `json:"service_slug" validate:"omitempty"`
+	Type                   string `json:"type" validate:"required"`
+	Value                  string `json:"value" validate:"required"`
+}
+
+func (p ParticipantAddress) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(p))
+}
+
 type ParticipantCompletionHTTPRequest struct {
 	Limit *int64 `json:"limit,omitempty" validate:"omitempty,gte=0,lte=20"`
 	Query string `json:"query" validate:"required"`
@@ -10796,6 +12027,7 @@ func (p ParticipantCompletionHTTPRow) Validate() error {
 type ParticipantContactObservation struct {
 	AddressKind          string        `json:"address_kind" validate:"required"`
 	Envelope             ValueEnvelope `json:"envelope"`
+	IdentityKey          string        `json:"identity_key" validate:"required"`
 	Normalization        string        `json:"normalization" validate:"required"`
 	NormalizationVersion int64         `json:"normalization_version"`
 	NormalizedValue      string        `json:"normalized_value" validate:"required"`
@@ -10818,6 +12050,9 @@ func (p ParticipantContactObservation) Validate() error {
 		if err := v.Validate(); err != nil {
 			errors = errors.Append("Envelope", err)
 		}
+	}
+	if err := typesValidator.Var(p.IdentityKey, "required"); err != nil {
+		errors = errors.Append("IdentityKey", err)
 	}
 	if err := typesValidator.Var(p.Normalization, "required"); err != nil {
 		errors = errors.Append("Normalization", err)
@@ -11210,14 +12445,17 @@ func (p PeopleResponse) Validate() error {
 }
 
 type Person struct {
-	CarddavBindings []CardDAVBinding `json:"carddav_bindings,omitempty"`
-	CreatedAt       time.Time        `json:"created_at" validate:"required"`
-	DisplayName     *string          `json:"display_name,omitzero"`
-	ID              int64            `json:"id"`
-	ParticipantIds  []int64          `json:"participant_ids" validate:"required"`
-	Revision        int64            `json:"revision"`
-	UpdatedAt       time.Time        `json:"updated_at" validate:"required"`
-	VcardUID        string           `json:"vcard_uid" validate:"required"`
+	CarddavBindings         []CardDAVBinding               `json:"carddav_bindings,omitempty"`
+	CreatedAt               time.Time                      `json:"created_at" validate:"required"`
+	DisplayName             *string                        `json:"display_name,omitzero"`
+	Ensure                  *PersonEnsureInfo              `json:"ensure,omitempty"`
+	ID                      int64                          `json:"id"`
+	ParticipantIds          []int64                        `json:"participant_ids" validate:"required"`
+	Revision                int64                          `json:"revision"`
+	SenderClassCeiling      *PersonSenderClassCeiling      `json:"sender_class_ceiling,omitempty"`
+	SenderClassCeilingBasis *PersonSenderClassCeilingBasis `json:"sender_class_ceiling_basis,omitempty"`
+	UpdatedAt               time.Time                      `json:"updated_at" validate:"required"`
+	VcardUID                string                         `json:"vcard_uid" validate:"required"`
 }
 
 func (p Person) Validate() error {
@@ -11232,8 +12470,29 @@ func (p Person) Validate() error {
 	if err := typesValidator.Var(p.CreatedAt, "required"); err != nil {
 		errors = errors.Append("CreatedAt", err)
 	}
+	if p.Ensure != nil {
+		if v, ok := any(p.Ensure).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Ensure", err)
+			}
+		}
+	}
 	if err := typesValidator.Var(p.ParticipantIds, "required"); err != nil {
 		errors = errors.Append("ParticipantIds", err)
+	}
+	if p.SenderClassCeiling != nil {
+		if v, ok := any(p.SenderClassCeiling).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("SenderClassCeiling", err)
+			}
+		}
+	}
+	if p.SenderClassCeilingBasis != nil {
+		if v, ok := any(p.SenderClassCeilingBasis).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("SenderClassCeilingBasis", err)
+			}
+		}
 	}
 	if err := typesValidator.Var(p.UpdatedAt, "required"); err != nil {
 		errors = errors.Append("UpdatedAt", err)
@@ -11701,7 +12960,7 @@ func (p PersonBrief) Validate() error {
 }
 
 type PersonBriefEnrollment struct {
-	Actor     string     `json:"actor" validate:"required"`
+	Actor     string     `json:"actor" validate:"omitempty"`
 	EnabledAt *time.Time `json:"enabled_at" validate:"omitempty"`
 	Enrolled  bool       `json:"enrolled"`
 	PersonID  int64      `json:"person_id"`
@@ -11749,6 +13008,7 @@ func (p PersonBriefSentence) Validate() error {
 }
 
 type PersonBriefVersionsResponse struct {
+	HasMore  bool          `json:"has_more"`
 	Versions []PersonBrief `json:"versions" validate:"required"`
 }
 
@@ -11763,6 +13023,359 @@ func (p PersonBriefVersionsResponse) Validate() error {
 				errors = errors.Append(fmt.Sprintf("Versions[%d]", i), err)
 			}
 		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type PersonCardBrief struct {
+	Citations      []string  `json:"citations" validate:"required"`
+	CitationsCount int64     `json:"citations_count"`
+	ContentTrust   string    `json:"content_trust" validate:"required"`
+	Evidence       []string  `json:"evidence" validate:"required"`
+	GeneratedAt    time.Time `json:"generated_at" validate:"required"`
+	Text           *string   `json:"text,omitzero"`
+	Version        int64     `json:"version"`
+}
+
+func (p PersonCardBrief) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(p))
+}
+
+type PersonCardCandidate struct {
+	ContentTrust  string `json:"content_trust" validate:"required"`
+	DisplayName   string `json:"display_name" validate:"required"`
+	ParticipantID *int64 `json:"participant_id,omitempty"`
+	PersonID      *int64 `json:"person_id,omitempty"`
+}
+
+func (p PersonCardCandidate) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(p))
+}
+
+type PersonCardCard struct {
+	Brief              *PersonCardBrief           `json:"brief" validate:"omitempty"`
+	Coverage           PersonCardCoverage         `json:"coverage"`
+	Excluded           []string                   `json:"excluded" validate:"required"`
+	Items              []PersonCardItem           `json:"items" validate:"required"`
+	ItemsDroppedByRank int64                      `json:"items_dropped_by_rank"`
+	LastInteraction    *PersonCardLastInteraction `json:"last_interaction" validate:"omitempty"`
+	Meetings           PersonCardMeetings         `json:"meetings"`
+	Person             PersonCardPerson           `json:"person"`
+}
+
+func (p PersonCardCard) Validate() error {
+	var errors runtime.ValidationErrors
+	if p.Brief != nil {
+		if v, ok := any(p.Brief).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Brief", err)
+			}
+		}
+	}
+	if v, ok := any(p.Coverage).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Coverage", err)
+		}
+	}
+	if err := typesValidator.Var(p.Excluded, "required"); err != nil {
+		errors = errors.Append("Excluded", err)
+	}
+	if err := typesValidator.Var(p.Items, "required"); err != nil {
+		errors = errors.Append("Items", err)
+	}
+	for i, item := range p.Items {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Items[%d]", i), err)
+			}
+		}
+	}
+	if p.LastInteraction != nil {
+		if v, ok := any(p.LastInteraction).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("LastInteraction", err)
+			}
+		}
+	}
+	if v, ok := any(p.Meetings).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Meetings", err)
+		}
+	}
+	if v, ok := any(p.Person).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Person", err)
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type PersonCardCite struct {
+	At          *time.Time `json:"at" validate:"required"`
+	EvidenceRef *string    `json:"evidence_ref,omitzero"`
+	Kind        string     `json:"kind" validate:"required"`
+	Ref         string     `json:"ref" validate:"required"`
+	WebURL      *string    `json:"web_url,omitzero"`
+}
+
+func (p PersonCardCite) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(p))
+}
+
+type PersonCardCoverage struct {
+	ActionsTruncated  bool `json:"actions_truncated"`
+	AgendaTruncated   bool `json:"agenda_truncated"`
+	LoopsTruncated    bool `json:"loops_truncated"`
+	MeetingsTruncated bool `json:"meetings_truncated"`
+}
+
+type PersonCardItem struct {
+	Cite          PersonCardCite     `json:"cite"`
+	ContentTrust  string             `json:"content_trust" validate:"required"`
+	Date          string             `json:"date" validate:"required"`
+	DateRole      string             `json:"date_role" validate:"required"`
+	ID            string             `json:"id" validate:"required"`
+	Kind          string             `json:"kind" validate:"required"`
+	Overdue       bool               `json:"overdue"`
+	Rank          int64              `json:"rank"`
+	Stale         bool               `json:"stale"`
+	Subkind       *string            `json:"subkind,omitzero"`
+	UntrustedText PersonCardItemText `json:"untrusted_text"`
+}
+
+func (p PersonCardItem) Validate() error {
+	var errors runtime.ValidationErrors
+	if v, ok := any(p.Cite).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Cite", err)
+		}
+	}
+	if err := typesValidator.Var(p.ContentTrust, "required"); err != nil {
+		errors = errors.Append("ContentTrust", err)
+	}
+	if err := typesValidator.Var(p.Date, "required"); err != nil {
+		errors = errors.Append("Date", err)
+	}
+	if err := typesValidator.Var(p.DateRole, "required"); err != nil {
+		errors = errors.Append("DateRole", err)
+	}
+	if err := typesValidator.Var(p.ID, "required"); err != nil {
+		errors = errors.Append("ID", err)
+	}
+	if err := typesValidator.Var(p.Kind, "required"); err != nil {
+		errors = errors.Append("Kind", err)
+	}
+	if v, ok := any(p.UntrustedText).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("UntrustedText", err)
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type PersonCardItemText struct {
+	Assignee    *string `json:"assignee,omitzero"`
+	Label       *string `json:"label,omitzero"`
+	List        *string `json:"list,omitzero"`
+	StatusLabel *string `json:"status_label,omitzero"`
+	Text        string  `json:"text" validate:"required"`
+	WebURL      *string `json:"web_url,omitzero"`
+}
+
+func (p PersonCardItemText) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(p))
+}
+
+type PersonCardLastInteraction struct {
+	At                   *time.Time `json:"at" validate:"required"`
+	CadenceDueAt         *time.Time `json:"cadence_due_at" validate:"required"`
+	CadenceOverdueAtAsOf bool       `json:"cadence_overdue_at_as_of"`
+	CadenceStatus        string     `json:"cadence_status" validate:"required"`
+	Channel              string     `json:"channel" validate:"required"`
+	Direction            string     `json:"direction" validate:"required"`
+	InteractionCount     int64      `json:"interaction_count"`
+	LastInboundAt        *time.Time `json:"last_inbound_at" validate:"required"`
+	LastOutboundAt       *time.Time `json:"last_outbound_at" validate:"required"`
+	ProjectionComputedAt time.Time  `json:"projection_computed_at" validate:"required"`
+	ProjectionStale      bool       `json:"projection_stale"`
+	Ref                  string     `json:"ref" validate:"required"`
+}
+
+func (p PersonCardLastInteraction) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(p))
+}
+
+type PersonCardMeetings struct {
+	Count         int64                     `json:"count"`
+	LastInvitedAt *time.Time                `json:"last_invited_at" validate:"required"`
+	LastMetAt     *time.Time                `json:"last_met_at" validate:"required"`
+	Recent        []PersonCardRecentMeeting `json:"recent" validate:"required"`
+	WindowDays    int64                     `json:"window_days"`
+}
+
+func (p PersonCardMeetings) Validate() error {
+	var errors runtime.ValidationErrors
+	if p.LastInvitedAt != nil {
+		if err := typesValidator.Var(p.LastInvitedAt, "required"); err != nil {
+			errors = errors.Append("LastInvitedAt", err)
+		}
+	}
+	if p.LastMetAt != nil {
+		if err := typesValidator.Var(p.LastMetAt, "required"); err != nil {
+			errors = errors.Append("LastMetAt", err)
+		}
+	}
+	if err := typesValidator.Var(p.Recent, "required"); err != nil {
+		errors = errors.Append("Recent", err)
+	}
+	for i, item := range p.Recent {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Recent[%d]", i), err)
+			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type PersonCardOmitted struct {
+	Brief    bool  `json:"brief"`
+	Items    int64 `json:"items"`
+	Meetings int64 `json:"meetings"`
+}
+
+type PersonCardPerson struct {
+	ContentTrust    string               `json:"content_trust" validate:"required"`
+	Emails          []string             `json:"emails" validate:"required"`
+	InferredChannel string               `json:"inferred_channel" validate:"required"`
+	PersonID        int64                `json:"person_id"`
+	PrimaryChannel  string               `json:"primary_channel" validate:"required"`
+	Tracked         bool                 `json:"tracked"`
+	UntrustedText   PersonCardPersonText `json:"untrusted_text"`
+	VcardUID        string               `json:"vcard_uid" validate:"required"`
+}
+
+func (p PersonCardPerson) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(p.ContentTrust, "required"); err != nil {
+		errors = errors.Append("ContentTrust", err)
+	}
+	if err := typesValidator.Var(p.Emails, "required"); err != nil {
+		errors = errors.Append("Emails", err)
+	}
+	if err := typesValidator.Var(p.InferredChannel, "required"); err != nil {
+		errors = errors.Append("InferredChannel", err)
+	}
+	if err := typesValidator.Var(p.PrimaryChannel, "required"); err != nil {
+		errors = errors.Append("PrimaryChannel", err)
+	}
+	if v, ok := any(p.UntrustedText).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("UntrustedText", err)
+		}
+	}
+	if err := typesValidator.Var(p.VcardUID, "required"); err != nil {
+		errors = errors.Append("VcardUID", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type PersonCardPersonText struct {
+	Categories       []string `json:"categories" validate:"required"`
+	DisplayName      string   `json:"display_name" validate:"required"`
+	OrganizationName string   `json:"organization_name" validate:"required"`
+	Title            string   `json:"title" validate:"required"`
+}
+
+func (p PersonCardPersonText) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(p))
+}
+
+type PersonCardRecentMeeting struct {
+	Basis        string    `json:"basis" validate:"required"`
+	ContentTrust string    `json:"content_trust" validate:"required"`
+	Ref          string    `json:"ref" validate:"required"`
+	Start        time.Time `json:"start" validate:"required"`
+	Title        string    `json:"title" validate:"required"`
+}
+
+func (p PersonCardRecentMeeting) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(p))
+}
+
+type PersonCardResult struct {
+	AsOf          time.Time             `json:"as_of" validate:"required"`
+	Candidates    []PersonCardCandidate `json:"candidates" validate:"required"`
+	Card          *PersonCardCard       `json:"card" validate:"omitempty"`
+	CollectedAt   time.Time             `json:"collected_at" validate:"required"`
+	Content       *string               `json:"content" validate:"omitempty"`
+	ContentBytes  int64                 `json:"content_bytes"`
+	Format        string                `json:"format" validate:"required"`
+	Gaps          []string              `json:"gaps" validate:"required"`
+	Omitted       PersonCardOmitted     `json:"omitted"`
+	ParticipantID *int64                `json:"participant_id" validate:"omitempty"`
+	Ref           string                `json:"ref" validate:"required"`
+	SchemaVersion int64                 `json:"schema_version"`
+	Status        string                `json:"status" validate:"required"`
+	Truncated     bool                  `json:"truncated"`
+}
+
+func (p PersonCardResult) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(p.AsOf, "required"); err != nil {
+		errors = errors.Append("AsOf", err)
+	}
+	if err := typesValidator.Var(p.Candidates, "required"); err != nil {
+		errors = errors.Append("Candidates", err)
+	}
+	for i, item := range p.Candidates {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Candidates[%d]", i), err)
+			}
+		}
+	}
+	if p.Card != nil {
+		if v, ok := any(p.Card).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Card", err)
+			}
+		}
+	}
+	if err := typesValidator.Var(p.CollectedAt, "required"); err != nil {
+		errors = errors.Append("CollectedAt", err)
+	}
+	if err := typesValidator.Var(p.Format, "required"); err != nil {
+		errors = errors.Append("Format", err)
+	}
+	if err := typesValidator.Var(p.Gaps, "required"); err != nil {
+		errors = errors.Append("Gaps", err)
+	}
+	if v, ok := any(p.Omitted).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Omitted", err)
+		}
+	}
+	if err := typesValidator.Var(p.Ref, "required"); err != nil {
+		errors = errors.Append("Ref", err)
+	}
+	if err := typesValidator.Var(p.Status, "required"); err != nil {
+		errors = errors.Append("Status", err)
 	}
 	if len(errors) == 0 {
 		return nil
@@ -11913,6 +13526,7 @@ type PersonClusterMember struct {
 type PersonContactPoint struct {
 	AddressKind          string        `json:"address_kind" validate:"required"`
 	Envelope             ValueEnvelope `json:"envelope"`
+	IdentityKey          string        `json:"identity_key" validate:"required"`
 	Normalization        string        `json:"normalization" validate:"required"`
 	NormalizationVersion int64         `json:"normalization_version"`
 	NormalizedValue      string        `json:"normalized_value" validate:"required"`
@@ -11920,6 +13534,7 @@ type PersonContactPoint struct {
 	PersonID             int64         `json:"person_id"`
 	ScopeKind            *string       `json:"scope_kind,omitzero"`
 	ScopeValue           *string       `json:"scope_value,omitzero"`
+	ServiceLabel         *string       `json:"service_label,omitzero"`
 	ServiceSlug          *string       `json:"service_slug,omitzero"`
 	URI                  *string       `json:"uri,omitzero"`
 }
@@ -11933,6 +13548,9 @@ func (p PersonContactPoint) Validate() error {
 		if err := v.Validate(); err != nil {
 			errors = errors.Append("Envelope", err)
 		}
+	}
+	if err := typesValidator.Var(p.IdentityKey, "required"); err != nil {
+		errors = errors.Append("IdentityKey", err)
 	}
 	if err := typesValidator.Var(p.Normalization, "required"); err != nil {
 		errors = errors.Append("Normalization", err)
@@ -11990,6 +13608,130 @@ func (p PersonContactPointPatchRequest) Validate() error {
 			if err := v.Validate(); err != nil {
 				errors = errors.Append(fmt.Sprintf("Add[%d]", i), err)
 			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type PersonCreateContact struct {
+	Type  *string `json:"type,omitzero"`
+	Value string  `json:"value" validate:"required"`
+}
+
+func (p PersonCreateContact) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := runtime.ValidatePattern(p.Type, `^[A-Za-z0-9-]{1,64}$`); err != nil {
+		errors = errors.Append("Type", err)
+	}
+	if err := typesValidator.Var(p.Value, "required"); err != nil {
+		errors = errors.Append("Value", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type PersonCreateErrorResponse struct {
+	Details   *jsontext.Value `json:"details,omitzero"`
+	ErrorData string          `json:"error" validate:"required"`
+	Message   *string         `json:"message,omitzero"`
+}
+
+func (p PersonCreateErrorResponse) Validate() error {
+	var errors runtime.ValidationErrors
+	if p.Details != nil {
+		if v, ok := any(p.Details).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Details", err)
+			}
+		}
+	}
+	if err := typesValidator.Var(p.ErrorData, "required"); err != nil {
+		errors = errors.Append("ErrorData", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type PersonCreateInput struct {
+	Address  *string                    `json:"address,omitzero" validate:"omitempty,max=1000"`
+	Emails   []PersonCreateContact      `json:"emails,omitempty"`
+	IfExists *PersonCreateInputIfExists `json:"if_exists,omitempty"`
+	Name     string                     `json:"name" validate:"required,max=256,min=1"`
+	Note     *string                    `json:"note,omitzero" validate:"omitempty,max=10000"`
+	Org      *string                    `json:"org,omitzero" validate:"omitempty,max=256"`
+	Phones   []PersonCreateContact      `json:"phones,omitempty"`
+
+	// Source Provenance of every created value; defaults to user
+	Source *PersonCreateInputSource `json:"source,omitempty"`
+
+	// Title Job title at org; requires org
+	Title *string `json:"title,omitzero" validate:"omitempty,max=280"`
+}
+
+func (p PersonCreateInput) Validate() error {
+	var errors runtime.ValidationErrors
+	if p.Address != nil {
+		if err := typesValidator.Var(p.Address, "omitempty,max=1000"); err != nil {
+			errors = errors.Append("Address", err)
+		}
+	}
+	if len(p.Emails) > 200 {
+		errors = errors.Add("Emails", fmt.Sprintf("must have at most 200 items, got %d", len(p.Emails)))
+	}
+	for i, item := range p.Emails {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Emails[%d]", i), err)
+			}
+		}
+	}
+	if p.IfExists != nil {
+		if v, ok := any(p.IfExists).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("IfExists", err)
+			}
+		}
+	}
+	if err := typesValidator.Var(p.Name, "required,max=256,min=1"); err != nil {
+		errors = errors.Append("Name", err)
+	}
+	if p.Note != nil {
+		if err := typesValidator.Var(p.Note, "omitempty,max=10000"); err != nil {
+			errors = errors.Append("Note", err)
+		}
+	}
+	if p.Org != nil {
+		if err := typesValidator.Var(p.Org, "omitempty,max=256"); err != nil {
+			errors = errors.Append("Org", err)
+		}
+	}
+	if len(p.Phones) > 200 {
+		errors = errors.Add("Phones", fmt.Sprintf("must have at most 200 items, got %d", len(p.Phones)))
+	}
+	for i, item := range p.Phones {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Phones[%d]", i), err)
+			}
+		}
+	}
+	if p.Source != nil {
+		if v, ok := any(p.Source).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Source", err)
+			}
+		}
+	}
+	if p.Title != nil {
+		if err := typesValidator.Var(p.Title, "omitempty,max=280"); err != nil {
+			errors = errors.Append("Title", err)
 		}
 	}
 	if len(errors) == 0 {
@@ -12295,24 +14037,66 @@ func (p PersonEnrichmentProviderUpdate) Validate() error {
 	return errors
 }
 
+type PersonEnsureInfo struct {
+	MatchBasis        []PersonMatchBasis       `json:"match_basis" validate:"required"`
+	Status            PersonEnsureInfoStatus   `json:"status" validate:"required"`
+	UnappliedContacts []PersonUnappliedContact `json:"unapplied_contacts" validate:"required"`
+}
+
+func (p PersonEnsureInfo) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(p.MatchBasis, "required"); err != nil {
+		errors = errors.Append("MatchBasis", err)
+	}
+	for i, item := range p.MatchBasis {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("MatchBasis[%d]", i), err)
+			}
+		}
+	}
+	if v, ok := any(p.Status).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Status", err)
+		}
+	}
+	if err := typesValidator.Var(p.UnappliedContacts, "required"); err != nil {
+		errors = errors.Append("UnappliedContacts", err)
+	}
+	for i, item := range p.UnappliedContacts {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("UnappliedContacts[%d]", i), err)
+			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
 type PersonFactClaim struct {
-	ClaimKey           string           `json:"claim_key" validate:"required"`
-	Confidence         ConfidenceInputs `json:"confidence"`
-	CreatedAt          time.Time        `json:"created_at" validate:"required"`
-	EvidenceIds        []int64          `json:"evidence_ids" validate:"required"`
-	GenerationID       int64            `json:"generation_id"`
-	ID                 int64            `json:"id"`
-	NormalizedValue    *string          `json:"normalized_value,omitzero"`
-	Origin             string           `json:"origin" validate:"required"`
-	ProgramFingerprint string           `json:"program_fingerprint" validate:"required"`
-	ProgramID          string           `json:"program_id" validate:"required"`
-	ProgramVersion     string           `json:"program_version" validate:"required"`
-	Relation           string           `json:"relation" validate:"required"`
-	SubmittedValue     string           `json:"submitted_value" validate:"required"`
-	Target             TargetRef        `json:"target"`
-	ValidFrom          *time.Time       `json:"valid_from,omitempty"`
-	ValidUntil         *time.Time       `json:"valid_until,omitempty"`
-	ValueFingerprint   *string          `json:"value_fingerprint,omitzero"`
+	ClaimKey           string                `json:"claim_key" validate:"required"`
+	Confidence         ConfidenceInputs      `json:"confidence"`
+	CreatedAt          time.Time             `json:"created_at" validate:"required"`
+	EvidenceIds        []int64               `json:"evidence_ids" validate:"required"`
+	GenerationID       int64                 `json:"generation_id"`
+	ID                 int64                 `json:"id"`
+	Kind               PersonFactClaimKind   `json:"kind" validate:"required"`
+	LatestSupportedAt  *time.Time            `json:"latest_supported_at,omitempty"`
+	NormalizedValue    *string               `json:"normalized_value,omitzero"`
+	Origin             string                `json:"origin" validate:"required"`
+	ProgramFingerprint string                `json:"program_fingerprint" validate:"required"`
+	ProgramID          string                `json:"program_id" validate:"required"`
+	ProgramVersion     string                `json:"program_version" validate:"required"`
+	Relation           string                `json:"relation" validate:"required"`
+	Status             PersonFactClaimStatus `json:"status" validate:"required"`
+	SubmittedValue     string                `json:"submitted_value" validate:"required"`
+	Target             TargetRef             `json:"target"`
+	ValidFrom          *time.Time            `json:"valid_from,omitempty"`
+	ValidUntil         *time.Time            `json:"valid_until,omitempty"`
+	ValueFingerprint   *string               `json:"value_fingerprint,omitzero"`
 }
 
 func (p PersonFactClaim) Validate() error {
@@ -12331,6 +14115,11 @@ func (p PersonFactClaim) Validate() error {
 	if err := typesValidator.Var(p.EvidenceIds, "required"); err != nil {
 		errors = errors.Append("EvidenceIds", err)
 	}
+	if v, ok := any(p.Kind).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Kind", err)
+		}
+	}
 	if err := typesValidator.Var(p.Origin, "required"); err != nil {
 		errors = errors.Append("Origin", err)
 	}
@@ -12345,6 +14134,11 @@ func (p PersonFactClaim) Validate() error {
 	}
 	if err := typesValidator.Var(p.Relation, "required"); err != nil {
 		errors = errors.Append("Relation", err)
+	}
+	if v, ok := any(p.Status).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Status", err)
+		}
 	}
 	if err := typesValidator.Var(p.SubmittedValue, "required"); err != nil {
 		errors = errors.Append("SubmittedValue", err)
@@ -12383,16 +14177,23 @@ func (p PersonFactClaimsResponse) Validate() error {
 }
 
 type PersonFactDecision struct {
-	Action            string                   `json:"action" validate:"required"`
-	ClaimKey          string                   `json:"claim_key" validate:"required"`
-	CompetingClaimKey *string                  `json:"competing_claim_key,omitzero"`
-	CreatedAt         time.Time                `json:"created_at" validate:"required"`
-	DecisionKey       string                   `json:"decision_key" validate:"required"`
-	ID                int64                    `json:"id"`
-	Projection        *ProjectionRef           `json:"projection,omitempty"`
-	Reason            string                   `json:"reason" validate:"required"`
-	ResolutionID      int64                    `json:"resolution_id"`
-	Score             PersonFactScoreBreakdown `json:"score"`
+	Action   string `json:"action" validate:"required"`
+	ClaimKey string `json:"claim_key" validate:"required"`
+
+	// ClaimValue Submitted JSON value of the claim this decision describes
+	ClaimValue        string                     `json:"claim_value" validate:"required"`
+	CompetingClaimKey *string                    `json:"competing_claim_key,omitzero"`
+	CreatedAt         time.Time                  `json:"created_at" validate:"required"`
+	DecisionKey       string                     `json:"decision_key" validate:"required"`
+	ID                int64                      `json:"id"`
+	Outcome           *PersonFactDecisionOutcome `json:"outcome" validate:"required"`
+	Projection        *ProjectionRef             `json:"projection,omitempty"`
+	Reason            string                     `json:"reason" validate:"required"`
+	ResolutionID      int64                      `json:"resolution_id"`
+	ResolverVersion   string                     `json:"resolver_version" validate:"required"`
+	Score             PersonFactScoreBreakdown   `json:"score"`
+	ScoreMaxima       *PersonFactScoreBreakdown  `json:"score_maxima,omitempty"`
+	Target            TargetRef                  `json:"target"`
 }
 
 func (p PersonFactDecision) Validate() error {
@@ -12403,11 +14204,21 @@ func (p PersonFactDecision) Validate() error {
 	if err := typesValidator.Var(p.ClaimKey, "required"); err != nil {
 		errors = errors.Append("ClaimKey", err)
 	}
+	if err := typesValidator.Var(p.ClaimValue, "required"); err != nil {
+		errors = errors.Append("ClaimValue", err)
+	}
 	if err := typesValidator.Var(p.CreatedAt, "required"); err != nil {
 		errors = errors.Append("CreatedAt", err)
 	}
 	if err := typesValidator.Var(p.DecisionKey, "required"); err != nil {
 		errors = errors.Append("DecisionKey", err)
+	}
+	if p.Outcome != nil {
+		if v, ok := any(p.Outcome).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Outcome", err)
+			}
+		}
 	}
 	if p.Projection != nil {
 		if v, ok := any(p.Projection).(runtime.Validator); ok {
@@ -12419,9 +14230,24 @@ func (p PersonFactDecision) Validate() error {
 	if err := typesValidator.Var(p.Reason, "required"); err != nil {
 		errors = errors.Append("Reason", err)
 	}
+	if err := typesValidator.Var(p.ResolverVersion, "required"); err != nil {
+		errors = errors.Append("ResolverVersion", err)
+	}
 	if v, ok := any(p.Score).(runtime.Validator); ok {
 		if err := v.Validate(); err != nil {
 			errors = errors.Append("Score", err)
+		}
+	}
+	if p.ScoreMaxima != nil {
+		if v, ok := any(p.ScoreMaxima).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("ScoreMaxima", err)
+			}
+		}
+	}
+	if v, ok := any(p.Target).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Target", err)
 		}
 	}
 	if len(errors) == 0 {
@@ -12825,8 +14651,12 @@ func (p PersonFileSearchHTTPResponse) Validate() error {
 }
 
 type PersonFileSearchRow struct {
-	ContainingTitle    string                          `json:"containing_title" validate:"required"`
-	ContentAvailable   bool                            `json:"content_available"`
+	ContainingTitle string `json:"containing_title" validate:"required"`
+
+	// ContentAvailable Null means availability has not been checked.
+	ContentAvailable *bool `json:"content_available" validate:"omitempty"`
+
+	// ContentState List availability is based on metadata; file details check whether storage can be opened.
 	ContentState       PersonFileSearchRowContentState `json:"content_state" validate:"required"`
 	ConversationID     int64                           `json:"conversation_id"`
 	EntryKey           string                          `json:"entry_key" validate:"required"`
@@ -12842,6 +14672,7 @@ type PersonFileSearchRow struct {
 	ParticipantLabels  []string                        `json:"participant_labels,omitempty"`
 	PersonProvenance   PersonFileProvenance            `json:"person_provenance"`
 	SearchExplain      *FileSearchExplain              `json:"search_explain,omitempty"`
+	SenderLabel        *string                         `json:"sender_label,omitzero"`
 	SizeBytes          int64                           `json:"size_bytes"`
 	SourceID           int64                           `json:"source_id"`
 	SourceIdentifier   string                          `json:"source_identifier" validate:"required"`
@@ -12852,6 +14683,11 @@ func (p PersonFileSearchRow) Validate() error {
 	var errors runtime.ValidationErrors
 	if err := typesValidator.Var(p.ContainingTitle, "required"); err != nil {
 		errors = errors.Append("ContainingTitle", err)
+	}
+	if v, ok := any(p.ContentAvailable).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("ContentAvailable", err)
+		}
 	}
 	if v, ok := any(p.ContentState).(runtime.Validator); ok {
 		if err := v.Validate(); err != nil {
@@ -12985,7 +14821,10 @@ func (p PersonFileSuggestionHTTPResponse) Validate() error {
 }
 
 type PersonFileSuggestionRow struct {
-	ContentAvailable bool                                 `json:"content_available"`
+	// ContentAvailable Null means availability has not been checked.
+	ContentAvailable *bool `json:"content_available" validate:"omitempty"`
+
+	// ContentState Suggestion availability is based on metadata; file details check whether storage can be opened.
 	ContentState     PersonFileSuggestionRowContentState  `json:"content_state" validate:"required"`
 	ConversationID   int64                                `json:"conversation_id"`
 	Filename         string                               `json:"filename" validate:"required"`
@@ -13002,6 +14841,11 @@ type PersonFileSuggestionRow struct {
 
 func (p PersonFileSuggestionRow) Validate() error {
 	var errors runtime.ValidationErrors
+	if v, ok := any(p.ContentAvailable).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("ContentAvailable", err)
+		}
+	}
 	if v, ok := any(p.ContentState).(runtime.Validator); ok {
 		if err := v.Validate(); err != nil {
 			errors = errors.Append("ContentState", err)
@@ -13136,6 +14980,33 @@ type PersonInboxRow struct {
 
 func (p PersonInboxRow) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(p))
+}
+
+type PersonMatchBasis struct {
+	Kind          string                  `json:"kind" validate:"required"`
+	Matched       PersonMatchBasisMatched `json:"matched" validate:"required"`
+	ParticipantID *int64                  `json:"participant_id,omitempty"`
+	PersonID      *int64                  `json:"person_id,omitempty"`
+	Value         string                  `json:"value" validate:"required"`
+}
+
+func (p PersonMatchBasis) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(p.Kind, "required"); err != nil {
+		errors = errors.Append("Kind", err)
+	}
+	if v, ok := any(p.Matched).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Matched", err)
+		}
+	}
+	if err := typesValidator.Var(p.Value, "required"); err != nil {
+		errors = errors.Append("Value", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
 }
 
 type PersonMatchBatchError struct {
@@ -13357,6 +15228,7 @@ func (p PersonMerge) Validate() error {
 }
 
 type PersonMergeDetail struct {
+	Labels           PersonMergeLabels            `json:"labels"`
 	Merge            PersonMerge                  `json:"merge"`
 	Participants     []PersonMergeParticipant     `json:"participants" validate:"required"`
 	ReviewCandidates []PersonMergeReviewCandidate `json:"review_candidates" validate:"required"`
@@ -13366,6 +15238,11 @@ type PersonMergeDetail struct {
 
 func (p PersonMergeDetail) Validate() error {
 	var errors runtime.ValidationErrors
+	if v, ok := any(p.Labels).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Labels", err)
+		}
+	}
 	if v, ok := any(p.Merge).(runtime.Validator); ok {
 		if err := v.Validate(); err != nil {
 			errors = errors.Append("Merge", err)
@@ -13417,6 +15294,53 @@ func (p PersonMergeDetail) Validate() error {
 	return errors
 }
 
+type PersonMergeLabels struct {
+	AbsorbedAddressCount int64                        `json:"absorbed_address_count"`
+	Addresses            []ParticipantAddress         `json:"addresses" validate:"required"`
+	Incomplete           bool                         `json:"incomplete"`
+	ParticipantIds       []int64                      `json:"participant_ids" validate:"required"`
+	Participants         []PersonMergeParticipant     `json:"participants,omitempty"`
+	Profiles             []PersonMergeRecordedProfile `json:"profiles" validate:"required"`
+}
+
+func (p PersonMergeLabels) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(p.Addresses, "required"); err != nil {
+		errors = errors.Append("Addresses", err)
+	}
+	for i, item := range p.Addresses {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Addresses[%d]", i), err)
+			}
+		}
+	}
+	if err := typesValidator.Var(p.ParticipantIds, "required"); err != nil {
+		errors = errors.Append("ParticipantIds", err)
+	}
+	for i, item := range p.Participants {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Participants[%d]", i), err)
+			}
+		}
+	}
+	if err := typesValidator.Var(p.Profiles, "required"); err != nil {
+		errors = errors.Append("Profiles", err)
+	}
+	for i, item := range p.Profiles {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Profiles[%d]", i), err)
+			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
 type PersonMergeParticipant struct {
 	MergeID       int64  `json:"merge_id"`
 	OriginSide    string `json:"origin_side" validate:"required"`
@@ -13441,6 +15365,41 @@ func (p PersonMergeProfile) Validate() error {
 	if v, ok := any(p.Person).(runtime.Validator); ok {
 		if err := v.Validate(); err != nil {
 			errors = errors.Append("Person", err)
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type PersonMergeRecordedContactPoint struct {
+	AddressKind   string  `json:"address_kind" validate:"required"`
+	IdentityKey   string  `json:"identity_key" validate:"required"`
+	OriginalValue string  `json:"original_value" validate:"required"`
+	ScopeKind     *string `json:"scope_kind,omitzero"`
+	ScopeValue    *string `json:"scope_value,omitzero"`
+	ServiceLabel  *string `json:"service_label,omitzero"`
+	ServiceSlug   *string `json:"service_slug,omitzero"`
+}
+
+func (p PersonMergeRecordedContactPoint) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(p))
+}
+
+type PersonMergeRecordedProfile struct {
+	ContactPoints []PersonMergeRecordedContactPoint `json:"contact_points,omitempty"`
+	DisplayName   *string                           `json:"display_name,omitzero"`
+	ID            int64                             `json:"id"`
+}
+
+func (p PersonMergeRecordedProfile) Validate() error {
+	var errors runtime.ValidationErrors
+	for i, item := range p.ContactPoints {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("ContactPoints[%d]", i), err)
+			}
 		}
 	}
 	if len(errors) == 0 {
@@ -13591,16 +15550,22 @@ func (p PersonMergeSnapshotResponse) Validate() error {
 }
 
 type PersonMergeSummary struct {
-	Merge                 PersonMerge      `json:"merge"`
-	ParticipantCount      int64            `json:"participant_count"`
-	PendingCandidateCount int64            `json:"pending_candidate_count"`
-	RowActionCounts       map[string]int64 `json:"row_action_counts"`
-	RowCount              int64            `json:"row_count"`
-	SplitCount            int64            `json:"split_count"`
+	Labels                PersonMergeLabels `json:"labels"`
+	Merge                 PersonMerge       `json:"merge"`
+	ParticipantCount      int64             `json:"participant_count"`
+	PendingCandidateCount int64             `json:"pending_candidate_count"`
+	RowActionCounts       map[string]int64  `json:"row_action_counts"`
+	RowCount              int64             `json:"row_count"`
+	SplitCount            int64             `json:"split_count"`
 }
 
 func (p PersonMergeSummary) Validate() error {
 	var errors runtime.ValidationErrors
+	if v, ok := any(p.Labels).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Labels", err)
+		}
+	}
 	if v, ok := any(p.Merge).(runtime.Validator); ok {
 		if err := v.Validate(); err != nil {
 			errors = errors.Append("Merge", err)
@@ -14119,8 +16084,9 @@ func (p PersonRelationshipsResponse) Validate() error {
 }
 
 type PersonSearchRequest struct {
-	Limit *int64 `json:"limit,omitempty" validate:"omitempty,gte=0,lte=100"`
-	Query string `json:"query" validate:"required,min=1"`
+	Limit          *int64 `json:"limit,omitempty" validate:"omitempty,gte=0,lte=100"`
+	OrganizationID *int64 `json:"organization_id,omitempty" validate:"omitempty,gte=0"`
+	Query          string `json:"query" validate:"required,min=1"`
 }
 
 func (p PersonSearchRequest) Validate() error {
@@ -14248,23 +16214,25 @@ func (p PersonSplitResult) Validate() error {
 }
 
 type PersonSummary struct {
-	ActivityCount                  int64              `json:"activity_count"`
-	CacheRevision                  string             `json:"cache_revision" validate:"required"`
-	Cluster                        *PersonCluster     `json:"cluster,omitempty"`
-	CurrentRelationshipTemperature int64              `json:"current_relationship_temperature"`
-	DisplayLabel                   string             `json:"display_label" validate:"required"`
-	DisplayName                    *string            `json:"display_name,omitzero"`
-	FileCount                      int64              `json:"file_count"`
-	FirstAt                        *time.Time         `json:"first_at,omitempty"`
-	ID                             int64              `json:"id"`
-	Identifiers                    []PersonIdentifier `json:"identifiers" validate:"required"`
-	LastAt                         *time.Time         `json:"last_at,omitempty"`
-	MeetingCount                   int64              `json:"meeting_count"`
-	PartialLabel                   bool               `json:"partial_label"`
-	PeakRelationshipTemperature    int64              `json:"peak_relationship_temperature"`
-	PeakRelationshipYear           int64              `json:"peak_relationship_year"`
-	Profile                        *PersonProfile     `json:"profile,omitempty"`
-	SourceCounts                   []SourceCount      `json:"source_counts" validate:"required"`
+	ActivityCount                  int64                                 `json:"activity_count"`
+	CacheRevision                  string                                `json:"cache_revision" validate:"required"`
+	Cluster                        *PersonCluster                        `json:"cluster,omitempty"`
+	CurrentRelationshipTemperature int64                                 `json:"current_relationship_temperature"`
+	DisplayLabel                   string                                `json:"display_label" validate:"required"`
+	DisplayName                    *string                               `json:"display_name,omitzero"`
+	FileCount                      int64                                 `json:"file_count"`
+	FirstAt                        *time.Time                            `json:"first_at,omitempty"`
+	ID                             int64                                 `json:"id"`
+	Identifiers                    []PersonIdentifier                    `json:"identifiers" validate:"required"`
+	LastAt                         *time.Time                            `json:"last_at,omitempty"`
+	MeetingCount                   int64                                 `json:"meeting_count"`
+	PartialLabel                   bool                                  `json:"partial_label"`
+	PeakRelationshipTemperature    int64                                 `json:"peak_relationship_temperature"`
+	PeakRelationshipYear           int64                                 `json:"peak_relationship_year"`
+	Profile                        *PersonProfile                        `json:"profile,omitempty"`
+	SenderClassCeiling             *PersonSummarySenderClassCeiling      `json:"sender_class_ceiling,omitempty"`
+	SenderClassCeilingBasis        *PersonSummarySenderClassCeilingBasis `json:"sender_class_ceiling_basis,omitempty"`
+	SourceCounts                   []SourceCount                         `json:"source_counts" validate:"required"`
 }
 
 func (p PersonSummary) Validate() error {
@@ -14296,6 +16264,20 @@ func (p PersonSummary) Validate() error {
 		if v, ok := any(p.Profile).(runtime.Validator); ok {
 			if err := v.Validate(); err != nil {
 				errors = errors.Append("Profile", err)
+			}
+		}
+	}
+	if p.SenderClassCeiling != nil {
+		if v, ok := any(p.SenderClassCeiling).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("SenderClassCeiling", err)
+			}
+		}
+	}
+	if p.SenderClassCeilingBasis != nil {
+		if v, ok := any(p.SenderClassCeilingBasis).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("SenderClassCeilingBasis", err)
 			}
 		}
 	}
@@ -14490,6 +16472,16 @@ func (p PersonTracking) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(p))
 }
 
+type PersonUnappliedContact struct {
+	Kind  string  `json:"kind" validate:"required"`
+	Type  *string `json:"type,omitzero"`
+	Value string  `json:"value" validate:"required"`
+}
+
+func (p PersonUnappliedContact) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(p))
+}
+
 type PinState struct {
 	Actor   *string   `json:"actor,omitzero"`
 	EventID *int64    `json:"event_id,omitempty"`
@@ -14515,6 +16507,15 @@ type PingInfo struct {
 	Pid     *int64  `json:"pid,omitempty"`
 	Service *string `json:"service,omitzero"`
 	Version *string `json:"version,omitzero"`
+}
+
+type Preset struct {
+	Days int64  `json:"days"`
+	List string `json:"list" validate:"required"`
+}
+
+func (p Preset) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(p))
 }
 
 type PrincipalInfo struct {
@@ -14739,6 +16740,13 @@ func (r Reference) Validate() error {
 
 type RejectPersonBriefRequest struct {
 	Reason *string `json:"reason,omitzero"`
+
+	// Version Reject only this version; 409 person_brief_version_changed when a newer version replaced it
+	Version *int64 `json:"version,omitempty" validate:"omitempty,gte=1"`
+}
+
+func (r RejectPersonBriefRequest) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(r))
 }
 
 type RejectedCandidate struct {
@@ -14747,6 +16755,19 @@ type RejectedCandidate struct {
 }
 
 func (r RejectedCandidate) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(r))
+}
+
+type RelationshipCadence struct {
+	DaysOverdue   *int64     `json:"days_overdue,omitempty"`
+	DueAt         *time.Time `json:"due_at,omitempty"`
+	FrequencyDays *int64     `json:"frequency_days,omitempty"`
+	List          *string    `json:"list,omitzero"`
+	Stale         bool       `json:"stale"`
+	Status        string     `json:"status" validate:"required"`
+}
+
+func (r RelationshipCadence) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(r))
 }
 
@@ -14932,16 +16953,26 @@ func (r RelationshipReviewsResponse) Validate() error {
 }
 
 type RelationshipRow struct {
-	CanonicalID  int64               `json:"canonical_id"`
-	DisplayLabel string              `json:"display_label" validate:"required"`
-	LastAt       time.Time           `json:"last_at" validate:"required"`
-	MemberIds    []int64             `json:"member_ids" validate:"required"`
-	Score        float64             `json:"score"`
-	Signals      RelationshipSignals `json:"signals"`
+	Cadence            *RelationshipCadence `json:"cadence,omitempty"`
+	CanonicalID        int64                `json:"canonical_id"`
+	DisplayLabel       string               `json:"display_label" validate:"required"`
+	LastAt             time.Time            `json:"last_at" validate:"required"`
+	LastContactChannel *string              `json:"last_contact_channel,omitzero"`
+	MemberIds          []int64              `json:"member_ids" validate:"required"`
+	PersonID           *int64               `json:"person_id,omitempty"`
+	Score              float64              `json:"score"`
+	Signals            RelationshipSignals  `json:"signals"`
 }
 
 func (r RelationshipRow) Validate() error {
 	var errors runtime.ValidationErrors
+	if r.Cadence != nil {
+		if v, ok := any(r.Cadence).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Cadence", err)
+			}
+		}
+	}
 	if err := typesValidator.Var(r.DisplayLabel, "required"); err != nil {
 		errors = errors.Append("DisplayLabel", err)
 	}
@@ -15080,14 +17111,28 @@ func (r RelationshipTypesResponse) Validate() error {
 }
 
 type RelationshipsHTTPRequest struct {
-	Cursor  *string         `json:"cursor,omitzero"`
-	Filters []ExploreFilter `json:"filters,omitempty"`
-	Limit   *int64          `json:"limit,omitempty" validate:"omitempty,gte=0,lte=500"`
-	ShowAll *bool           `json:"show_all,omitempty"`
+	Cadence       *RelationshipsHTTPRequestCadence `json:"cadence,omitempty"`
+	Cursor        *string                          `json:"cursor,omitzero"`
+	DueWithinDays *int64                           `json:"due_within_days,omitempty" validate:"omitempty,gte=0,lte=3660"`
+	Filters       []ExploreFilter                  `json:"filters,omitempty"`
+	Limit         *int64                           `json:"limit,omitempty" validate:"omitempty,gte=0,lte=500"`
+	ShowAll       *bool                            `json:"show_all,omitempty"`
 }
 
 func (r RelationshipsHTTPRequest) Validate() error {
 	var errors runtime.ValidationErrors
+	if r.Cadence != nil {
+		if v, ok := any(r.Cadence).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Cadence", err)
+			}
+		}
+	}
+	if r.DueWithinDays != nil {
+		if err := typesValidator.Var(r.DueWithinDays, "omitempty,gte=0,lte=3660"); err != nil {
+			errors = errors.Append("DueWithinDays", err)
+		}
+	}
 	for i, item := range r.Filters {
 		if v, ok := any(item).(runtime.Validator); ok {
 			if err := v.Validate(); err != nil {
@@ -15203,6 +17248,9 @@ func (r Result) Validate() error {
 type RunSavedViewRequest struct {
 	Cursor *string `json:"cursor,omitzero"`
 	Limit  *int64  `json:"limit,omitempty" validate:"omitempty,gte=0,lte=100"`
+
+	// Timezone IANA timezone for calendar grouping; defaults to UTC
+	Timezone *string `json:"timezone,omitzero"`
 }
 
 func (r RunSavedViewRequest) Validate() error {
@@ -15553,8 +17601,37 @@ func (s SearchCoverageResponse) Validate() error {
 	return errors
 }
 
+type SearchErrorResponse struct {
+	Details   *SearchPhaseDiagnostics `json:"details,omitempty"`
+	ErrorData string                  `json:"error" validate:"required"`
+	Message   *string                 `json:"message,omitzero"`
+}
+
+func (s SearchErrorResponse) Validate() error {
+	var errors runtime.ValidationErrors
+	if s.Details != nil {
+		if v, ok := any(s.Details).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Details", err)
+			}
+		}
+	}
+	if err := typesValidator.Var(s.ErrorData, "required"); err != nil {
+		errors = errors.Append("ErrorData", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+func (s SearchErrorResponse) Error() string {
+	return "unmapped client error"
+}
+
 type SearchFastResponse struct {
 	AppliedSourceIds []int64             `json:"applied_source_ids,omitempty"`
+	Hints            []SearchHint        `json:"hints,omitempty"`
 	IndexState       *string             `json:"index_state,omitzero"`
 	Messages         []MessageSummary    `json:"messages" validate:"required"`
 	Query            string              `json:"query" validate:"required"`
@@ -15565,6 +17642,13 @@ type SearchFastResponse struct {
 
 func (s SearchFastResponse) Validate() error {
 	var errors runtime.ValidationErrors
+	for i, item := range s.Hints {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Hints[%d]", i), err)
+			}
+		}
+	}
 	if err := typesValidator.Var(s.Messages, "required"); err != nil {
 		errors = errors.Append("Messages", err)
 	}
@@ -15589,6 +17673,54 @@ func (s SearchFastResponse) Validate() error {
 		return nil
 	}
 	return errors
+}
+
+type SearchHint struct {
+	Code      string                    `json:"code" validate:"required"`
+	Message   string                    `json:"message" validate:"required"`
+	RetryWith SearchHintRetryWithStruct `json:"retry_with"`
+}
+
+func (s SearchHint) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(s.Code, "required"); err != nil {
+		errors = errors.Append("Code", err)
+	}
+	if err := typesValidator.Var(s.Message, "required"); err != nil {
+		errors = errors.Append("Message", err)
+	}
+	if v, ok := any(s.RetryWith).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("RetryWith", err)
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type SearchHintRetryWithStruct struct {
+	Query string `json:"query" validate:"required"`
+}
+
+func (s SearchHintRetryWithStruct) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(s))
+}
+
+type SearchPhaseDiagnostics struct {
+	Accelerator        *string `json:"accelerator,omitzero"`
+	CancellationOrigin *string `json:"cancellation_origin,omitzero"`
+	HydrationMs        *int64  `json:"hydration_ms,omitempty"`
+	Phase              string  `json:"phase" validate:"required"`
+	QueryEmbeddingMs   *int64  `json:"query_embedding_ms,omitempty"`
+	RetrievalMs        *int64  `json:"retrieval_ms,omitempty"`
+	SeedLookupMs       *int64  `json:"seed_lookup_ms,omitempty"`
+	TookMs             int64   `json:"took_ms"`
+}
+
+func (s SearchPhaseDiagnostics) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(s))
 }
 
 type SearchProvenance struct {
@@ -15635,13 +17767,15 @@ func (s SearchResponse) Validate() error {
 }
 
 type SearchResult struct {
-	IndexState *string          `json:"index_state,omitzero"`
-	Messages   []MessageSummary `json:"messages" validate:"required"`
-	Page       int64            `json:"page"`
-	PageSize   int64            `json:"page_size"`
-	Query      string           `json:"query" validate:"required"`
-	Total      int64            `json:"total"`
-	Warnings   []string         `json:"warnings,omitempty"`
+	FallbackReason *string          `json:"fallback_reason,omitzero"`
+	IndexState     *string          `json:"index_state,omitzero"`
+	Messages       []MessageSummary `json:"messages" validate:"required"`
+	Mode           *string          `json:"mode,omitzero"`
+	Page           int64            `json:"page"`
+	PageSize       int64            `json:"page_size"`
+	Query          string           `json:"query" validate:"required"`
+	Total          int64            `json:"total"`
+	Warnings       []string         `json:"warnings,omitempty"`
 }
 
 func (s SearchResult) Validate() error {
@@ -15708,9 +17842,7 @@ func (s SecretSettingUpdate) Validate() error {
 
 type Selector struct {
 	AttachmentID *int64       `json:"attachment_id,omitempty"`
-	ChunkKey     *string      `json:"chunk_key,omitzero"`
 	EndRune      *int64       `json:"end_rune,omitempty"`
-	ExtractionID *string      `json:"extraction_id,omitzero"`
 	Kind         SelectorKind `json:"kind" validate:"required"`
 	MaxChars     *int64       `json:"max_chars,omitempty"`
 	MessageID    int64        `json:"message_id"`
@@ -15840,10 +17972,12 @@ func (s SetOrganizationAttributeBody) Validate() error {
 }
 
 type SetPersonAttributeRequest struct {
-	ActiveFrom      *time.Time                       `json:"active_from,omitempty"`
-	ActiveUntil     *time.Time                       `json:"active_until,omitempty"`
-	Actor           *string                          `json:"actor,omitzero"`
-	Confidence      *float64                         `json:"confidence,omitempty"`
+	ActiveFrom  *time.Time `json:"active_from,omitempty"`
+	ActiveUntil *time.Time `json:"active_until,omitempty"`
+	Actor       *string    `json:"actor,omitzero"`
+	Confidence  *float64   `json:"confidence,omitempty"`
+
+	// ExpectedValueID Positive ID compares the current value; zero requires no current value
 	ExpectedValueID *int64                           `json:"expected_value_id,omitempty"`
 	Ordinal         *int64                           `json:"ordinal,omitempty"`
 	Source          *SetPersonAttributeRequestSource `json:"source,omitempty"`
@@ -16136,6 +18270,7 @@ func (s SettingsPatchRequest) Validate() error {
 type SettingsResponse struct {
 	CredentialEtag            string                            `json:"credential_etag" validate:"required"`
 	Groups                    []SettingGroup                    `json:"groups" validate:"required"`
+	InstanceID                string                            `json:"instance_id" validate:"required"`
 	PendingRestart            bool                              `json:"pending_restart"`
 	PersonEnrichmentProviders []PersonEnrichmentProviderSetting `json:"person_enrichment_providers,omitempty"`
 	Settings                  []Setting                         `json:"settings" validate:"required"`
@@ -16155,6 +18290,9 @@ func (s SettingsResponse) Validate() error {
 				errors = errors.Append(fmt.Sprintf("Groups[%d]", i), err)
 			}
 		}
+	}
+	if err := typesValidator.Var(s.InstanceID, "required"); err != nil {
+		errors = errors.Append("InstanceID", err)
 	}
 	for i, item := range s.PersonEnrichmentProviders {
 		if v, ok := any(item).(runtime.Validator); ok {
@@ -16180,10 +18318,13 @@ func (s SettingsResponse) Validate() error {
 }
 
 type SimilarSearchResponse struct {
+	Accelerator   *string                 `json:"accelerator,omitzero"`
 	Generation    HybridGenerationSummary `json:"generation"`
 	Messages      []MessageSummary        `json:"messages" validate:"required"`
 	Returned      int64                   `json:"returned"`
 	SeedMessageID int64                   `json:"seed_message_id"`
+	Timings       SimilarSearchTimings    `json:"timings"`
+	TookMs        int64                   `json:"took_ms"`
 }
 
 func (s SimilarSearchResponse) Validate() error {
@@ -16203,10 +18344,29 @@ func (s SimilarSearchResponse) Validate() error {
 			}
 		}
 	}
+	if v, ok := any(s.Timings).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Timings", err)
+		}
+	}
 	if len(errors) == 0 {
 		return nil
 	}
 	return errors
+}
+
+type SimilarSearchTimings struct {
+	HydrationMs  int64 `json:"hydration_ms"`
+	RetrievalMs  int64 `json:"retrieval_ms"`
+	SeedLookupMs int64 `json:"seed_lookup_ms"`
+}
+
+type SnoozeLoopRequest struct {
+	Until time.Time `json:"until" validate:"required"`
+}
+
+func (s SnoozeLoopRequest) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(s))
 }
 
 type Source struct {
@@ -16375,26 +18535,30 @@ func (s SourceReference) Validate() error {
 }
 
 type SourceStatus struct {
-	ActiveSync            *SyncRunStatus    `json:"active_sync,omitempty"`
-	CalendarCoverage      *CalendarCoverage `json:"calendar_coverage,omitempty"`
-	CanSync               bool              `json:"can_sync"`
-	DisplayName           *string           `json:"display_name" validate:"required"`
-	ID                    int64             `json:"id"`
-	Identifier            string            `json:"identifier" validate:"required"`
-	LastSuccessfulSync    *SyncRunStatus    `json:"last_successful_sync,omitempty"`
-	LastSyncAt            *string           `json:"last_sync_at" validate:"required"`
-	LatestSync            *SyncRunStatus    `json:"latest_sync,omitempty"`
-	NextSyncAt            *string           `json:"next_sync_at" validate:"required"`
-	Schedule              *string           `json:"schedule,omitzero"`
-	Scheduled             bool              `json:"scheduled"`
-	SchedulerLastError    *string           `json:"scheduler_last_error,omitzero"`
-	SchedulerPending      *bool             `json:"scheduler_pending,omitempty"`
-	SchedulerQueued       *bool             `json:"scheduler_queued,omitempty"`
-	SchedulerQueuedAt     *string           `json:"scheduler_queued_at,omitzero"`
-	SchedulerStartedAt    *string           `json:"scheduler_started_at,omitzero"`
-	SourceType            string            `json:"source_type" validate:"required"`
-	SyncUnavailableReason *string           `json:"sync_unavailable_reason,omitzero"`
-	UpdatedAt             string            `json:"updated_at" validate:"required"`
+	ActiveSync            *SyncRunStatus     `json:"active_sync,omitempty"`
+	CalendarCoverage      *CalendarCoverage  `json:"calendar_coverage,omitempty"`
+	CanSync               bool               `json:"can_sync"`
+	ConsecutiveFailures   *int64             `json:"consecutive_failures,omitempty"`
+	DisplayName           *string            `json:"display_name" validate:"required"`
+	FailingSince          *string            `json:"failing_since,omitzero"`
+	ID                    int64              `json:"id"`
+	Identifier            string             `json:"identifier" validate:"required"`
+	LastSuccessfulSync    *SyncRunStatus     `json:"last_successful_sync,omitempty"`
+	LastSyncAt            *string            `json:"last_sync_at" validate:"required"`
+	LatestSync            *SyncRunStatus     `json:"latest_sync,omitempty"`
+	NextSyncAt            *string            `json:"next_sync_at" validate:"required"`
+	Schedule              *string            `json:"schedule,omitzero"`
+	Scheduled             bool               `json:"scheduled"`
+	SchedulerLastError    *string            `json:"scheduler_last_error,omitzero"`
+	SchedulerPending      *bool              `json:"scheduler_pending,omitempty"`
+	SchedulerQueued       *bool              `json:"scheduler_queued,omitempty"`
+	SchedulerQueuedAt     *string            `json:"scheduler_queued_at,omitzero"`
+	SchedulerStartedAt    *string            `json:"scheduler_started_at,omitzero"`
+	SourceType            string             `json:"source_type" validate:"required"`
+	SyncUnavailableHint   *string            `json:"sync_unavailable_hint,omitzero"`
+	SyncUnavailableReason *string            `json:"sync_unavailable_reason,omitzero"`
+	Unresolved            *UnresolvedSummary `json:"unresolved,omitempty"`
+	UpdatedAt             string             `json:"updated_at" validate:"required"`
 }
 
 func (s SourceStatus) Validate() error {
@@ -16447,6 +18611,13 @@ func (s SourceStatus) Validate() error {
 	}
 	if err := typesValidator.Var(s.SourceType, "required"); err != nil {
 		errors = errors.Append("SourceType", err)
+	}
+	if s.Unresolved != nil {
+		if v, ok := any(s.Unresolved).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Unresolved", err)
+			}
+		}
 	}
 	if err := typesValidator.Var(s.UpdatedAt, "required"); err != nil {
 		errors = errors.Append("UpdatedAt", err)
@@ -16816,12 +18987,14 @@ func (s Summary) Validate() error {
 }
 
 type SyncResult struct {
-	Books       int64                   `json:"books"`
-	Connections []ConnectionSyncOutcome `json:"connections,omitempty"`
-	Created     int64                   `json:"created"`
-	Removed     int64                   `json:"removed"`
-	Status      *SyncResultStatus       `json:"status,omitempty"`
-	Updated     int64                   `json:"updated"`
+	// BindingConflicts CardDAV binding conflicts archive-wide at this run.
+	BindingConflicts *int64                  `json:"binding_conflicts,omitempty"`
+	Books            int64                   `json:"books"`
+	Connections      []ConnectionSyncOutcome `json:"connections,omitempty"`
+	Created          int64                   `json:"created"`
+	Removed          int64                   `json:"removed"`
+	Status           *SyncResultStatus       `json:"status,omitempty"`
+	Updated          int64                   `json:"updated"`
 }
 
 func (s SyncResult) Validate() error {
@@ -17113,6 +19286,9 @@ func (t TaskLinkTask) Validate() error {
 
 type TaskSearchResponse struct {
 	Tasks []TaskSummary `json:"tasks" validate:"required"`
+
+	// Truncated More tasks matched than were returned
+	Truncated bool `json:"truncated"`
 }
 
 func (t TaskSearchResponse) Validate() error {
@@ -17143,11 +19319,106 @@ func (t TaskSummary) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(t))
 }
 
+type TelegramChat struct {
+	// Account Identifier of the Telegram account, such as user123
+	Account string `json:"account" validate:"required"`
+
+	// Key Chat key for telegram.chats and telegram.exclude_chats
+	Key   string           `json:"key" validate:"required"`
+	Title string           `json:"title" validate:"required"`
+	Type  TelegramChatType `json:"type" validate:"required"`
+
+	// Username Public Telegram username, without @
+	Username *string `json:"username,omitzero"`
+}
+
+func (t TelegramChat) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(t.Account, "required"); err != nil {
+		errors = errors.Append("Account", err)
+	}
+	if err := typesValidator.Var(t.Key, "required"); err != nil {
+		errors = errors.Append("Key", err)
+	}
+	if err := typesValidator.Var(t.Title, "required"); err != nil {
+		errors = errors.Append("Title", err)
+	}
+	if v, ok := any(t.Type).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Type", err)
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type TelegramChatsAccountError struct {
+	Account string `json:"account" validate:"required"`
+
+	// Code busy: a sync or another command holds the session; timeout: the refresh ran out of time; unavailable: Telegram or the session failed
+	Code    TelegramChatsAccountErrorCode `json:"code" validate:"required"`
+	Message string                        `json:"message" validate:"required"`
+}
+
+func (t TelegramChatsAccountError) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(t.Account, "required"); err != nil {
+		errors = errors.Append("Account", err)
+	}
+	if v, ok := any(t.Code).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Code", err)
+		}
+	}
+	if err := typesValidator.Var(t.Message, "required"); err != nil {
+		errors = errors.Append("Message", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type TelegramChatsResponse struct {
+	Chats  []TelegramChat              `json:"chats" validate:"required"`
+	Errors []TelegramChatsAccountError `json:"errors" validate:"required"`
+}
+
+func (t TelegramChatsResponse) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(t.Chats, "required"); err != nil {
+		errors = errors.Append("Chats", err)
+	}
+	for i, item := range t.Chats {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Chats[%d]", i), err)
+			}
+		}
+	}
+	if err := typesValidator.Var(t.Errors, "required"); err != nil {
+		errors = errors.Append("Errors", err)
+	}
+	for i, item := range t.Errors {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Errors[%d]", i), err)
+			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
 type TelemetryEventRequest struct {
-	// Event Allowlisted event name, app_opened, screen_viewed, session_ended, search_run, message_opened, sync_finished, search_empty, or error_shown
+	// Event Allowlisted interface event name
 	Event string `json:"event" validate:"required"`
 
-	// Properties Fixed properties: surface (web, tui, cli), screen for screen_viewed, duration_bucket for session_ended, search_type (text, semantic, hybrid) for search_run. Searches report after successful current first-page results load, including retries and reloads; message opens report when readable. Core actions require surface; search_run also requires search_type. The daemon counts successful manual browser sync completions even after the person leaves Sources; the CLI posts its successful sync_finished events. search_empty counts submitted empty searches once per UTC day, surface, and search type, excluding previews and reloads. Everything sends no search_empty while recording search is unknown or set up. error_shown requires surface and kind (search, message, sync, other) for displayed search, archive load, message, or Sync now requests on Sources that fail to start, without daily deduplication; retries can send repeats. sync_failed fires when a scheduled sync or Sync now on Sources finds a source starting to fail; it is daemon-only and rejected here. Manual CLI syncs and Settings → CardDAV Sync now neither record nor clear outages; the next successful scheduled pass clears them. Unlisted outcome values become other. Invalid core actions are dropped; unknown properties are stripped
+	// Properties Allowlisted event properties; unknown properties are stripped
 	Properties map[string]any `json:"properties,omitempty"`
 }
 
@@ -17156,7 +19427,7 @@ func (t TelemetryEventRequest) Validate() error {
 }
 
 type TelemetryEventResponse struct {
-	// Status queued when accepted, including suppressed daily screen_viewed and message_opened duplicates or invalid screen names; disabled when telemetry is off
+	// Status queued when accepted; disabled otherwise
 	Status TelemetryEventResponseStatus `json:"status" validate:"required"`
 }
 
@@ -17401,6 +19672,496 @@ func (t ThreadPage) Validate() error {
 	return errors
 }
 
+type TimelineAmbiguityResponse struct {
+	Candidates []TimelineCandidate `json:"candidates" validate:"required"`
+	ErrorData  string              `json:"error" validate:"required"`
+	Message    *string             `json:"message,omitzero"`
+}
+
+func (t TimelineAmbiguityResponse) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(t.Candidates, "required"); err != nil {
+		errors = errors.Append("Candidates", err)
+	}
+	for i, item := range t.Candidates {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Candidates[%d]", i), err)
+			}
+		}
+	}
+	if err := typesValidator.Var(t.ErrorData, "required"); err != nil {
+		errors = errors.Append("ErrorData", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type TimelineAnchor struct {
+	Kind string    `json:"kind" validate:"required"`
+	Ref  string    `json:"ref" validate:"required"`
+	Time time.Time `json:"time" validate:"required"`
+}
+
+func (t TimelineAnchor) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(t))
+}
+
+type TimelineBurstEntry struct {
+	AnchorMessageID int64                 `json:"anchor_message_id"`
+	Channel         string                `json:"channel" validate:"required"`
+	FirstAt         time.Time             `json:"first_at" validate:"required"`
+	Inbound         int64                 `json:"inbound"`
+	LastAt          time.Time             `json:"last_at" validate:"required"`
+	MessageCount    int64                 `json:"message_count"`
+	Outbound        int64                 `json:"outbound"`
+	People          []TimelinePerson      `json:"people,omitempty"`
+	Subject         *string               `json:"subject,omitzero"`
+	UntrustedText   TimelineUntrustedText `json:"untrusted_text"`
+}
+
+func (t TimelineBurstEntry) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(t.Channel, "required"); err != nil {
+		errors = errors.Append("Channel", err)
+	}
+	if err := typesValidator.Var(t.FirstAt, "required"); err != nil {
+		errors = errors.Append("FirstAt", err)
+	}
+	if err := typesValidator.Var(t.LastAt, "required"); err != nil {
+		errors = errors.Append("LastAt", err)
+	}
+	for i, item := range t.People {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("People[%d]", i), err)
+			}
+		}
+	}
+	if v, ok := any(t.UntrustedText).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("UntrustedText", err)
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type TimelineCalendarWarning struct {
+	Reason string `json:"reason" validate:"required"`
+	Ref    string `json:"ref" validate:"required"`
+}
+
+func (t TimelineCalendarWarning) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(t))
+}
+
+type TimelineCandidate struct {
+	Address       string `json:"address" validate:"required"`
+	DisplayName   string `json:"display_name" validate:"required"`
+	ParticipantID *int64 `json:"participant_id,omitempty"`
+	PersonID      *int64 `json:"person_id,omitempty"`
+}
+
+func (t TimelineCandidate) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(t))
+}
+
+type TimelineDay struct {
+	Bursts   []TimelineEntry `json:"bursts,omitempty"`
+	Date     string          `json:"date" validate:"required"`
+	Meetings []TimelineEntry `json:"meetings,omitempty"`
+	Notes    []TimelineEntry `json:"notes,omitempty"`
+}
+
+func (t TimelineDay) Validate() error {
+	var errors runtime.ValidationErrors
+	for i, item := range t.Bursts {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Bursts[%d]", i), err)
+			}
+		}
+	}
+	if err := typesValidator.Var(t.Date, "required"); err != nil {
+		errors = errors.Append("Date", err)
+	}
+	for i, item := range t.Meetings {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Meetings[%d]", i), err)
+			}
+		}
+	}
+	for i, item := range t.Notes {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Notes[%d]", i), err)
+			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type TimelineEntry struct {
+	Anchor     *bool                 `json:"anchor,omitempty"`
+	AnchorRef  string                `json:"anchor_ref" validate:"required"`
+	Burst      *TimelineBurstEntry   `json:"burst,omitempty"`
+	HiddenText *bool                 `json:"hidden_text,omitempty"`
+	Kind       string                `json:"kind" validate:"required"`
+	Loop       *TimelineLoopEntry    `json:"loop,omitempty"`
+	Meeting    *TimelineMeetingEntry `json:"meeting,omitempty"`
+	Message    *TimelineMessageEntry `json:"message,omitempty"`
+	Note       *TimelineNoteEntry    `json:"note,omitempty"`
+	Open       []TimelineOpen        `json:"open" validate:"required"`
+	Ref        string                `json:"ref" validate:"required"`
+	Time       time.Time             `json:"time" validate:"required"`
+}
+
+func (t TimelineEntry) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(t.AnchorRef, "required"); err != nil {
+		errors = errors.Append("AnchorRef", err)
+	}
+	if t.Burst != nil {
+		if v, ok := any(t.Burst).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Burst", err)
+			}
+		}
+	}
+	if err := typesValidator.Var(t.Kind, "required"); err != nil {
+		errors = errors.Append("Kind", err)
+	}
+	if t.Loop != nil {
+		if v, ok := any(t.Loop).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Loop", err)
+			}
+		}
+	}
+	if t.Meeting != nil {
+		if v, ok := any(t.Meeting).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Meeting", err)
+			}
+		}
+	}
+	if t.Message != nil {
+		if v, ok := any(t.Message).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Message", err)
+			}
+		}
+	}
+	if t.Note != nil {
+		if v, ok := any(t.Note).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Note", err)
+			}
+		}
+	}
+	if err := typesValidator.Var(t.Open, "required"); err != nil {
+		errors = errors.Append("Open", err)
+	}
+	for i, item := range t.Open {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Open[%d]", i), err)
+			}
+		}
+	}
+	if err := typesValidator.Var(t.Ref, "required"); err != nil {
+		errors = errors.Append("Ref", err)
+	}
+	if err := typesValidator.Var(t.Time, "required"); err != nil {
+		errors = errors.Append("Time", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type TimelineLoopEntry struct {
+	Channel       string                `json:"channel" validate:"required"`
+	Kind          string                `json:"kind" validate:"required"`
+	OwedSince     time.Time             `json:"owed_since" validate:"required"`
+	Person        TimelinePerson        `json:"person"`
+	UntrustedText TimelineUntrustedText `json:"untrusted_text"`
+}
+
+func (t TimelineLoopEntry) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(t.Channel, "required"); err != nil {
+		errors = errors.Append("Channel", err)
+	}
+	if err := typesValidator.Var(t.Kind, "required"); err != nil {
+		errors = errors.Append("Kind", err)
+	}
+	if err := typesValidator.Var(t.OwedSince, "required"); err != nil {
+		errors = errors.Append("OwedSince", err)
+	}
+	if v, ok := any(t.Person).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Person", err)
+		}
+	}
+	if v, ok := any(t.UntrustedText).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("UntrustedText", err)
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type TimelineMeetingEntry struct {
+	AllDay              *bool                 `json:"all_day,omitempty"`
+	Attendees           []TimelinePerson      `json:"attendees,omitempty"`
+	End                 time.Time             `json:"end" validate:"required"`
+	EndDate             *string               `json:"end_date,omitzero"`
+	LinkedTranscriptIds []int64               `json:"linked_transcript_ids,omitempty"`
+	Start               time.Time             `json:"start" validate:"required"`
+	StartDate           *string               `json:"start_date,omitzero"`
+	Status              *string               `json:"status,omitzero"`
+	UntrustedText       TimelineUntrustedText `json:"untrusted_text"`
+}
+
+func (t TimelineMeetingEntry) Validate() error {
+	var errors runtime.ValidationErrors
+	for i, item := range t.Attendees {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Attendees[%d]", i), err)
+			}
+		}
+	}
+	if err := typesValidator.Var(t.End, "required"); err != nil {
+		errors = errors.Append("End", err)
+	}
+	if err := typesValidator.Var(t.Start, "required"); err != nil {
+		errors = errors.Append("Start", err)
+	}
+	if v, ok := any(t.UntrustedText).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("UntrustedText", err)
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type TimelineMessageEntry struct {
+	Channel       string                `json:"channel" validate:"required"`
+	Direction     string                `json:"direction" validate:"required"`
+	People        []TimelinePerson      `json:"people,omitempty"`
+	Subject       *string               `json:"subject,omitzero"`
+	UntrustedText TimelineUntrustedText `json:"untrusted_text"`
+}
+
+func (t TimelineMessageEntry) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(t.Channel, "required"); err != nil {
+		errors = errors.Append("Channel", err)
+	}
+	if err := typesValidator.Var(t.Direction, "required"); err != nil {
+		errors = errors.Append("Direction", err)
+	}
+	for i, item := range t.People {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("People[%d]", i), err)
+			}
+		}
+	}
+	if v, ok := any(t.UntrustedText).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("UntrustedText", err)
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type TimelineNoteEntry struct {
+	Author        *string               `json:"author,omitzero"`
+	UntrustedText TimelineUntrustedText `json:"untrusted_text"`
+}
+
+func (t TimelineNoteEntry) Validate() error {
+	var errors runtime.ValidationErrors
+	if v, ok := any(t.UntrustedText).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("UntrustedText", err)
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type TimelineOpen struct {
+	Args map[string]jsontext.Value `json:"args"`
+	Tool string                    `json:"tool" validate:"required"`
+}
+
+func (t TimelineOpen) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(t))
+}
+
+type TimelinePerson struct {
+	Address       *string `json:"address,omitzero"`
+	Name          string  `json:"name" validate:"required"`
+	ParticipantID *int64  `json:"participant_id,omitempty"`
+	PersonID      *int64  `json:"person_id,omitempty"`
+}
+
+func (t TimelinePerson) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(t))
+}
+
+type TimelinePersonHeader struct {
+	Address          *string                `json:"address,omitzero"`
+	Agenda           []string               `json:"agenda,omitempty"`
+	Brief            *TimelineUntrustedText `json:"brief,omitempty"`
+	CadenceDueAt     *time.Time             `json:"cadence_due_at,omitempty"`
+	CadenceStatus    *string                `json:"cadence_status,omitzero"`
+	FirstContactAt   *time.Time             `json:"first_contact_at,omitempty"`
+	InferredChannel  *string                `json:"inferred_channel,omitzero"`
+	InteractionCount *int64                 `json:"interaction_count,omitempty"`
+	LastContactAt    *time.Time             `json:"last_contact_at,omitempty"`
+	LastInboundAt    *time.Time             `json:"last_inbound_at,omitempty"`
+	LastOutboundAt   *time.Time             `json:"last_outbound_at,omitempty"`
+	Name             string                 `json:"name" validate:"required"`
+	ParticipantID    *int64                 `json:"participant_id,omitempty"`
+	PersonID         *int64                 `json:"person_id,omitempty"`
+}
+
+func (t TimelinePersonHeader) Validate() error {
+	var errors runtime.ValidationErrors
+	if t.Brief != nil {
+		if v, ok := any(t.Brief).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Brief", err)
+			}
+		}
+	}
+	if err := typesValidator.Var(t.Name, "required"); err != nil {
+		errors = errors.Append("Name", err)
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type TimelineResult struct {
+	ActivityPending         *bool                     `json:"activity_pending,omitempty"`
+	ActivityUninitialized   *bool                     `json:"activity_uninitialized,omitempty"`
+	Anchor                  *TimelineAnchor           `json:"anchor,omitempty"`
+	CalendarWarnings        []TimelineCalendarWarning `json:"calendar_warnings,omitempty"`
+	Days                    []TimelineDay             `json:"days,omitempty"`
+	History                 []TimelineEntry           `json:"history,omitempty"`
+	LoopsIncomplete         *bool                     `json:"loops_incomplete,omitempty"`
+	LoopsSkippedUnparseable *int64                    `json:"loops_skipped_unparseable,omitempty"`
+	Mode                    string                    `json:"mode" validate:"required"`
+	Now                     time.Time                 `json:"now" validate:"required"`
+	OmittedSections         []string                  `json:"omitted_sections,omitempty"`
+	OpenLoops               []TimelineEntry           `json:"open_loops,omitempty"`
+	Person                  *TimelinePersonHeader     `json:"person,omitempty"`
+	Timezone                string                    `json:"timezone" validate:"required"`
+	TimezoneIsDefault       bool                      `json:"timezone_is_default"`
+	Truncated               *bool                     `json:"truncated,omitempty"`
+	Upcoming                []TimelineEntry           `json:"upcoming,omitempty"`
+	Window                  TimelineWindow            `json:"window"`
+}
+
+func (t TimelineResult) Validate() error {
+	var errors runtime.ValidationErrors
+	if t.Anchor != nil {
+		if v, ok := any(t.Anchor).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Anchor", err)
+			}
+		}
+	}
+	for i, item := range t.CalendarWarnings {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("CalendarWarnings[%d]", i), err)
+			}
+		}
+	}
+	for i, item := range t.Days {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Days[%d]", i), err)
+			}
+		}
+	}
+	for i, item := range t.History {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("History[%d]", i), err)
+			}
+		}
+	}
+	if err := typesValidator.Var(t.Mode, "required"); err != nil {
+		errors = errors.Append("Mode", err)
+	}
+	if err := typesValidator.Var(t.Now, "required"); err != nil {
+		errors = errors.Append("Now", err)
+	}
+	for i, item := range t.OpenLoops {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("OpenLoops[%d]", i), err)
+			}
+		}
+	}
+	if t.Person != nil {
+		if v, ok := any(t.Person).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Person", err)
+			}
+		}
+	}
+	if err := typesValidator.Var(t.Timezone, "required"); err != nil {
+		errors = errors.Append("Timezone", err)
+	}
+	for i, item := range t.Upcoming {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Upcoming[%d]", i), err)
+			}
+		}
+	}
+	if v, ok := any(t.Window).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Window", err)
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
 type TimelineRow struct {
 	AnchorMessageID *int64     `json:"anchor_message_id,omitempty"`
 	ConversationID  *int64     `json:"conversation_id,omitempty"`
@@ -17416,6 +20177,24 @@ type TimelineRow struct {
 }
 
 func (t TimelineRow) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(t))
+}
+
+type TimelineUntrustedText struct {
+	Text      string `json:"text" validate:"required"`
+	Truncated *bool  `json:"truncated,omitempty"`
+}
+
+func (t TimelineUntrustedText) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(t))
+}
+
+type TimelineWindow struct {
+	From string `json:"from" validate:"required"`
+	To   string `json:"to" validate:"required"`
+}
+
+func (t TimelineWindow) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(t))
 }
 
@@ -17470,6 +20249,45 @@ type TriggerSyncResponse struct {
 
 func (t TriggerSyncResponse) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(t))
+}
+
+type UnresolvedGroup struct {
+	Cause    string   `json:"cause" validate:"required"`
+	Count    int64    `json:"count"`
+	Examples []string `json:"examples" validate:"required"`
+}
+
+func (u UnresolvedGroup) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(u))
+}
+
+type UnresolvedSummary struct {
+	AttachmentsDir         *string           `json:"attachments_dir,omitzero"`
+	FromImports            *bool             `json:"from_imports,omitempty"`
+	FromPst                *bool             `json:"from_pst,omitempty"`
+	FromSyncs              *bool             `json:"from_syncs,omitempty"`
+	Groups                 []UnresolvedGroup `json:"groups" validate:"required"`
+	ImportsNeedAttachments *bool             `json:"imports_need_attachments,omitempty"`
+	RemoteImagesOff        *bool             `json:"remote_images_off,omitempty"`
+	Total                  int64             `json:"total"`
+}
+
+func (u UnresolvedSummary) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(u.Groups, "required"); err != nil {
+		errors = errors.Append("Groups", err)
+	}
+	for i, item := range u.Groups {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Groups[%d]", i), err)
+			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
 }
 
 type UpdateRequest struct {

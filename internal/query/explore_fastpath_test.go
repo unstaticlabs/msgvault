@@ -1,8 +1,9 @@
 package query
 
 import (
-	"context"
+	"cmp"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -35,13 +36,13 @@ func buildFastPathEquivalenceEngine(t *testing.T) (*DuckDBEngine, fastPathFixtur
 
 	base := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 
-	email1 := b.AddMessage(MessageOpt{Subject: "Quarterly report", SentAt: base, SizeEstimate: 100, SourceID: gmail})
+	email1 := b.AddMessage(MessageOpt{Subject: "Quarterly report", SentAt: base, SizeEstimate: 100, SourceID: gmail, SenderID: &alice})
 	b.AddFrom(email1, alice, "Alice Adams")
 	b.AddTo(email1, owner, "")
 	b.AddAttachmentWithMIME(1, email1, 2048, "report.pdf", "application/pdf")
 	b.AddAttachmentWithMIME(2, email1, 512, "notes.txt", "text/plain")
 
-	email2 := b.AddMessage(MessageOpt{Snippet: "hello there", SentAt: base.Add(time.Hour), SourceID: gmail})
+	email2 := b.AddMessage(MessageOpt{Snippet: "hello there", SentAt: base.Add(time.Hour), SourceID: gmail, SenderID: &bob})
 	b.AddFrom(email2, bob, "")
 	b.AddTo(email2, owner, "")
 	b.AddCc(email2, alice, "")
@@ -117,10 +118,10 @@ type fastPathFixtureIDs struct {
 func runExploreBothPaths(t *testing.T, engine *DuckDBEngine, request ExploreRequest) (fast, legacy *ExploreResponse) {
 	t.Helper()
 	engine.exploreFastPathDisabled = false
-	fast, err := engine.Explore(context.Background(), request)
+	fast, err := engine.Explore(t.Context(), request)
 	require.NoError(t, err)
 	engine.exploreFastPathDisabled = true
-	legacy, err = engine.Explore(context.Background(), request)
+	legacy, err = engine.Explore(t.Context(), request)
 	require.NoError(t, err)
 	engine.exploreFastPathDisabled = false
 	return fast, legacy
@@ -138,6 +139,10 @@ func TestExploreListingFastPathMatchesLegacy(t *testing.T) {
 		request ExploreRequest
 	}{
 		{name: "full listing", request: ExploreRequest{Page: PageSpec{Limit: 50}}},
+		{name: "first single row", request: ExploreRequest{Page: PageSpec{Limit: 1}}},
+		{name: "second single row", request: ExploreRequest{Page: PageSpec{Limit: 1, Offset: 1}}},
+		{name: "empty domain", request: ExploreRequest{Context: Context{Domains: []string{""}}, Page: PageSpec{Limit: 50}}},
+		{name: "identity sender", request: ExploreRequest{Context: Context{Identity: &IdentityPredicate{SourceID: ids.gmailSource, ParticipantIDs: []int64{ids.alice}, Direction: IdentityDirectionSender}}, Page: PageSpec{Limit: 50}}},
 		{name: "small page", request: ExploreRequest{Page: PageSpec{Limit: 3}}},
 		{name: "offset page", request: ExploreRequest{Page: PageSpec{Limit: 3, Offset: 2}}},
 		{name: "offset beyond end", request: ExploreRequest{Page: PageSpec{Limit: 3, Offset: 500}}},
@@ -193,6 +198,16 @@ func TestExploreListingFastPathMatchesLegacy(t *testing.T) {
 			},
 			Page: PageSpec{Limit: 50},
 		}},
+		{name: "oldest first", request: ExploreRequest{
+			Sort: []SortSpec{{Field: "sent_at", Direction: sortDirectionAsc}}, Page: PageSpec{Limit: 50},
+		}},
+		{name: "oldest first offset page", request: ExploreRequest{
+			Sort: []SortSpec{{Field: "sent_at", Direction: sortDirectionAsc}}, Page: PageSpec{Limit: 3, Offset: 2},
+		}},
+		{name: "oldest first domain filter", request: ExploreRequest{
+			Context: Context{Domains: []string{"example.com"}},
+			Sort:    []SortSpec{{Field: "sent_at", Direction: sortDirectionAsc}}, Page: PageSpec{Limit: 50},
+		}},
 		{name: "domain filter with ranked semantic candidates", request: ExploreRequest{
 			Context: Context{Domains: []string{"example.com"}},
 			Search: SearchSpec{
@@ -228,13 +243,13 @@ func TestExploreListingFastPathPagesTileFullListing(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
 	engine, _ := buildFastPathEquivalenceEngine(t)
-	full, err := engine.Explore(context.Background(), ExploreRequest{Page: PageSpec{Limit: 100}})
+	full, err := engine.Explore(t.Context(), ExploreRequest{Page: PageSpec{Limit: 100}})
 	require.NoError(err)
 	require.NotEmpty(full.Rows)
 
 	var tiled []EntryRow
 	for offset := 0; ; offset += 3 {
-		page, err := engine.Explore(context.Background(), ExploreRequest{Page: PageSpec{Limit: 3, Offset: offset}})
+		page, err := engine.Explore(t.Context(), ExploreRequest{Page: PageSpec{Limit: 3, Offset: offset}})
 		require.NoError(err)
 		if len(page.Rows) == 0 {
 			break
@@ -245,15 +260,53 @@ func TestExploreListingFastPathPagesTileFullListing(t *testing.T) {
 	assert.Equal(full.Rows, tiled)
 }
 
+// TestExploreOldestFirstPagesTileReversedListing pins that oldest-first
+// pages concatenate into the newest-first listing in reverse time order, with
+// the source and entry-key tie-breakers unchanged, so offset cursors walk the
+// whole result in either direction.
+func TestExploreOldestFirstPagesTileReversedListing(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	engine, _ := buildFastPathEquivalenceEngine(t)
+	newest, err := engine.Explore(t.Context(), ExploreRequest{Page: PageSpec{Limit: 100}})
+	require.NoError(err)
+	require.NotEmpty(newest.Rows)
+
+	oldestFirst := []SortSpec{{Field: "sent_at", Direction: sortDirectionAsc}}
+	var tiled []EntryRow
+	for offset := 0; ; offset += 3 {
+		page, err := engine.Explore(t.Context(), ExploreRequest{Sort: oldestFirst, Page: PageSpec{Limit: 3, Offset: offset}})
+		require.NoError(err)
+		if len(page.Rows) == 0 {
+			break
+		}
+		assert.Equal(newest.TotalCount, page.TotalCount)
+		tiled = append(tiled, page.Rows...)
+	}
+	want := slices.Clone(newest.Rows)
+	slices.SortStableFunc(want, func(a, b EntryRow) int {
+		if order := a.OccurredAt.Compare(b.OccurredAt); order != 0 {
+			return order
+		}
+		if order := cmp.Compare(a.SourceID, b.SourceID); order != 0 {
+			return order
+		}
+		return strings.Compare(a.Key, b.Key)
+	})
+	assert.Equal(want, tiled)
+	assert.NotEqual(newest.Rows, tiled, "the fixture must have more than one distinct time")
+}
+
 // runSearchFilesBothPaths executes the same request through the fast
 // two-phase file page query and the legacy single-pass query.
 func runSearchFilesBothPaths(t *testing.T, engine *DuckDBEngine, request FileSearchRequest) (fast, legacy *FileSearchResponse) {
 	t.Helper()
 	engine.exploreFastPathDisabled = false
-	fast, err := engine.SearchFiles(context.Background(), request)
+	fast, err := engine.SearchFiles(t.Context(), request)
 	require.NoError(t, err)
 	engine.exploreFastPathDisabled = true
-	legacy, err = engine.SearchFiles(context.Background(), request)
+	legacy, err = engine.SearchFiles(t.Context(), request)
 	require.NoError(t, err)
 	engine.exploreFastPathDisabled = false
 	return fast, legacy
@@ -374,11 +427,29 @@ func TestExploreFastPathBoundsParticipantEnrichment(t *testing.T) {
 
 // A participant filter matches the participant as sender, as recipient, and
 // as a conversation roster member, and nothing else.
+func TestExploreRelayedSenderDomain(t *testing.T) {
+	b := NewTestDataBuilder(t)
+	b.AddSource("owner@example.test")
+	author := b.AddParticipant("alice@work.test", "work.test", "Alice")
+	id := b.AddMessage(MessageOpt{Subject: "Relay", SenderID: &author})
+	b.AddRecipientWithEnvelope(id, author, "from", "Alice", "notifications@github.com")
+	b.recipients[len(b.recipients)-1].IsRelayed = true
+	engine := b.BuildEngine()
+	for _, tc := range []struct {
+		domain string
+		want   int64
+	}{{"github.com", 1}, {"work.test", 0}} {
+		result, err := engine.Explore(t.Context(), ExploreRequest{Context: Context{Domains: []string{tc.domain}}, Page: PageSpec{Limit: 50}})
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, result.TotalCount, tc.domain)
+	}
+}
+
 func TestExploreParticipantFilterMatchesSenderRecipientAndRoster(t *testing.T) {
 	t.Parallel()
 	assert := assert.New(t)
 	engine, ids := buildFastPathEquivalenceEngine(t)
-	response, err := engine.Explore(context.Background(), ExploreRequest{
+	response, err := engine.Explore(t.Context(), ExploreRequest{
 		Context: Context{ParticipantIDs: []int64{ids.alice}},
 		Page:    PageSpec{Limit: 50},
 	})

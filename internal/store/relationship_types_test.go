@@ -2,7 +2,10 @@ package store_test
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -15,7 +18,7 @@ func TestSeededRelationshipTypesCoverEveryRegisteredRelatedValue(t *testing.T) {
 	require := require.New(t)
 	f := storetest.New(t)
 
-	types, err := f.Store.ListRelationshipTypesContext(context.Background())
+	types, err := f.Store.ListRelationshipTypesContext(t.Context())
 	require.NoError(err)
 	require.Len(types, 19)
 
@@ -69,7 +72,7 @@ func TestSeededRelationshipTypeOrientationAndSymmetry(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
 	f := storetest.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	parent, err := f.Store.GetRelationshipTypeBySlugContext(ctx, "parent")
 	require.NoError(err)
@@ -112,7 +115,7 @@ func TestEnsureSeededRelationshipTypesIsIdempotentAndPreservesLabelEdits(t *test
 	assert := assert.New(t)
 	require := require.New(t)
 	f := storetest.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	friend, err := f.Store.GetRelationshipTypeBySlugContext(ctx, "friend")
 	require.NoError(err)
@@ -125,7 +128,7 @@ func TestEnsureSeededRelationshipTypesIsIdempotentAndPreservesLabelEdits(t *test
 
 	// Corrupt a structural column the way a stale database or a bad manual
 	// edit would, so the reconciler has something real to repair.
-	_, err = f.Store.DB().Exec(f.Store.Rebind(
+	_, err = f.Store.DB().ExecContext(t.Context(), f.Store.Rebind(
 		`UPDATE relationship_types SET is_symmetric = FALSE, is_deletable = TRUE WHERE slug = ?`), "friend")
 	require.NoError(err)
 
@@ -156,11 +159,107 @@ func TestEnsureSeededRelationshipTypesIsIdempotentAndPreservesLabelEdits(t *test
 	assert.Len(types, 19, "re-seeding must not duplicate rows")
 }
 
+func TestEnsureSeededRelationshipTypesRetriesConcurrentMissingSeed(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	f := storetest.New(t)
+	f.Store.DB().SetMaxOpenConns(2)
+
+	for _, slug := range []string{"child", "parent"} {
+		_, err := f.Store.DB().ExecContext(t.Context(), f.Store.Rebind(
+			`DELETE FROM relationship_types WHERE slug = ?`), slug)
+		require.NoError(err)
+	}
+
+	assertConcurrentRelationshipSeeders(t, f.Store, "parent")
+	parent, err := f.Store.GetRelationshipTypeBySlugContext(t.Context(), "parent")
+	require.NoError(err)
+	child, err := f.Store.GetRelationshipTypeBySlugContext(t.Context(), "child")
+	require.NoError(err)
+	require.NotNil(parent.InverseTypeID)
+	require.NotNil(child.InverseTypeID)
+	assert.Equal(child.ID, *parent.InverseTypeID)
+	assert.Equal(parent.ID, *child.InverseTypeID)
+	assert.Equal(int64(1), parent.Revision)
+	assert.Equal(int64(1), child.Revision)
+}
+
+func TestEnsureSeededRelationshipTypesRetriesConcurrentInverseLink(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	f := storetest.New(t)
+	f.Store.DB().SetMaxOpenConns(2)
+
+	// A canonical type may lack an inverse; the child must retain its link.
+	_, err := f.Store.DB().ExecContext(t.Context(), f.Store.Rebind(
+		`UPDATE relationship_types SET inverse_type_id = NULL WHERE slug = ?`), "parent")
+	require.NoError(err)
+	assertConcurrentRelationshipSeeders(t, f.Store, "child")
+
+	parent, err := f.Store.GetRelationshipTypeBySlugContext(t.Context(), "parent")
+	require.NoError(err)
+	child, err := f.Store.GetRelationshipTypeBySlugContext(t.Context(), "child")
+	require.NoError(err)
+	require.NotNil(parent.InverseTypeID)
+	require.NotNil(child.InverseTypeID)
+	assert.Equal(child.ID, *parent.InverseTypeID)
+	assert.Equal(parent.ID, *child.InverseTypeID)
+	assert.Equal(int64(2), parent.Revision)
+	assert.Equal(int64(1), child.Revision)
+}
+
+func assertConcurrentRelationshipSeeders(t *testing.T, st *store.Store, pauseSlug string) {
+	t.Helper()
+	require := require.New(t)
+
+	var calls atomic.Int32
+	ready := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	hook := func(slug string) {
+		if slug != pauseSlug || calls.Add(1) > 2 {
+			return
+		}
+		ready <- struct{}{}
+		<-release
+	}
+	t.Cleanup(st.SetRelationshipSeedReadHookForTest(hook))
+
+	errs := make(chan error, 2)
+	ctx, cancel := context.WithCancel(t.Context())
+	remaining := 2
+	t.Cleanup(func() {
+		cancel()
+		releaseOnce.Do(func() { close(release) })
+		for range remaining {
+			<-errs
+		}
+	})
+	go func() { errs <- st.EnsureSeededRelationshipTypesContext(ctx) }()
+	go func() { errs <- st.EnsureSeededRelationshipTypesContext(ctx) }()
+	for range 2 {
+		select {
+		case <-ready:
+		case <-time.After(5 * time.Second):
+			releaseOnce.Do(func() { close(release) })
+			require.FailNow("both seeders did not reach the seed read window")
+		}
+	}
+	releaseOnce.Do(func() { close(release) })
+
+	err1 := <-errs
+	remaining--
+	err2 := <-errs
+	remaining--
+	require.NoError(err1)
+	require.NoError(err2)
+}
+
 func TestInitSchemaPreservesUserRemappedSeededVCardType(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
 	f := storetest.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	friend, err := f.Store.GetRelationshipTypeBySlugContext(ctx, "friend")
 	require.NoError(err)
@@ -212,12 +311,12 @@ func TestEnsureSeededRelationshipTypesRestoresADeletedSeed(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
 	f := storetest.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// A partially seeded or hand-edited database self-heals, which is why the
 	// reconciler runs on every open instead of behind an applied_migrations
 	// gate that can only ever fire once.
-	_, err := f.Store.DB().Exec(f.Store.Rebind(
+	_, err := f.Store.DB().ExecContext(t.Context(), f.Store.Rebind(
 		`DELETE FROM relationship_types WHERE slug = ?`), "neighbor")
 	require.NoError(err)
 
@@ -238,7 +337,7 @@ func TestEnsureSeededRelationshipTypesRepairsStructuralDriftButPreservesLabels(t
 	assert := assert.New(t)
 	require := require.New(t)
 	f := storetest.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	friend, err := f.Store.GetRelationshipTypeBySlugContext(ctx, "friend")
 	require.NoError(err)
@@ -247,7 +346,7 @@ func TestEnsureSeededRelationshipTypesRepairsStructuralDriftButPreservesLabels(t
 	// while these three fields are structural.
 	// The stale timestamp makes a successful repair observable on SQLite too,
 	// whose datetime('now') has second precision.
-	_, err = f.Store.DB().Exec(f.Store.Rebind(`
+	_, err = f.Store.DB().ExecContext(t.Context(), f.Store.Rebind(`
 		UPDATE relationship_types
 		SET forward_label = ?, reverse_label = ?, is_symmetric = FALSE,
 		    is_deletable = TRUE,
@@ -287,14 +386,14 @@ func TestEnsureSeededRelationshipTypesRepairsInverseDriftWithRevision(t *testing
 	assert := assert.New(t)
 	require := require.New(t)
 	f := storetest.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	parent, err := f.Store.GetRelationshipTypeBySlugContext(ctx, "parent")
 	require.NoError(err)
 	child, err := f.Store.GetRelationshipTypeBySlugContext(ctx, "child")
 	require.NoError(err)
 
-	_, err = f.Store.DB().Exec(f.Store.Rebind(`
+	_, err = f.Store.DB().ExecContext(t.Context(), f.Store.Rebind(`
 		UPDATE relationship_types
 		SET inverse_type_id = NULL, updated_at = '2000-01-01 00:00:00'
 		WHERE id = ?
@@ -325,7 +424,7 @@ func TestCreateRelationshipTypeAssignsUUIDUniversalIDAndUserOwnership(t *testing
 	assert := assert.New(t)
 	require := require.New(t)
 	f := storetest.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	color := "#336699"
 	created, err := f.Store.CreateRelationshipTypeContext(ctx, store.RelationshipTypeInput{
@@ -367,7 +466,7 @@ func TestCreateRelationshipTypeValidatesSlugSymmetryAndRelatedType(t *testing.T)
 	assert := assert.New(t)
 	require := require.New(t)
 	f := storetest.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	for _, slug := range []string{
 		"", "  ", "Mentor", "co worker", "co_worker", "-lead", "lead-",
@@ -427,7 +526,7 @@ func TestUpdateRelationshipTypeEditsPresentationAndRejectsStaleRevision(t *testi
 	assert := assert.New(t)
 	require := require.New(t)
 	f := storetest.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	created, err := f.Store.CreateRelationshipTypeContext(ctx, store.RelationshipTypeInput{
 		Slug: "mentor", ForwardLabel: "mentor", ReverseLabel: "mentee",
@@ -466,7 +565,7 @@ func TestRelationshipTypeVCardMappingNormalizesAndClears(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
 	f := storetest.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	rawRelatedType := "  ME  "
 
 	created, err := f.Store.CreateRelationshipTypeContext(ctx, store.RelationshipTypeInput{
@@ -488,7 +587,7 @@ func TestUpdateRelationshipTypeKeepsSymmetricLabelsIdentical(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
 	f := storetest.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	spouse, err := f.Store.GetRelationshipTypeBySlugContext(ctx, "spouse")
 	require.NoError(err)
@@ -509,7 +608,7 @@ func TestUpdateRelationshipTypeKeepsSymmetricLabelsIdentical(t *testing.T) {
 func TestDeleteRelationshipTypeProtectsSystemTypesAndTypesInUse(t *testing.T) {
 	require := require.New(t)
 	f := storetest.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	friend, err := f.Store.GetRelationshipTypeBySlugContext(ctx, "friend")
 	require.NoError(err)
@@ -536,12 +635,12 @@ func TestSeededSymmetryDriftRepairsLabelsInsteadOfBreakingInitSchema(t *testing.
 	assert := assert.New(t)
 	require := require.New(t)
 	f := storetest.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// A writer that bypasses Go flips a symmetric seed's flag. The update
 	// API must still refuse unequal labels, because the next reconciliation
 	// restores seed-defined symmetry regardless of the stored flag.
-	_, err := f.Store.DB().Exec(f.Store.Rebind(
+	_, err := f.Store.DB().ExecContext(t.Context(), f.Store.Rebind(
 		`UPDATE relationship_types SET is_symmetric = FALSE WHERE slug = 'friend'`))
 	require.NoError(err)
 	friend, err := f.Store.GetRelationshipTypeBySlugContext(ctx, "friend")
@@ -554,7 +653,7 @@ func TestSeededSymmetryDriftRepairsLabelsInsteadOfBreakingInitSchema(t *testing.
 	// The same out-of-band writer also pulls the labels apart. Restoring
 	// is_symmetric must repair the labels too, not fail InitSchema on the
 	// symmetric-label CHECK.
-	_, err = f.Store.DB().Exec(f.Store.Rebind(
+	_, err = f.Store.DB().ExecContext(t.Context(), f.Store.Rebind(
 		`UPDATE relationship_types SET forward_label = 'mate', reverse_label = 'buddy' WHERE slug = 'friend'`))
 	require.NoError(err)
 	require.NoError(f.Store.EnsureSeededRelationshipTypesContext(ctx))

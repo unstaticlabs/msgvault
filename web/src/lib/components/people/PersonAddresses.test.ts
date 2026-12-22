@@ -67,23 +67,83 @@ function baseProps(overrides: Record<string, unknown> = {}) {
 
 describe('PersonAddresses', () => {
   it('shows each address and its source once when expanded', async () => {
-    render(PersonAddresses, baseProps());
+    const detail = person();
+    detail.identifiers.push({ ...detail.identifiers[1]!, value: '+15550100002', display_value: 'Work phone' });
+    render(PersonAddresses, baseProps({ detail }));
     const email = screen.getByLabelText('Identity Alice');
     await fireEvent.click(within(email).getByText('Alice'));
-    expect(email.querySelector('p')?.textContent).toBe('this profile · alice@example.com · email · primary · stored identifier');
-    const phone = screen.getByLabelText('Identity +15550100001');
-    await fireEvent.click(within(phone).getByText('+15550100001'));
-    expect(phone.querySelector('p')?.textContent).toBe('this profile · phone · secondary · stored identifier');
+    await waitFor(() => expect(within(email).getByRole('button', { name: 'Copy alice@example.com' }).textContent).toContain('alice@example.com'));
+    expect(email.querySelectorAll('p')).toHaveLength(1);
+    expect(email.querySelector('p')?.textContent).toBe('this profile · email · primary · stored identifier');
+    const visiblePhone = screen.getByLabelText('Identity +15550100001');
+    expect(within(visiblePhone).getByRole('button', { name: 'Copy +15550100001' })).toBeDefined();
+    await fireEvent.click(within(visiblePhone).getByText('Details'));
+    expect(visiblePhone.querySelector('p')?.textContent).toBe('this profile · phone · secondary · stored identifier');
+    const phone = screen.getByLabelText('Identity Work phone');
+    expect(within(phone).queryByText('+15550100002')).toBeNull();
+    await fireEvent.click(within(phone).getByText('Work phone'));
+    const chip = await within(phone).findByRole('button', { name: 'Copy +15550100002' });
+    expect(chip.textContent).toContain('+15550100002');
+    const paragraphs = phone.querySelectorAll('p');
+    expect(paragraphs).toHaveLength(1);
+    expect(paragraphs[0]?.textContent).toBe('this profile · phone · secondary · stored identifier');
+    expect(within(phone.closest('.detail-row') as HTMLElement).getAllByRole('button', { name: 'Copy +15550100002' })).toHaveLength(1);
   });
 
-  it('offers unlink only for another clustered member', async () => {
-    const view = render(PersonAddresses, baseProps({ detail: clusteredPerson() }));
+  it('keeps a distinct address hidden until expanded while allowing it to be copied', async () => {
+    const writeText = vi.fn(async () => undefined);
+    const originalClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    try {
+      render(PersonAddresses, baseProps());
+      const row = screen.getByLabelText('Identity Alice').closest('.detail-row') as HTMLElement;
+      expect(within(row).queryByRole('button', { name: 'Copy alice@example.com' })?.textContent?.trim()).toBe('Copy');
+      expect(within(row).queryByText('alice@example.com')).toBeNull();
+      await fireEvent.click(within(row).getByRole('button', { name: 'Copy alice@example.com' }));
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith('alice@example.com'));
+      await fireEvent.click(within(row).getByText('Alice'));
+      await within(row).findByText('alice@example.com', { exact: true });
+      expect(within(row).getAllByRole('button', { name: 'Copy alice@example.com' })).toHaveLength(1);
+      const revealed = within(row).getByRole('button', { name: 'Copy alice@example.com' });
+      expect(revealed.textContent).toContain('alice@example.com');
+      await fireEvent.click(within(row).getByText('Alice'));
+      await waitFor(() => expect(within(row).queryByText('alice@example.com')).toBeNull());
+    } finally { Object.defineProperty(navigator, 'clipboard', { configurable: true, value: originalClipboard }); }
+  });
+
+  it('filters own listed addresses while keeping linked members and their unlink controls', async () => {
+    const view = render(PersonAddresses, baseProps());
+    expect(screen.queryByRole('button', { name: /^Unlink / })).toBeNull();
+    await view.rerender(baseProps({ detail: clusteredPerson() }));
     expect(screen.getByLabelText('Identity Alice').textContent).toContain('this profile');
     expect(screen.queryByRole('button', { name: /Unlink alice@example.com|Unlink Alice/ })).toBeNull();
     expect(screen.getByRole('button', { name: 'Unlink +15550100002' })).toBeDefined();
     expect(screen.getByRole('button', { name: 'Unlink carol@example.com' })).toBeDefined();
-    await view.rerender(baseProps());
-    expect(screen.queryByRole('button', { name: /Unlink/ })).toBeNull();
+    const own = person();
+    const listed = own.identifiers.map(identifier => ({ address_kind: identifier.type, original_value: identifier.value, normalized_value: identifier.value }));
+    listed.push({ address_kind: 'phone', original_value: '+15550100002', normalized_value: '+15550100002' });
+    const cluster = clusteredPerson();
+    const detail = { ...cluster, identifiers: [...cluster.identifiers, own.identifiers[1]!] };
+    await view.rerender(baseProps({ detail, listedInDetails: listed }));
+    expect(screen.queryByLabelText('Identity Alice')).toBeNull();
+    expect(screen.queryByLabelText('Identity +15550100001')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Unlink +15550100002' })).toBeDefined();
+    expect(screen.getByRole('button', { name: 'Unlink carol@example.com' })).toBeDefined();
+    await view.rerender(baseProps({ detail: own, listedInDetails: listed }));
+    expect(screen.queryByRole('heading', { name: /addresses/i })).toBeNull();
+  });
+
+  it('keeps unlink available for a revealed linked address', async () => {
+    const detail = clusteredPerson();
+    detail.identifiers = detail.identifiers.map(identifier => identifier.participant_id === 56 ? { ...identifier, display_value: 'Alternate account' } : identifier);
+    render(PersonAddresses, baseProps({ detail }));
+    const row = screen.getByLabelText('Identity Alternate account').closest('.detail-row') as HTMLElement;
+    expect(within(row).queryByText('carol@example.com')).toBeNull();
+    await fireEvent.click(within(row).getByText('Alternate account'));
+    await within(row).findByText('carol@example.com', { exact: true });
+    expect(within(row).getAllByRole('button', { name: 'Copy carol@example.com' })).toHaveLength(1);
+    await fireEvent.click(within(row).getByRole('button', { name: 'Unlink Alternate account' }));
+    expect(within(row).getByRole('group', { name: 'Confirm unlinking Alternate account' })).toBeDefined();
   });
 
   it.each(['none', 'email', 'duplicate names'])('names member-only controls with %s evidence', evidence => {
@@ -131,12 +191,12 @@ describe('PersonAddresses', () => {
     } finally { Object.defineProperty(navigator, 'clipboard', { configurable: true, value: originalClipboard }); }
   });
 
-  it.each(['success on cut vertex', 'cancel', 'failure then stale and retry'])('handles unlink confirmation: %s', async outcome => {
+  it.each(['success on cut vertex', 'cancel', 'failure then retry'])('handles unlink confirmation: %s', async outcome => {
     const onUnlinkParticipants = vi.fn<(...ids: number[]) => Promise<LinkOutcome>>()
       .mockResolvedValue({ ok: true, identityRevision: 4, cacheState: 'ready' });
-    if (outcome === 'failure then stale and retry') onUnlinkParticipants
+    if (outcome === 'failure then retry') onUnlinkParticipants
       .mockResolvedValueOnce({ ok: false, code: 'error', message: 'Request failed (500)' })
-      .mockResolvedValueOnce({ ok: true, identityRevision: 4, cacheState: 'stale' });
+      .mockResolvedValueOnce({ ok: true, identityRevision: 4, cacheState: 'ready' });
     render(PersonAddresses, baseProps({ detail: clusteredPerson(), onUnlinkParticipants }));
     const name = outcome === 'success on cut vertex' ? '+15550100002' : 'carol@example.com';
     await fireEvent.click(screen.getByRole('button', { name: `Unlink ${name}` }));
@@ -158,30 +218,28 @@ describe('PersonAddresses', () => {
       expect(screen.getByRole('group', { name: `Confirm unlinking ${name}` })).toBeDefined();
       expect(onUnlinkParticipants).toHaveBeenCalledTimes(1);
       await fireEvent.click(screen.getByRole('button', { name: 'Unlink' }));
-      expect((await screen.findByRole('alert')).textContent).toContain('Identity saved; the cache refresh failed');
-      await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
       await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
-      expect(onUnlinkParticipants.mock.calls).toEqual([[34, 56], [34, 56], [34, 56]]);
+      expect(onUnlinkParticipants.mock.calls).toEqual([[34, 56], [34, 56]]);
     }
   });
 
-  it.each(['failure', 'stale-cache banner'])('finishes captured unlinks without showing a late %s on the next person', async outcome => {
+  it.each(['second edge fails', 'first edge is pending'])('finishes captured unlinks after navigation when %s', async outcome => {
     let release!: (result: LinkOutcome) => void;
     let calls = 0;
     const onUnlinkParticipants = vi.fn((): Promise<LinkOutcome> => {
       calls++;
-      if (calls === (outcome === 'failure' ? 2 : 1)) return new Promise(resolve => { release = resolve; });
-      return Promise.resolve({ ok: true, identityRevision: 4, cacheState: outcome === 'failure' ? 'ready' : 'stale' });
+      if (calls === (outcome === 'second edge fails' ? 2 : 1)) return new Promise(resolve => { release = resolve; });
+      return Promise.resolve({ ok: true, identityRevision: 4, cacheState: 'ready' });
     });
     const { rerender } = render(PersonAddresses, baseProps({ detail: clusteredPerson(), onUnlinkParticipants }));
     await fireEvent.click(screen.getByRole('button', { name: 'Unlink +15550100002' }));
     await fireEvent.click(screen.getByRole('button', { name: 'Unlink' }));
-    await waitFor(() => expect(onUnlinkParticipants).toHaveBeenCalledTimes(outcome === 'failure' ? 2 : 1));
+    await waitFor(() => expect(onUnlinkParticipants).toHaveBeenCalledTimes(outcome === 'second edge fails' ? 2 : 1));
     await rerender(baseProps({ detail: { ...person(), id: 200, identifiers: [{ type: 'email', value: 'next@example.com', participant_id: 200, is_primary: true, provenance: 'participant_identifiers' }], cluster: { canonical_id: 200, member_ids: [200, 201], edges: [{ participant_a: 200, participant_b: 201 }] } }, onUnlinkParticipants }));
     expect(screen.queryByRole('group', { name: /Confirm unlinking/ })).toBeNull();
-    release(outcome === 'failure' ? { ok: false, code: 'error', message: 'Request failed (500)' } : { ok: true, identityRevision: 3, cacheState: 'ready' });
-    await waitFor(() => expect(onUnlinkParticipants).toHaveBeenCalledWith(34, 56));
+    release(outcome === 'second edge fails' ? { ok: false, code: 'error', message: 'Request failed (500)' } : { ok: true, identityRevision: 3, cacheState: 'ready' });
+    await waitFor(() => expect(onUnlinkParticipants).toHaveBeenCalledTimes(2));
     await act(async () => { await onUnlinkParticipants.mock.results[1]!.value; });
-    expect(screen.queryByRole('alert')).toBeNull();
+    if (outcome === 'second edge fails') expect(screen.queryByRole('alert')).toBeNull();
   });
 });

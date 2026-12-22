@@ -110,7 +110,12 @@ func TestRunGCLocalBacksUpBeforeDeleteAndCompacts(t *testing.T) {
 	orphanBlob := seedGCLooseBlob(t, cfg, deletedID, strings.Repeat("0a", 32))
 	sharedBlob := seedGCLooseBlob(t, cfg, deletedID, strings.Repeat("0b", 32))
 	seedGCAttachmentRow(t, cfg, activeID, strings.Repeat("0b", 32))
-	beforePages := gcArchivePageCount(t, cfg.DatabaseDSN())
+
+	st, err := store.OpenReadOnlyContext(t.Context(), cfg.DatabaseDSN())
+	require.NoError(err, "open archive before GC")
+	defer func() { _ = st.Close() }()
+	var pagesBefore int64
+	require.NoError(st.DB().QueryRowContext(t.Context(), `PRAGMA page_count`).Scan(&pagesBefore))
 
 	require.NoError(runGCLocal(cmd, gcOptions{yes: true}))
 	assert.Contains(output.String(), "Source-deleted messages to purge: 1")
@@ -133,11 +138,10 @@ func TestRunGCLocalBacksUpBeforeDeleteAndCompacts(t *testing.T) {
 	assert.True(gcMessageExists(t, backups[0], deletedID),
 		"backup must capture the source-deleted row before purge")
 
-	// Store.Close refreshes planner statistics after VACUUM. Those small
-	// maintenance writes may leave free pages; the command's contract is that
-	// the deleted payload no longer occupies the SQLite archive.
-	assert.Less(gcArchivePageCount(t, cfg.DatabaseDSN()), beforePages,
-		"compaction must reclaim physical pages from the deleted payload")
+	// Close-time statistics maintenance may free pages after VACUUM.
+	var pagesAfter int64
+	require.NoError(st.DB().QueryRowContext(t.Context(), `PRAGMA page_count`).Scan(&pagesAfter))
+	assert.Less(pagesAfter, pagesBefore, "GC must reclaim the deleted payload's pages")
 }
 
 func TestRunGCLocalSweepsOrphanBlobsWhenNothingToPurge(t *testing.T) {
@@ -200,6 +204,134 @@ func TestRunGCLocalBacksUpFileURIDatabaseBesideArchive(t *testing.T) {
 	assert.NotContains(filepath.Base(backups[0]), "?")
 }
 
+func TestGCForwardsLabelFlagsToDaemonCLIRunner(t *testing.T) {
+	server, requests := newDaemonCLIRunnerTestServer(t,
+		func(req daemonCLIRunTestRequest) {
+			assert.Equal(t, []string{"gc", "--label=SPAM", "--label=TRASH", "--yes"}, req.Args)
+		},
+		`{"type":"complete"}`,
+	)
+	testCtx := configureRemoteDaemonForTest(t, server.URL)
+	t.Setenv(daemonCLISubprocessEnv, "")
+
+	var stdout bytes.Buffer
+	cmd := newGCCmd()
+	cmd.SetContext(testCtx)
+	cmd.SetArgs([]string{"--label", "SPAM", "--label", "TRASH", "--yes"})
+	cmd.SetOut(&stdout)
+
+	require.NoError(t, cmd.Execute())
+	assert.Equal(t, 1, int(requests.Load()))
+}
+
+func TestGCRejectsBlankLabelBeforeConfirmationOrProxy(t *testing.T) {
+	server, requests := newDaemonCLIRunnerTestServer(t, nil, `{"type":"complete"}`)
+	testCtx := configureRemoteDaemonForTest(t, server.URL)
+	t.Setenv(daemonCLISubprocessEnv, "")
+
+	var stdout bytes.Buffer
+	cmd := newGCCmd()
+	cmd.SetContext(testCtx)
+	cmd.SetArgs([]string{"--label", "   "})
+	cmd.SetIn(strings.NewReader("y\n"))
+	cmd.SetOut(&stdout)
+
+	err := cmd.Execute()
+	require.ErrorContains(t, err, "must not be empty")
+	assert.Zero(t, int(requests.Load()))
+	assert.NotContains(t, stdout.String(), "Proceed?")
+}
+
+func TestRunGCLocalWithLabelFilterPurgesOnlyMatchingMessagesAndBlobs(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	otherDeletedID, activeID, dedupID, testCtx, cfg := seedGCCommandArchive(t)
+
+	// Add a source-deleted SPAM message and an active SPAM message to the archive.
+	st, err := store.OpenForTest(t.Context(), cfg.DatabaseDSN())
+	require.NoError(err)
+	source, err := st.GetOrCreateSource("gmail", "gc@example.test")
+	require.NoError(err)
+	convID, err := st.EnsureConversation(t.Context(), source.ID, "gc-thread", "GC")
+	require.NoError(err)
+	spamLabelID, err := st.EnsureLabel(t.Context(), source.ID, "SPAM", "SPAM", "system")
+	require.NoError(err)
+	spamDeletedID, err := st.UpsertMessage(&store.Message{
+		ConversationID:  convID,
+		SourceID:        source.ID,
+		SourceMessageID: "gc-command-spam-deleted",
+		MessageType:     store.MessageTypeEmail,
+	})
+	require.NoError(err)
+	spamActiveID, err := st.UpsertMessage(&store.Message{
+		ConversationID:  convID,
+		SourceID:        source.ID,
+		SourceMessageID: "gc-command-spam-active",
+		MessageType:     store.MessageTypeEmail,
+	})
+	require.NoError(err)
+	_, err = st.DB().ExecContext(t.Context(), `
+		INSERT INTO message_labels (message_id, label_id) VALUES (?, ?), (?, ?)
+	`, spamDeletedID, spamLabelID, spamActiveID, spamLabelID)
+	require.NoError(err)
+	require.NoError(st.MarkMessageDeleted(source.ID, "gc-command-spam-deleted"))
+	require.NoError(st.Close())
+
+	spamOnlyBlob := seedGCLooseBlob(t, cfg, spamDeletedID, strings.Repeat("1a", 32))
+	sharedWithOtherDeletedBlob := seedGCLooseBlob(t, cfg, spamDeletedID, strings.Repeat("1b", 32))
+	seedGCAttachmentRow(t, cfg, otherDeletedID, strings.Repeat("1b", 32))
+
+	var output bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetContext(testCtx)
+	cmd.SetOut(&output)
+
+	require.NoError(runGCLocal(cmd, gcOptions{yes: true, noBackup: true, labels: []string{"spam"}}))
+	assert.Contains(output.String(), "Label filter: spam")
+	assert.Contains(output.String(), "Source-deleted messages to purge: 1")
+	assert.Contains(output.String(), "Other source-deleted messages retained: 1")
+	assert.Contains(output.String(), "Dedup-hidden messages retained: 1")
+	assert.Contains(output.String(), "Deleted 1 source-deleted message(s).")
+	assert.Contains(output.String(), "Removed 1 unreferenced loose attachment blob(s).")
+
+	assert.False(gcMessageExists(t, cfg.DatabaseDSN(), spamDeletedID),
+		"matching source-deleted SPAM message must be purged")
+	assert.True(gcMessageExists(t, cfg.DatabaseDSN(), otherDeletedID),
+		"non-matching source-deleted message must survive filtered GC")
+	assert.True(gcMessageExists(t, cfg.DatabaseDSN(), spamActiveID),
+		"active SPAM message must survive filtered GC")
+	assert.True(gcMessageExists(t, cfg.DatabaseDSN(), activeID))
+	assert.True(gcMessageExists(t, cfg.DatabaseDSN(), dedupID))
+	assert.NoFileExists(spamOnlyBlob,
+		"blob referenced only by purged SPAM message must be swept")
+	assert.FileExists(sharedWithOtherDeletedBlob,
+		"blob shared with retained source-deleted message must survive")
+}
+
+func TestRunGCLocalWithUnmatchedLabelSkipsBackupAndRetainsOtherSourceDeleted(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	otherDeletedID, _, _, testCtx, cfg := seedGCCommandArchive(t)
+
+	var output bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetContext(testCtx)
+	cmd.SetOut(&output)
+
+	require.NoError(runGCLocal(cmd, gcOptions{yes: true, labels: []string{"SPAM"}}))
+	assert.Contains(output.String(), "Label filter: SPAM")
+	assert.Contains(output.String(), "Source-deleted messages to purge: 0")
+	assert.Contains(output.String(), "Other source-deleted messages retained: 1")
+	assert.Contains(output.String(), "No matching source-deleted messages to purge.")
+	assert.NotContains(output.String(), "Backing up database")
+	assert.True(gcMessageExists(t, cfg.DatabaseDSN(), otherDeletedID),
+		"unmatched label filter must retain other source-deleted messages")
+
+	backups, err := filepath.Glob(cfg.DatabaseDSN() + ".gc-backup-*")
+	require.NoError(err)
+	assert.Empty(backups, "no backup when no filtered rows match")
+}
+
 func seedGCCommandArchive(t *testing.T) (deletedID, activeID, dedupID int64, testCtx context.Context, cfg *config.Config) {
 	t.Helper()
 	require := require.New(t)
@@ -215,7 +347,7 @@ func seedGCCommandArchive(t *testing.T) (deletedID, activeID, dedupID int64, tes
 	st := testutil.NewSQLiteTestStoreAt(t, cfg.DatabaseDSN())
 	source, err := st.GetOrCreateSource("gmail", "gc@example.test")
 	require.NoError(err, "GetOrCreateSource")
-	conversationID, err := st.EnsureConversation(source.ID, "gc-thread", "GC")
+	conversationID, err := st.EnsureConversation(t.Context(), source.ID, "gc-thread", "GC")
 	require.NoError(err, "EnsureConversation")
 	insert := func(sourceMessageID string) int64 {
 		id, insertErr := st.UpsertMessage(&store.Message{
@@ -232,7 +364,7 @@ func seedGCCommandArchive(t *testing.T) (deletedID, activeID, dedupID int64, tes
 	dedupID = insert("gc-command-dedup")
 	require.NoError(st.MarkMessageDeleted(source.ID, "gc-command-deleted"),
 		"MarkMessageDeleted")
-	_, err = st.DB().Exec(st.Rebind(`
+	_, err = st.DB().ExecContext(t.Context(), st.Rebind(`
 		UPDATE messages
 		SET deleted_at = CURRENT_TIMESTAMP, delete_batch_id = 'gc-command-batch'
 		WHERE id = ?
@@ -261,10 +393,10 @@ func seedGCLooseBlob(t *testing.T, cfg *config.Config, messageID int64, hash str
 
 func seedGCAttachmentRow(t *testing.T, cfg *config.Config, messageID int64, hash string) {
 	t.Helper()
-	st, err := store.OpenForTest(cfg.DatabaseDSN())
+	st, err := store.OpenForTest(t.Context(), cfg.DatabaseDSN())
 	require.NoError(t, err, "open store for attachment seed")
 	defer func() { _ = st.Close() }()
-	_, err = st.DB().Exec(st.Rebind(`
+	_, err = st.DB().ExecContext(t.Context(), st.Rebind(`
 		INSERT INTO attachments (message_id, filename, content_hash, storage_path)
 		VALUES (?, ?, ?, ?)
 	`), messageID, "blob.bin", hash, hash[:2]+"/"+hash)
@@ -273,23 +405,12 @@ func seedGCAttachmentRow(t *testing.T, cfg *config.Config, messageID int64, hash
 
 func gcMessageExists(t *testing.T, dbPath string, messageID int64) bool {
 	t.Helper()
-	st, err := store.OpenForTest(dbPath)
+	st, err := store.OpenForTest(t.Context(), dbPath)
 	require.NoError(t, err, "open GC archive")
 	defer func() { _ = st.Close() }()
 	var count int
-	require.NoError(t, st.DB().QueryRow(st.Rebind(
+	require.NoError(t, st.DB().QueryRowContext(t.Context(), st.Rebind(
 		`SELECT COUNT(*) FROM messages WHERE id = ?`), messageID).Scan(&count),
 		"count GC message")
 	return count == 1
-}
-
-func gcArchivePageCount(t *testing.T, databasePath string) int64 {
-	t.Helper()
-	requirements := require.New(t)
-	st, err := store.OpenReadOnly(databasePath)
-	requirements.NoError(err, "open GC archive without changing planner statistics")
-	defer func() { requirements.NoError(st.Close()) }()
-	var pages int64
-	requirements.NoError(st.DB().QueryRow(`PRAGMA page_count`).Scan(&pages))
-	return pages
 }

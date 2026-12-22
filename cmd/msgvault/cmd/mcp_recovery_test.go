@@ -131,13 +131,16 @@ func TestMCPRecoveryLeavesConfiguredRemoteFixed(t *testing.T) {
 	cfg := lifecycleTestConfig(t.TempDir())
 	cfg.Server.DaemonAutoStart = new(false)
 	initial := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(initial.Close)
 	cfg.Remote = config.RemoteConfig{URL: initial.URL, AllowInsecure: true}
 	client, info, err := openMCPHTTPStore(withStoreResolverConfig(t, cfg))
 	requirements.NoError(err)
 	t.Cleanup(func() { assert.NoError(t, client.Close()) })
 	assertions.Equal(HTTPStoreConfiguredRemote, info.Kind)
-	initial.Close()
+	// Bind the local daemon while the remote still owns its port. Otherwise the
+	// local fixture can reuse that port and answer the fixed remote URL.
 	publishMCPRecoveryDaemon(t, cfg, 8)
+	initial.Close()
 	_, err = client.GetStats()
 	requirements.Error(err)
 	var unavailable *daemonclient.LocalDaemonUnavailableError
@@ -209,4 +212,42 @@ func TestMCPLocalRecoveryStartsReplacementDaemon(t *testing.T) {
 	requirements.NoError(json.NewDecoder(response.Body).Decode(&stats))
 	assertions.Zero(stats.TotalMessages)
 	assertions.True(started)
+}
+
+func TestMCPStoreFailsFastOnOperationInProgress(t *testing.T) {
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	clearServerKeyEnvironment(t)
+	cfg := lifecycleTestConfig(t.TempDir())
+	cfg.Server.DaemonAutoStart = new(false)
+
+	var hits int
+	mux := http.NewServeMux()
+	mux.Handle("/api/ping", daemon.NewPingHandler(daemon.PingHandlerOptions{Service: daemonService, Version: Version}))
+	mux.HandleFunc("/api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"status": "ok", "api_schema_version": api.APISchemaVersion}))
+	})
+	mux.HandleFunc("/api/v1/media/search", func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":"operation_in_progress","message":"msgvault activity has been running for 9m26s"}`))
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	rt := daemonRuntimeForHTTPServer(t, server, daemonAPIKeyFingerprint(cfg.Server.AuthenticationKey()))
+	_, err := daemonRuntimeStore(cfg.Data.DataDir).Write(rt.Record)
+	requirements.NoError(err)
+
+	client, _, err := openMCPHTTPStore(withStoreResolverConfig(t, cfg))
+	requirements.NoError(err)
+	t.Cleanup(func() { assert.NoError(t, client.Close()) })
+
+	_, err = client.SearchMedia(t.Context(), daemonclient.MediaSearchOptions{Query: "quartz", Mode: "lexical", Limit: 20})
+	requirements.Error(err)
+	busy, ok := errors.AsType[*daemonclient.OperationInProgressError](err)
+	requirements.True(ok, "expected OperationInProgressError, got %T: %v", err, err)
+	assertions.Equal("msgvault activity has been running for 9m26s", busy.Message)
+	assertions.Equal(1, hits, "MCP client must not retry operation_in_progress")
 }

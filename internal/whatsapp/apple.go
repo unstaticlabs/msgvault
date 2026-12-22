@@ -1,7 +1,6 @@
 package whatsapp
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json/v2"
@@ -40,6 +39,7 @@ type appleMessage struct {
 	GroupMemberJID string              `json:"group_member_jid"`
 	GroupContact   string              `json:"group_contact_name"`
 	GroupFirstName string              `json:"group_first_name"`
+	QuotedStanzaID string              `json:"-"`
 }
 
 // appleTimestampValue accepts both numeric Core Data timestamp values and the
@@ -114,7 +114,7 @@ func (imp *Importer) importApple(
 		return nil, fmt.Errorf("get or create source: %w", err)
 	}
 	if opts.DisplayName != "" {
-		_ = imp.store.UpdateSourceDisplayName(source.ID, opts.DisplayName)
+		_ = imp.store.UpdateSourceDisplayNameContext(ctx, source.ID, opts.DisplayName)
 	}
 	summary.SourceID = source.ID
 
@@ -126,26 +126,46 @@ func (imp *Importer) importApple(
 	scoped.store = imp.store.ScopedToSync(source.ID, syncID)
 	imp = &scoped
 	defer func() {
+		if summary != nil {
+			retErr = errors.Join(retErr, imp.store.UpdateSyncCheckpoint(syncID, &store.Checkpoint{
+				MessagesProcessed: summary.MessagesProcessed, MessagesAdded: summary.MessagesAdded,
+				MessagesUpdated: summary.MessagesUpdated, ErrorsCount: summary.Errors,
+			}))
+		}
 		if retErr != nil {
-			_ = imp.store.FailSync(syncID, retErr.Error())
+			if summary != nil {
+				_ = imp.store.FailSyncWithCheckpoint(syncID, retErr.Error(), &store.Checkpoint{
+					MessagesProcessed: summary.MessagesProcessed, MessagesAdded: summary.MessagesAdded,
+					MessagesUpdated: summary.MessagesUpdated, ErrorsCount: summary.Errors,
+				})
+			} else {
+				_ = imp.store.FailSync(syncID, retErr.Error())
+			}
 			return
 		}
-		if err := imp.store.CompleteSync(syncID, ""); err != nil {
+		if err := imp.store.CompleteSyncAndPreserveSourceCursorContext(context.WithoutCancel(ctx), syncID, source.ID, ""); err != nil {
 			retErr = fmt.Errorf("complete sync: %w", err)
 		}
 	}()
 
 	imp.progress.OnStart()
 
+	// Keep chat markers, participants and all message pages on one WAL snapshot.
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("begin Apple chat read: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	lidMap, err := loadAppleLIDMap(ctx, chatDBPath)
 	if err != nil {
 		return nil, fmt.Errorf("load Apple LID mapping: %w", err)
 	}
-	pushNames, err := loadApplePushNames(ctx, db)
+	pushNames, err := loadApplePushNames(ctx, tx)
 	if err != nil {
 		return nil, fmt.Errorf("load Apple push names: %w", err)
 	}
-	duplicateStanzas, duplicateRows, err := fetchDuplicateAppleTextStanzas(ctx, db)
+	duplicateStanzas, duplicateRows, err := fetchDuplicateAppleTextStanzas(ctx, tx)
 	if err != nil {
 		return nil, fmt.Errorf("find duplicate Apple stanza IDs: %w", err)
 	}
@@ -157,27 +177,42 @@ func (imp *Importer) importApple(
 		))
 	}
 
-	selfParticipantID, err := imp.store.EnsureParticipantByPhone(
-		opts.Phone, opts.DisplayName, "whatsapp",
+	participantIDs := make(map[string]int64)
+	selfParticipantID, err := ensureAppleParticipant(
+		ctx, imp.store, source.ID, opts.Phone, opts.DisplayName, participantIDs, summary,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("ensure self participant: %w", err)
 	}
-	participantIDs := map[string]int64{opts.Phone: selfParticipantID}
-	summary.Participants = 1
 
-	chats, err := fetchAppleChats(ctx, db)
+	chats, err := fetchAppleChats(ctx, tx)
 	if err != nil {
 		return nil, fmt.Errorf("fetch Apple chats: %w", err)
 	}
 
-	aggregates, markersAvailable, err := fetchAppleChatAggregates(ctx, db)
+	hasMedia, err := appleHasColumn(ctx, tx, "ZWAMESSAGE", "ZMEDIAITEM")
+	if err != nil {
+		return nil, fmt.Errorf("read Apple schema: %w", err)
+	}
+	var hasQuoteMetadata bool
+	if hasMedia {
+		hasQuoteMetadata, err = appleHasColumn(ctx, tx, "ZWAMEDIAITEM", "ZMETADATA")
+		if err != nil {
+			return nil, fmt.Errorf("read Apple schema: %w", err)
+		}
+	}
+	hasActive, err := appleHasColumn(ctx, tx, "ZWAGROUPMEMBER", "ZISACTIVE")
+	if err != nil {
+		return nil, fmt.Errorf("read Apple schema: %w", err)
+	}
+
+	aggregates, markersAvailable, err := fetchAppleChatAggregates(ctx, tx)
 	if err != nil {
 		return nil, fmt.Errorf("read Apple chat change markers: %w", err)
 	}
 	// Without a store identity, markers cannot tell one database from another,
 	// so every chat is read.
-	storeIdentity, err := fetchAppleStoreIdentity(ctx, db)
+	storeIdentity, err := fetchAppleStoreIdentity(ctx, tx)
 	if err != nil {
 		return nil, fmt.Errorf("read Apple chat change markers: %w", err)
 	}
@@ -211,6 +246,7 @@ func (imp *Importer) importApple(
 	totalLimit := int64(opts.Limit)
 	var totalAdded int64
 	pendingPushNames := make(map[string]string)
+	var replies []appleReply
 
 	for _, chat := range chats {
 		if err := ctx.Err(); err != nil {
@@ -230,7 +266,8 @@ func (imp *Importer) importApple(
 			conversationType = "group_chat"
 			conversationTitle = chat.Name
 		}
-		conversationID, err := imp.store.EnsureConversationWithType(
+		conversationID, err := imp.store.EnsureConversationWithTypeContext(
+			ctx,
 			source.ID, canonicalChatJID, conversationType, conversationTitle,
 		)
 		if err != nil {
@@ -239,14 +276,15 @@ func (imp *Importer) importApple(
 		summary.ChatsProcessed++
 		imp.progress.OnChatStart(canonicalChatJID, appleChatTitle(chat, lidMap), 0)
 
-		if err := imp.store.EnsureConversationParticipant(
+		if err := imp.store.EnsureConversationParticipantContext(
+			ctx,
 			conversationID, selfParticipantID, "member",
 		); err != nil {
 			return summary, fmt.Errorf("add self to Apple conversation: %w", err)
 		}
 
 		if isAppleGroupJID(chat.RawJID) {
-			members, err := fetchAppleGroupMembers(ctx, db, chat.RowID)
+			members, err := fetchAppleGroupMembers(ctx, tx, chat.RowID, hasActive)
 			if err != nil {
 				return summary, fmt.Errorf("fetch Apple group members: %w", err)
 			}
@@ -257,7 +295,7 @@ func (imp *Importer) importApple(
 				}
 				legacyName := firstNonEmptyApple(member.ContactName, member.FirstName)
 				participantID, err := ensureAppleParticipant(
-					imp.store, phone, legacyName,
+					ctx, imp.store, source.ID, phone, legacyName,
 					participantIDs, summary,
 				)
 				if err != nil {
@@ -272,7 +310,8 @@ func (imp *Importer) importApple(
 				if member.IsAdmin {
 					role = "admin"
 				}
-				if err := imp.store.EnsureConversationParticipant(
+				if err := imp.store.EnsureConversationParticipantContext(
+					ctx,
 					conversationID, participantID, role,
 				); err != nil {
 					return summary, fmt.Errorf("add Apple group participant: %w", err)
@@ -280,7 +319,7 @@ func (imp *Importer) importApple(
 			}
 		} else if phone := applePhoneForJID(chat.RawJID, lidMap); phone != "" {
 			participantID, err := ensureAppleParticipant(
-				imp.store, phone, chat.Name, participantIDs, summary,
+				ctx, imp.store, source.ID, phone, chat.Name, participantIDs, summary,
 			)
 			if err != nil {
 				return summary, err
@@ -290,7 +329,8 @@ func (imp *Importer) importApple(
 					pendingPushNames[phone] = pushName
 				}
 			}
-			if err := imp.store.EnsureConversationParticipant(
+			if err := imp.store.EnsureConversationParticipantContext(
+				ctx,
 				conversationID, participantID, "member",
 			); err != nil {
 				return summary, fmt.Errorf("add Apple direct participant: %w", err)
@@ -315,7 +355,7 @@ func (imp *Importer) importApple(
 			}
 			// Fetch full pages even under --limit: unchanged rows don't count toward it.
 			messages, err := fetchAppleMessages(
-				ctx, db, chat.RowID, afterRowID, batchSize,
+				ctx, tx, chat.RowID, afterRowID, batchSize, hasQuoteMetadata,
 			)
 			if err != nil {
 				return summary, fmt.Errorf("fetch Apple messages: %w", err)
@@ -338,6 +378,7 @@ func (imp *Importer) importApple(
 				return summary, fmt.Errorf("load stored Apple messages: %w", err)
 			}
 
+			var quotedMessages []appleMessage
 			for _, sourceMessage := range messages {
 				if totalLimit > 0 && totalAdded >= totalLimit {
 					break
@@ -351,9 +392,12 @@ func (imp *Importer) importApple(
 					summary.MessagesSkipped++
 					continue
 				}
+				if sourceMessage.QuotedStanzaID != "" {
+					quotedMessages = append(quotedMessages, sourceMessage)
+				}
 
 				senderID, senderPhone, err := resolveAppleMessageSender(
-					imp.store, sourceMessage, chat, lidMap,
+					ctx, imp.store, source.ID, sourceMessage, chat, lidMap,
 					selfParticipantID, participantIDs, summary,
 				)
 				if err != nil {
@@ -369,7 +413,8 @@ func (imp *Importer) importApple(
 					senderPhone = opts.Phone
 				}
 				if senderID.Valid {
-					if err := imp.store.EnsureConversationParticipant(
+					if err := imp.store.EnsureConversationParticipantContext(
+						ctx,
 						conversationID, senderID.Int64, "member",
 					); err != nil {
 						return summary, fmt.Errorf("add Apple message sender: %w", err)
@@ -394,7 +439,8 @@ func (imp *Importer) importApple(
 						FromAddr: senderPhone,
 					},
 				}
-				if existing, ok := stored[sourceMessage.StanzaID]; ok && appleMessageStored(existing, data) {
+				existing, exists := stored[sourceMessage.StanzaID]
+				if exists && existing.Matches(data.Message, data.RawMIME) {
 					unchanged, err := imp.store.MessageContentMatchesContext(
 						ctx, existing.ID, data.BodyText, *data.FTS,
 					)
@@ -406,17 +452,28 @@ func (imp *Importer) importApple(
 						continue
 					}
 				}
-				if _, err := imp.store.PersistMessageContext(ctx, data); err != nil {
+				messageID, err := imp.store.PersistMessageContext(ctx, data)
+				if err != nil {
 					return summary, fmt.Errorf("persist Apple message: %w", err)
 				}
-				summary.MessagesAdded++
+				existing.ID = messageID
+				existing.Raw = rawJSON
+				stored[sourceMessage.StanzaID] = existing
+				if exists {
+					summary.MessagesUpdated++
+				} else {
+					summary.MessagesAdded++
+				}
 				chatAdded++
 				totalAdded++
 			}
+			replies = appendAppleReplies(replies, quotedMessages, stored, duplicateStanzas)
 
 			if err := imp.store.UpdateSyncCheckpoint(syncID, &store.Checkpoint{
 				MessagesProcessed: summary.MessagesProcessed,
 				MessagesAdded:     summary.MessagesAdded,
+				MessagesUpdated:   summary.MessagesUpdated,
+				ErrorsCount:       summary.Errors,
 			}); err != nil {
 				return summary, fmt.Errorf("checkpoint Apple import: %w", err)
 			}
@@ -439,15 +496,25 @@ func (imp *Importer) importApple(
 		}
 		imp.progress.OnChatComplete(canonicalChatJID, chatAdded)
 	}
+	unresolvedChats, err := imp.linkAppleReplies(ctx, source.ID, replies)
+	if err != nil {
+		return summary, err
+	}
+	// The limit may have left a quoted message unread in a later chat.
+	if totalLimit > 0 && totalAdded >= totalLimit {
+		for chatRowID := range unresolvedChats {
+			delete(nextMarkers, chatRowID)
+		}
+	}
 	for phone, pushName := range pendingPushNames {
 		if _, err := ensureAppleParticipant(
-			imp.store, phone, pushName, participantIDs, summary,
+			ctx, imp.store, source.ID, phone, pushName, participantIDs, summary,
 		); err != nil {
 			return summary, err
 		}
 	}
 
-	if err := imp.store.RecomputeConversationStats(source.ID); err != nil {
+	if err := imp.store.RecomputeConversationStatsContext(ctx, source.ID); err != nil {
 		return summary, fmt.Errorf("recompute Apple conversation stats: %w", err)
 	}
 	if markersAvailable {
@@ -462,8 +529,18 @@ func (imp *Importer) importApple(
 	return summary, nil
 }
 
-func fetchAppleChats(ctx context.Context, db *sql.DB) ([]appleChat, error) {
-	rows, err := db.QueryContext(ctx, `
+func appleHasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
+	var count int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, table, column,
+	).Scan(&count); err != nil {
+		return false, fmt.Errorf("inspect %s columns: %w", table, err)
+	}
+	return count > 0, nil
+}
+
+func fetchAppleChats(ctx context.Context, tx *sql.Tx) ([]appleChat, error) {
+	rows, err := tx.QueryContext(ctx, `
 		SELECT Z_PK, COALESCE(ZCONTACTJID, ''), COALESCE(ZPARTNERNAME, '')
 		FROM ZWACHATSESSION
 		WHERE TRIM(COALESCE(ZCONTACTJID, '')) <> ''
@@ -487,18 +564,23 @@ func fetchAppleChats(ctx context.Context, db *sql.DB) ([]appleChat, error) {
 
 func fetchAppleMessages(
 	ctx context.Context,
-	db *sql.DB,
+	tx *sql.Tx,
 	chatRowID, afterRowID int64,
 	limit int,
+	hasQuoteMetadata bool,
 ) ([]appleMessage, error) {
-	rows, err := db.QueryContext(ctx, `
+	metadata, mediaJoin := "NULL", ""
+	if hasQuoteMetadata {
+		metadata, mediaJoin = "mi.ZMETADATA", appleMediaJoin
+	}
+	rows, err := tx.QueryContext(ctx, `
 		SELECT m.Z_PK, m.ZCHATSESSION, COALESCE(m.ZSTANZAID, ''),
 		       COALESCE(m.ZISFROMME, 0), m.ZMESSAGEDATE, m.ZTEXT,
 		       COALESCE(m.ZMESSAGETYPE, 0), COALESCE(m.ZFROMJID, ''),
 		       COALESCE(gm.ZMEMBERJID, ''), COALESCE(gm.ZCONTACTNAME, ''),
-		       COALESCE(gm.ZFIRSTNAME, '')
+		       COALESCE(gm.ZFIRSTNAME, ''), `+metadata+`
 		FROM ZWAMESSAGE m
-		LEFT JOIN ZWAGROUPMEMBER gm ON gm.Z_PK = m.ZGROUPMEMBER
+		LEFT JOIN ZWAGROUPMEMBER gm ON gm.Z_PK = m.ZGROUPMEMBER `+mediaJoin+`
 		WHERE m.ZCHATSESSION = ? AND m.Z_PK > ?
 		ORDER BY m.Z_PK ASC
 		LIMIT ?
@@ -511,15 +593,17 @@ func fetchAppleMessages(
 	var messages []appleMessage
 	for rows.Next() {
 		var message appleMessage
+		var metadata []byte
 		if err := rows.Scan(
 			&message.RowID, &message.ChatRowID, &message.StanzaID,
 			&message.FromMe, &message.MessageDate, &message.Text,
 			&message.MessageType, &message.FromJID,
 			&message.GroupMemberJID, &message.GroupContact,
-			&message.GroupFirstName,
+			&message.GroupFirstName, &metadata,
 		); err != nil {
 			return nil, err
 		}
+		message.QuotedStanzaID = appleQuotedStanza(metadata)
 		messages = append(messages, message)
 	}
 	return messages, rows.Err()
@@ -527,14 +611,24 @@ func fetchAppleMessages(
 
 func fetchAppleGroupMembers(
 	ctx context.Context,
-	db *sql.DB,
+	tx *sql.Tx,
 	chatRowID int64,
+	hasActive bool,
 ) ([]appleGroupMember, error) {
-	rows, err := db.QueryContext(ctx, `
+	// ZWAGROUPMEMBER also holds rows for people who are not in the group:
+	// former members and people WhatsApp only knows through a shared
+	// community or contact. ZISACTIVE marks the current roster, so a group
+	// with 33 members can carry 400+ rows. Senders who left are still
+	// attached through their messages.
+	activeFilter := ""
+	if hasActive {
+		activeFilter = " AND COALESCE(ZISACTIVE, 1) <> 0"
+	}
+	rows, err := tx.QueryContext(ctx, `
 		SELECT COALESCE(ZMEMBERJID, ''), COALESCE(ZCONTACTNAME, ''),
 		       COALESCE(ZFIRSTNAME, ''), COALESCE(ZISADMIN, 0)
 		FROM ZWAGROUPMEMBER
-		WHERE ZCHATSESSION = ? AND TRIM(COALESCE(ZMEMBERJID, '')) <> ''
+		WHERE ZCHATSESSION = ? AND TRIM(COALESCE(ZMEMBERJID, '')) <> ''`+activeFilter+`
 		ORDER BY Z_PK ASC
 	`, chatRowID)
 	if err != nil {
@@ -559,10 +653,10 @@ func fetchAppleGroupMembers(
 
 func fetchDuplicateAppleTextStanzas(
 	ctx context.Context,
-	db *sql.DB,
+	tx *sql.Tx,
 ) (map[string]struct{}, int64, error) {
 	// Match importApple's iOS text (0) and URL (7) message filter.
-	rows, err := db.QueryContext(ctx, `
+	rows, err := tx.QueryContext(ctx, `
 		SELECT m.ZSTANZAID, COUNT(*)
 		FROM ZWAMESSAGE m
 		JOIN ZWACHATSESSION c ON c.Z_PK = m.ZCHATSESSION
@@ -614,8 +708,14 @@ func loadAppleLIDMap(ctx context.Context, chatDBPath string) (map[string]string,
 	}
 	defer func() { _ = db.Close() }()
 
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("begin Apple LID read: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var tableCount int
-	if err := db.QueryRowContext(ctx, `
+	if err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM sqlite_master
 		WHERE type = 'table' AND name = 'ZWAZACCOUNT'
 	`).Scan(&tableCount); err != nil {
@@ -625,7 +725,7 @@ func loadAppleLIDMap(ctx context.Context, chatDBPath string) (map[string]string,
 		return map[string]string{}, nil
 	}
 
-	rows, err := db.QueryContext(ctx, `
+	rows, err := tx.QueryContext(ctx, `
 		SELECT COALESCE(ZIDENTIFIER, ''), COALESCE(ZPHONENUMBER, '')
 		FROM ZWAZACCOUNT
 		WHERE TRIM(COALESCE(ZIDENTIFIER, '')) <> ''
@@ -643,7 +743,7 @@ func loadAppleLIDMap(ctx context.Context, chatDBPath string) (map[string]string,
 			return nil, err
 		}
 		phoneValue = strings.TrimSpace(phoneValue)
-		phone := normalizePhone(strings.TrimPrefix(phoneValue, "+"), "s.whatsapp.net")
+		phone := NormalizePhone(strings.TrimPrefix(phoneValue, "+"), "s.whatsapp.net")
 		if phone == "" {
 			continue
 		}
@@ -656,10 +756,10 @@ func loadAppleLIDMap(ctx context.Context, chatDBPath string) (map[string]string,
 
 func loadApplePushNames(
 	ctx context.Context,
-	db *sql.DB,
+	tx *sql.Tx,
 ) (mapping map[string]string, retErr error) {
 	var tableCount int
-	if err := db.QueryRowContext(ctx, `
+	if err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM sqlite_master
 		WHERE type = 'table' AND name = 'ZWAPROFILEPUSHNAME'
 	`).Scan(&tableCount); err != nil {
@@ -669,7 +769,7 @@ func loadApplePushNames(
 		return map[string]string{}, nil
 	}
 
-	rows, err := db.QueryContext(ctx, `
+	rows, err := tx.QueryContext(ctx, `
 		SELECT COALESCE(ZJID, ''), COALESCE(ZPUSHNAME, '')
 		FROM ZWAPROFILEPUSHNAME
 		WHERE TRIM(COALESCE(ZJID, '')) <> ''
@@ -704,7 +804,9 @@ func loadApplePushNames(
 }
 
 func resolveAppleMessageSender(
+	ctx context.Context,
 	s *store.Store,
+	sourceID int64,
 	message appleMessage,
 	chat appleChat,
 	lidMap map[string]string,
@@ -727,7 +829,7 @@ func resolveAppleMessageSender(
 		return sql.NullInt64{}, "", nil
 	}
 	participantID, err := ensureAppleParticipant(
-		s, phone, name, participantIDs, summary,
+		ctx, s, sourceID, phone, name, participantIDs, summary,
 	)
 	if err != nil {
 		return sql.NullInt64{}, "", err
@@ -736,25 +838,36 @@ func resolveAppleMessageSender(
 }
 
 func ensureAppleParticipant(
+	ctx context.Context,
 	s *store.Store,
+	sourceID int64,
 	phone, displayName string,
 	participantIDs map[string]int64,
 	summary *ImportSummary,
 ) (int64, error) {
-	if participantID, ok := participantIDs[phone]; ok {
-		if displayName != "" {
-			if _, err := s.EnsureParticipantByPhone(phone, displayName, "whatsapp"); err != nil {
-				return 0, fmt.Errorf("update Apple participant: %w", err)
-			}
+	participantID, cached := participantIDs[phone]
+	if !cached || displayName != "" {
+		var err error
+		participantID, err = s.EnsureParticipantByPhone(ctx, phone, displayName, "whatsapp")
+		if err != nil {
+			return 0, fmt.Errorf("ensure Apple participant: %w", err)
 		}
-		return participantID, nil
 	}
-	participantID, err := s.EnsureParticipantByPhone(phone, displayName, "whatsapp")
-	if err != nil {
-		return 0, fmt.Errorf("ensure Apple participant: %w", err)
+	if strings.TrimSpace(displayName) != "" {
+		_, err := s.RecordContactObservationContext(ctx, participantID, store.ParticipantContactObservationInput{
+			SourceID:      &sourceID,
+			AddressKind:   store.ContactAddressDisplayName,
+			OriginalValue: displayName,
+			Envelope:      store.ValueEnvelopeInput{Source: store.ProvenanceArchiveObservation, SourceRef: new(appleRawFormat)},
+		})
+		if err != nil {
+			return 0, fmt.Errorf("record Apple participant name: %w", err)
+		}
 	}
-	participantIDs[phone] = participantID
-	summary.Participants++
+	if !cached {
+		participantIDs[phone] = participantID
+		summary.Participants++
+	}
 	return participantID, nil
 }
 
@@ -793,30 +906,6 @@ func isImportableAppleMessage(message appleMessage, duplicateStanzas map[string]
 	}
 	_, duplicate := duplicateStanzas[message.StanzaID]
 	return !duplicate
-}
-
-// appleMessageStored reports whether the stored message columns and raw
-// payload already equal the derived message. Body and search document are
-// checked separately because they need a per-message read.
-func appleMessageStored(stored store.StoredMessage, data *store.MessagePersistData) bool {
-	message := data.Message
-	return stored.ConversationID == message.ConversationID &&
-		stored.SenderID == message.SenderID &&
-		stored.SourceIsFromMe.Valid && stored.SourceIsFromMe.Bool == message.IsFromMe &&
-		stored.MessageType == message.MessageType &&
-		sameAppleInstant(stored.SentAt, message.SentAt) &&
-		sameAppleInstant(stored.InternalDate, message.InternalDate) &&
-		stored.Snippet == message.Snippet &&
-		stored.SizeEstimate == message.SizeEstimate &&
-		bytes.Equal(stored.Raw, data.RawMIME)
-}
-
-// sameAppleInstant ignores differences below the microsecond PostgreSQL keeps.
-func sameAppleInstant(stored, derived sql.NullTime) bool {
-	if stored.Valid != derived.Valid {
-		return false
-	}
-	return !stored.Valid || stored.Time.Sub(derived.Time).Abs() < time.Microsecond
 }
 
 func appleMessageTimestamp(value appleTimestampValue) sql.NullTime {
@@ -888,7 +977,7 @@ func applePhoneForJID(jid string, lidMap map[string]string) string {
 	if !strings.HasSuffix(jid, "@s.whatsapp.net") {
 		return ""
 	}
-	return normalizePhone(strings.TrimSuffix(jid, "@s.whatsapp.net"), "s.whatsapp.net")
+	return NormalizePhone(strings.TrimSuffix(jid, "@s.whatsapp.net"), "s.whatsapp.net")
 }
 
 func canonicalAppleJID(jid string, lidMap map[string]string) string {

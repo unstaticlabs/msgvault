@@ -14,8 +14,10 @@ import type {
 } from './models';
 import { createExploreAPI, ExploreAPIError, type ExploreAPI, type TimelineScope } from './api';
 import { parseAttachmentSelection } from './attachment-authority';
+import { watchCacheRefresh } from './refresh-watch';
 import { parseArchiveMeetingSelection } from '../meetings/archive-selection';
 import { parseRecordingSelection } from '../archive/recording-selection';
+import { parseArchiveSelection } from '../archive/selection';
 import { parseGroupSelection } from './group-context';
 import { LOAD_THROUGH_END_MAX_PAGES } from './paging';
 import { canonicalFingerprint, predicateFingerprint } from './selection';
@@ -57,6 +59,18 @@ function samePageAuthority(
     next.candidateSnapshotId === first.candidateSnapshotId;
 }
 
+/** What a failed load can report: the HTTP status, or that the server never
+ * answered. `explained` means the server's message says what went wrong and
+ * can stand as the title; a 500's cannot. */
+export type LoadFailure = { code?: number; unreachable: boolean; explained?: boolean; message?: string };
+
+export function loadFailureFrom(cause: unknown): LoadFailure {
+  const message = (cause as Partial<Error> | undefined)?.message;
+  if (!(cause instanceof ExploreAPIError)) return { message, unreachable: cause instanceof TypeError };
+  const explained = cause.explained && cause.code !== undefined && cause.status !== 500;
+  return { code: cause.status, message, unreachable: false, explained };
+}
+
 /**
  * Owns the Everything workspace's row/group loading: the main
  * per-predicate load, cursor paging (including the End-key drain-to-end),
@@ -69,7 +83,7 @@ function samePageAuthority(
  * sites rather than owned exclusively by EverythingWorkspace.
  */
 // A message table the shell's reader and Display commands act on.
-export type MessagesTable = { state: ExploreState; loader: ExploreLoader; openRow: (row: EntryRow) => void; resultsWidth: number };
+export type MessagesTable = { state: ExploreState; loader: ExploreLoader; openRow: (row: EntryRow) => void; resultsWidth: number; readingTitle?: string };
 
 export class ExploreLoader {
   rows = $state<EntryRow[]>([]);
@@ -81,6 +95,9 @@ export class ExploreLoader {
   loadingMore = $state(false);
   error = $state('');
   errorKind = $state<'other' | undefined>();
+  errorCode = $state<string | undefined>();
+  /** Set beside `error` when a fetch failed. */
+  loadFailure = $state<LoadFailure>();
   /** Cursor-page failure. Kept apart from `error` so a failed later page
    * never hides the rows already loaded; while `nextCursor` survived (a
    * transient failure) a retry re-attempts the same page. */
@@ -91,6 +108,7 @@ export class ExploreLoader {
 
   private readonly state: ExploreState;
   private readonly api: ExploreAPI;
+  private readonly client: APIClient;
   private readonly callbacks: ExploreLoaderCallbacks;
   submitted = $state(false);
   private requestGeneration = 0;
@@ -107,10 +125,12 @@ export class ExploreLoader {
   private restorationCycleCompleted = false;
   private selectionFingerprint = '';
   private cacheBuildRetry: ReturnType<typeof setTimeout> | undefined;
+  private stopRefreshWatch: (() => void) | undefined;
   #retryRevision = $state(0);
 
   constructor(client: APIClient, state: ExploreState, callbacks: ExploreLoaderCallbacks, scope?: TimelineScope) {
     this.state = state;
+    this.client = client;
     this.api = createExploreAPI(client, scope);
     this.callbacks = callbacks;
 
@@ -183,6 +203,8 @@ export class ExploreLoader {
     this.loading = true;
     this.error = '';
     this.errorKind = undefined;
+    this.errorCode = undefined;
+    this.loadFailure = undefined;
     this.pageError = '';
     this.unavailable = undefined;
     // A fresh predicate load must not leave the previous result visible and
@@ -249,6 +271,7 @@ export class ExploreLoader {
           this.pageAuthority = groupResult;
         }
         this.nextCursor = loaded.result.nextCursor;
+        if (loaded.refreshPending) this.watchCacheRefresh(generation, controller, loaded.servedEngine);
       })
       .catch((cause: unknown) => {
         if (generation !== this.requestGeneration) return;
@@ -257,6 +280,8 @@ export class ExploreLoader {
         this.groupRows = [];
         this.result = undefined;
         this.error = cause instanceof Error ? cause.message : 'Could not load Messages.';
+        this.errorCode = cause instanceof ExploreAPIError ? cause.code : undefined;
+        this.loadFailure = loadFailureFrom(cause);
       })
       .finally(() => {
         if (generation === this.requestGeneration) {
@@ -266,13 +291,33 @@ export class ExploreLoader {
       });
   }
 
+  /** While the daemon still prepares its analytical cache, the cache can
+   * replace what this view shows. Once the refresh ends or the engine serving
+   * requests changes, reload if the cache revision changed. */
+  private watchCacheRefresh(generation: number, controller: AbortController, servedBy: string | undefined): void {
+    this.clearCacheBuildRetry();
+    this.stopRefreshWatch = watchCacheRefresh(this.client, servedBy, async () => {
+      if (generation !== this.requestGeneration || controller.signal.aborted) return;
+      const probe = await this.api.explore({ filters: [], presentation: 'table', limit: 1 }, controller.signal);
+      if (generation !== this.requestGeneration || controller.signal.aborted) return;
+      if (probe.status === 'unavailable' || probe.result.cacheRevision !== this.pageAuthority?.cacheRevision) {
+        this.#retryRevision += 1;
+      } else if (probe.refreshPending) {
+        this.watchCacheRefresh(generation, controller, probe.servedEngine);
+      }
+    });
+  }
+
   /** A deep-restoration walk behaves like one composite initial load: its
    * retry must restart from page one, so failures while restoring keep the
    * established global-error "Retry restoration" contract. Interactive
    * pagination failures go to `pageError` so loaded rows stay visible. */
-  private failPage(message: string): void {
-    if (this.restoring) this.error = message;
-    else this.pageError = message;
+  private failPage(message: string, code?: string, failure?: LoadFailure): void {
+    this.errorCode = code;
+    if (this.restoring) {
+      this.error = message;
+      this.loadFailure = failure;
+    } else this.pageError = message;
   }
 
   /** Terminal pagination failures (repeated cursor, no row progress,
@@ -297,6 +342,7 @@ export class ExploreLoader {
     const previousCount = this.pageKind === 'groups' ? this.groupRows.length : this.rows.length;
     this.loadingMore = true;
     this.pageError = '';
+    this.errorCode = undefined;
     try {
       const predicate = { ...this.pagePredicate, cursor };
       const loaded = this.pageKind === 'groups' && this.pageGrouping
@@ -353,7 +399,11 @@ export class ExploreLoader {
       if (cause instanceof ExploreAPIError && cause.status === 409 && cause.code === 'archive_revision_changed') {
         return this.failPaging(REVISION_CHANGED_NOTICE);
       }
-      this.failPage(cause instanceof Error ? cause.message : 'Could not load more Messages results.');
+      this.failPage(
+        cause instanceof Error ? cause.message : 'Could not load more Messages results.',
+        cause instanceof ExploreAPIError ? cause.code : undefined,
+        loadFailureFrom(cause)
+      );
       return { status: 'failed' };
     } finally {
       if (generation === this.requestGeneration) this.loadingMore = false;
@@ -392,7 +442,7 @@ export class ExploreLoader {
   private restorationKeys(): string[] {
     const current = this.state.current;
     const selectedAttachmentID = parseAttachmentSelection(current.selectedRow);
-    const selected = selectedAttachmentID === undefined && parseArchiveMeetingSelection(current.selectedRow) === undefined && !parseRecordingSelection(current.selectedRow) ? current.selectedRow : null;
+    const selected = selectedAttachmentID === undefined && parseArchiveMeetingSelection(current.selectedRow) === undefined && !parseRecordingSelection(current.selectedRow) && parseArchiveSelection(current.selectedRow, 'conversation:') === undefined ? current.selectedRow : null;
     return [...new Set([
       current.activeRow,
       current.scrollAnchor?.key,
@@ -467,6 +517,8 @@ export class ExploreLoader {
   };
 
   private clearCacheBuildRetry(): void {
+    this.stopRefreshWatch?.();
+    this.stopRefreshWatch = undefined;
     if (this.cacheBuildRetry === undefined) return;
     clearTimeout(this.cacheBuildRetry);
     this.cacheBuildRetry = undefined;

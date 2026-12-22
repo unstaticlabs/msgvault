@@ -77,12 +77,14 @@ func TestPersonEnrichmentParticipantIdentityChangeFencesAttemptAndPublishesRepla
 			switch identity {
 			case "display_name":
 				require.NoError(t, f.store.RepairParticipantDisplayNames(
+					t.Context(),
 					[]ParticipantDisplayNameRepair{{
 						ParticipantID: participantID,
 						DisplayName:   "Updated Participant",
 					}}))
 			case "email":
 				require.NoError(t, f.store.RepairParticipantEmailAddresses(
+					t.Context(),
 					[]ParticipantEmailRepair{{
 						ParticipantID: participantID,
 						EmailAddress:  "updated-participant@example.test",
@@ -355,7 +357,8 @@ func TestPersonEnrichmentMergeSplitSerializeConcurrentBeginBeforeInvalidation(t 
 			invalidationLocked := make(chan struct{}, 1)
 			releaseInvalidation := make(chan struct{})
 			beginBeforeAuthority := make(chan struct{}, 1)
-			beginPersonLocked := make(chan struct{}, 1)
+			// Hold the attempt at the gate until the test observes it.
+			beginPersonLocked := make(chan struct{})
 			SetPersonEnrichmentTxBarrierForTest(f.store, func(phase string) {
 				switch phase {
 				case "invalidation_person_locked":
@@ -364,7 +367,10 @@ func TestPersonEnrichmentMergeSplitSerializeConcurrentBeginBeforeInvalidation(t 
 				case "begin_before_authority_lock":
 					beginBeforeAuthority <- struct{}{}
 				case "begin_person_locked":
-					beginPersonLocked <- struct{}{}
+					select {
+					case beginPersonLocked <- struct{}{}:
+					case <-t.Context().Done():
+					}
 				}
 			})
 			mutationDone := make(chan error, 1)
@@ -387,7 +393,7 @@ func TestPersonEnrichmentMergeSplitSerializeConcurrentBeginBeforeInvalidation(t 
 			case <-beginPersonLocked:
 				// The required person gate was acquired before BeginAttempt touched work.
 			case result := <-beginDone:
-				require.Fail("BeginAttempt bypassed person gate", "result: %+v", result)
+				require.Fail("BeginAttempt bypassed person gate", "result: %+v; error: %v", result, result.err)
 			case <-time.After(5 * time.Second):
 				require.Fail("BeginAttempt did not acquire person gate after invalidation")
 			}

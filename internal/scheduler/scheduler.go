@@ -56,7 +56,8 @@ func (e *RescheduleError) Error() string { return e.Err.Error() }
 
 func (e *RescheduleError) Unwrap() []error { return []error{ErrReschedule, e.Err} }
 
-// ErrDeferUntilNextTrigger finishes this attempt without requesting a continuation.
+// ErrDeferUntilNextTrigger finishes this attempt without requesting a continuation,
+// even when the run was asked to yield. Failures joined with it are recorded.
 // An already accepted trigger still runs its pending follow-up.
 var ErrDeferUntilNextTrigger = errors.New("scheduled job deferred until next trigger")
 
@@ -129,6 +130,9 @@ type Scheduler struct {
 	logger                  *slog.Logger
 	work                    WorkTracker
 	accountPreemptionPolicy func(string) bool
+	runWrapper              func(func(context.Context) error) func(context.Context) error
+	accountWakeSync         SyncFunc
+	accounts                map[string]*accountRegistration
 
 	mu        sync.RWMutex
 	jobs      map[string]cron.EntryID // email -> cron entry ID
@@ -157,6 +161,9 @@ type Scheduler struct {
 	genericStartedAt   map[string]time.Time
 	genericManual      map[string]bool
 	genericNextManual  map[string]bool
+	// genericContinue marks a queued follow-up that only resumes a yield or
+	// reschedule; a tick or request merged into it clears the mark.
+	genericContinue map[string]bool
 
 	// queuedRuns counts runs blocked waiting for the work gate.
 	queuedRuns int
@@ -191,6 +198,7 @@ func New(syncFunc SyncFunc) *Scheduler {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Scheduler{
 		cron:               cron.New(cron.WithParser(cronexpr.Parser)),
+		accounts:           make(map[string]*accountRegistration),
 		syncFunc:           syncFunc,
 		logger:             slog.Default(),
 		jobs:               make(map[string]cron.EntryID),
@@ -218,9 +226,25 @@ func New(syncFunc SyncFunc) *Scheduler {
 		genericStartedAt:   make(map[string]time.Time),
 		genericManual:      make(map[string]bool),
 		genericNextManual:  make(map[string]bool),
+		genericContinue:    make(map[string]bool),
 		ctx:                ctx,
 		cancel:             cancel,
 	}
+}
+
+// WithRunWrapper wraps every account sync and job run as it starts. Set it
+// before Start.
+func (s *Scheduler) WithRunWrapper(wrap func(func(context.Context) error) func(context.Context) error) *Scheduler {
+	s.runWrapper = wrap
+	return s
+}
+
+// wrapRun applies the run wrapper, if any.
+func (s *Scheduler) wrapRun(run func(context.Context) error) func(context.Context) error {
+	if s.runWrapper == nil {
+		return run
+	}
+	return s.runWrapper(run)
 }
 
 // WithLogger sets the logger for the scheduler.
@@ -259,14 +283,17 @@ func (s *Scheduler) AddAccount(email, cronExpr string) error {
 		delete(s.schedules, email)
 	}
 
-	// Validate and add the cron job
+	// Capture registration identity, fencing callbacks from old schedules.
+	registration := &accountRegistration{}
 	entryID, err := s.cron.AddFunc(cronExpr, func() {
-		s.onAccountTick(email)
+		s.onAccountRegistrationTick(email, registration)
 	})
 	if err != nil {
 		return fmt.Errorf("invalid cron expression %q: %w", cronExpr, err)
 	}
 
+	s.retireAccountLocked(email)
+	s.accounts[email] = registration
 	s.jobs[email] = entryID
 	s.schedules[email] = cronExpr
 	s.logger.Info("scheduled sync",
@@ -278,24 +305,13 @@ func (s *Scheduler) AddAccount(email, cronExpr string) error {
 }
 
 // onAccountTick handles one cron firing for an account. A tick that finds
-// the previous run still waiting for the gate is redundant; one that finds it
-// executing is remembered as a single follow-up run instead of being lost.
+// the ordinary run still waiting for the gate is redundant. A tick during
+// provider work or a strict wake pass retains one ordinary follow-up.
 func (s *Scheduler) onAccountTick(email string) {
-	s.mu.Lock()
-	if s.stopped {
-		s.mu.Unlock()
-		return
-	}
-	if s.running[email] {
-		s.coalesceTickLocked("email", email, s.queuedAt, s.pending)
-		s.mu.Unlock()
-		return
-	}
-	s.running[email] = true
-	s.queuedAt[email] = time.Now()
-	s.wg.Add(1)
-	s.mu.Unlock()
-	s.runSync(email)
+	s.mu.RLock()
+	registration := s.accounts[email]
+	s.mu.RUnlock()
+	s.onAccountRegistrationTick(email, registration)
 }
 
 // coalesceTickLocked records a tick that arrived while its job was active.
@@ -333,7 +349,7 @@ func (s *Scheduler) AddAccountsFromConfig(cfg *config.Config) (int, []error) {
 }
 
 func (s *Scheduler) AddJob(job Job) error {
-	if job.Interval == 0 {
+	if job.Interval == 0 && job.Schedule != "" {
 		if err := ValidateCronExpr(job.Schedule); err != nil {
 			return err
 		}
@@ -432,6 +448,7 @@ func (s *Scheduler) RemoveJob(name string) {
 func (s *Scheduler) RemoveAccount(email string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.retireAccountLocked(email)
 	delete(s.manual, email)
 
 	if entryID, exists := s.jobs[email]; exists {
@@ -445,10 +462,7 @@ func (s *Scheduler) RemoveAccount(email string) {
 
 // Indexing job names, shared by registration, status reporting, and the
 // operation gate's holder label.
-const (
-	embedJobName          = jobctx.ScheduledEmbeddingLabel
-	documentVectorJobName = "scheduled document indexing"
-)
+const embedJobName = jobctx.ScheduledEmbeddingLabel
 
 // indexingPassRuntime bounds each automatic indexing pass. A pass that saved
 // progress, or newly kept provider output for an unfinished unit, queues one
@@ -462,33 +476,33 @@ const indexingPassRuntime = 5 * time.Minute
 // A schedule rejected by ValidateCronExpr leaves the previous job in place.
 func (s *Scheduler) SetEmbedJob(job *EmbedJob, schedule string, runAfterSync bool) error {
 	var run func(context.Context) error
+	maxRuntime := indexingPassRuntime
 	if job != nil {
 		run = job.Run
-	}
-	return s.setIndexingJob(embedJobName, "embed", run, schedule, runAfterSync)
-}
-
-// SetDocumentVectorJob installs the bounded document-vector convergence job
-// on the same cron/post-sync policy used by message embeddings. The job
-// returns ErrReschedule when its bounded pass leaves committed work.
-func (s *Scheduler) SetDocumentVectorJob(job func(context.Context) error, schedule string, runAfterSync bool) error {
-	var run func(context.Context) error
-	if job != nil {
-		run = func(ctx context.Context) error {
-			err := job(ctx)
-			if failure := jobctx.ErrorAfterYield(ctx, err, ErrReschedule); failure != nil {
-				s.logger.Error("scheduled document vector reconciliation failed", "error", failure)
+		// Keep the usual pass limit for the default remote configuration.
+		// Other configurations need room for every request in a split batch.
+		if job.RequestTimeout > 0 && (job.RequestTimeout != 30*time.Second || job.BatchSize != 32) {
+			const maxDuration = time.Duration(1<<63 - 1)
+			batchSize := int64(max(1, job.BatchSize))
+			if batchSize > int64(maxDuration)/2+1 {
+				maxRuntime = maxDuration
+			} else {
+				requests := (batchSize-1)*2 + 1
+				if job.RequestTimeout > maxDuration/time.Duration(requests) {
+					maxRuntime = maxDuration
+				} else {
+					maxRuntime = max(maxRuntime, time.Duration(requests*int64(job.RequestTimeout)))
+				}
 			}
-			return err
 		}
 	}
-	return s.setIndexingJob(documentVectorJobName, "document vector", run, schedule, runAfterSync)
+	return s.setIndexingJob(embedJobName, "embed", run, schedule, runAfterSync, maxRuntime)
 }
 
 // setIndexingJob registers an indexing job as a preemptible background job
 // with a bounded pass. It waits for the gate without asking another holder
 // to yield, and yields to waiting syncs after the usual grace period.
-func (s *Scheduler) setIndexingJob(name, label string, run func(context.Context) error, schedule string, runAfterSync bool) error {
+func (s *Scheduler) setIndexingJob(name, label string, run func(context.Context) error, schedule string, runAfterSync bool, maxRuntime time.Duration) error {
 	if run == nil {
 		s.mu.RLock()
 		registered := s.genericFuncs[name] != nil
@@ -505,7 +519,7 @@ func (s *Scheduler) setIndexingJob(name, label string, run func(context.Context)
 	}
 	return s.addJob(Job{
 		Name: name, Schedule: schedule, Run: run,
-		Preemptible: true, CooperativePreemption: true, Background: true, MaxRuntime: indexingPassRuntime,
+		Preemptible: true, CooperativePreemption: true, Background: true, MaxRuntime: maxRuntime,
 	}, runAfterSync)
 }
 
@@ -514,10 +528,11 @@ func (s *Scheduler) Start() {
 	s.mu.Lock()
 	s.started = true
 	s.stopped = false
+	jobCount := len(s.jobs)
 	s.mu.Unlock()
 
 	s.cron.Start()
-	s.logger.Info("scheduler started", "jobs", len(s.jobs))
+	s.logger.Info("scheduler started", "jobs", jobCount)
 }
 
 // IsRunning returns true if the scheduler has been started and not yet stopped.
@@ -556,23 +571,33 @@ func (s *Scheduler) Stop() context.Context {
 	return ctx
 }
 
-// runSync executes sync for an account (called by cron or TriggerSync).
-// The caller must have already called wg.Add(1) and set running[email] = true.
-func (s *Scheduler) runSync(email string) {
+// runAccountPass executes an already reserved account pass.
+func (s *Scheduler) runAccountPass(email string, registration *accountRegistration, pass *accountPass) {
 	defer s.wg.Done()
-	defer s.finishAccountRun(email)
+	defer s.finishAccountPass(email, registration, pass)
 
 	done, ok := s.beginWork("scheduled sync of "+email, true)
 	s.mu.Lock()
-	delete(s.queuedAt, email)
-	if ok {
-		s.startedAt[email] = time.Now()
-	}
-	s.mu.Unlock()
-	if !ok {
-		s.logger.Info("scheduled sync skipped: daemon is draining", "email", email)
+	valid := s.accounts[email] == registration && registration.active == pass && !s.stopped
+	if !ok || !valid {
+		if valid {
+			delete(s.queuedAt, email)
+		}
+		s.mu.Unlock()
+		if ok {
+			done()
+		} else {
+			s.logger.Info("scheduled sync skipped: daemon is draining", "email", email)
+		}
 		return
 	}
+	delete(s.queuedAt, email)
+	s.startedAt[email] = time.Now()
+	run := s.syncFunc
+	if pass.wake && s.accountWakeSync != nil {
+		run = s.accountWakeSync
+	}
+	s.mu.Unlock()
 	release := sync.OnceFunc(done)
 	defer release()
 
@@ -584,13 +609,17 @@ func (s *Scheduler) runSync(email string) {
 	s.mu.RUnlock()
 	preemptible := preemptionPolicy == nil || preemptionPolicy(email)
 	runCtx, endRun := s.jobContext("sync "+email, preemptible, false, 0)
-	err := s.syncFunc(runCtx, email)
+	err := s.wrapRun(func(ctx context.Context) error { return run(ctx, email) })(runCtx)
 	endRun()
 	yielded := yieldedToWaiter(runCtx) || jobctx.PreemptionRequested(runCtx)
 
 	s.mu.Lock()
+	if s.accounts[email] != registration || registration.active != pass {
+		s.mu.Unlock()
+		return
+	}
 	var completion func()
-	if !yielded || jobctx.ErrorAfterYield(runCtx, err) != nil {
+	if !pass.wake && (!yielded || jobctx.ErrorAfterYield(runCtx, err) != nil) {
 		if err == nil && !yielded && !s.stopped && s.ctx.Err() == nil && s.manual[email] {
 			completion = s.onCompletion
 		}
@@ -602,7 +631,10 @@ func (s *Scheduler) runSync(email string) {
 			logScheduledSyncError(s.logger, email, time.Since(start), callbackErr)
 		}
 		if _, scheduled := s.jobs[email]; scheduled {
-			s.pending[email] = true
+			if !pass.wake || registration.pending == nil {
+				registration.pending = &accountPass{wake: pass.wake}
+				s.pending[email] = true
+			}
 		}
 		s.logger.Info("scheduled sync yielded to a waiting operation; queued follow-up",
 			"email", email,
@@ -628,7 +660,7 @@ func (s *Scheduler) runSync(email string) {
 	if (err != nil && err != ErrDeferUntilNextTrigger) || yielded { //nolint:errorlint // Only a bare deferral is a clean no-work run.
 		return
 	}
-	for _, name := range []string{embedJobName, documentVectorJobName} {
+	for _, name := range []string{embedJobName} {
 		s.mu.RLock()
 		afterSync := s.genericAfterSync[name]
 		s.mu.RUnlock()
@@ -656,25 +688,6 @@ func logScheduledSyncError(logger *slog.Logger, email string, duration time.Dura
 		"email", email,
 		"duration", duration,
 		"error", err)
-}
-
-// finishAccountRun releases an account run, or hands its reservation to the
-// single follow-up requested by a tick or yield. The follow-up is
-// reserved (running stays true, wg.Add) before the finishing run's wg.Done.
-func (s *Scheduler) finishAccountRun(email string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.startedAt, email)
-	if s.pending[email] && !s.stopped {
-		delete(s.pending, email)
-		s.queuedAt[email] = time.Now()
-		s.wg.Add(1)
-		go s.runSync(email)
-		return
-	}
-	delete(s.pending, email)
-	delete(s.manual, email)
-	s.running[email] = false
 }
 
 // startVisualPostSync queues hosted multimodal work after the source sync has
@@ -716,9 +729,14 @@ func (s *Scheduler) startVisualPostSync() {
 			return
 		}
 		defer done()
-		visualCtx, endVisual := s.jobContext("post-sync multimodal", false, false, 0)
+		visualCtx, endVisual := s.jobContext("post-sync multimodal", true, false, 0)
 		defer endVisual()
-		if err := run(visualCtx); err != nil {
+		err := run(visualCtx)
+		if errors.Is(context.Cause(visualCtx), ErrYieldedToWaiter) {
+			s.mu.Lock()
+			s.visualPostPending = true
+			s.mu.Unlock()
+		} else if err != nil {
 			s.logger.Error("post-sync multimodal pass failed", "error", err)
 		}
 	}()
@@ -750,11 +768,8 @@ func (s *Scheduler) TriggerSync(email string, manual bool) error {
 		return fmt.Errorf("sync already running for %s", email)
 	}
 
-	s.running[email] = true
-	s.queuedAt[email] = time.Now()
 	s.manual[email] = manual
-	s.wg.Add(1)
-	go s.runSync(email)
+	s.startAccountPassLocked(email, s.accounts[email], &accountPass{})
 	return nil
 }
 
@@ -854,6 +869,7 @@ func (s *Scheduler) reserveGenericJob(name string, coalesce bool, manual bool) (
 			target = s.genericManual
 		}
 		target[name] = target[name] || manual
+		delete(s.genericContinue, name)
 		if s.coalesceTickLocked("job", name, s.genericQueuedAt, s.genericPending) {
 			return nil, JobPending, nil
 		}
@@ -882,6 +898,8 @@ func (s *Scheduler) runJob(name string, run func(context.Context) error) error {
 	done, ok := s.beginWork(name, !background)
 	s.mu.Lock()
 	delete(s.genericQueuedAt, name)
+	continuation := s.genericContinue[name]
+	delete(s.genericContinue, name)
 	if ok {
 		s.genericStartedAt[name] = time.Now()
 	}
@@ -892,7 +910,10 @@ func (s *Scheduler) runJob(name string, run func(context.Context) error) error {
 	defer done()
 
 	runCtx, endRun := s.jobContext(name, preemptible, cooperative, maxRuntime)
-	err := run(runCtx)
+	if continuation {
+		runCtx = jobctx.WithContinuation(runCtx)
+	}
+	err := s.wrapRun(run)(runCtx)
 	endRun()
 	s.mu.Lock()
 	var completion func()
@@ -921,9 +942,21 @@ func (s *Scheduler) runJob(name string, run func(context.Context) error) error {
 			"error", err)
 		return err
 	}
+	if errors.Is(err, ErrDeferUntilNextTrigger) {
+		// A deferral ends the chain even after a yield request; the failures
+		// joined with it stay visible.
+		err = jobctx.ErrorAfterYield(runCtx, err, ErrDeferUntilNextTrigger)
+		if err == nil {
+			s.genericLastRun[name] = time.Now()
+			delete(s.genericLastErr, name)
+			return nil
+		}
+		s.genericLastErr[name] = err
+		return err
+	}
 	yielded := budgetExpired || yieldedToWaiter(runCtx) || jobctx.PreemptionRequested(runCtx)
 	if errors.Is(err, ErrReschedule) {
-		s.genericPending[name] = true
+		s.queueContinuationLocked(name)
 		if _, failed := errors.AsType[*RescheduleError](err); failed {
 			s.genericLastErr[name] = err
 			return err
@@ -934,7 +967,7 @@ func (s *Scheduler) runJob(name string, run func(context.Context) error) error {
 		return nil
 	}
 	if yielded {
-		s.genericPending[name] = true
+		s.queueContinuationLocked(name)
 		if callbackErr := jobctx.ErrorAfterYield(runCtx, err); callbackErr != nil {
 			s.genericLastErr[name] = callbackErr
 			s.logger.Error("scheduled job yielded after callback error; queued follow-up",
@@ -958,6 +991,15 @@ func (s *Scheduler) runJob(name string, run func(context.Context) error) error {
 	s.genericLastRun[name] = time.Now()
 	delete(s.genericLastErr, name)
 	return nil
+}
+
+// queueContinuationLocked queues the follow-up a yield or reschedule asks for.
+// It is a continuation only when no tick or request already queued one.
+func (s *Scheduler) queueContinuationLocked(name string) {
+	if !s.genericPending[name] {
+		s.genericContinue[name] = true
+	}
+	s.genericPending[name] = true
 }
 
 // finishGenericRun releases a generic job run, or hands its reservation to
@@ -989,6 +1031,7 @@ func (s *Scheduler) finishGenericRun(name string) {
 	}
 	delete(s.genericManual, name)
 	delete(s.genericNextManual, name)
+	delete(s.genericContinue, name)
 	s.genericRunning[name] = false
 }
 
@@ -1035,8 +1078,19 @@ var preemptAfter = time.Minute
 // jobctx.ErrRunBudgetExceeded. Other jobs keep their own runtime budgets. The
 // returned stop function must be called when the job finishes.
 func (s *Scheduler) jobContext(label string, preemptible, cooperative bool, maxRuntime time.Duration) (context.Context, func()) {
+	return s.cooperativeJobContext(s.ctx, label, preemptible, cooperative, maxRuntime)
+}
+
+// CooperativeJobContext gives daemon-owned work the same yield policy as scheduled jobs.
+func (s *Scheduler) CooperativeJobContext(ctx context.Context, label string) (context.Context, func()) {
+	return s.cooperativeJobContext(ctx, label, true, true, 0)
+}
+
+func (s *Scheduler) cooperativeJobContext(parent context.Context, label string, preemptible, cooperative bool, maxRuntime time.Duration) (context.Context, func()) {
 	started := time.Now()
-	baseCtx := jobctx.WithProgress(s.ctx)
+	baseCtx, cancelShutdown := context.WithCancel(parent)
+	stopShutdown := context.AfterFunc(s.ctx, cancelShutdown)
+	baseCtx = jobctx.WithProgress(baseCtx)
 	stopBudget := func() {}
 	if maxRuntime > 0 {
 		baseCtx, stopBudget = context.WithTimeoutCause(baseCtx, maxRuntime, jobctx.ErrRunBudgetExceeded)
@@ -1044,7 +1098,7 @@ func (s *Scheduler) jobContext(label string, preemptible, cooperative bool, maxR
 	preemptCtx, requestPreemption := jobctx.WithPreemption(baseCtx)
 	yc, canYield := s.work.(YieldChecker)
 	if s.work == nil {
-		return preemptCtx, stopBudget
+		return preemptCtx, func() { stopBudget(); stopShutdown(); cancelShutdown() }
 	}
 	ctx, cancel := context.WithCancelCause(preemptCtx)
 	go func() {
@@ -1074,7 +1128,7 @@ func (s *Scheduler) jobContext(label string, preemptible, cooperative bool, maxR
 			}
 		}
 	}()
-	return ctx, func() { cancel(nil); stopBudget() }
+	return ctx, func() { cancel(nil); stopBudget(); stopShutdown(); cancelShutdown() }
 }
 
 func (s *Scheduler) hasQueuedRuns() bool {

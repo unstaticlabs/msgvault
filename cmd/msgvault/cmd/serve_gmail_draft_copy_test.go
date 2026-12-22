@@ -19,12 +19,12 @@ func TestGmailDraftGetAndArchivedTrashLabels(t *testing.T) {
 	assert := assert.New(t)
 	fixture := newGmailDraftTestFixture(t)
 	draft := fixture.seedDraft(t)
-	labels, err := fixture.store.EnsureLabelsBatch(fixture.source.ID, map[string]store.LabelInfo{
+	labels, err := fixture.store.EnsureLabelsBatch(t.Context(), fixture.source.ID, map[string]store.LabelInfo{
 		"DRAFT": {Name: "DRAFT", Type: "system"},
 		"TRASH": {Name: "TRASH", Type: "system"},
 	})
 	require.NoError(err)
-	changed, err := fixture.store.ReconcileMessageLabels(draft.CurrentMessageID, []int64{labels["DRAFT"], labels["TRASH"]}, true)
+	changed, err := fixture.store.ReconcileMessageLabels(t.Context(), draft.CurrentMessageID, []int64{labels["DRAFT"], labels["TRASH"]}, true)
 	require.NoError(err)
 	require.True(changed)
 	fixture.client.getErr = &gmail.NotFoundError{Path: "/drafts/gmail-draft-managed"}

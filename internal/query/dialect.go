@@ -47,11 +47,6 @@ type Dialect interface {
 	// the Time aggregate view.
 	TimeTruncExpression(column string, granularity string) string
 
-	// FTSSearchExpression returns the SQL boolean expression (with a ?
-	// placeholder for the search term) to use in a WHERE clause for
-	// full-text search. SQLite: messages_fts MATCH; PostgreSQL: tsvector @@.
-	FTSSearchExpression() string
-
 	// HasFTSTableSQL returns SQL to probe whether the FTS index exists.
 	// Returns a single-row, single-column integer: 1 if present, 0 if absent.
 	HasFTSTableSQL() string
@@ -76,7 +71,7 @@ type Dialect interface {
 	FTSLivenessSQL() string
 
 	// FTSJoin returns a JOIN clause that must be added to the FROM clause
-	// when using FTSSearchExpression. Empty string if no join is needed
+	// for full-text search. Empty string if no join is needed
 	// (PostgreSQL has the tsvector column on messages directly).
 	FTSJoin() string
 
@@ -85,21 +80,23 @@ type Dialect interface {
 	// tsquery support prefix matching via dialect-appropriate syntax.
 	BuildFTSTerm(terms []string) (expr string, arg string)
 
+	// BuildFTSExclude converts excluded text terms into a SQL predicate and
+	// bound arguments that drop messages matching any usable term.
+	BuildFTSExclude(terms []string) (expr string, args []any)
+
 	// BuildFTSBodyTerm is the exact-body counterpart to BuildFTSTerm.
 	// SQLite scopes the FTS5 query to its body column; PostgreSQL restricts
 	// tsquery lexemes to weight D in the versioned search_fts layout.
 	BuildFTSBodyTerm(terms []string) (expr string, arg string)
+
+	// BuildFTSBodyExclude is the exact-body counterpart to BuildFTSExclude.
+	BuildFTSBodyExclude(terms []string) (expr string, args []any)
 
 	// FTSBodySearchReadinessSQL returns a query that yields true when the
 	// backend's body-search layout is ready, or "" when no version probe is
 	// needed. PostgreSQL uses messages.indexing_version; SQLite's FTS5 table
 	// has a durable body column and needs no separate version watermark.
 	FTSBodySearchReadinessSQL() string
-
-	// SanitizeFTSQuery converts a raw user search string to a form safe to
-	// pass to FTSSearchExpression. Returns "" if the result is empty after
-	// sanitization (caller should treat as no-match).
-	SanitizeFTSQuery(query string) string
 
 	// BoolTrueExpr returns a SQL boolean expression that is true when col
 	// holds a "true" value. SQLite stores booleans as 0/1 INTEGER so we
@@ -167,10 +164,6 @@ func (SQLiteQueryDialect) TimeTruncExpression(column string, granularity string)
 	}
 }
 
-func (SQLiteQueryDialect) FTSSearchExpression() string {
-	return "messages_fts MATCH ?"
-}
-
 func (SQLiteQueryDialect) HasFTSTableSQL() string {
 	return `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='messages_fts'`
 }
@@ -197,6 +190,14 @@ func (SQLiteQueryDialect) BuildFTSTerm(terms []string) (expr string, arg string)
 	return "messages_fts MATCH ?", strings.Join(ftsTerms, " ")
 }
 
+func (SQLiteQueryDialect) BuildFTSExclude(terms []string) (expr string, args []any) {
+	arg := sqldialect.SQLiteFTSExcludeExpr(terms)
+	if arg == "" {
+		return "", nil
+	}
+	return "m.id NOT IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)", []any{arg}
+}
+
 func (d SQLiteQueryDialect) BuildFTSBodyTerm(terms []string) (expr string, arg string) {
 	expr, arg = d.BuildFTSTerm(terms)
 	if arg == "" {
@@ -205,26 +206,15 @@ func (d SQLiteQueryDialect) BuildFTSBodyTerm(terms []string) (expr string, arg s
 	return expr, "body : (" + arg + ")"
 }
 
-func (SQLiteQueryDialect) FTSBodySearchReadinessSQL() string { return "" }
-
-// SanitizeFTSQuery strips FTS5 metacharacters from a single query string
-// and wraps it in quotes for literal phrase interpretation with prefix match.
-func (SQLiteQueryDialect) SanitizeFTSQuery(query string) string {
-	var b strings.Builder
-	for _, r := range query {
-		switch r {
-		case '"', '*', ':', '-', '(', ')', '.':
-			continue
-		default:
-			b.WriteRune(r)
-		}
+func (SQLiteQueryDialect) BuildFTSBodyExclude(terms []string) (expr string, args []any) {
+	arg := sqldialect.SQLiteFTSExcludeExpr(terms)
+	if arg == "" {
+		return "", nil
 	}
-	clean := strings.TrimSpace(b.String())
-	if clean == "" {
-		return ""
-	}
-	return `"` + clean + `"*`
+	return "m.id NOT IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)", []any{"body : (" + arg + ")"}
 }
+
+func (SQLiteQueryDialect) FTSBodySearchReadinessSQL() string { return "" }
 
 // PostgreSQLQueryDialect implements Dialect for PostgreSQL.
 type PostgreSQLQueryDialect struct{}
@@ -270,17 +260,6 @@ func (PostgreSQLQueryDialect) TimeTruncExpression(column string, granularity str
 	}
 }
 
-// FTSSearchExpression uses to_tsquery (not plainto_tsquery) so the
-// bound argument can carry prefix-match operators ("invo:*" matches
-// "invoice"); BuildFTSTerm and SanitizeFTSQuery both emit arguments in
-// that shape, and the store dialect's FTSSearchClause does the same.
-// Keeping all three aligned prevents the next caller from binding a
-// :*-shaped argument into plainto_tsquery and silently getting a
-// literal-phrase match.
-func (PostgreSQLQueryDialect) FTSSearchExpression() string {
-	return "m.search_fts @@ to_tsquery('simple', ?)"
-}
-
 func (PostgreSQLQueryDialect) HasFTSTableSQL() string {
 	// Scope to the connection's current schema (matching the store dialect's
 	// postgresColumnExistsSQL). Without this, a schema-scoped connection would
@@ -301,49 +280,43 @@ func (PostgreSQLQueryDialect) FTSLivenessSQL() string { return "" }
 // FTSJoin: PostgreSQL's tsvector column lives on messages — no join needed.
 func (PostgreSQLQueryDialect) FTSJoin() string { return "" }
 
-// BuildFTSTerm for PostgreSQL to_tsquery: tokenize each user term into
-// letter/digit-only lexemes via sqldialect.EscapeTSQueryTerm (shared
-// with store.PostgreSQLDialect) so punctuation like `-`, `.`, `@`
-// becomes a lexeme boundary rather than ending up in an invalid
-// tsquery, append :* for prefix match, AND lexemes with " & ".
+// BuildFTSTerm matches each term's pieces in order, with a final prefix.
 func (PostgreSQLQueryDialect) BuildFTSTerm(terms []string) (expr string, arg string) {
-	tsTerms := make([]string, 0, len(terms))
-	for _, term := range terms {
-		for _, lex := range sqldialect.EscapeTSQueryTerm(term) {
-			tsTerms = append(tsTerms, lex+":*")
-		}
-	}
-	if len(tsTerms) == 0 {
+	arg = sqldialect.TSQuery(terms, "", " & ")
+	if arg == "" {
 		return "FALSE", ""
 	}
-	return "m.search_fts @@ to_tsquery('simple', ?)", strings.Join(tsTerms, " & ")
+	return sqldialect.PostgreSQLSearchPredicate("?", terms), arg
+}
+
+func (PostgreSQLQueryDialect) BuildFTSExclude(terms []string) (expr string, args []any) {
+	clauses := sqldialect.PostgreSQLSearchExcludeClauses(terms, false, func(v any) string {
+		args = append(args, v)
+		return "?"
+	})
+	if len(clauses) == 0 {
+		return "", nil
+	}
+	return strings.Join(clauses, " AND "), args
 }
 
 func (PostgreSQLQueryDialect) BuildFTSBodyTerm(terms []string) (expr string, arg string) {
-	termGroups := make([]string, 0, len(terms))
-	for _, term := range terms {
-		lexemes := sqldialect.EscapeTSQueryTerm(term)
-		parts := make([]string, len(lexemes))
-		for i, lexeme := range lexemes {
-			suffix := ":D"
-			if i == len(lexemes)-1 {
-				suffix = ":*D"
-			}
-			parts[i] = lexeme + suffix
-		}
-		switch len(parts) {
-		case 0:
-			continue
-		case 1:
-			termGroups = append(termGroups, parts[0])
-		default:
-			termGroups = append(termGroups, "("+strings.Join(parts, " <-> ")+")")
-		}
-	}
-	if len(termGroups) == 0 {
+	arg = sqldialect.TSQuery(terms, "", " & ")
+	if arg == "" {
 		return "FALSE", ""
 	}
-	return "m.search_fts @@ to_tsquery('simple', ?)", strings.Join(termGroups, " & ")
+	return sqldialect.PostgreSQLBodyPredicate("?", terms), arg
+}
+
+func (PostgreSQLQueryDialect) BuildFTSBodyExclude(terms []string) (expr string, args []any) {
+	clauses := sqldialect.PostgreSQLSearchExcludeClauses(terms, true, func(v any) string {
+		args = append(args, v)
+		return "?"
+	})
+	if len(clauses) == 0 {
+		return "", nil
+	}
+	return strings.Join(clauses, " AND "), args
 }
 
 func (PostgreSQLQueryDialect) FTSBodySearchReadinessSQL() string {
@@ -351,21 +324,6 @@ func (PostgreSQLQueryDialect) FTSBodySearchReadinessSQL() string {
 		"SELECT NOT EXISTS (SELECT 1 FROM messages WHERE search_fts IS NULL OR indexing_version IS DISTINCT FROM %d)",
 		store.CurrentFTSIndexingVersion,
 	)
-}
-
-// SanitizeFTSQuery builds a tsquery arg from a single user string using the
-// allowlist tokenizer sqldialect.EscapeTSQueryTerm: the input is split on every
-// rune that isn't a Unicode letter or digit, and each resulting lexeme is
-// suffixed with ":*" for prefix matching and joined with " & ". This mirrors
-// BuildFTSTerm exactly so both PG FTS paths emit the same lexeme set, and
-// guarantees no tsquery metacharacter (`<`, `=`, `&`, etc.) ever reaches
-// to_tsquery. Returns "" if the input collapses to nothing usable.
-func (PostgreSQLQueryDialect) SanitizeFTSQuery(query string) string {
-	var parts []string
-	for _, lex := range sqldialect.EscapeTSQueryTerm(query) {
-		parts = append(parts, lex+":*")
-	}
-	return strings.Join(parts, " & ")
 }
 
 func (SQLiteQueryDialect) DateOrderExpression(column string) string {

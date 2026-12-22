@@ -22,7 +22,9 @@ are not partitioned by source:
 - the people graph — people, organizations, relationships, and their
   archive-wide activity rollups;
 - attachment blobs, which are content-addressed and deduplicated across
-  sources (an attachment is reachable by its hash);
+  sources. `GET /api/v1/attachments/{hash}/content` answers *not found* when
+  the user cannot see a source that holds the attachment, but the CLI
+  attachment route (`/api/v1/cli/attachment`) still serves a blob by its hash;
 - Saved Views, which are definitions, not results — running one applies the
   caller's visibility;
 - `POST /api/v1/query`, which stays administrator-only because arbitrary SQL

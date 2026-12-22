@@ -25,10 +25,10 @@ func TestDeleteDedupedBatch_DeletesHiddenRows(t *testing.T) {
 	labels := f.EnsureLabels(
 		map[string]string{"INBOX": "Inbox", "SENT": "Sent"}, "system",
 	)
-	require.NoError(f.Store.LinkMessageLabel(idDrop, labels["INBOX"]), "link INBOX")
-	require.NoError(f.Store.LinkMessageLabel(idDrop, labels["SENT"]), "link SENT")
+	require.NoError(f.Store.LinkMessageLabel(t.Context(), idDrop, labels["INBOX"]), "link INBOX")
+	require.NoError(f.Store.LinkMessageLabel(t.Context(), idDrop, labels["SENT"]), "link SENT")
 
-	_, err := f.Store.MergeDuplicates(idKeep, []int64{idDrop}, "batch-delete")
+	_, err := f.Store.MergeDuplicates(t.Context(), idKeep, []int64{idDrop}, "batch-delete")
 	require.NoError(err, "MergeDuplicates")
 
 	// idDrop should be hidden before delete.
@@ -40,14 +40,16 @@ func TestDeleteDedupedBatch_DeletesHiddenRows(t *testing.T) {
 
 	// Row should be gone.
 	var count int
-	err = f.Store.DB().QueryRow(
+	err = f.Store.DB().QueryRowContext(
+		t.Context(),
 		f.Store.Rebind("SELECT COUNT(*) FROM messages WHERE id = ?"), idDrop,
 	).Scan(&count)
 	require.NoError(err, "query messages after delete")
 	assert.Equal(0, count, "message %d still present after delete", idDrop)
 
 	// Child message_labels rows should cascade-delete.
-	err = f.Store.DB().QueryRow(
+	err = f.Store.DB().QueryRowContext(
+		t.Context(),
 		f.Store.Rebind("SELECT COUNT(*) FROM message_labels WHERE message_id = ?"), idDrop,
 	).Scan(&count)
 	require.NoError(err, "query message_labels after delete")
@@ -76,18 +78,18 @@ func TestDeleteDedupedBatchesContext_CancellationRollsBackEveryBatch(t *testing.
 
 	idKeepA := newRFC822Message(t, f, "keep-a", "rfc822-cancel-a")
 	idDropA := newRFC822Message(t, f, "drop-a", "rfc822-cancel-a")
-	_, err := f.Store.MergeDuplicates(idKeepA, []int64{idDropA}, "batch-alpha")
+	_, err := f.Store.MergeDuplicates(t.Context(), idKeepA, []int64{idDropA}, "batch-alpha")
 	require.NoError(err, "MergeDuplicates alpha")
 
 	idKeepB := newRFC822Message(t, f, "keep-b", "rfc822-cancel-b")
 	idDropB := newRFC822Message(t, f, "drop-b", "rfc822-cancel-b")
-	_, err = f.Store.MergeDuplicates(idKeepB, []int64{idDropB}, "batch-beta")
+	_, err = f.Store.MergeDuplicates(t.Context(), idKeepB, []int64{idDropB}, "batch-beta")
 	require.NoError(err, "MergeDuplicates beta")
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	secondBatchStarted := make(chan struct{})
-	conn, err := f.Store.DB().Conn(context.Background())
+	conn, err := f.Store.DB().Conn(t.Context())
 	require.NoError(err, "get SQLite connection")
 	err = conn.Raw(func(driverConn any) error {
 		sqliteConn, ok := driverConn.(*sqlite3.SQLiteConn)
@@ -101,7 +103,7 @@ func TestDeleteDedupedBatchesContext_CancellationRollsBackEveryBatch(t *testing.
 	require.NoError(err, "register cancellation function")
 	require.NoError(conn.Close(), "return SQLite connection to pool")
 
-	_, err = f.Store.DB().Exec(`
+	_, err = f.Store.DB().ExecContext(t.Context(), `
 		CREATE TRIGGER wait_before_second_dedup_batch
 		BEFORE DELETE ON messages
 		WHEN OLD.delete_batch_id = 'batch-beta'
@@ -136,13 +138,118 @@ func TestDeleteDedupedBatchesContext_CancellationRollsBackEveryBatch(t *testing.
 
 	for _, batchID := range []string{"batch-alpha", "batch-beta"} {
 		var count int64
-		err = f.Store.DB().QueryRow(
+		err = f.Store.DB().QueryRowContext(
+			t.Context(),
 			"SELECT COUNT(*) FROM messages WHERE delete_batch_id = ?",
 			batchID,
 		).Scan(&count)
 		require.NoError(err, "count %s after cancellation", batchID)
 		assert.Equal(t, int64(1), count, "%s should be restored by transaction rollback", batchID)
 	}
+}
+
+// Cover the PostgreSQL counterpart to the SQLite trigger/driver-function test
+// above without changing its backend selection or synchronization.
+func TestDeleteDedupedBatchesContext_PostgresCancellationRollsBackEveryBatch(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	f := storetest.New(t)
+	st := f.Store
+	if !st.IsPostgreSQL() {
+		t.Skip("PostgreSQL row-lock cancellation; set MSGVAULT_TEST_DB")
+	}
+	ctx, stop := context.WithTimeout(t.Context(), 60*time.Second)
+	t.Cleanup(stop)
+
+	var duplicates []int64
+	for _, batch := range []string{"alpha", "beta"} {
+		keep := newRFC822Message(t, f, "keep-"+batch, batch+"@example.test")
+		drop := newRFC822Message(t, f, "drop-"+batch, batch+"@example.test")
+		_, err := st.MergeDuplicates(ctx, keep, []int64{drop}, "batch-"+batch)
+		require.NoError(err)
+		duplicates = append(duplicates, drop)
+	}
+
+	t.Cleanup(func() {
+		cleanupCtx := context.WithoutCancel(t.Context())
+		for _, query := range []string{
+			"DROP TRIGGER IF EXISTS mark_first_dedup_delete ON messages",
+			"DROP FUNCTION IF EXISTS mark_first_dedup_delete()",
+			"DROP SEQUENCE IF EXISTS dedup_delete_steps",
+		} {
+			_, cleanupErr := st.DB().ExecContext(cleanupCtx, query)
+			assert.NoError(cleanupErr)
+		}
+	})
+
+	// Sequences are not rolled back. This test-only AFTER DELETE marker proves
+	// the first mutation happened even though independent readers cannot see it.
+	_, err := st.DB().ExecContext(ctx, `
+		CREATE SEQUENCE dedup_delete_steps;
+		CREATE FUNCTION mark_first_dedup_delete() RETURNS trigger LANGUAGE plpgsql
+		SET search_path FROM CURRENT AS $$
+		BEGIN
+			PERFORM nextval('dedup_delete_steps');
+			RETURN OLD;
+		END $$;
+		CREATE TRIGGER mark_first_dedup_delete AFTER DELETE ON messages
+		FOR EACH ROW WHEN (OLD.delete_batch_id = 'batch-alpha')
+		EXECUTE FUNCTION mark_first_dedup_delete()`)
+	require.NoError(err)
+	blocker, err := st.DB().BeginTx(ctx, nil)
+	require.NoError(err)
+	t.Cleanup(func() { _ = blocker.Rollback() })
+	var blockerPID int
+	var lockedID int64
+	require.NoError(blocker.QueryRowContext(ctx,
+		"SELECT pg_backend_pid(), id FROM messages WHERE id = $1 FOR UPDATE", duplicates[1]).Scan(&blockerPID, &lockedID))
+	require.Equal(duplicates[1], lockedID)
+
+	deleteCtx, cancel := context.WithCancel(ctx)
+	type outcome struct {
+		deleted int64
+		err     error
+	}
+	done := make(chan outcome, 1)
+	finished := make(chan struct{})
+	t.Cleanup(func() {
+		cancel()
+		_ = blocker.Rollback()
+		waitForPostgreSQLTestGoroutine(t, finished)
+	})
+	go func() {
+		defer close(finished)
+		n, deleteErr := st.DeleteDedupedBatchesContext(deleteCtx, []string{"batch-alpha", "batch-beta"})
+		done <- outcome{n, deleteErr}
+	}()
+
+	// Observe the real DELETE waiting on this exact blocker, not an unrelated
+	// lock wait in another fixture/database. Polling only observes the barrier;
+	// elapsed time and machine throughput are not correctness oracles.
+	waitForPostgreSQLBlockedPID(ctx, t, st, blockerPID, "", "second batch did not block on the held row lock")
+	var called bool
+	var steps int64
+	require.NoError(st.DB().QueryRowContext(ctx, "SELECT is_called, last_value FROM dedup_delete_steps").Scan(&called, &steps))
+	require.True(called, "first batch must actually delete its row before cancellation")
+	require.Equal(int64(1), steps)
+
+	cancel() // The second batch is still blocked; the first has already mutated.
+	var result outcome
+	select {
+	case result = <-done:
+	case <-time.After(10 * time.Second):
+		require.FailNow("dedup did not return after cancellation")
+	}
+	require.ErrorIs(result.err, context.Canceled)
+	assert.Zero(result.deleted, "rolled-back rows must not count as committed deletes")
+	for _, batch := range []string{"batch-alpha", "batch-beta"} {
+		var count int64
+		err = st.DB().QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM messages WHERE delete_batch_id = $1", batch).Scan(&count)
+		require.NoError(err)
+		assert.Equal(int64(1), count, "%s should be restored by transaction rollback", batch)
+	}
+	requireStoredCountsMatch(t, st, "after rollback")
 }
 
 // TestDeleteAllDeduped_MultiplesBatches verifies that DeleteAllDeduped removes
@@ -155,13 +262,13 @@ func TestDeleteAllDeduped_MultipleBatches(t *testing.T) {
 	// batch-alpha hides one message
 	idKeepA := newRFC822Message(t, f, "keep-a", "rfc822-multi-a")
 	idDropA := newRFC822Message(t, f, "drop-a", "rfc822-multi-a")
-	_, err := f.Store.MergeDuplicates(idKeepA, []int64{idDropA}, "batch-alpha")
+	_, err := f.Store.MergeDuplicates(t.Context(), idKeepA, []int64{idDropA}, "batch-alpha")
 	require.NoError(err, "MergeDuplicates alpha")
 
 	// batch-beta hides one message
 	idKeepB := newRFC822Message(t, f, "keep-b", "rfc822-multi-b")
 	idDropB := newRFC822Message(t, f, "drop-b", "rfc822-multi-b")
-	_, err = f.Store.MergeDuplicates(idKeepB, []int64{idDropB}, "batch-beta")
+	_, err = f.Store.MergeDuplicates(t.Context(), idKeepB, []int64{idDropB}, "batch-beta")
 	require.NoError(err, "MergeDuplicates beta")
 
 	deleted, batches, err := f.Store.DeleteAllDeduped()
@@ -171,7 +278,7 @@ func TestDeleteAllDeduped_MultipleBatches(t *testing.T) {
 
 	// All four messages should still exist (survivors untouched).
 	var count int
-	err = f.Store.DB().QueryRow("SELECT COUNT(*) FROM messages").Scan(&count)
+	err = f.Store.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM messages").Scan(&count)
 	require.NoError(err, "count messages after DeleteAllDeduped")
 	assert.Equal(2, count, "messages count (survivors only)")
 }
@@ -190,13 +297,14 @@ func TestDeleteAllDeduped_PreservesBatchlessSoftDelete(t *testing.T) {
 	// One real dedup batch — should be purged.
 	idKeep := newRFC822Message(t, f, "keep", "rfc822-batchless")
 	idDrop := newRFC822Message(t, f, "drop", "rfc822-batchless")
-	_, err := f.Store.MergeDuplicates(idKeep, []int64{idDrop}, "batch-real")
+	_, err := f.Store.MergeDuplicates(t.Context(), idKeep, []int64{idDrop}, "batch-real")
 	require.NoError(err, "MergeDuplicates")
 
 	// One row soft-hidden without a batch ID — simulates a future
 	// non-dedup soft-delete writer. Should survive DeleteAllDeduped.
 	idBatchless := newRFC822Message(t, f, "batchless", "rfc822-other")
-	_, err = f.Store.DB().Exec(
+	_, err = f.Store.DB().ExecContext(
+		t.Context(),
 		f.Store.Rebind("UPDATE messages SET deleted_at = CURRENT_TIMESTAMP WHERE id = ?"),
 		idBatchless,
 	)
@@ -209,7 +317,8 @@ func TestDeleteAllDeduped_PreservesBatchlessSoftDelete(t *testing.T) {
 
 	// The batchless row must still exist after the purge.
 	var count int
-	err = f.Store.DB().QueryRow(
+	err = f.Store.DB().QueryRowContext(
+		t.Context(),
 		f.Store.Rebind("SELECT COUNT(*) FROM messages WHERE id = ?"), idBatchless,
 	).Scan(&count)
 	require.NoError(err, "query batchless row after delete")
@@ -236,13 +345,13 @@ func TestDeleteDedupedBatch_ThenUndoNoOps(t *testing.T) {
 	idKeep := newRFC822Message(t, f, "keep", "rfc822-undo-noop")
 	idDrop := newRFC822Message(t, f, "drop", "rfc822-undo-noop")
 
-	_, err := f.Store.MergeDuplicates(idKeep, []int64{idDrop}, "batch-noop")
+	_, err := f.Store.MergeDuplicates(t.Context(), idKeep, []int64{idDrop}, "batch-noop")
 	require.NoError(err, "MergeDuplicates")
 
 	_, err = f.Store.DeleteDedupedBatch("batch-noop")
 	require.NoError(err, "DeleteDedupedBatch")
 
-	restored, err := f.Store.UndoDedup("batch-noop")
+	restored, err := f.Store.UndoDedup(t.Context(), "batch-noop")
 	require.NoError(err, "UndoDedup after delete")
 	assert.Equal(t, int64(0), restored, "UndoDedup after delete restored")
 }

@@ -1,13 +1,12 @@
 import { groupSettings, type SettingGroupState, type SettingState } from './catalog';
 
-/** Settings categories in navigation order. */
+/** Settings categories in navigation order; IDs are stable URL keys. */
 export const RAIL = [
   { id: 'overview', label: 'Overview' },
-  { id: 'server', label: 'Server' },
-  { id: 'search', label: 'Search & AI' },
-  { id: 'enrichment', label: 'People lookups' },
+  { id: 'browser', label: 'Appearance' },
+  { id: 'search', label: 'Search by meaning' },
   { id: 'people_catalog', label: 'People' },
-  { id: 'tasks', label: 'Tasks' },
+  { id: 'tasks', label: 'Connections' },
   { id: 'carddav', label: 'Contacts' },
   { id: 'sources', label: 'Sources' },
   { id: 'advanced', label: 'Advanced' },
@@ -25,11 +24,7 @@ export interface Block {
 
 /** The settings each category shows up front. Everything else it owns lands in Advanced. */
 export const BLOCKS: Readonly<Partial<Record<CategoryID, readonly Block[]>>> = {
-  server: [
-    { rows: ['server.daemon_auto_start', 'server.daemon_idle_timeout', 'server.daemon_auto_restart'] },
-    { title: 'Logs', rows: ['log.enabled', 'log.level'] },
-  ],
-
+  browser: [{ rows: [['web.theme', 'web.density'], 'web.default_search_mode'] }],
   search: [
     { rows: ['vector.enabled'] },
     {
@@ -54,13 +49,14 @@ export const BLOCKS: Readonly<Partial<Record<CategoryID, readonly Block[]>>> = {
       ],
     },
   ],
-  enrichment: [{ rows: ['people.enrichment.enabled', 'people.enrichment.schedule'] }],
+  people_catalog: [{ title: 'People lookups', rows: ['people.enrichment.enabled', 'people.enrichment.schedule'] }],
   tasks: [
     {
       title: 'Kata',
       rows: [
         'integrations.kata.enabled',
         ['integrations.kata.endpoint', 'integrations.kata.default_project'],
+        'integrations.kata.trust_private_network',
         'integrations.kata.api_key',
       ],
     },
@@ -73,7 +69,12 @@ export const BLOCKS: Readonly<Partial<Record<CategoryID, readonly Block[]>>> = {
       ],
     },
   ],
-  advanced: [{ title: 'Archive', rows: ['activity.timezone', 'activity.schedule'] }, { title: 'Appearance', rows: [['web.theme', 'web.density'], 'web.default_search_mode'] }],
+  advanced: [
+    { title: 'Server', rows: ['server.daemon_auto_start', 'server.daemon_idle_timeout', 'server.daemon_auto_restart'] },
+    { title: 'Logs', rows: ['log.enabled', 'log.level'] },
+    { title: 'Archive', rows: ['activity.timezone', 'activity.schedule'] },
+    { title: 'Deletion', rows: ['deletion.remote_enabled'] },
+  ],
 };
 
 /** Labels that say what a setting does in words a user knows. Other labels come from the daemon. */
@@ -100,6 +101,7 @@ export const LABELS: Readonly<Record<string, string>> = {
   'people.enrichment.schedule': 'Schedule',
   'integrations.kata.enabled': 'Kata tasks and agendas',
   'integrations.kata.endpoint': 'Address',
+  'integrations.kata.trust_private_network': 'Trust private network',
   'integrations.kata.default_project': 'Project',
   'integrations.kata.api_key': 'API key',
   'integrations.tasks.enabled': 'Link messages to tasks',
@@ -107,12 +109,18 @@ export const LABELS: Readonly<Record<string, string>> = {
   'integrations.tasks.default_project': 'Project',
   'integrations.tasks.api_key': 'API key',
   'web.default_search_mode': 'Search opens in',
+  'telegram.chats': 'Telegram chats',
 };
 
 /** Value names shown for options that would otherwise read as raw codes. */
 export const OPTION_LABELS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   'server.daemon_auto_restart': { newer: 'On a new version', never: 'Never', always: 'Always' },
   'web.default_search_mode': { full_text: 'Exact words', hybrid: 'Best match' },
+};
+
+/** Settings edited by another setting's control, mapped to that setting. */
+export const EDITED_WITH: Readonly<Record<string, string>> = {
+  'telegram.exclude_chats': 'telegram.chats',
 };
 
 export const HIDDEN_OPTIONS: Readonly<Record<string, readonly string[]>> = {
@@ -125,7 +133,11 @@ export function categoryOf(setting: SettingState): CategoryID {
 }
 
 export function normalizeCategory(id: string, fallback: CategoryID = 'overview'): CategoryID {
-  const aliases: Record<string, CategoryID> = { browser: 'advanced', archive: 'advanced', integrations: 'tasks', attachments: 'sources', people: 'enrichment' };
+  // Daemon groups and the IDs of retired pages open the page that now holds them.
+  const aliases: Record<string, CategoryID> = {
+    server: 'advanced', archive: 'advanced', integrations: 'tasks',
+    attachments: 'sources', enrichment: 'people_catalog', people: 'people_catalog',
+  };
   return RAIL.some(category => category.id === id) ? id as CategoryID : Object.hasOwn(aliases, id) ? aliases[id]! : fallback;
 }
 
@@ -149,7 +161,7 @@ export function layoutCategory(id: CategoryID, settings: readonly SettingState[]
     // The Sources group's description only restates the category heading.
     return [
       group.id === 'sources' ? { rows } : { title: group.label, description: group.description, rows },
-      ...group.sections.map(section => ({ title: section.label, rows: section.settings.map(setting => setting.key) })),
+      ...group.sections.map(section => ({ title: section.label, description: section.description, rows: section.settings.map(setting => setting.key) })),
     ];
   }) : (BLOCKS[id] ?? []).map(block => ({
     ...block,

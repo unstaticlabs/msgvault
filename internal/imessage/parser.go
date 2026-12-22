@@ -2,9 +2,11 @@ package imessage
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math"
 	"strings"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"go.kenn.io/msgvault/internal/textimport"
@@ -15,6 +17,9 @@ import (
 // appleEpochOffset is the number of seconds between Unix epoch (1970-01-01)
 // and Apple/Core Data epoch (2001-01-01).
 const appleEpochOffset int64 = 978307200
+const appleNanosecondThreshold int64 = 1_000_000_000_000
+const appleMinSeconds int64 = -63_113_904_000
+const appleMaxSeconds int64 = 252_423_993_599
 
 // appleTimestampToTime converts an Apple epoch timestamp to time.Time.
 // macOS High Sierra+ stores dates as nanoseconds since Apple epoch;
@@ -27,13 +32,13 @@ func appleTimestampToTime(ts int64) time.Time {
 	// Values > 1e12 are nanoseconds (1e12 ns = ~16 minutes from epoch,
 	// while 1e12 seconds from epoch = year ~33700).
 	sec, nsec := ts, int64(0)
-	if ts > 1_000_000_000_000 || ts < -1_000_000_000_000 {
+	if ts > appleNanosecondThreshold || ts < -appleNanosecondThreshold {
 		sec = ts / 1_000_000_000
 		nsec = ts % 1_000_000_000
 	}
 	// Apple seconds for 0001-01-01 and 9999-12-31 23:59:59 UTC.
 	// Check before adding the epoch offset so invalid values cannot overflow.
-	if sec < -63_113_904_000 || sec > 252_423_993_599 {
+	if sec < appleMinSeconds || sec > appleMaxSeconds {
 		return time.Time{}
 	}
 	return time.Unix(sec+appleEpochOffset, nsec).UTC()
@@ -44,7 +49,7 @@ func appleTimestampToTime(ts int64) time.Time {
 func timeToAppleTimestamp(t time.Time, useNano bool) int64 {
 	appleSec := t.Unix() - appleEpochOffset
 	if useNano {
-		return appleSec*1_000_000_000 + int64(t.Nanosecond())
+		return t.Sub(time.Unix(appleEpochOffset, 0)).Nanoseconds()
 	}
 	return appleSec
 }
@@ -107,15 +112,18 @@ func extractAttributedBodyTextWithStatus(data []byte) (string, bool) {
 
 // extractStreamtypedText extracts text from NSArchiver streamtyped format.
 // The format embeds an NSString with the text content. We scan for the
-// NSString class marker, skip past the variable-length encoding prefix,
-// and extract the UTF-8 text that follows.
+// NSString class marker, read the byte length that follows it, and extract
+// exactly that many bytes as UTF-8 or BOM-marked UTF-16.
 //
-// After the marker (\x84\x01+), there is a length prefix:
-//   - Single-byte: bit 7 clear (0x00-0x7F), value is the text length
-//   - Multi-byte: bit 7 set, followed by length bytes and framing bytes
-//     (including 0x92 and other high bytes)
+// The length after the marker (\x84\x01+) uses typedstream integer encoding:
+//   - 0x00-0x7F: the byte itself is the length
+//   - 0x81: a 2-byte little-endian length follows
+//   - 0x82: a 4-byte little-endian length follows
+//   - 0x87: an 8-byte little-endian length follows
 //
-// The text content is always clean UTF-8 surrounded by binary framing.
+// Typedstream reserves 0x83 for floats. For imsgcrawl compatibility we also
+// accept it as an eight-byte length only here, after the NSString marker.
+// This form is unverified in producer data. Eight zero bytes mean empty text.
 func extractStreamtypedText(data []byte) (string, bool) {
 	marker := []byte("\x84\x01+")
 	idx := bytes.Index(data, marker)
@@ -127,79 +135,65 @@ func extractStreamtypedText(data []byte) (string, bool) {
 		return "", false
 	}
 
-	// Decode the length prefix.
-	//
-	// Format after the \x84\x01+ marker:
-	//   Single-byte: 0x00-0x7F = length, then text immediately follows.
-	//   Multi-byte:  0x81 <len_byte> [framing_bytes...] <text> 0x86
-	//     The 0x81 flag means "1 length byte follows". The length byte
-	//     can be any value (including printable ASCII). After the length
-	//     byte, skip remaining framing bytes (0x00, 0x92, etc.) until
-	//     valid text starts.
-	b := data[pos]
-	var textLen int
-	if b&0x80 == 0 {
-		// Single-byte length (0x00-0x7F)
-		textLen = int(b)
+	var textLen uint64
+	switch b := data[pos]; {
+	case b&0x80 == 0:
+		textLen = uint64(b)
 		pos++
-	} else {
-		// Multi-byte: 0x81 means 1 length byte follows
-		pos++ // skip the 0x81 flag
-		if pos >= len(data) {
-			return "", false
-		}
-		textLen = int(data[pos])
-		pos++ // skip the length byte
-		// Skip remaining framing bytes (nulls, high bytes) before text
-		for pos < len(data) {
-			fb := data[pos]
-			if fb == 0x00 || (fb >= 0x80 && fb <= 0xBF) {
-				pos++
-				continue
+	case b == 0x81 && len(data)-pos > 2:
+		textLen = uint64(binary.LittleEndian.Uint16(data[pos+1:]))
+		pos += 3
+	case b == 0x82 && len(data)-pos > 4:
+		textLen = uint64(binary.LittleEndian.Uint32(data[pos+1:]))
+		pos += 5
+	case (b == 0x87 || b == 0x83) && len(data)-pos > 8:
+		textLen = binary.LittleEndian.Uint64(data[pos+1:])
+		pos += 9
+	default:
+		return "", false
+	}
+
+	payload := data[pos:]
+	if textLen > uint64(len(payload)) {
+		return "", false
+	}
+	payload = payload[:textLen]
+	// Without a BOM, interpret the payload only as UTF-8. Never guess UTF-16.
+	if text, ok := bytes.CutPrefix(payload, []byte("\xff\xfe")); ok {
+		return decodeUTF16Text(text, binary.LittleEndian)
+	}
+	if text, ok := bytes.CutPrefix(payload, []byte("\xfe\xff")); ok {
+		return decodeUTF16Text(text, binary.BigEndian)
+	}
+	if !utf8.Valid(payload) {
+		return "", false
+	}
+	return string(payload), true
+}
+
+// decodeUTF16Text rejects the entire body on an odd byte count or unpaired surrogate.
+func decodeUTF16Text(data []byte, order binary.ByteOrder) (string, bool) {
+	if len(data)%2 != 0 {
+		return "", false
+	}
+	var text strings.Builder
+	for len(data) > 0 {
+		r := rune(order.Uint16(data))
+		data = data[2:]
+		if utf16.IsSurrogate(r) {
+			if len(data) == 0 {
+				return "", false
 			}
-			break
+			// Only a failed pair is an error. A literal U+FFFD is valid text.
+			r = utf16.DecodeRune(r, rune(order.Uint16(data)))
+			if r == utf8.RuneError {
+				return "", false
+			}
+			data = data[2:]
 		}
+		text.WriteRune(r)
 	}
-
-	if pos >= len(data) {
-		if textLen == 0 {
-			return "", true
-		}
-		return "", false
-	}
-
-	// Use the decoded length to extract exactly the right bytes
-	if textLen > 0 {
-		if textLen > len(data)-pos {
-			return "", false
-		}
-		end := pos + textLen
-		text := string(data[pos:end])
-		if !utf8.ValidString(text) {
-			return "", false
-		}
-		return text, true
-	}
-
-	// Fallback: extract until archiver control byte or end
-	end := pos
-	for end < len(data) {
-		ch := data[end]
-		if ch == 0x00 || ch == 0x86 {
-			break
-		}
-		end++
-	}
-
-	if end == pos {
-		return "", data[pos] == 0x86
-	}
-
-	text := string(data[pos:end])
-	if !utf8.ValidString(text) {
-		return "", false
-	}
-	return text, true
+	return text.String(), true
 }
 
 // extractKeyedArchiverText extracts text from NSKeyedArchiver binary plist.

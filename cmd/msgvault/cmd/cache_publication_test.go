@@ -14,6 +14,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/msgvault/internal/identityindex"
 	"go.kenn.io/msgvault/internal/query"
+	"go.kenn.io/msgvault/internal/store"
+	"go.kenn.io/msgvault/internal/testutil"
 )
 
 func TestCachePublicationCommitsDatasetsBeforeMarker(t *testing.T) {
@@ -47,6 +49,7 @@ func TestCachePublicationCommitsDatasetsBeforeMarker(t *testing.T) {
 	data, err := json.Marshal(state)
 	requirements.NoError(err)
 	requirements.NoError(publishCache(
+		t.Context(),
 		staging,
 		analyticsDir,
 		cachePublishPlanForMode(true),
@@ -89,7 +92,7 @@ func TestCachePublicationInterruptionLeavesOldMarkerAndDetectableDrift(t *testin
 	})
 	requirements.NoError(err)
 
-	err = publishCache(staging, analyticsDir, cachePublishPlanForMode(true), stateData)
+	err = publishCache(t.Context(), staging, analyticsDir, cachePublishPlanForMode(true), stateData)
 	requirements.ErrorIs(err, interrupted)
 	currentMarker, readErr := os.ReadFile(query.CacheStatePath(analyticsDir))
 	requirements.NoError(readErr)
@@ -122,11 +125,55 @@ func TestIncrementalPublicationPlanAppendsActivityAndReplacesCompactDatasets(t *
 		tableParticipantClusters,
 		identityindex.DatasetPeople,
 		identityindex.DatasetDomains,
+		identityindex.DatasetExploreGroupTotals,
+		identityindex.DatasetDomainMembers,
 		identityindex.DatasetRelationshipDaily,
+		identityindex.DatasetMeetingGroups,
 	} {
 		assertions.True(plan.Replace[dataset], dataset)
 		assertions.False(plan.Append[dataset], dataset)
 	}
+}
+
+func TestDerivedPublicationReplacesMeetingGroups(t *testing.T) {
+	assert.True(t, derivedCachePublishPlan(false, false, false, false, false).Replace[identityindex.DatasetMeetingGroups])
+}
+
+func TestDomainMembershipPublishedAfterCacheUpdates(t *testing.T) {
+	f := newUnsentCacheFixture(t)
+	dbPath, analyticsDir := f.dbPath, f.analytics
+	db := f.store.DB()
+	oldID, err := f.store.EnsureParticipant("old@old.example", "Old", "old.example")
+	require.NoError(t, err)
+	newID, err := f.store.EnsureParticipant("new@new.example", "New", "new.example")
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), `INSERT INTO conversation_participants (conversation_id, participant_id) VALUES (?, ?)`, f.conversationID, oldID)
+	require.NoError(t, err)
+	_, err = buildCache(t.Context(), dbPath, analyticsDir, true)
+	require.NoError(t, err)
+	count := func(domain string) int64 {
+		t.Helper()
+		engine, err := query.NewDuckDBEngine(t.Context(), analyticsDir, "", nil)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, engine.Close()) }()
+		result, err := engine.Explore(t.Context(), query.ExploreRequest{
+			Context: query.Context{Domains: []string{domain}},
+			Page:    query.PageSpec{Limit: 10},
+		})
+		require.NoError(t, err)
+		return result.TotalCount
+	}
+	assert.Equal(t, int64(2), count("old.example"))
+	assert.Zero(t, count("new.example"))
+
+	_, err = db.ExecContext(t.Context(), `DELETE FROM conversation_participants WHERE conversation_id = ? AND participant_id = ?`, f.conversationID, oldID)
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), `INSERT INTO conversation_participants (conversation_id, participant_id) VALUES (?, ?)`, f.conversationID, newID)
+	require.NoError(t, err)
+	_, err = refreshDerivedDatasetsOnly(t.Context(), dbPath, analyticsDir, true)
+	require.NoError(t, err)
+	assert.Zero(t, count("old.example"))
+	assert.Equal(t, int64(2), count("new.example"))
 }
 
 func TestCleanupStaleCacheStagingUsesBuilderPID(t *testing.T) {
@@ -204,10 +251,10 @@ func TestCacheLocksAllowReadersDuringStagingAndMaintenanceWhileExcludingBuilders
 	analyticsDir := filepath.Join(t.TempDir(), "analytics")
 	requirements.NoError(os.MkdirAll(analyticsDir, 0o755))
 
-	builderLock, err := acquireCacheBuildLock(context.Background(), analyticsDir)
+	builderLock, err := acquireCacheBuildLock(t.Context(), analyticsDir)
 	requirements.NoError(err, "acquire builder lock")
 
-	readCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	readCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	release, err := query.AcquireCacheReadLock(readCtx, analyticsDir)
 	requirements.NoError(err, "readers must not block while a build stages under the builder lock")
@@ -222,7 +269,7 @@ func TestCacheLocksAllowReadersDuringStagingAndMaintenanceWhileExcludingBuilders
 	})
 	requirements.NoError(err)
 	requirements.NoError(os.WriteFile(query.CacheStatePath(analyticsDir), state, 0o600))
-	unlockCache, err := lockCacheAndInvalidateSyncState(analyticsDir)
+	unlockCache, err := lockCacheAndInvalidateSyncState(testutil.NewSQLiteTestStore(t), analyticsDir)
 	requirements.NoError(err, "destructive maintenance locks")
 	defer func() { requirements.NoError(unlockCache()) }()
 	release, err = query.AcquireCacheReadLock(readCtx, analyticsDir)
@@ -234,4 +281,44 @@ func TestCacheLocksAllowReadersDuringStagingAndMaintenanceWhileExcludingBuilders
 	defer cancelBlocked()
 	_, err = acquireCacheBuildLock(blockedCtx, analyticsDir)
 	requirements.ErrorIs(err, context.DeadlineExceeded, "other builders stay excluded")
+}
+
+// A build canceled while a policy change holds the room-policy fence must stop
+// waiting and leave the committed cache as it was.
+func TestCachePublicationHonorsCancellationWhileWaitingForPolicyFence(t *testing.T) {
+	requirements := require.New(t)
+	assertions := assert.New(t)
+	dbPath := filepath.Join(t.TempDir(), "archive.db")
+	st := testutil.NewSQLiteTestStoreAt(t, dbPath)
+	release, err := st.AcquireSQLiteConversationPolicyFence(t.Context(), store.ConversationPolicyExclusive)
+	requirements.NoError(err)
+	t.Cleanup(release)
+
+	analyticsDir := filepath.Join(t.TempDir(), "analytics")
+	writePublicationTree(t, analyticsDir, "old.parquet")
+	writeCommittedPublicationFixtureState(t, analyticsDir, 1)
+	oldMarker, err := os.ReadFile(query.CacheStatePath(analyticsDir))
+	requirements.NoError(err)
+	staging, err := newCacheStaging(analyticsDir)
+	requirements.NoError(err)
+	t.Cleanup(func() { _ = staging.cleanup() })
+	staging.policyDBPath = dbPath
+	writePublicationTree(t, staging.root, "new.parquet")
+	stateData, err := json.Marshal(query.CacheSyncState{LastMessageID: 2, SchemaVersion: query.CacheSchemaVersion})
+	requirements.NoError(err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- publishCache(ctx, staging, analyticsDir, cachePublishPlanForMode(true), stateData) }()
+	cancel()
+	select {
+	case err := <-done:
+		requirements.ErrorIs(err, context.Canceled)
+	case <-time.After(30 * time.Second):
+		requirements.FailNow("publication kept waiting for the policy fence after cancellation")
+	}
+	currentMarker, err := os.ReadFile(query.CacheStatePath(analyticsDir))
+	requirements.NoError(err)
+	assertions.Equal(oldMarker, currentMarker)
+	assertions.Equal(query.CacheReady, mustInspectCacheReadiness(t, analyticsDir))
 }

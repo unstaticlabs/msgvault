@@ -4,29 +4,34 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 
+	"go.kenn.io/msgvault/internal/identityindex"
 	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/store"
 )
 
 type relatedChangeKinds struct {
-	recipients  bool
-	labels      bool
-	attachments bool
-	other       bool
+	mailboxState bool
+	recipients   bool
+	labels       bool
+	attachments  bool
+	// records marks body edits that can change the message_records projection.
+	records bool
+	other   bool
 }
 
-func inspectRelatedChangeKinds(snapshot *cacheSourceSnapshot, after, through, lastMessageID int64) (relatedChangeKinds, error) {
+func inspectRelatedChangeKinds(ctx context.Context, snapshot *cacheSourceSnapshot, after, through, lastMessageID int64) (relatedChangeKinds, error) {
 	var kinds relatedChangeKinds
-	err := snapshot.QueryRow(`SELECT
+	err := snapshot.QueryRowContext(ctx, `SELECT
 		count(*) FILTER (WHERE dataset = 'message_recipients') > 0,
 		count(*) FILTER (WHERE dataset IN ('message_labels', 'labels')) > 0,
 		count(*) FILTER (WHERE dataset = 'attachments') > 0,
+		count(*) FILTER (WHERE dataset IN ('mailbox_state', 'message_labels')) > 0,
+		count(*) FILTER (WHERE dataset = 'message_records') > 0,
 		count(*) FILTER (WHERE dataset NOT IN
-			('message_recipients', 'message_labels', 'labels', 'attachments')) > 0
+			('message_recipients', 'message_labels', 'labels', 'attachments', 'mailbox_state', 'message_records')) > 0
 		FROM cache_related_change_journal WHERE seq > ? AND seq <= ? AND message_id <= ?`,
-		after, through, lastMessageID).Scan(&kinds.recipients, &kinds.labels, &kinds.attachments, &kinds.other)
+		after, through, lastMessageID).Scan(&kinds.recipients, &kinds.labels, &kinds.attachments, &kinds.mailboxState, &kinds.records, &kinds.other)
 	if err != nil {
 		return relatedChangeKinds{}, fmt.Errorf("inspect related change kinds: %w", err)
 	}
@@ -35,11 +40,11 @@ func inspectRelatedChangeKinds(snapshot *cacheSourceSnapshot, after, through, la
 
 func refreshRelatedCacheStats(ctx context.Context, db sqlRunner, state *query.CacheSyncState, kinds relatedChangeKinds) error {
 	if kinds.recipients {
-		statement := `SELECT count(DISTINCT p.email_address), count(DISTINCT p.domain)
+		statement := `SELECT count(DISTINCT ` + identityindex.SenderAddressExpr("mr", "p") + `), count(DISTINCT ` + identityindex.SenderDomainExpr("mr", "p") + `)
 			FROM sqlite_db.message_recipients mr
 			JOIN sqlite_db.messages m ON m.id = mr.message_id
 			JOIN sqlite_db.participants p ON p.id = mr.participant_id
-			WHERE mr.recipient_type = 'from' AND m.id <= ? AND ` + exportableMessageWhere("m")
+			WHERE mr.recipient_type = 'from' AND m.id <= ? AND ` + exportableMessageWhere("m") + " AND " + cacheFullMessageWhere("m")
 		if err := db.QueryRowContext(ctx, statement, state.LastMessageID).
 			Scan(&state.Stats.UniqueSenders, &state.Stats.UniqueDomains); err != nil {
 			return fmt.Errorf("refresh related sender statistics: %w", err)
@@ -48,7 +53,7 @@ func refreshRelatedCacheStats(ctx context.Context, db sqlRunner, state *query.Ca
 	if kinds.attachments {
 		statement := `SELECT coalesce(sum(try_cast(a.size AS BIGINT)), 0)
 			FROM sqlite_db.attachments a JOIN sqlite_db.messages m ON m.id = a.message_id
-			WHERE m.id <= ? AND ` + exportableMessageWhere("m")
+			WHERE m.id <= ? AND ` + exportableMessageWhere("m") + " AND " + cacheFullMessageWhere("m")
 		if err := db.QueryRowContext(ctx, statement, state.LastMessageID).
 			Scan(&state.Stats.AttachmentSizeBytes); err != nil {
 			return fmt.Errorf("refresh related attachment statistics: %w", err)
@@ -60,21 +65,21 @@ func refreshRelatedCacheStats(ctx context.Context, db sqlRunner, state *query.Ca
 // The marker is published before pruning. A failed publication keeps all
 // journal entries available for replay; a failed prune only leaves redundant
 // entries, since sqlite_sequence preserves the acknowledged high watermark.
-func pruneAcknowledgedRelatedChanges(dbPath string, relatedSeq, derivedRevision int64) error {
-	st, err := store.Open(dbPath)
+func pruneAcknowledgedRelatedChanges(ctx context.Context, dbPath string, relatedSeq, derivedRevision int64) error {
+	st, err := store.OpenContext(ctx, dbPath)
 	if err != nil {
 		return fmt.Errorf("open store to prune related changes: %w", err)
 	}
 	defer func() { _ = st.Close() }()
-	tx, err := st.DB().Begin()
+	tx, err := st.DB().BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin related-change prune: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(`DELETE FROM cache_related_change_journal WHERE seq <= ?`, relatedSeq); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM cache_related_change_journal WHERE seq <= ?`, relatedSeq); err != nil {
 		return fmt.Errorf("prune related changes: %w", err)
 	}
-	if _, err := tx.Exec(`DELETE FROM cache_related_revision_journal WHERE revision <= ?`, derivedRevision); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM cache_related_revision_journal WHERE revision <= ?`, derivedRevision); err != nil {
 		return fmt.Errorf("prune related revisions: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -83,13 +88,14 @@ func pruneAcknowledgedRelatedChanges(dbPath string, relatedSeq, derivedRevision 
 	return nil
 }
 
-func warnRelatedChangePrune(dbPath string, relatedSeq, derivedRevision int64) {
-	if err := pruneAcknowledgedRelatedChanges(dbPath, relatedSeq, derivedRevision); err != nil {
+func warnRelatedChangePrune(ctx context.Context, dbPath string, relatedSeq, derivedRevision int64) {
+	if err := pruneAcknowledgedRelatedChanges(ctx, dbPath, relatedSeq, derivedRevision); err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: %v\n", err)
 	}
 }
 
-func inspectRelatedSnapshotColumns(snapshot *cacheSourceSnapshot) error {
+func inspectRelatedSnapshotColumns(ctx context.Context, snapshot *cacheSourceSnapshot) error {
+	var hasProviderObservations, hasIMAPFolderState, hasIMAPMemberships, hasSourceMergeArchiveOnlyMessages bool
 	for _, column := range []struct {
 		table   string
 		name    string
@@ -98,21 +104,28 @@ func inspectRelatedSnapshotColumns(snapshot *cacheSourceSnapshot) error {
 		{"message_recipients", "email_address", &snapshot.hasRecipientEnvelope},
 		{"attachments", "mime_type", &snapshot.hasAttachmentMIME},
 		{"attachments", "attachment_metadata", &snapshot.hasAttachmentMetadata},
+		{"provider_mailbox_observations", "message_id", &hasProviderObservations},
+		{"imap_folder_state", "mailbox", &hasIMAPFolderState},
+		{"imap_message_memberships", "message_id", &hasIMAPMemberships},
+		{"source_merge_archive_only_messages", "message_id", &hasSourceMergeArchiveOnlyMessages},
 	} {
 		var count int
 		statement := fmt.Sprintf("SELECT COUNT(*) FROM pragma_table_info('%s') WHERE name = '%s'",
 			column.table, column.name)
-		if err := snapshot.QueryRow(statement).Scan(&count); err != nil {
+		if err := snapshot.QueryRowContext(ctx, statement).Scan(&count); err != nil {
 			return fmt.Errorf("inspect %s.%s for related repair: %w", column.table, column.name, err)
 		}
 		*column.present = count > 0
 	}
+	snapshot.hasMailboxObservations = hasProviderObservations && hasIMAPFolderState &&
+		hasIMAPMemberships && hasSourceMergeArchiveOnlyMessages
 	return nil
 }
 
 // datasets lists replacements needed for edits to already-cached messages.
 func (k relatedChangeKinds) datasets() map[string]bool {
 	return map[string]bool{
+		"mailbox_state":      k.mailboxState,
 		"message_recipients": k.recipients,
 		tableLabels:          k.labels,
 		"message_labels":     k.labels,
@@ -125,7 +138,7 @@ func (k relatedChangeKinds) datasets() map[string]bool {
 // watermark for an append. Label definitions are always replaced.
 func exportRelatedDatasets(
 	ctx context.Context, db sqlRunner, snapshot *cacheSourceSnapshot,
-	lastMessageID int64, stagingRoot string, afterMessageIDs map[string]int64,
+	lastMessageID int64, export cacheExport, afterMessageIDs map[string]int64,
 ) error {
 	parents, children := make(map[string]string), make(map[string]string)
 	for _, dataset := range []string{"message_recipients", "message_labels", tableAttachments} {
@@ -133,11 +146,11 @@ func exportRelatedDatasets(
 		if !ok {
 			continue
 		}
-		parent, err := snapshot.messageSliceRelation("messages", "id", after, lastMessageID)
+		parent, err := snapshot.messageSliceRelation(ctx, "messages", "id", after, lastMessageID)
 		if err != nil {
 			return err
 		}
-		children[dataset], err = snapshot.messageSliceRelation(dataset, "message_id", after, lastMessageID)
+		children[dataset], err = snapshot.messageSliceRelation(ctx, dataset, "message_id", after, lastMessageID)
 		if err != nil {
 			return err
 		}
@@ -168,13 +181,14 @@ func exportRelatedDatasets(
 		dataset   string
 		selectSQL string
 	}{
-		{tableLabels, `SELECT id, COALESCE(` + snapshot.textSQL("name") + `, '') AS name, ` + snapshot.providerLabelProjectionSQL() + `
+		{"mailbox_state", snapshot.mailboxStateExportSQL(afterMessageIDs["mailbox_state"], lastMessageID)},
+		{tableLabels, `SELECT id, COALESCE(` + snapshot.textSQL("name") + `, '') AS name
 			FROM sqlite_db.labels`},
 		{"message_recipients", fmt.Sprintf(`SELECT mr.message_id, mr.participant_id,
 			%[3]s AS recipient_type,
 			COALESCE(%[4]s, '') AS display_name,
 			CASE WHEN %[5]s THEN %[1]s ELSE %[6]s END AS email_address,
-			%[1]s AS envelope_address
+			%[1]s AS envelope_address, mr.is_relayed AS is_relayed
 			FROM %[7]s mr
 			LEFT JOIN sqlite_db.participants p ON p.id = mr.participant_id
 			WHERE mr.message_id > %[8]d AND TRY_CAST(mr.message_id AS BIGINT) IN (%[2]s)`, envelope, parents["message_recipients"], snapshot.identityExportSQL("mr.recipient_type"), snapshot.textSQL("mr.display_name"), presence, participant, children["message_recipients"], afterMessageIDs["message_recipients"])},
@@ -189,20 +203,9 @@ func exportRelatedDatasets(
 		if _, ok := afterMessageIDs[item.dataset]; !ok {
 			continue
 		}
-		if err := copyParquet(ctx, db, filepath.Join(stagingRoot, item.dataset), "data.parquet", item.selectSQL); err != nil {
+		if err := export.dataset(ctx, db, item.dataset, "data.parquet", item.selectSQL); err != nil {
 			return fmt.Errorf("export related dataset %s: %w", item.dataset, query.HintRepairEncoding(err))
 		}
 	}
 	return nil
-}
-
-func (s *cacheSourceSnapshot) providerLabelProjectionSQL() string {
-	columns := "NULL::BIGINT AS source_id,NULL::VARCHAR AS source_label_id,NULL::VARCHAR AS label_type"
-	if s.hasProviderLabels {
-		columns = "source_id,source_label_id,label_type"
-	}
-	if s.hasLabelRole {
-		return columns + ",system_role"
-	}
-	return columns + ",NULL::VARCHAR AS system_role"
 }

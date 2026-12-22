@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"strconv"
+	"strings"
 	"time"
 
 	"go.kenn.io/msgvault/internal/attachmentpolicy"
@@ -95,6 +97,58 @@ func (m *ChatMessage) callRecording() (url, name string, ok bool) {
 	return d.CallRecordingURL, d.CallRecordingDisplayName, true
 }
 
+// callEndedDetail is the callEndedEventMessageDetail payload.
+type callEndedDetail struct {
+	CallID           string       `json:"callId"`
+	CallDuration     string       `json:"callDuration"`
+	Initiator        *IdentitySet `json:"initiator"`
+	CallParticipants []struct {
+		Participant *IdentitySet `json:"participant"`
+	} `json:"callParticipants"`
+}
+
+// callEnded returns the call details when this message's eventDetail is a
+// callEndedEventMessageDetail. ok is false otherwise.
+func (m *ChatMessage) callEnded() (detail callEndedDetail, ok bool) {
+	var probe struct {
+		ODataType string `json:"@odata.type"`
+	}
+	if len(m.EventDetail) == 0 || json.Unmarshal(m.EventDetail, &probe) != nil ||
+		probe.ODataType != "#microsoft.graph.callEndedEventMessageDetail" {
+		return detail, false
+	}
+	return detail, json.Unmarshal(m.EventDetail, &detail) == nil
+}
+
+// isoDurationSeconds converts an ISO 8601 duration such as PT1M10.5S or
+// P1DT2H to seconds. ok is false when it does not parse.
+func isoDurationSeconds(iso string) (float64, bool) {
+	rest, ok := strings.CutPrefix(iso, "P")
+	if !ok {
+		return 0, false
+	}
+	days, clock, _ := strings.Cut(rest, "T")
+	var d time.Duration
+	if days != "" {
+		n, err := strconv.Atoi(strings.TrimSuffix(days, "D"))
+		if err != nil || !strings.HasSuffix(days, "D") || n < 0 {
+			return 0, false
+		}
+		d = time.Duration(n) * 24 * time.Hour
+	}
+	if clock != "" {
+		c, err := time.ParseDuration(strings.ToLower(clock))
+		if err != nil || c < 0 {
+			return 0, false
+		}
+		d += c
+	}
+	if days == "" && clock == "" {
+		return 0, false
+	}
+	return d.Seconds(), true
+}
+
 type MessageBody struct {
 	ContentType string `json:"contentType"` // html | text
 	Content     string `json:"content"`
@@ -115,7 +169,10 @@ type Attachment struct {
 	ID          string `json:"id"`
 	ContentType string `json:"contentType"` // "reference" => shared file link
 	ContentURL  string `json:"contentUrl"`
-	Name        string `json:"name"`
+	// Content is the inline payload, such as an Adaptive Card's JSON. Graph
+	// sends it as a JSON-encoded string.
+	Content jsontext.Value `json:"content,omitzero"`
+	Name    string         `json:"name"`
 }
 
 type Mention struct {

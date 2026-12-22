@@ -25,10 +25,19 @@ import (
 // buffered channel because scheduleAccountIdentityCacheRebuild runs them on
 // a background goroutine.
 type stubIdentityRebuildStore struct {
-	*store.Store
+	cliIdentityDiscoveryStoreBackend
 
+	Store        *store.Store
 	refreshCalls int
 	buildCh      chan bool // receives each build's fullRebuild argument
+}
+
+func newStubIdentityRebuildStore(st *store.Store, buildCh chan bool) *stubIdentityRebuildStore {
+	return &stubIdentityRebuildStore{
+		cliIdentityDiscoveryStoreBackend: st,
+		Store:                            st,
+		buildCh:                          buildCh,
+	}
 }
 
 func (s *stubIdentityRebuildStore) RefreshIdentityDatasets(_ context.Context) (int64, error) {
@@ -49,7 +58,7 @@ func (s *stubIdentityRebuildStore) BuildCLICache(
 func newIdentityRebuildTestServer(t *testing.T) (*Server, *stubIdentityRebuildStore, int64) {
 	t.Helper()
 	st := testutil.NewTestStore(t)
-	wrapped := &stubIdentityRebuildStore{Store: st, buildCh: make(chan bool, 4)}
+	wrapped := newStubIdentityRebuildStore(st, make(chan bool, 4))
 	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, wrapped, nil, testLogger())
 	alice, err := st.GetOrCreateSource("gmail", "alice@example.com")
 	require.NoError(t, err, "GetOrCreateSource alice")
@@ -59,7 +68,7 @@ func newIdentityRebuildTestServer(t *testing.T) (*Server, *stubIdentityRebuildSt
 
 func doCLIIdentityRequest(t *testing.T, srv *Server, method, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest(method, "/api/v1/cli/identities", strings.NewReader(body))
+	req := httptest.NewRequestWithContext(t.Context(), method, "/api/v1/cli/identities", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	srv.Router().ServeHTTP(w, req)
@@ -175,4 +184,35 @@ func TestRemoveCLIIdentity_SchedulesCacheRebuild(t *testing.T) {
 		"a deletion skips the synchronous refresh; the background build repairs everything")
 	assert.False(requireCacheBuild(t, wrapped),
 		"the build's own staleness recheck upgrades to a full rebuild via account-identity drift")
+}
+
+type personCreateCLICacheStore struct {
+	*mockStore
+
+	refreshCh chan struct{}
+}
+
+func (s *personCreateCLICacheStore) RefreshIdentityDatasets(context.Context) (int64, error) {
+	s.refreshCh <- struct{}{}
+	return 1, nil
+}
+
+func TestCLIGitHubPersonCreateRefreshesIdentityCache(t *testing.T) {
+	st := &personCreateCLICacheStore{
+		mockStore: &mockStore{runFunc: func(_ context.Context, _ CLIRunRequest, _ func(CLIRunEvent) error) error { return nil }},
+		refreshCh: make(chan struct{}, 1),
+	}
+	srv := NewServer(&config.Config{Server: config.ServerConfig{APIPort: 8080}}, st, nil, testLogger())
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/cli/run", strings.NewReader(`{"args":["person","create","--github=octo-cat"]}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	refreshed := false
+	select {
+	case <-st.refreshCh:
+		refreshed = true
+	default:
+	}
+	assert.True(t, refreshed, "person creation did not refresh identity cache")
 }

@@ -13,15 +13,18 @@
     "generate": "bun scripts/generate-api-client.mjs",
     "test": "vitest run",
     "test:browser": "playwright test --project=browser --project=virtualizer",
+    "bench:messages": "MSGVAULT_BENCH_MESSAGES=1 playwright test --project=virtualizer --no-deps --grep @messages-scale",
     "test:e2e": "playwright test --project=e2e"
   },
   "dependencies": {
-    "@kenn-io/kit-ui": "https://github.com/kenn-io/kit-ui/archive/3cfdc3ee492fab56911effb1bcda66efa960ad59.tar.gz",
+    "@kenn-io/kit-ui": "github:kenn-io/kit-ui#abd05cef20ac2169ad3b3442ad3e1b4c0136db2a",
     "@lucide/svelte": "1.26.0",
     "@tanstack/svelte-virtual": "3.13.32",
     "@videojs/html": "10.1.0",
-    "dompurify": "3.4.17",
+    "dompurify": "3.5.1",
+    "linkify-it": "5.0.2",
     "marked": "18.0.7",
+    "papaparse": "5.7.0",
     "pdfjs-dist": "5.4.296",
     "shiki": "4.3.1"
   },
@@ -32,16 +35,18 @@
     "@sveltejs/vite-plugin-svelte": "7.1.2",
     "@testing-library/svelte": "5.4.2",
     "@tsconfig/svelte": "5.0.8",
+    "@types/linkify-it": "5.0.0",
     "@types/node": "24.10.1",
+    "@types/papaparse": "5.5.2",
     "es-module-lexer": "2.3.1",
     "jsdom": "29.1.1",
     "orval": "8.26.0",
     "postcss": "8.5.23",
     "prettier": "3.6.2",
-    "svelte": "5.56.1",
+    "svelte": "5.57.3",
     "svelte-check": "4.6.0",
     "typescript": "5.9.3",
-    "vite": "8.1.6",
-    "vitest": "4.1.11"
+    "vite": "8.1.7",
+    "vitest": "4.1.12"
   }
 }

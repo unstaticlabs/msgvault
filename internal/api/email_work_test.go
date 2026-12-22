@@ -26,13 +26,13 @@ func TestEmailWorkHTTPRowsMembersAndSavedVocabulary(t *testing.T) {
 	defer func() { requirements.NoError(db.Close()) }()
 	writeDataset := func(name, selection string) {
 		path := strings.ReplaceAll(filepath.ToSlash(filepath.Join(root, name, name+".parquet")), "'", "''")
-		_, err := db.Exec(fmt.Sprintf("COPY (%s) TO '%s' (FORMAT PARQUET)", selection, path))
+		_, err := db.ExecContext(t.Context(), fmt.Sprintf("COPY (%s) TO '%s' (FORMAT PARQUET)", selection, path))
 		requirements.NoError(err)
 	}
 	headers := []string{"Message-ID: <original@example.test>\r\n\r\n[QA]", "Message-ID: <reply@example.test>\r\nIn-Reply-To: <original@example.test>\r\n\r\n[QA]"}
 	var facts []string
 	for i, raw := range headers {
-		encoded, err := json.Marshal(mime.ExtractEmailLinkage([]byte(raw)))
+		encoded, err := json.Marshal(mime.ExtractEmailWorkLinkage([]byte(raw)))
 		requirements.NoError(err)
 		facts = append(facts, fmt.Sprintf("(%d::BIGINT,1::INTEGER,'complete','%s')", i+1, strings.ReplaceAll(string(encoded), "'", "''")))
 	}
@@ -40,7 +40,7 @@ func TestEmailWorkHTTPRowsMembersAndSavedVocabulary(t *testing.T) {
 	writeDataset(query.DatasetEmailWorkSeeds, "SELECT * FROM (VALUES (1::BIGINT,'qa-root',1::BIGINT,1::BIGINT),(2::BIGINT,'qa-reply',2::BIGINT,2::BIGINT)) f(ordinal,uid,anchor_message_id,live_message_id)")
 	writeDataset(query.DatasetEmailWorkIdentities, "SELECT 1::BIGINT AS source_id,'archive-a@example.com' AS address")
 	writeDataset(query.DatasetEmailWorkDelivery, "SELECT * FROM (VALUES (1::BIGINT,1::BIGINT,NULL::VARCHAR,false,false,true),(2::BIGINT,1::BIGINT,NULL::VARCHAR,true,false,true)) f(message_id,source_id,provider_thread_id,native_sent,native_draft,provider_complete)")
-	writeDataset("message_recipients", "SELECT * FROM (VALUES (1::BIGINT,1::BIGINT,'from','[QA]','alice@example.com','alice@example.com'),(1::BIGINT,2::BIGINT,'to','[QA]','archive-a@example.com','archive-a@example.com'),(2::BIGINT,1::BIGINT,'from','[QA]','archive-a@example.com','archive-a@example.com'),(2::BIGINT,2::BIGINT,'to','[QA]','delegate@example.test','delegate@example.test')) f(message_id,participant_id,recipient_type,display_name,email_address,envelope_address)")
+	writeDataset("message_recipients", "SELECT *, false AS is_relayed FROM (VALUES (1::BIGINT,1::BIGINT,'from','[QA]','alice@example.com','alice@example.com'),(1::BIGINT,2::BIGINT,'to','[QA]','archive-a@example.com','archive-a@example.com'),(2::BIGINT,1::BIGINT,'from','[QA]','archive-a@example.com','archive-a@example.com'),(2::BIGINT,2::BIGINT,'to','[QA]','delegate@example.test','delegate@example.test')) f(message_id,participant_id,recipient_type,display_name,email_address,envelope_address)")
 	state, err := query.ReadCacheSyncState(root)
 	requirements.NoError(err)
 	state.DatasetFingerprint, err = query.CacheDatasetFingerprint(root)
