@@ -110,6 +110,7 @@ func newArchiveDaemon(t *testing.T, initialTags ...[]string) (*store.Store, *sto
 	id, err := st.PersistMessageContext(t.Context(), &store.MessagePersistData{Message: &store.Message{SourceID: source.ID, ConversationID: conv, SourceMessageID: "gmail-archive", MessageType: "email", SenderID: sql.NullInt64{Int64: sender, Valid: true}}, Recipients: []store.RecipientSet{{Type: "from", ParticipantIDs: []int64{sender}, EmailAddresses: []string{"codes@example.test"}, DisplayNames: []string{"Code Sender"}}}})
 	require.NoError(t, err)
 	cfg := &config.Config{HomeDir: t.TempDir(), Server: config.ServerConfig{APIKey: "owner", AgentAccess: true}, OAuth: config.OAuthConfig{ServiceAccountKey: "synthetic-service-account"}}
+	cfg.InboxArchive.RemoteEnabled = true // provider mailbox changes need the daemon opt-in
 	cfg.Data.DataDir = cfg.HomeDir
 	cfg.OAuth.ClientSecrets = filepath.Join(cfg.HomeDir, "no-credentials.json")
 	provider := newArchiveProviderFixture(t, initialTags...)

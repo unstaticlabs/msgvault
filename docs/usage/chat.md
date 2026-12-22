@@ -297,7 +297,9 @@ owner access or a source-wide grant without incoming sender restrictions;
 results include `chat_id`. Other providers return `archive_unsupported`.
 
 Delegated sessions list `archive_message` when the grant includes
-`message.archive`; the daemon checks the message's source.
+`message.archive`, which stands in for the server flag; the daemon still checks
+the message's source and refuses unless its own `[inbox_archive] remote_enabled`
+is set.
 Owners can restrict incoming senders with
 [`--incoming-sender`](../cli-reference.md#restrict-incoming-senders).
 The restriction also applies to reads and reply parents. HTTP sessions also require
