@@ -284,9 +284,10 @@ body-only edits do not recompute it.
 `archive_message` changes your live mailbox at the provider, so it follows the
 same double opt-in as [`archive_from_inbox`](#archiving-your-inbox-via-mcp): start
 the MCP server with `--allow-mailbox-writes` and set `[inbox_archive]
-remote_enabled = true` in the daemon's `config.toml`. Without both, the tool is
-not listed and the daemon refuses the call, dry runs included. Only
-administrators are offered it; a member or viewer key never is.
+remote_enabled = true` in the daemon's `config.toml`. Without the flag the tool
+is not listed; without the daemon setting the daemon refuses every call, dry
+runs included. Only administrators are offered it; a member or viewer key never
+is.
 
 Use `archive_message` with `message_id` and `archived: true` to remove a Gmail
 message from its inbox. Set `archived: false` to restore it. Optional `dry_run`
@@ -296,10 +297,10 @@ archive or unarchive its entire chat. This needs
 owner access or a source-wide grant without incoming sender restrictions;
 results include `chat_id`. Other providers return `archive_unsupported`.
 
-Delegated sessions list `archive_message` only when the grant includes
-`message.archive` and the server also has `--allow-mailbox-writes` and the
-daemon's `[inbox_archive] remote_enabled = true`: a grant does not stand in for
-either. The daemon checks the message's source.
+Delegated MCP sessions are not offered `archive_message`, whatever the grant or
+server flags. An agent token that holds `message.archive` can still use the CLI
+or the API when the daemon has `[inbox_archive] remote_enabled = true`; the
+daemon checks the message's source.
 Owners can restrict incoming senders with
 [`--incoming-sender`](../cli-reference.md#restrict-incoming-senders).
 The restriction also applies to reads and reply parents. HTTP sessions also require
@@ -748,7 +749,7 @@ The MCP server exposes these tools to connected AI clients:
 | `aggregate` | Grouped statistics (top senders, recipients, domains, labels, mailing lists, or message volume by calendar year) | `group_by` (string: sender/recipient/domain/label/list/time), `limit` (int), `after` (string), `before` (string), `account` (string), `collection` (string) |
 | `query_sql` | Advanced read-only SQL over the published analytics cache. Returns rows and freshness metadata, or an accepted refresh job. | `sql` (string, required), `fresh` (bool, default false) |
 | `get_message_tags` | Read native Gmail labels, IMAP keywords, or Microsoft Graph categories. Read-only. | `message_id` (int, required), `mailbox` (string, IMAP only) |
-| `archive_message` | Set a Gmail message or its entire Beeper chat archive state. Administrators only; needs `--allow-mailbox-writes` and the daemon's `[inbox_archive] remote_enabled = true`; requires `message.archive` for delegated calls | `message_id` (int, required), `archived` (bool, required), `dry_run` (bool), `whole_chat` (bool, required true for Beeper; source-wide grants only) |
+| `archive_message` | Set a Gmail message or its entire Beeper chat archive state. Administrators only; needs `--allow-mailbox-writes` and the daemon's `[inbox_archive] remote_enabled = true`; not offered to delegated sessions | `message_id` (int, required), `archived` (bool, required), `dry_run` (bool), `whole_chat` (bool, required true for Beeper; source-wide grants only) |
 | `update_message_tags` | Add or remove native email tags through the daemon. Write-class. | `message_id` (int, required), `add` / `remove` (string arrays), `mailbox` (string, IMAP only), `dry_run` (bool) |
 | `list_saved_views` | List persistent reusable Saved Views and their complete definitions. Read-only. | — |
 | `get_saved_view` | Get one Saved View and its canonical definition and revision. Read-only. | `id` (int, required) |

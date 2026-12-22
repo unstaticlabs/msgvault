@@ -513,9 +513,10 @@ Unrelated labels and read/unread state are preserved.
 
 The owner has access. The daemon refuses every call, previews included, unless
 `[inbox_archive] remote_enabled = true` is set in its `config.toml`: this changes
-your live mailbox. Delegated calls also require `message.archive` on the message's
-source; a grant never replaces the daemon opt-in, and MCP `archive_message` also
-needs `--allow-mailbox-writes` for a delegated session. Gmail writes require `gmail.modify` or `mail.google.com`; reauthorize
+your live mailbox. Delegated CLI and API calls also require `message.archive` on
+the message's source; a grant never replaces the daemon opt-in. Delegated MCP
+sessions are not offered `archive_message`, whatever the grant or server flags.
+Gmail writes require `gmail.modify` or `mail.google.com`; reauthorize
 with `msgvault add-account <account> --force` if the daemon reports
 `insufficient_scope`. Providers other than Gmail and Beeper return `archive_unsupported`.
 See the [API contract](api-server.md#message-archiving) for readback and errors.
@@ -7772,8 +7773,9 @@ fails, it also reports `unverified` and the next owner search checks again. Each
 MCP attachment chunk is re-authorized on every call, including cached
 continuations.
 
-The delegated MCP catalog exposes read tools, `list_calendar_events`, and
-`archive_message` only when the grant holds their required permission. Draft
+The delegated MCP catalog exposes read tools and `list_calendar_events` only
+when the grant holds their required permission. It never offers
+`archive_message`, which changes the live mailbox. Draft
 and live Google Calendar control tools are listed by source family for every
 grant. The daemon checks each call against the token, and a denial names the
 permission the call needs.
