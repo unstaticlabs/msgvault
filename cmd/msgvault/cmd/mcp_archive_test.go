@@ -29,7 +29,10 @@ import (
 	"go.kenn.io/msgvault/internal/testutil"
 )
 
-func TestMCPDelegatedArchive(t *testing.T) {
+// A message.archive grant is not consent to change the live mailbox: delegated
+// sessions have no mailbox write, with or without --allow-mailbox-writes, and
+// the provider is never contacted.
+func TestMCPDelegatedArchiveGrantIsNotMailboxWriteConsent(t *testing.T) {
 	requirements := require.New(t)
 	_, source, allowed, _, serverURL, owner, provider := newArchiveDaemon(t)
 	grant, err := owner.IssueAgentToken(t.Context(), "code reader", []string{"message.archive"}, []int64{source.ID}, nil, nil, time.Time{})
@@ -39,13 +42,22 @@ func TestMCPDelegatedArchive(t *testing.T) {
 	t.Cleanup(func() { _ = client.Close() })
 	opts, err := delegatedMCPServeOptions(t.Context(), client)
 	requirements.NoError(err)
-	session, closeSession := archiveMCPSession(t, opts)
-	defer closeSession()
-	result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "archive_message", Arguments: map[string]any{"message_id": allowed, "archived": true}})
-	requirements.NoError(err)
-	requirements.False(result.IsError, "%v", result.Content)
-	assert.Contains(t, mcpDraftResultText(t, result), fmt.Sprintf(`"message_id":%d`, allowed))
-	assert.EqualValues(t, 1, provider.connects.Load())
+	for name, withFlag := range map[string]bool{"grant alone": false, "grant and flag": true} {
+		t.Run(name, func(t *testing.T) {
+			opts := opts
+			opts.AllowMailboxWrites = withFlag
+			session, closeSession := archiveMCPSession(t, opts)
+			defer closeSession()
+			listed, err := session.ListTools(t.Context(), nil)
+			require.NoError(t, err)
+			for _, tool := range listed.Tools {
+				assert.NotEqual(t, "archive_message", tool.Name)
+			}
+			_, err = session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "archive_message", Arguments: map[string]any{"message_id": allowed, "archived": true}})
+			require.Error(t, err)
+			assert.Zero(t, provider.connects.Load())
+		})
+	}
 }
 
 func archiveMCPSession(t *testing.T, opts mcpserver.ServeOptions) (*sdkmcp.ClientSession, func()) {
