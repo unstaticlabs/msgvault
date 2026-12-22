@@ -511,7 +511,9 @@ The daemon reads live Gmail labels, updates `INBOX` when needed, and saves the
 verified labels locally after a non-preview request.
 Unrelated labels and read/unread state are preserved.
 
-The owner has access. Delegated calls require `message.archive` on the message's
+The owner has access. The daemon refuses every call, previews included, unless
+`[inbox_archive] remote_enabled = true` is set in its `config.toml`: this changes
+your live mailbox. Delegated calls require `message.archive` on the message's
 source. Gmail writes require `gmail.modify` or `mail.google.com`; reauthorize
 with `msgvault add-account <account> --force` if the daemon reports
 `insufficient_scope`. Providers other than Gmail and Beeper return `archive_unsupported`.

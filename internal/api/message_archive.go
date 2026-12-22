@@ -64,6 +64,11 @@ func (s *Server) handleMessageArchive(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "archived must be true or false")
 		return
 	}
+	// The same daemon opt-in as the inbox archive: this reaches the provider.
+	if !s.inboxArchiveEnabled() {
+		writeInboxArchiveDisabled(w)
+		return
+	}
 	backend, ok := s.store.(MessageArchiveStore)
 	if !ok {
 		writeError(w, http.StatusServiceUnavailable, "archive_unavailable", "Provider archiving is unavailable")
