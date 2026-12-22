@@ -273,13 +273,35 @@ func (s *Server) requestAuthentication(r *http.Request) requestAuthentication {
 	return s.classifyAPIRequestDirect(r)
 }
 
+func hashedKeyPart(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:16])
+}
+
 // credentialRateLimitKey returns a stable per-credential bucket key for an
 // authenticated request. Unauthenticated requests, failed credentials, and
 // keyless mode return ("", false) so callers fall back to the client IP.
 func credentialRateLimitKey(auth requestAuthentication) (string, bool) {
 	switch auth.Mode {
 	case AuthModeAPIKey:
+		// Every named key and acting user spends its own budget, so one busy
+		// client cannot exhaust the others'.
+		if auth.Principal.Kind == authz.PrincipalUser && auth.Principal.Email != "" {
+			return "user:" + hashedKeyPart(strings.ToLower(auth.Principal.Email)), true
+		}
+		if auth.Principal.Name != "" {
+			return "key:" + hashedKeyPart(auth.Principal.Name), true
+		}
 		return "owner", true
+	case AuthModeToken:
+		// An access token is bound to one identity-provider account.
+		if auth.Principal.IdentitySubject != "" {
+			return "token:" + hashedKeyPart(auth.Principal.IdentityIssuer+"\x00"+auth.Principal.IdentitySubject), true
+		}
+		if auth.Principal.Email != "" {
+			return "token:" + hashedKeyPart(strings.ToLower(auth.Principal.Email)), true
+		}
+		return "", false
 	case AuthModeRemoteClient:
 		if auth.RemoteClient != nil && auth.RemoteClient.ClientID != "" {
 			return "remote:" + auth.RemoteClient.ClientID, true

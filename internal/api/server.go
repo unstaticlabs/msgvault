@@ -1715,7 +1715,7 @@ func (s *Server) loopbackRateLimitExemptWithAuth(r *http.Request, auth requestAu
 		return false
 	}
 	switch auth.Mode {
-	case AuthModeLoopback, AuthModeAPIKey, AuthModeSession, AuthModeCaller, AuthModeRemoteClient:
+	case AuthModeLoopback, AuthModeAPIKey, AuthModeSession, AuthModeToken, AuthModeCaller, AuthModeRemoteClient:
 		return true
 	default:
 		return false
