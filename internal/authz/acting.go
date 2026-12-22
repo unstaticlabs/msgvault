@@ -32,6 +32,22 @@ func ActingUser(ctx context.Context) string {
 	return email
 }
 
+type callerCredentialContextKey struct{}
+
+// WithCallerCredential marks a request a service relays for a caller it cannot
+// name as a user. The service's daemon client presents this credential instead
+// of its own, so the daemon applies the caller's role and visibility and not
+// the service's.
+func WithCallerCredential(ctx context.Context, credential string) context.Context {
+	return context.WithValue(ctx, callerCredentialContextKey{}, credential)
+}
+
+// CallerCredential returns the credential set by WithCallerCredential, if any.
+func CallerCredential(ctx context.Context) string {
+	credential, _ := ctx.Value(callerCredentialContextKey{}).(string)
+	return credential
+}
+
 // ActingUserHeader carries the acting user between a service and the daemon.
 // The daemon honours it only from keys configured with on_behalf_of.
 const ActingUserHeader = "X-Msgvault-On-Behalf-Of"

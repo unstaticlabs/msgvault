@@ -1005,13 +1005,18 @@ func bearerAuthHandler(apiKey string, keys []NamedKey, provider *oidc.Provider, 
 			return
 		}
 		ctx := context.WithValue(r.Context(), grantContextKey{}, grant)
-		// A user, or a key bound to one, acts as that user at the daemon;
-		// the local operator and unbound keys keep the daemon's own view.
-		if grant.principal.Kind == authz.PrincipalUser || grant.principal.Email != "" {
+		// A user, or a key bound to one, acts as that user at the daemon.
+		// Administrators bound to no user keep the sidecar's own view. Anyone
+		// else is authenticated at the daemon with their own credential: the
+		// sidecar's key would show them every source.
+		switch {
+		case grant.principal.Email != "":
 			ctx = authz.WithActingUser(ctx, grant.principal.Email)
 			if grant.identity != nil {
 				ctx = authz.WithActingIdentity(ctx, *grant.identity)
 			}
+		case !grant.principal.Can(authz.RoleAdmin):
+			ctx = authz.WithCallerCredential(ctx, credential)
 		}
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
