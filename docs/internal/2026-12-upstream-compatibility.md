@@ -35,7 +35,7 @@ quarter. The distribution prefers the native one when it preserves the outcome.
 | Email linkage index | Upstream's `email_link_keys` (`internal/mime/email_linkage.go`) lives beside the downstream work facts. The downstream extractor was renamed `EmailWorkLinkage` (`email_work_linkage.go`) so related-email handling keeps its own versioned evidence. Unifying the two stores is a follow-up. |
 | Calendar instants and quota retry | Upstream's UTC normalisation, `calrecur.zoneEnd`/`civiltime` and Google Calendar retry replace the downstream equivalents. Occurrence expansion, coverage, source_ids and paging stay downstream. |
 | Delegated agent reads | The `agentReadPermissions` map is replaced by `operationPolicies`. `read_operations` on the agent grant is derived from it. `list_calendar_events` and `list_calendar_occurrences` need `calendar.event.read` for delegated tokens; their calendar coverage also needs `search.read` and reads `unavailable` without it. New upstream API operations start administrator-only in `operationMinimumRole` until each is reviewed for per-user source scoping. |
-| Rate limits | Upstream's configurable limiter replaces the fixed 20/40 per IP. Anonymous and login traffic is 10/20 per IP; authenticated callers get 100/200 per credential. Set `rate_limit_rps = 20` and `rate_limit_burst = 40` to restore the former per-IP budget. |
+| Rate limits | Upstream's configurable limiter replaces the fixed 20/40 per IP. Anonymous and login traffic is 10/20 per IP. Authenticated callers get 100/200 per credential, and the credential is the identity: each named API key, each acting user behind a service key, each OIDC access token (issuer and subject), each session, agent grant and remote client has its own bucket. Only an unnamed key shares the single `owner` bucket. Loopback requests with any authenticated mode are exempt. Set `rate_limit_rps = 20` and `rate_limit_burst = 40` to restore the former per-IP budget. |
 | MCP `query_sql` failures | Upstream's mapping replaces the downstream one; recognised daemon codes still reach the client in `error.data.code`. |
 | Drafts | Gmail and IMAP draft edits use the combined rich/forward builder (`BuildRichIMAPDraftReplacement`); upstream's Gmail forward support replaces the downstream IMAP-only forward restriction. |
 | Document attachment search | Removed upstream (Docbank owns it); the downstream plumbing is removed with it. |
@@ -54,13 +54,49 @@ Both calendar tools exist: `list_calendar_events` (upstream) and
 ## Cache and migration effect on an existing archive
 
 First start runs setup: upstream's migrations (ledger-keyed) and the unchanged
-downstream tables, then stamps schema 73. Existing mail, attachments, users,
-source grants, Saved Views, local work assertions and original bytes are not
-rewritten. The analytics cache (47) rebuilds once; its mailbox state is a
+downstream tables, then stamps schema 73. Original message bytes, attachments,
+users, source grants, Saved Views and local work assertions are not rewritten.
+Stored Gmail snippets are: migration `gmail_snippet_unescape_v1` unescapes the
+HTML entities Gmail's API returned (for example `&#39;`, `&amp;`, and
+double-encoded `&amp;amp;`) in batches of 1000 up to the highest message ID at
+upgrade, resuming after an interruption. Rows synced afterwards are already
+unescaped.
+
+### What the migration deletes
+
+Upstream retired its document-text pipeline, and `dropDocumentIndex` removes it
+from the archive in one maintenance transaction: 21 tables
+(`document_extraction_ranges`, `document_vector_publications`,
+`document_vector_build_progress`, `document_vector_generations`,
+`document_vector_consents`, `document_vector_provider_usage`,
+`document_chunk_spans`, `document_chunks`, `document_units`,
+`document_extraction_heads`, `document_extraction_claims`,
+`document_extraction_conversions`, `document_extractions`,
+`document_extraction_rebuild_targets`, `document_extraction_rebuilds`,
+`document_provider_consents`, `document_extraction_profiles`,
+`document_occurrences`, `document_index_state`, `document_extraction_runs`,
+`document_embedding_runs`), the `document_chunks_fts` index, its triggers, the
+`document-index/v1` attachment-change consumer and the `document_text` people
+sweep cursors. That is the OCR and extracted text of documents, their chunks and
+vectors, extraction profiles, provider consents and provider usage history. The
+original documents and attachments stay in the archive, but this derived text,
+the consents and the usage history are not kept. The text can be extracted again
+with the new processing, which asks for its own consent. Take a backup before the
+first start if the old extraction or its usage history matters.
+
+The analytics cache (47) rebuilds once; its mailbox state is a
 separate dataset, so cached `inbox_state` and `read_state` columns in messages
 disappear. IMAP membership changes still force a complete rebuild because
 related-email delivery facts read them. Archives with a message of ID 0 keep
 their own mailbox row (the placeholder row uses the lowest 64-bit ID).
+
+## Merging and deployment
+
+Merging this pull request to `main` publishes the image
+`ghcr.io/unstaticlabs/msgvault:latest`. Nothing in this repository deploys it: the
+archive migrates only when an operator starts the new image, so take the backup
+above first. A host that tracks `latest` automatically (for example a watcher
+outside this repository) would pick it up, so check for one before merging.
 
 ## Evidence and limits
 
