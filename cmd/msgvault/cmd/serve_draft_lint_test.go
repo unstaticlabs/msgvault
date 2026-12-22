@@ -613,3 +613,31 @@ func TestDraftBeeperPreviewAndLint(t *testing.T) {
 		assert.Equal(int64(1), after.Revision)
 	})
 }
+
+// A draft whose plain and HTML alternatives differ where the edit lands needs
+// the explicit HTML; validation must judge the replacement that would be saved.
+func TestValidateOnlyEditUsesExplicitHTML(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+
+	f := newDraftReplyFixture(t)
+	a := f.grantedAdapter()
+	events, err := f.run(t, a, "--body", "ok", "--json")
+	require.NoError(err)
+	var created draftReplyOutput
+	require.NoError(json.Unmarshal([]byte(events[0].Data), &created))
+	raw := []byte("From: " + testutil.IMAPTestUsername + "\r\nTo: sender@example.com\r\nSubject: Re: Question\r\nMessage-ID: <alt-draft@example.com>\r\n" +
+		"MIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=alt\r\n\r\n" +
+		"--alt\r\nContent-Type: text/plain\r\n\r\nFirst\r\n--alt\r\nContent-Type: text/html\r\n\r\n<b>Premier</b>\r\n--alt--\r\n")
+	require.NoError(f.store.UpsertMessageRaw(created.MessageID, raw))
+	a.draftClientFactory = func(context.Context, *store.Source) (*imaplib.Client, error) {
+		assert.Fail("edit validation contacted provider")
+		return nil, errors.New("unexpected call")
+	}
+	args := []string{"draft-edit", created.DraftID, "--revision", "1", "--body", "Second", "--validate-only", "--json"}
+	_, err = lintRun(t, a, nil, args...)
+	require.Error(err, "differing alternatives need the explicit HTML")
+	events, err = lintRun(t, a, nil, append(args, "--body-html", "<b>Deuxième</b>")...)
+	require.NoError(err)
+	assert.Equal(true, lintObject(t, events)["valid"])
+}

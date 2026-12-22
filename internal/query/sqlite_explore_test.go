@@ -324,11 +324,19 @@ func TestSQLiteExploreRefusesCacheOperations(t *testing.T) {
 		"participant conjunction": {Context: Context{AdditionalParticipantGroups: [][]int64{{1}}}},
 		"sent only":               {SentOnly: true}, "person interactions": {PersonInteractionsOnly: true},
 		"semantic": {Search: SearchSpec{Mode: SearchSemantic}}, "hybrid": {Search: SearchSpec{Mode: SearchHybrid}},
+		"related email rows":     {Context: Context{RowUnit: RowUnitEmailWork}},
+		"related email handling": {Context: Context{RowUnit: RowUnitEmailWork, HandlingStates: []string{"actionable"}}},
 	} {
 		_, err := live.Explore(t.Context(), request)
 		var unavailable *CacheUnavailableError
 		assert.ErrorAs(err, &unavailable, name)
 	}
+	// A handling filter without related rows is malformed on every engine, as
+	// on the cache; it must not silently list every message.
+	_, err := live.Explore(t.Context(), ExploreRequest{Context: Context{HandlingStates: []string{"actionable"}}})
+	assert.ErrorIs(err, ErrInvalidExploreRequest)
+	_, err = live.Explore(t.Context(), ExploreRequest{Context: Context{RowUnit: RowUnit("bogus")}})
+	assert.ErrorIs(err, ErrInvalidExploreRequest)
 }
 
 func conversationCounterpartFixture(t *testing.T, accountIdentity, inboundLatest, secondOwner bool) sqliteExploreFixture {

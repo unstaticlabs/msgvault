@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"go.kenn.io/msgvault/internal/search"
+	"go.kenn.io/msgvault/internal/sourcescope"
 	"go.kenn.io/msgvault/internal/store"
 )
 
@@ -33,6 +34,11 @@ func NewScopedEngine(inner Engine, visible []int64) Engine {
 	base := &scopedEngine{inner: inner, visible: slices.Clone(visible), set: make(map[int64]struct{}, len(visible))}
 	for _, id := range visible {
 		base.set[id] = struct{}{}
+	}
+	if _, ok := inner.(LiveExplorer); ok {
+		if _, isCache := inner.(Explorer); !isCache {
+			return &scopedLiveExploreEngine{scopedTextEngine: &scopedTextEngine{scopedEngine: base}}
+		}
 	}
 	if _, ok := inner.(Explorer); ok {
 		analytical := &scopedAnalyticalEngine{scopedTextEngine: &scopedTextEngine{scopedEngine: base}}
@@ -77,6 +83,22 @@ func (s *scopedEngine) restrict(requested []int64) []int64 {
 		return []int64{noVisibleSource}
 	}
 	return out
+}
+
+// scopeContext carries this engine's sources to the readers that resolve a
+// message's related rows (imported links, alternate representations) from the
+// context rather than from a filter argument. An outer scope can only narrow
+// it; an empty set stays empty.
+func (s *scopedEngine) scopeContext(ctx context.Context) context.Context {
+	ids := slices.Clone(s.visible)
+	if ids == nil {
+		ids = []int64{}
+	}
+	if sourcescope.Restricted(ctx) {
+		outer := sourcescope.IDs(ctx)
+		ids = slices.DeleteFunc(ids, func(id int64) bool { return !slices.Contains(outer, id) })
+	}
+	return sourcescope.WithSourceIDs(ctx, ids)
 }
 
 func (s *scopedEngine) restrictFilter(filter MessageFilter) MessageFilter {
@@ -190,7 +212,7 @@ func (s *scopedEngine) ListMessages(ctx context.Context, filter MessageFilter) (
 }
 
 func (s *scopedEngine) GetMessage(ctx context.Context, id int64) (*MessageDetail, error) {
-	message, err := s.inner.GetMessage(ctx, id)
+	message, err := s.inner.GetMessage(s.scopeContext(ctx), id)
 	if err != nil || message == nil || !s.sees(message.SourceID) {
 		return nil, err
 	}
@@ -198,7 +220,7 @@ func (s *scopedEngine) GetMessage(ctx context.Context, id int64) (*MessageDetail
 }
 
 func (s *scopedEngine) GetMessageBySourceID(ctx context.Context, sourceMessageID string, sourceIDs []int64) (*MessageDetail, error) {
-	message, err := s.inner.GetMessageBySourceID(ctx, sourceMessageID, s.restrict(sourceIDs))
+	message, err := s.inner.GetMessageBySourceID(s.scopeContext(ctx), sourceMessageID, s.restrict(sourceIDs))
 	if err != nil || message == nil || !s.sees(message.SourceID) {
 		return nil, err
 	}
@@ -216,6 +238,7 @@ func (s *scopedEngine) GetAttachmentsByHash(ctx context.Context, contentHash str
 }
 
 func (s *scopedEngine) GetMessageRaw(ctx context.Context, id int64) ([]byte, error) {
+	ctx = s.scopeContext(ctx)
 	message, err := s.inner.GetMessage(ctx, id)
 	if err != nil {
 		return nil, err
@@ -227,7 +250,7 @@ func (s *scopedEngine) GetMessageRaw(ctx context.Context, id int64) ([]byte, err
 }
 
 func (s *scopedEngine) GetMessageSummariesByIDs(ctx context.Context, ids []int64) ([]MessageSummary, error) {
-	rows, err := s.inner.GetMessageSummariesByIDs(ctx, ids)
+	rows, err := s.inner.GetMessageSummariesByIDs(s.scopeContext(ctx), ids)
 	if err != nil {
 		return nil, err
 	}
@@ -622,7 +645,7 @@ func (s *scopedEngine) ReadOriginalMessageForSources(ctx context.Context, ref Me
 	if !ok {
 		return nil, ErrOriginalExportUnsupported
 	}
-	original, err := reader.ReadOriginalMessageForSources(ctx, ref, maxBytes, s.restrict(sourceIDs))
+	original, err := reader.ReadOriginalMessageForSources(s.scopeContext(ctx), ref, maxBytes, s.restrict(sourceIDs))
 	if err != nil {
 		return nil, err
 	}
@@ -638,7 +661,7 @@ func (s *scopedEngine) ListThread(ctx context.Context, q ThreadQuery) (*ThreadPa
 		return nil, ErrOriginalExportUnsupported
 	}
 	q.SourceIDs = s.restrict(q.SourceIDs)
-	return reader.ListThread(ctx, q)
+	return reader.ListThread(s.scopeContext(ctx), q)
 }
 
 func (s *scopedEngine) ListVirtualAccounts(ctx context.Context) (map[int64][]store.VirtualAccount, error) {
@@ -698,4 +721,23 @@ func (s *scopedAnalyticalEngine) ResolveExploreMeetings(ctx context.Context, req
 	}
 	request.Explore = s.restrictExplore(request.Explore)
 	return resolver.ResolveExploreMeetings(ctx, request, limit)
+}
+
+// scopedLiveExploreEngine keeps the live entry listing for a scoped caller. The
+// snapshot is the inner engine's; the listing and the emptiness check are
+// confined to the visible sources.
+type scopedLiveExploreEngine struct{ *scopedTextEngine }
+
+func (s *scopedLiveExploreEngine) live() LiveExplorer { return s.inner.(LiveExplorer) }
+
+func (s *scopedLiveExploreEngine) Explore(ctx context.Context, request ExploreRequest) (*ExploreResponse, error) {
+	return s.live().Explore(ctx, s.restrictExplore(request))
+}
+
+func (s *scopedLiveExploreEngine) BeginExploreSnapshot(ctx context.Context) (context.Context, func(), string, error) {
+	return s.live().BeginExploreSnapshot(ctx)
+}
+
+func (s *scopedLiveExploreEngine) ArchiveEmpty(ctx context.Context) (bool, error) {
+	return s.live().ArchiveEmpty(s.scopeContext(ctx))
 }

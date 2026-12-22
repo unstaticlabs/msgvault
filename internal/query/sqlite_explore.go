@@ -15,6 +15,7 @@ import (
 	"uuid"
 
 	"go.kenn.io/msgvault/internal/identityindex"
+	"go.kenn.io/msgvault/internal/sourcescope"
 	"go.kenn.io/msgvault/internal/sqliteutil"
 	"go.kenn.io/msgvault/internal/store"
 	"golang.org/x/sync/semaphore"
@@ -121,7 +122,9 @@ func (e *LiveExploreEngine) BeginExploreSnapshot(ctx context.Context) (context.C
 // opposed to a request whose filters match none of them.
 func (e *LiveExploreEngine) ArchiveEmpty(ctx context.Context) (bool, error) {
 	var exists bool
-	if err := e.queryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM messages)").Scan(&exists); err != nil {
+	// A scoped caller asks about the sources it may see, never the whole archive.
+	conditions, args := appendSourceFilter([]string{"TRUE"}, nil, "", nil, sourcescope.IDs(ctx))
+	if err := e.queryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM messages WHERE "+strings.Join(conditions, " AND ")+")", args...).Scan(&exists); err != nil {
 		return false, fmt.Errorf("check for archived messages: %w", err)
 	}
 	return !exists, nil
@@ -129,6 +132,18 @@ func (e *LiveExploreEngine) ArchiveEmpty(ctx context.Context) (bool, error) {
 
 // Explore lists current archive rows while auto mode has no analytical cache.
 func (e *LiveExploreEngine) Explore(ctx context.Context, request ExploreRequest) (*ExploreResponse, error) {
+	// Handling states and related-email rows exist only in the analytical
+	// cache; listing ordinary messages instead would silently ignore them.
+	if len(request.Context.HandlingStates) > 0 && request.Context.RowUnit != RowUnitEmailWork {
+		return nil, fmt.Errorf("%w: handling filters require related email rows", ErrInvalidExploreRequest)
+	}
+	switch request.Context.RowUnit {
+	case RowUnitDefault:
+	case RowUnitEmailWork:
+		return nil, &CacheUnavailableError{Readiness: CacheAbsent}
+	default:
+		return nil, fmt.Errorf("%w: unsupported row unit", ErrInvalidExploreRequest)
+	}
 	if len(request.Context.ParticipantIDs) > 0 || len(request.Context.AdditionalParticipantGroups) > 0 ||
 		request.SentOnly || request.PersonInteractionsOnly || request.Search.Mode == SearchSemantic || request.Search.Mode == SearchHybrid {
 		return nil, &CacheUnavailableError{Readiness: CacheAbsent}

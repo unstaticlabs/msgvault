@@ -1090,6 +1090,9 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, SearchResult{Query: searchText, Total: 0, Page: 1, PageSize: 20, Messages: []MessageSummary{}})
 			return
 		}
+		// Every later branch, the automatic full-text fallback included,
+		// starts from the visible sources rather than the unrestricted request.
+		baseAccountIDs = slices.Clone(parsedQuery.AccountIDs)
 	}
 
 	if mode == searchModeVector || mode == exploreSearchModeHybrid {

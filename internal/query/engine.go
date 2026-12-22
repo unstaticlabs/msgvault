@@ -218,6 +218,18 @@ type EntryExplorer interface {
 	Explore(ctx context.Context, request ExploreRequest) (*ExploreResponse, error)
 }
 
+// LiveExplorer lists entry rows straight from the archive, inside one read
+// snapshot, while the analytical cache is rebuilding or absent. Callers detect
+// it by interface so a source-scoped wrapper keeps the capability.
+type LiveExplorer interface {
+	EntryExplorer
+	// BeginExploreSnapshot binds identity, search, and listing reads to one
+	// revision; the returned release ends it.
+	BeginExploreSnapshot(ctx context.Context) (context.Context, func(), string, error)
+	// ArchiveEmpty reports whether the caller can see no message at all.
+	ArchiveEmpty(ctx context.Context) (bool, error)
+}
+
 // Explorer adds operations that require the committed analytical cache.
 type Explorer interface {
 	EntryExplorer

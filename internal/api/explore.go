@@ -338,7 +338,7 @@ func (s *Server) handleExploreWithScope(w http.ResponseWriter, r *http.Request, 
 	engine := s.queryEngineForContext(r.Context())
 	explorer, _ := engine.(query.Explorer)
 	var entries query.EntryExplorer = explorer
-	reader, live := engine.(*query.LiveExploreEngine)
+	reader, live := engine.(query.LiveExplorer)
 	upgradeRevision := s.archiveUpgradeExploreRevision(r.Context())
 	if live && (request.SearchMode == exploreSearchModeSemantic || request.SearchMode == exploreSearchModeHybrid) {
 		s.writeExploreUnavailable(r.Context(), w, query.CacheAbsent)

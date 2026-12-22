@@ -70,7 +70,7 @@ func (s *Server) requestSecurityMiddleware(next http.Handler) http.Handler {
 			host:   host,
 		}
 		ctx := apiprotocol.WithBrowserOrigin(context.WithValue(r.Context(), requestSecurityContextKey{}, security), scheme+"://"+host)
-		next.ServeHTTP(w, r.WithContext(ctx))
+		next.ServeHTTP(w, r.WithContext(principalSourceScope(ctx, auth.Principal)))
 	})
 }
 

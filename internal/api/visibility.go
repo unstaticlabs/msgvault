@@ -372,6 +372,25 @@ func visibleSources(ctx context.Context, requested []int64) []int64 {
 	return out
 }
 
+// principalSourceScope installs the principal's visible sources as the
+// request's source scope, the one every store and engine read honors. A user's
+// sources reach the readers through this single boundary instead of each
+// handler remembering to pass them on. An administrator or an unbound caller
+// carries none; an empty binding stays an empty set, which reads as nothing
+// visible, never as everything.
+func principalSourceScope(ctx context.Context, principal authz.Principal) context.Context {
+	if !principal.Scoped() {
+		return ctx
+	}
+	return sourcescope.WithSourceIDs(ctx, principal.VisibleSourceIDs)
+}
+
+// hostSourceScoped reports a source scope installed by an embedding host, as
+// opposed to the one derived from a user's own visible sources.
+func hostSourceScoped(ctx context.Context) bool {
+	return sourcescope.Restricted(ctx) && !principalFromContext(ctx).Scoped()
+}
+
 // scopedStoreReadContext carries the same source boundary used by the query
 // engine into native Store readers. An empty binding remains an empty set.
 func scopedStoreReadContext(ctx context.Context) context.Context {

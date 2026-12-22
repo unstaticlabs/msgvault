@@ -15,6 +15,8 @@ import (
 // has, or scoped callers would silently lose (or wrongly gain) features.
 var knownOptionalInterfaces = []reflect.Type{
 	reflect.TypeFor[Explorer](),
+	reflect.TypeFor[EntryExplorer](),
+	reflect.TypeFor[LiveExplorer](),
 	reflect.TypeFor[PeopleAnalyzer](),
 	reflect.TypeFor[PeopleCompleter](),
 	reflect.TypeFor[PeopleInboxAnalyzer](),
@@ -45,6 +47,7 @@ func TestScopedEngineParity(t *testing.T) {
 	for name, inner := range map[string]Engine{
 		"duckdb": (*DuckDBEngine)(nil),
 		"sqlite": (*SQLiteEngine)(nil),
+		"live":   (*LiveExploreEngine)(nil),
 	} {
 		t.Run(name, func(t *testing.T) {
 			wrapped := NewScopedEngine(inner, []int64{1})

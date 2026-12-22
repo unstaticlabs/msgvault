@@ -528,7 +528,7 @@ func (a *storeAPIAdapter) runCLIDraftLifecycle(
 				return err
 			}
 		}
-		replacement, buildErr := imaplib.BuildIMAPDraftReplacement(currentRaw, intent.Body, time.Now(), "")
+		replacement, buildErr := imaplib.BuildRichIMAPDraftReplacement(currentRaw, intent.Body, intent.BodyHTML, time.Now(), "")
 		if buildErr != nil {
 			return draftReplyError("invalid_draft", buildErr)
 		}

@@ -1803,7 +1803,7 @@ func (s *Server) handleAuthenticatedHealth(w http.ResponseWriter, r *http.Reques
 	s.refreshVectorStatus(r.Context())
 	alerts := s.syncAlertSnapshot()
 	auth := s.requestAuthentication(r)
-	if auth.Mode == AuthModeDelegated || auth.Mode == AuthModeRemoteClient || sourcescope.Restricted(r.Context()) {
+	if auth.Mode == AuthModeDelegated || auth.Mode == AuthModeRemoteClient || sourcescope.Restricted(r.Context()) || auth.Principal.Scoped() {
 		writeJSON(w, http.StatusOK, HealthResponse{
 			Status:           healthStatus(alerts.Failing, alerts.Attention),
 			Vector:           s.vectorHealthPublic(),
@@ -1828,7 +1828,7 @@ func (s *Server) handleAuthenticatedHealth(w http.ResponseWriter, r *http.Reques
 // Scoped health skips beginCallerRead, which pins scoped reads to live SQL,
 // so it reports that mode directly instead of the server-wide one.
 func (s *Server) healthAnalyticsMode(ctx context.Context) string {
-	if sourcescope.Restricted(ctx) && s.queryEngineForContext(ctx) != nil {
+	if hostSourceScoped(ctx) && s.queryEngineForContext(ctx) != nil {
 		return AnalyticsModeSQL
 	}
 	return s.analyticsModeForContext(ctx)
