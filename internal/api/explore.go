@@ -829,7 +829,8 @@ func (s *Server) handleExploreMatchCounts(w http.ResponseWriter, r *http.Request
 	cacheRequest := predicate.request
 	cacheRequest.Query = ""
 	canonicalQueryHash := exploreCanonicalQueryHash(predicate.request.Query, predicate.request.SearchMode)
-	cacheKey := canonicalExploreHash(cacheRequest) + "|" + canonicalQueryHash + "|" + revisionProbe.CacheRevision + "|" + searchSpec.LexicalIndexRevision + "|" + hashCanonicalValue(request.RowKeys, false)
+	cacheKey := canonicalExploreHash(cacheRequest) + "|" + canonicalQueryHash + "|" + revisionProbe.CacheRevision + "|" + searchSpec.LexicalIndexRevision + "|" + hashCanonicalValue(request.RowKeys, false) +
+		"|" + fmt.Sprint(visibleSources(r.Context(), nil))
 	if cached, found := state.getMatchCounts(cacheKey); found {
 		counts := make([]ExploreRowMatchCount, len(request.RowKeys))
 		for i, key := range request.RowKeys {

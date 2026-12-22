@@ -11,6 +11,7 @@ import (
 
 	"go.kenn.io/msgvault/internal/authz"
 	"go.kenn.io/msgvault/internal/query"
+	"go.kenn.io/msgvault/internal/scheduler"
 	"go.kenn.io/msgvault/internal/sourcescope"
 	"go.kenn.io/msgvault/internal/store"
 )
@@ -383,6 +384,53 @@ func principalSourceScope(ctx context.Context, principal authz.Principal) contex
 		return ctx
 	}
 	return sourcescope.WithSourceIDs(ctx, principal.VisibleSourceIDs)
+}
+
+// scheduleVisibility reports whether the principal sees some, and whether it
+// sees all, of the sources a scheduled account label syncs.
+func (s *Server) scheduleVisibility(principal authz.Principal, label string) (some, all bool, err error) {
+	if !principal.Scoped() {
+		return true, true, nil
+	}
+	// The unbound store resolves every source behind the label; the request's
+	// scope would hide the ones the answer is about.
+	cliStore, apiErr := s.cliStore()
+	if apiErr != nil {
+		return false, false, fmt.Errorf("resolve scheduled account: %w", apiErr)
+	}
+	matches, err := cliStore.GetSourcesByIdentifierOrDisplayName(label)
+	if err != nil {
+		return false, false, fmt.Errorf("resolve scheduled account: %w", err)
+	}
+	matches, _ = scheduler.SelectSyncSources(matches, label)
+	all = len(matches) > 0
+	for _, match := range matches {
+		sees := principal.Sees(match.ID)
+		some = some || sees
+		all = all && sees
+	}
+	return some, all, nil
+}
+
+// visibleSchedules keeps the account schedules that sync a source the
+// principal sees. The last error is dropped when the schedule also syncs a
+// hidden source, because its text may describe that one.
+func (s *Server) visibleSchedules(principal authz.Principal, statuses []AccountStatus) ([]AccountStatus, error) {
+	visible := make([]AccountStatus, 0, len(statuses))
+	for _, status := range statuses {
+		some, all, err := s.scheduleVisibility(principal, status.Email)
+		if err != nil {
+			return nil, err
+		}
+		if !some {
+			continue
+		}
+		if !all {
+			status.LastError = ""
+		}
+		visible = append(visible, status)
+	}
+	return visible, nil
 }
 
 // hostSourceScoped reports a source scope installed by an embedding host, as

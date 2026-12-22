@@ -787,6 +787,22 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	// include whatever partial stats came back. They live in a separate
 	// database, so they are collected while the archive stats load.
 	_, backend, _ := s.vectorComponents()
+	// A user with limited sources gets totals over those sources. Vector
+	// totals cover the whole archive, so that user gets none.
+	principal := s.requestPrincipal(r)
+	snapshotKey, computeStats := "", s.getStats
+	if principal.Scoped() {
+		cliStore, apiErr := s.cliStore()
+		if apiErr != nil {
+			writeAPIHTTPError(w, apiErr)
+			return
+		}
+		backend = nil
+		snapshotKey = fmt.Sprint(principal.VisibleSourceIDs)
+		computeStats = func(ctx context.Context) (*StoreStats, error) {
+			return getCLIStatsForScope(ctx, bindCLIStoreContext(ctx, cliStore), principal.VisibleSourceIDs)
+		}
+	}
 	vectorCtx, cancelVector := context.WithTimeout(r.Context(), s.vectorStatsTimeout)
 	var (
 		vs             *vector.StatsView
@@ -800,7 +816,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	})
 
 	stats, asOf, stale, err := s.statsSnapshots.get(
-		r.Context(), s.importContext, "", s.statsSnapshotWait, s.getStats,
+		r.Context(), s.importContext, snapshotKey, s.statsSnapshotWait, computeStats,
 	)
 	if err != nil {
 		cancelVector()
@@ -818,7 +834,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		s.logger.Warn("vector stats", "error", vsErr)
 	}
 
-	resp := statsResponseFromStore(stats)
+	resp := statsResponseForPrincipal(principal, stats)
 	resp.Stale = stale
 	resp.AsOf = asOf
 	resp.VectorStatsUnavailable = vectorTimedOut
@@ -2199,8 +2215,19 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 
 	var accounts []AccountInfo
 
+	principal := s.requestPrincipal(r)
+
 	// Get schedule info from config
 	for _, acc := range cfgAccounts {
+		visible, _, err := s.scheduleVisibility(principal, acc.Email)
+		if err != nil {
+			s.logger.Error("failed to resolve scheduled source", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "Failed to list accounts")
+			return
+		}
+		if !visible {
+			continue
+		}
 		info := AccountInfo{
 			ID:       sourceIDs[acc.Email],
 			Email:    acc.Email,
@@ -2263,7 +2290,13 @@ func (s *Server) handleSourceStatus(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "internal_error", "Failed to retrieve source status")
 			return
 		}
-		for _, scheduled := range s.scheduler.Status() {
+		schedules, err := s.visibleSchedules(principal, s.scheduler.Status())
+		if err != nil {
+			s.logger.Error("failed to resolve scheduled source", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "Failed to retrieve source status")
+			return
+		}
+		for _, scheduled := range schedules {
 			matches, err := resolver.GetSourcesByIdentifierOrDisplayNameContext(r.Context(), scheduled.Email)
 			if err != nil {
 				if r.Context().Err() == nil {
@@ -2728,9 +2761,11 @@ func (s *Server) handleSchedulerStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	statuses := s.scheduler.Status()
-	if statuses == nil {
-		statuses = []AccountStatus{}
+	statuses, err := s.visibleSchedules(s.requestPrincipal(r), s.scheduler.Status())
+	if err != nil {
+		s.logger.Error("failed to resolve scheduled source", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to retrieve scheduler status")
+		return
 	}
 
 	writeJSON(w, http.StatusOK, SchedulerStatusResponse{
@@ -5407,6 +5442,11 @@ func (s *Server) handleMessageInline(w http.ResponseWriter, r *http.Request) {
 	cidParam := r.URL.Query().Get("cid")
 	if cidParam == "" {
 		writeError(w, http.StatusBadRequest, "missing_cid", "Missing 'cid' query parameter")
+		return
+	}
+	// The parsed-part cache is keyed by message alone, so visibility is
+	// checked before it, not only when it loads.
+	if !s.requireVisibleMessage(w, r, id) {
 		return
 	}
 	if strings.HasPrefix(cidParam, "remote-image:") {

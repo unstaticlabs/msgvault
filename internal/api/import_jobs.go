@@ -229,7 +229,8 @@ func (s *Server) handleGetImportJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	op, err := jobStore.GetSyncOperation(r.PathValue("job_id"))
-	if errors.Is(err, store.ErrSyncRunNotFound) {
+	if errors.Is(err, store.ErrSyncRunNotFound) ||
+		(err == nil && op != nil && !s.requestPrincipal(r).Sees(op.SourceID)) {
 		writeError(w, http.StatusNotFound, "not_found", "Import job not found")
 		return
 	}
