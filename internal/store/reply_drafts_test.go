@@ -173,6 +173,61 @@ func TestLiveReplyDraftIDDropsIMAPDraftsThatLeftTheMailbox(t *testing.T) {
 	require.ErrorIs(err, store.ErrReplyDraftNotFound)
 }
 
+func TestLiveReplyDraftIDDropsIMAPDraftsSavedUnderAnotherUID(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewTestStore(t)
+	source, err := st.GetOrCreateSource("imap", "imap://alice@example.com:143")
+	require.NoError(err)
+	conversationID, err := st.EnsureConversation(t.Context(), source.ID, "thread-1", "Question")
+	require.NoError(err)
+	parentID := replyDraftTestParent(t, st, source.ID, conversationID, "INBOX|9")
+	receipt := store.IMAPDraftReceipt{SourceID: source.ID, Mailbox: "Drafts", UIDValidity: 7, UID: 42}
+	draft, err := st.PersistIMAPDraftContext(t.Context(), receipt,
+		[]store.ParticipantPersistData{
+			{EmailAddress: "alice@example.com", Domain: "example.com"},
+			{EmailAddress: "user@example.com", Domain: "example.com"},
+		},
+		func(ids []int64) *store.MessagePersistData {
+			return &store.MessagePersistData{
+				Message: &store.Message{
+					SourceID: source.ID, SourceMessageID: store.IMAPDraftSourceMessageID(receipt),
+					ConversationID: conversationID, MessageType: store.MessageTypeEmail,
+					SenderID:         sql.NullInt64{Int64: ids[0], Valid: true},
+					ReplyToMessageID: sql.NullInt64{Int64: parentID, Valid: true},
+				},
+				BodyText: sql.NullString{String: "reply", Valid: true},
+				RawMIME:  []byte("From: alice@example.com\r\n\r\nreply\r\n"),
+				Recipients: []store.RecipientSet{
+					{Type: "from", ParticipantIDs: ids[:1], EmailAddresses: []string{"alice@example.com"}},
+					{Type: "to", ParticipantIDs: ids[1:], EmailAddresses: []string{"user@example.com"}},
+				},
+			}
+		})
+	require.NoError(err)
+
+	live, err := st.LiveReplyDraftIDContext(t.Context(), source.ID, parentID)
+	require.NoError(err)
+	assert.Equal(draft.DraftID, live)
+
+	// Another client re-saved the same content under a new UID. Sync links the
+	// new copy to the archived message, but the managed UID is gone.
+	require.NoError(st.ApplyIMAPMailboxDeltas(source.ID, []store.IMAPMailboxDelta{{
+		Mailbox:      "Drafts",
+		State:        store.IMAPFolderState{Mailbox: "Drafts", UIDValidity: 7, UIDNext: 44, HighestModSeq: 10},
+		VanishedUIDs: []uint32{42},
+		Memberships: []store.IMAPMembershipObservation{{
+			Mailbox: "Drafts", UIDValidity: 7, UID: 43, ArchivedMessageID: draft.CurrentMessageID,
+		}},
+	}}))
+	var linked int64
+	require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(
+		`SELECT message_id FROM imap_message_memberships WHERE source_id = ? AND uid = 43`), source.ID).Scan(&linked))
+	require.Equal(draft.CurrentMessageID, linked)
+	_, err = st.LiveReplyDraftIDContext(t.Context(), source.ID, parentID)
+	require.ErrorIs(err, store.ErrReplyDraftNotFound)
+}
+
 func TestReplyDraftIDForKeyNamesOneParentOnOneSource(t *testing.T) {
 	assert := assert.New(t)
 	id := store.ReplyDraftIDForKey(3, 42, "retry-1")

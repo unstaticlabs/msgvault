@@ -20,8 +20,8 @@ var ErrReplyDraftNotFound = errors.New("no managed reply draft")
 // A Gmail draft keeps its Gmail ID when someone edits it in Gmail, and
 // msgvault can still adopt or delete it, so it counts until msgvault discards
 // it. An IMAP client saves an edit under a new UID. Once sync sees the managed
-// message leave its mailbox, msgvault can neither edit nor delete it, so it no
-// longer counts.
+// UID leave its mailbox, msgvault can neither edit nor delete the draft, so it
+// no longer counts, even when sync links a new UID to the same message.
 func (s *Store) LiveReplyDraftIDContext(ctx context.Context, sourceID, parentID int64) (string, error) {
 	var draftID string
 	err := s.db.QueryRowContext(ctx, `
@@ -34,6 +34,7 @@ func (s *Store) LiveReplyDraftIDContext(ctx context.Context, sourceID, parentID 
 				SELECT 1 FROM imap_message_memberships mm
 				WHERE mm.source_id = d.source_id AND mm.message_id = d.current_message_id
 				  AND mm.mailbox = d.current_mailbox
+				  AND mm.uidvalidity = d.current_uidvalidity AND mm.uid = d.current_uid
 			  )
 			UNION ALL
 			SELECT d.draft_id, d.current_message_id
