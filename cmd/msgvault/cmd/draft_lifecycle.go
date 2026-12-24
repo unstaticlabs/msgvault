@@ -34,7 +34,7 @@ func newDraftGetCommand() *cobra.Command {
 func newDraftEditCommand() *cobra.Command {
 	command := &cobra.Command{
 		Use:   "draft-edit <draft-id>",
-		Short: "Replace the body of a managed draft",
+		Short: "Replace the body of a managed draft and change its attachments",
 		Args:  cobra.ExactArgs(1),
 		RunE:  runDaemonCLICommandHTTPFromCobra,
 	}
@@ -43,6 +43,8 @@ func newDraftEditCommand() *cobra.Command {
 	command.Flags().String("body-html", "", "formatted alternative for a rich email draft")
 	_ = command.MarkFlagRequired("revision")
 	_ = command.MarkFlagRequired("body")
+	addDraftAttachFlag(command)
+	command.Flags().StringArray(draftRemoveAttachmentFlag, nil, "ID of an attachment to remove, as draft-get lists it, repeatable")
 	addDraftLintFlags(command)
 	command.Flags().Bool("json", false, "emit one JSON result")
 	return command

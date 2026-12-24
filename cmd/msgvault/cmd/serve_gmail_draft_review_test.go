@@ -1110,10 +1110,16 @@ func TestGmailDraftExternalAdoptionPersistsAttachments(t *testing.T) {
 	assert.Equal(int64(len("attachment bytes")), message.Attachments[0].Size)
 	assert.NotEmpty(message.Attachments[0].ContentHash)
 
+	fixture.client.updateDraft = &gmail.Draft{ID: "gmail-draft-managed", Message: gmail.RawMessage{ID: "gmail-message-edited", ThreadID: "gmail-thread-1"}}
 	_, err = fixture.lifecycle(t, api.CLIRunDraftEditCommand, adopted, "candidate")
-	require.Error(err)
-	assert.Equal("invalid_draft", err.Error())
-	assert.Equal(0, fixture.client.updateCalls)
+	require.NoError(err)
+	assert.Equal(1, fixture.client.updateCalls)
+	edited, err := msgmime.Parse(fixture.client.updatedRaw)
+	require.NoError(err)
+	assert.Equal("candidate", strings.TrimSpace(edited.BodyText))
+	require.Len(edited.Attachments, 1, "the edit keeps the file from Gmail")
+	assert.Equal("notes.txt", edited.Attachments[0].Filename)
+	assert.Equal("attachment bytes", string(edited.Attachments[0].Content))
 }
 
 func TestGmailDraftExternalAdoptionUsesHTMLWhenPlainTextBlank(t *testing.T) {

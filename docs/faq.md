@@ -11,7 +11,8 @@ drafts for IMAP (`[[imap.drafts]]`), Gmail (`[[gmail.drafts]]`), Beeper
 (`[[beeper.drafts]]`), or local chat drafts so you can review and send them in
 your usual client. Mail drafts support `draft-reply`, `draft-compose`,
 `draft-forward` (preserving attachments), `draft-get`, `draft-edit`, and
-`draft-delete`, plus `draft-recover` on IMAP. Draft grants are off by default;
+`draft-delete`, plus `draft-recover` on IMAP. A reply or new draft can carry
+[files that are already in the archive](cli-reference.md#draft-attachments). Draft grants are off by default;
 see [IMAP drafts](usage/imap.md#drafts) and
 [draft commands](cli-reference.md#draft-reply).
 

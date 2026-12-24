@@ -19,6 +19,9 @@ const (
 	maxDraftIdempotencyKeyBytes = 128
 	draftReplyStatusReplayed    = "replayed"
 	draftReplyStatusExists      = "draft_exists"
+	// draftStatusKeyConflict reports a key that an earlier request used with
+	// other attachments.
+	draftStatusKeyConflict = "idempotency_conflict"
 	// draftStatusAlreadyAbsent reports a delete that found the provider draft gone.
 	draftStatusAlreadyAbsent = "already_absent"
 )
@@ -35,6 +38,7 @@ func validDraftIdempotencyKey(key string) bool {
 //
 // A retry that repeats an earlier request's key receives the draft that
 // request created, which settles the request without a provider write.
+// A request that repeats the key with other attachments gets a conflict.
 // Otherwise an existing reply draft refuses the request with draft_exists. A
 // delegated caller that draft-get would refuse receives only the error code.
 // The returned ID is the one the new draft takes; it is empty, for a
@@ -50,9 +54,20 @@ func (a *storeAPIAdapter) reserveReplyDraft(
 	}
 	var draftID string
 	if target.idempotencyKey != "" {
-		draftID = store.ReplyDraftIDForKey(target.source.ID, target.parent.ID, target.idempotencyKey)
-		show, gone, err := a.loadReplyDraft(ctx, target.source, draftID, target.grant)
+		keyedID := store.ReplyDraftIDForKey(target.source.ID, target.parent.ID, target.idempotencyKey)
+		draftID = store.ReplyDraftIDWithAttachments(keyedID, target.attachmentIDs)
+		earlierID, err := a.store.ReplyDraftForKeyContext(ctx, target.source.ID, keyedID)
+		if errors.Is(err, store.ErrReplyDraftNotFound) {
+			earlierID, err = draftID, nil
+		}
+		if err != nil {
+			return "", false, draftReplyError("draft_read_failed", err)
+		}
+		show, gone, err := a.loadReplyDraft(ctx, target.source, earlierID, target.grant)
 		switch {
+		case err == nil && show != nil && earlierID != draftID:
+			_ = show(emit, cliStreamStderr, draftStatusKeyConflict, asJSON)
+			return "", false, draftReplyError(draftStatusKeyConflict, errors.New("an earlier request used this idempotency key with other attachments"))
 		case errors.Is(err, store.ErrReplyDraftNotFound):
 			// No earlier request used this key.
 		case err != nil:

@@ -395,7 +395,7 @@ func BuildRichIMAPDraftReplacement(currentRaw []byte, body string, formatted *st
 	if !utf8.ValidString(body) || strings.ContainsAny(body, "\x00") {
 		return ReplyDraft{}, errors.New("invalid draft body")
 	}
-	newBody, boundary, err := rewriteForwardMultipart(message.Body, params["boundary"], body)
+	newBody, boundary, err := rewriteMixedText(message.Body, params["boundary"], body, true)
 	if err != nil {
 		return ReplyDraft{}, err
 	}
@@ -442,9 +442,12 @@ func BuildRichIMAPDraftReplacement(currentRaw []byte, body string, formatted *st
 	return ReplyDraft{Raw: raw.Bytes(), Parsed: parsed}, nil
 }
 
-// rewriteForwardMultipart replaces the first (note) part and copies every
-// later part byte for byte.
-func rewriteForwardMultipart(body io.Reader, boundary, note string) ([]byte, string, error) {
+// rewriteMixedText replaces the first (text) part and copies every later part
+// byte for byte. A generated forward keeps the exact note part that
+// draft-forward wrote and may hold quoted text after it. Any other draft may
+// come from a mail app, so its text part can use another encoding, but a
+// second text part would leave old text behind.
+func rewriteMixedText(body io.Reader, boundary, text string, forward bool) ([]byte, string, error) {
 	reader := multipart.NewReader(body, boundary)
 	var out bytes.Buffer
 	writer := multipart.NewWriter(&out)
@@ -454,28 +457,40 @@ func rewriteForwardMultipart(body io.Reader, boundary, note string) ([]byte, str
 			break
 		}
 		if err != nil {
-			return nil, "", fmt.Errorf("read forward draft part: %w", err)
+			return nil, "", fmt.Errorf("read draft part: %w", err)
 		}
-		created, err := writer.CreatePart(part.Header)
-		if err != nil {
-			return nil, "", fmt.Errorf("create forward draft part: %w", err)
+		mediaType, _, typeErr := mime.ParseMediaType(part.Header.Get("Content-Type"))
+		if !forward {
+			disposition, _, _ := mime.ParseMediaType(part.Header.Get("Content-Disposition"))
+			isText := (mediaType == "text/plain" || mediaType == "text/html") && part.FileName() == "" && disposition != "attachment"
+			if isText != (index == 0) {
+				return nil, "", errors.New("draft replacement does not support this multipart message")
+			}
 		}
 		if index == 0 {
-			mediaType, _, typeErr := mime.ParseMediaType(part.Header.Get("Content-Type"))
 			if typeErr != nil || !strings.EqualFold(mediaType, "text/plain") ||
-				!strings.EqualFold(part.Header.Get("Content-Transfer-Encoding"), "quoted-printable") {
-				return nil, "", errors.New("forward draft has an invalid editable note part")
+				forward && !strings.EqualFold(part.Header.Get("Content-Transfer-Encoding"), "quoted-printable") {
+				return nil, "", errors.New("draft has an invalid editable note part")
 			}
-			err = writeQuotedPrintable(created, note)
-		} else {
-			_, err = io.Copy(created, part)
+			if forward {
+				created, err := writer.CreatePart(part.Header)
+				if err != nil {
+					return nil, "", fmt.Errorf("create draft part: %w", err)
+				}
+				if err := writeQuotedPrintable(created, text); err != nil {
+					return nil, "", err
+				}
+			} else if err := writeTextPart(writer, text); err != nil {
+				return nil, "", err
+			}
+			continue
 		}
-		if err != nil {
+		if err := copyMIMEPart(writer, part.Header, part); err != nil {
 			return nil, "", err
 		}
 	}
 	if err := writer.Close(); err != nil {
-		return nil, "", fmt.Errorf("close forwarded MIME: %w", err)
+		return nil, "", fmt.Errorf("close draft MIME: %w", err)
 	}
 	return out.Bytes(), writer.Boundary(), nil
 }

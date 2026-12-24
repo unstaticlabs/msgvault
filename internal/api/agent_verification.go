@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"path/filepath"
@@ -43,7 +44,11 @@ func (s *Server) verificationWithheld(w http.ResponseWriter, r *http.Request, id
 var errVerificationUnavailable = errors.New("message content classification is unavailable")
 
 func (s *Server) classifyVerification(ctx context.Context, ids []int64) (map[int64]bool, error) {
-	loader, ok := s.store.(MessageBodyLoader)
+	loader, _ := s.store.(MessageBodyLoader)
+	return classifyVerification(ctx, loader, ids)
+}
+
+func classifyVerification(ctx context.Context, loader MessageBodyLoader, ids []int64) (map[int64]bool, error) {
 	withheld := make(map[int64]bool, len(ids))
 	// Only one page of bodies is held at a time; verdicts outlive their batch.
 	for start := 0; start < len(ids); start += maxPageSize {
@@ -51,7 +56,7 @@ func (s *Server) classifyVerification(ctx context.Context, ids []int64) (map[int
 		for i := range messages {
 			messages[i].ID = ids[start+i]
 		}
-		if !ok || loader.PopulateMessageBodiesContext(ctx, messages) != nil {
+		if loader == nil || loader.PopulateMessageBodiesContext(ctx, messages) != nil {
 			return nil, errVerificationUnavailable
 		}
 		results := make([]bool, len(messages))
@@ -260,26 +265,69 @@ func (s *Server) attachmentWithheld(w http.ResponseWriter, r *http.Request, cand
 	if !s.withholdsVerification(r) {
 		return false, true
 	}
+	loader, _ := s.store.(MessageBodyLoader)
+	withheld, err := attachmentParentWithheld(r.Context(), loader, candidates)
+	if err != nil {
+		writeAPIHTTPError(w, newAPIHTTPError(503, "source_scope_unavailable", "Message content classification is unavailable"))
+		return false, false
+	}
+	return withheld, true
+}
+
+// attachmentParentWithheld reports whether a message that holds one of the
+// candidates carries a verification code.
+func attachmentParentWithheld(ctx context.Context, loader MessageBodyLoader, candidates []query.AttachmentInfo) (bool, error) {
 	ids := make([]int64, len(candidates))
 	for i, att := range candidates {
 		ids[i] = att.MessageID
 	}
-	parents, ok := s.verificationWithheld(w, r, ids)
-	for _, masked := range parents {
-		withheld = withheld || masked
+	parents, err := classifyVerification(ctx, loader, ids)
+	if err != nil {
+		return false, err
 	}
-	return withheld, ok
+	for _, masked := range parents {
+		if masked {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 var nestedEncoding = regexp.MustCompile(`(?im)^content-transfer-encoding[ \t]*:`)
 
-// The caller owns content. Sniffing preserves the original download bytes.
-// The withheld result lets callers mask download filenames with the same parent check.
-// A nil reader with no error means classification already wrote the response.
-func (s *Server) textAttachmentReader(w http.ResponseWriter, r *http.Request, content io.Reader, candidates []query.AttachmentInfo) (io.Reader, bool, *apiHTTPError) {
+// textAttachmentReader returns the bytes a caller may download. The caller owns
+// content. The withheld result lets callers mask download filenames with the
+// same parent check. A nil reader always comes with an error.
+func (s *Server) textAttachmentReader(r *http.Request, content io.Reader, candidates []query.AttachmentInfo) (io.Reader, bool, *apiHTTPError) {
 	if !s.withholdsVerification(r) {
 		return content, false, nil
 	}
+	loader, _ := s.store.(MessageBodyLoader)
+	return screenAttachment(r.Context(), loader, content, candidates)
+}
+
+// GrantReadsAttachment reports whether grant's verification rule lets it read
+// this whole file under its own name. The caller checks the source, the sender
+// and attachment.read. It gives a command that copies an archived file the
+// same answer as the attachment routes.
+func GrantReadsAttachment(ctx context.Context, loader MessageBodyLoader, grant *agentgrant.Grant, content []byte, attachment query.AttachmentInfo) (bool, error) {
+	if grant == nil || grant.HasPermission(agentgrant.PermissionVerificationRead) {
+		return true, nil
+	}
+	reader, withheld, apiErr := screenAttachment(ctx, loader, bytes.NewReader(content), []query.AttachmentInfo{attachment})
+	if apiErr != nil || withheld {
+		return false, nil
+	}
+	readable, err := io.ReadAll(reader)
+	if err != nil {
+		return false, fmt.Errorf("read screened attachment: %w", err)
+	}
+	return bytes.Equal(readable, content), nil // long text is cut for these callers
+}
+
+// screenAttachment applies the rules for a caller without verification.read.
+// Sniffing preserves the original download bytes.
+func screenAttachment(ctx context.Context, loader MessageBodyLoader, content io.Reader, candidates []query.AttachmentInfo) (io.Reader, bool, *apiHTTPError) {
 	denied := newAPIHTTPError(403, "verification_masked", "Attachment text requires verification.read")
 	text := false
 	html := false
@@ -299,9 +347,9 @@ func (s *Server) textAttachmentReader(w http.ResponseWriter, r *http.Request, co
 		return nil, false, newAPIHTTPError(500, "internal_error", "Failed to read attachment")
 	}
 	sniffed := http.DetectContentType(prefix)
-	withheld, ok := s.attachmentWithheld(w, r, candidates)
-	if !ok {
-		return nil, false, nil
+	withheld, err := attachmentParentWithheld(ctx, loader, candidates)
+	if err != nil {
+		return nil, false, newAPIHTTPError(503, "source_scope_unavailable", "Message content classification is unavailable")
 	}
 	if !text && !strings.HasPrefix(sniffed, "text/") {
 		return reader, withheld, nil

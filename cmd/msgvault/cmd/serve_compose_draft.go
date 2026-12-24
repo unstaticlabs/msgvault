@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"go.kenn.io/msgvault/internal/agentgrant"
 	"go.kenn.io/msgvault/internal/api"
 	imaplib "go.kenn.io/msgvault/internal/imap"
 	"go.kenn.io/msgvault/internal/sourceops"
@@ -25,6 +26,7 @@ type draftComposeIntent struct {
 	Bcc         []string
 	Subject     string
 	Body        string
+	Attach      []int64
 	JSON        bool
 	// ConversationID selects a local chat draft instead of an IMAP draft.
 	ConversationID int64
@@ -52,7 +54,7 @@ func parseDraftComposeArgs(args []string) (draftComposeIntent, error) {
 		}
 		name, value, hasValue := strings.Cut(nameValue, "=")
 		switch name {
-		case draftFromFlag, "account", "source-id", "subject", "body", "to", "cc", "bcc", "conversation", "reply-to":
+		case draftFromFlag, "account", "source-id", "subject", "body", "to", "cc", "bcc", "conversation", "reply-to", draftAttachFlag:
 			if !hasValue {
 				if len(rest) == 0 {
 					return invalidDraftComposeArgs("--%s requires a value", name)
@@ -120,6 +122,12 @@ func parseDraftComposeArgs(args []string) (draftComposeIntent, error) {
 					return invalidDraftComposeArgs("--bcc must not be empty")
 				}
 				intent.Bcc = append(intent.Bcc, value)
+			case draftAttachFlag:
+				id, err := parseDraftAttachmentID(name, value)
+				if err != nil {
+					return draftComposeIntent{}, err
+				}
+				intent.Attach = append(intent.Attach, id)
 			}
 		case "strict", "validate-only":
 			if err := setDraftLintFlag(&intent.draftLintOptions, lintSeen, name, value, hasValue); err != nil {
@@ -139,8 +147,8 @@ func parseDraftComposeArgs(args []string) (draftComposeIntent, error) {
 		}
 	}
 	if intent.ConversationID != 0 {
-		if fromSet || accountSet || sourceIDSet || subjectSet || len(intent.To)+len(intent.Cc)+len(intent.Bcc) > 0 {
-			return invalidDraftComposeArgs("--conversation cannot be combined with --from, --account, --source-id, --subject, --to, --cc, or --bcc")
+		if fromSet || accountSet || sourceIDSet || subjectSet || len(intent.To)+len(intent.Cc)+len(intent.Bcc)+len(intent.Attach) > 0 {
+			return invalidDraftComposeArgs("--conversation cannot be combined with --from, --account, --source-id, --subject, --to, --cc, --bcc, or --attach")
 		}
 		return intent, nil
 	}
@@ -177,10 +185,19 @@ func (a *storeAPIAdapter) runCLIComposeDraft(
 	if source, err := sourceops.ResolveExactOneContext(ctx, a.store, sourceops.Selector{
 		Account: intent.Account, SourceID: intent.SourceID, SourceIDSet: intent.SourceIDSet,
 	}); err == nil && source.SourceType == "beeper" {
+		if len(intent.Attach) > 0 {
+			return draftReplyError("invalid_args", errors.New("--attach works for email drafts only"))
+		}
 		return a.runBeeperDraftCreate(ctx, req.Grant, intent, source, emit)
 	}
+	return a.withAttachmentLease(ctx, len(intent.Attach) > 0, func(ctx context.Context) error {
+		return a.composeEmailDraft(ctx, intent, req.Grant, emit)
+	})
+}
+
+func (a *storeAPIAdapter) composeEmailDraft(ctx context.Context, intent draftComposeIntent, grant *agentgrant.Grant, emit func(api.CLIRunEvent) error) error {
 	target, from, _, err := a.resolveDraftTarget(
-		ctx, nil, intent.Account, intent.SourceID, intent.SourceIDSet, intent.From, req.Grant, false,
+		ctx, nil, intent.Account, intent.SourceID, intent.SourceIDSet, intent.From, grant, false,
 	)
 	if err != nil {
 		return err
@@ -191,6 +208,9 @@ func (a *storeAPIAdapter) runCLIComposeDraft(
 	}, time.Now(), "")
 	if err != nil {
 		return draftReplyError("invalid_compose_metadata", err)
+	}
+	if draft, err = a.attachArchivedFiles(ctx, &target, draft, intent.Attach); err != nil {
+		return explainDraftAttachmentRefusal(emit, intent.JSON, err)
 	}
 	if _, err := validateComposedDraftMetadata(draft); err != nil {
 		return err

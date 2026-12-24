@@ -683,7 +683,11 @@ msgvault draft-reply <message-id> --body <text>
 msgvault draft-reply <message-id> --all --account <account> --from <address> --body <text>
 msgvault draft-reply <message-id> --source-id 42 --body= --json
 msgvault draft-reply <message-id> --body <text> --idempotency-key <key> --json
+msgvault draft-reply <message-id> --body <text> --attach <attachment-id>
 ```
+
+Pass `--attach` to add files that are already in the archive; see
+[draft attachments](#draft-attachments).
 
 Pass `--all` to include the parent sender along with the To and Cc recipients.
 msgvault deduplicates them in order, strips the destination account's confirmed
@@ -715,6 +719,8 @@ does not contact the mail server. If that draft was deleted with `draft-delete`,
 or a sync recorded that it left its IMAP mailbox, the key returns
 `draft_discarded`; use a new key to draft another reply. Reusing a key with
 another body returns the old draft as `replayed` and ignores the new body.
+Reusing a key with other attachments writes nothing and returns
+`idempotency_conflict` with the ID and revision of the earlier draft.
 
 If the caller disconnects while the provider writes the draft, the daemon still
 finishes the write and records the draft, for up to one minute. The key does not
@@ -773,6 +779,49 @@ Gmail using the reported RFC822 Message-ID before creating another draft.
 Managed edits and deletes reconcile on retry as described below. After a
 confirmed response, the archive stores the Gmail draft with its `DRAFT` label.
 `draft-reply` never sends mail.
+
+---
+
+## Draft attachments
+
+`draft-reply`, `draft-compose`, and `draft-edit` accept `--attach` with the ID
+of an attachment in the archive, as `show-message --json` lists it. Repeat the
+flag for each file:
+
+```bash
+msgvault draft-compose --account you@example.com \
+  --to recipient@example.com --subject 'Quote' --body 'Here is the quote.' \
+  --attach 41 --attach 42
+msgvault draft-edit <draft-id> --revision 1 --body 'New text' \
+  --remove-attachment 57 --attach 43
+```
+
+These commands take no local path, URL, or new content. They work for Gmail and
+IMAP drafts; Beeper and local chat drafts have no attachments, and
+`draft-forward` keeps the files of the original message.
+
+An edit keeps the files of the draft unless you name them in
+`--remove-attachment`. Use the `attachment_id` values that `draft-get` lists for
+the current revision, because each edit gives the files new IDs. An inline image
+inside the formatted text cannot be removed this way.
+
+msgvault checks every file before it writes anything, also with
+`--validate-only`, and refuses the whole request with one of these codes:
+
+| Code | Meaning |
+|---|---|
+| `attachment_unavailable` | The attachment is unknown, or you may not read it. The answer is the same in both cases. |
+| `attachment_unreadable` | The archive does not hold the file, or the file is damaged. |
+| `duplicate_attachment` | The request names the same file twice, or the draft already has it. |
+| `message_too_large` | The draft would be larger than 36,700,160 bytes after MIME encoding, which is Gmail's limit for a draft. An IMAP server can have a lower limit. |
+| `attachment_not_in_draft` | `--remove-attachment` names an ID that the current revision does not have. |
+| `attachment_not_removable` | The file is part of the formatted text. |
+| `unrepresentable_attachment` | An email cannot carry the file without a change to it. |
+
+You can attach a file from any mailbox that you can read. A delegated token can
+attach only files from the mailbox that holds the draft, and it needs
+`attachment.read` on that source. The sender selection of the grant and the
+verification-code protection apply as they do when the token reads the file.
 
 ---
 
@@ -947,7 +996,8 @@ Read, edit, delete, or recover a managed draft created with `draft-reply`,
 
 ```bash
 msgvault draft-get <draft-id> [--json]
-msgvault draft-edit <draft-id> --revision <n> --body <text> [--body-html <html>] [--json]
+msgvault draft-edit <draft-id> --revision <n> --body <text> [--body-html <html>] \
+  [--attach <attachment-id>] [--remove-attachment <attachment-id>] [--json]
 msgvault draft-delete <draft-id> --revision <n> [--json]
 msgvault draft-recover <draft-id> --revision <n> [--json]
 ```
@@ -959,7 +1009,12 @@ options.
 - `--revision` is required for edit, delete, and recover. Pass the current
   positive revision.
 - `--body` is required for edit. Pass `--body=` to set an empty plain-text body.
+- `--attach` and `--remove-attachment` change the files of an email draft; see
+  [draft attachments](#draft-attachments).
 - `--json` outputs one JSON result.
+
+`draft-get` lists the files of an email draft in `attachments`, with
+`attachment_id`, `filename`, `mime_type`, and `size` in bytes.
 
 `draft-edit --body` replaces the note in a draft created by `draft-forward` and
 keeps the quoted text and attachments. For an email with plain-text and HTML
@@ -1015,7 +1070,7 @@ checks the adopted draft's sender again before returning it.
 
 A grant with only `draft.delete` receives lifecycle metadata, including the
 revision, from get and delete responses. Those responses omit `content`,
-`raw_mime`, and `candidate_content` in both JSON and human-readable output,
+`attachments`, `raw_mime`, and `candidate_content` in both JSON and human-readable output,
 including for pending and refused deletes. A matching `draft.create` or
 `draft.edit` grant permits content reads, while delegated recovery still returns
 metadata only.

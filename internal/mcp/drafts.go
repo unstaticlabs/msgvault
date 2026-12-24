@@ -45,19 +45,22 @@ var stableDraftDefinitions = func() map[string]toolDefinition {
 	definitions := map[string]toolDefinition{
 		"draft-reply": writeDefinition(ToolDraftReply, "Run msgvault draft-reply through the daemon to create a reply draft. A parent message keeps one reply draft per destination: draft_exists returns the existing draft's ID and revision. Msgvault never sends.", closedObject(map[string]*jsonschema.Schema{
 			"message_id": safeIDSchema("Archived parent message ID"), "body": stringSchema("Reply body"), "from": stringSchema("Confirmed source identity"), "all": booleanSchema("Reply to all visible recipients"), "account": stringSchema("Destination account"), "source_id": safeIDSchema("Destination source ID"),
-			"idempotency_key": stringSchema("Retry key; repeating it returns the draft its first request created"),
+			"idempotency_key": stringSchema("Retry key; repeating it returns the draft its first request created. The same key with other attachments is a conflict."),
+			"attach":          draftAttachSchema(),
 		}, "message_id", "body"), stableDraftOutputSchema, draftToolHandler("draft-reply", "message_id")),
 		"draft-compose": writeDefinition(ToolDraftCompose, "Run msgvault draft-compose through the daemon to create a draft. Msgvault never sends.", closedObject(map[string]*jsonschema.Schema{
 			"account": stringSchema("Source account"), "source_id": safeIDSchema("Source ID"), "from": stringSchema("Confirmed source identity"), "to": arraySchema(stringSchema("Recipient address or Beeper chat ID")), "cc": arraySchema(stringSchema("Cc recipient")), "bcc": arraySchema(stringSchema("Bcc recipient")), "subject": stringSchema("Draft subject"), "body": stringSchema("Draft body"), "conversation": safeIDSchema("Local chat conversation ID"), "reply_to": safeIDSchema("Archived chat message ID"),
+			"attach": draftAttachSchema(),
 		}), stableDraftOutputSchema, draftToolHandler("draft-compose", "")),
 		"draft-forward": writeDefinition(ToolDraftForward, "Run msgvault draft-forward through the daemon to create a forwarding draft. Msgvault never sends.", closedObject(map[string]*jsonschema.Schema{
 			"message_id": safeIDSchema("Archived message ID"), "from": stringSchema("Confirmed destination source identity"), "to": arraySchema(stringSchema("Recipient address")), "cc": arraySchema(stringSchema("Cc recipient")), "bcc": arraySchema(stringSchema("Bcc recipient")), "account": stringSchema("Destination account"), "source_id": safeIDSchema("Destination source ID"), "body": stringSchema("Forwarding note"),
 		}, "message_id"), stableDraftOutputSchema, draftToolHandler("draft-forward", "message_id")),
-		"draft-get": readDefinition(ToolDraftGet, "Run msgvault draft-get through the daemon to read a draft or list local conversation drafts. Msgvault never sends.", closedObject(map[string]*jsonschema.Schema{
+		"draft-get": readDefinition(ToolDraftGet, "Run msgvault draft-get through the daemon to read a draft, with the name, type and size of its attachments, or list local conversation drafts. Msgvault never sends.", closedObject(map[string]*jsonschema.Schema{
 			"draft_id": stringSchema("Managed draft ID"), "conversation": safeIDSchema("Local chat conversation ID"),
 		}), stableDraftOutputSchema, draftToolHandler("draft-get", "draft_id")),
-		"draft-edit": writeDefinition(ToolDraftEdit, "Run msgvault draft-edit through the daemon to replace a draft body. Msgvault never sends.", closedObject(map[string]*jsonschema.Schema{
+		"draft-edit": writeDefinition(ToolDraftEdit, "Run msgvault draft-edit through the daemon to replace a draft body and add or remove attachments. Attachments stay unless remove_attachment names them. Msgvault never sends.", closedObject(map[string]*jsonschema.Schema{
 			"draft_id": stringSchema("Managed draft ID"), "revision": safeIDSchema("Current draft revision"), "body": stringSchema("Replacement plain-text body"), "body_html": stringSchema("Optional corresponding HTML for editing an existing rich email draft"),
+			"attach": draftAttachSchema(), "remove_attachment": arraySchema(safeIDSchema("attachment_id that draft_get lists for the current revision")),
 		}, "draft_id", "revision", "body"), stableDraftOutputSchema, draftToolHandler("draft-edit", "draft_id")),
 		"draft-delete": destructiveWriteDefinition(ToolDraftDelete, "Run msgvault draft-delete through the daemon to delete a managed draft. Client confirmation is required. Msgvault never sends.", closedObject(map[string]*jsonschema.Schema{
 			"draft_id": stringSchema("Managed draft ID"), "revision": safeIDSchema("Current draft revision"),
@@ -83,6 +86,37 @@ var stableDraftDefinitions = func() map[string]toolDefinition {
 	return definitions
 }()
 
+func draftAttachSchema() *jsonschema.Schema {
+	return arraySchema(safeIDSchema("Archived attachment ID, as get_message lists it. Email drafts only."))
+}
+
+// maxDraftMIMEText bounds each raw message in a draft result. An attached file
+// would otherwise fill the assistant's context with base64 text.
+const maxDraftMIMEText = 64 << 10
+
+// omitLargeDraftMIME drops raw messages above maxDraftMIMEText from a draft
+// result and says so. draft-get on the command line still returns them.
+func omitLargeDraftMIME(raw jsontext.Value) jsontext.Value {
+	if len(raw) <= maxDraftMIMEText {
+		return raw
+	}
+	var object map[string]jsontext.Value
+	if err := json.Unmarshal(raw, &object); err != nil {
+		return raw
+	}
+	for _, key := range []string{"raw_mime", "candidate_content"} {
+		if len(object[key]) > maxDraftMIMEText {
+			delete(object, key)
+			object[key+"_omitted"] = jsontext.Value("true")
+		}
+	}
+	encoded, err := json.Marshal(object, json.Deterministic(true))
+	if err != nil {
+		return raw
+	}
+	return encoded
+}
+
 func draftToolHandler(command, positional string) catalogToolHandler {
 	return func(h *handlers, ctx context.Context, req toolRequest) (*toolResult, error) {
 		args := req.GetArguments()
@@ -96,6 +130,18 @@ func draftToolHandler(command, positional string) catalogToolHandler {
 					return toolErrorResult(err.Error()), nil
 				}
 				values = []string{strconv.FormatInt(id, 10)}
+			case "attach", "remove_attachment":
+				ids, ok := value.([]any)
+				if !ok {
+					return toolErrorResult(key + " must be an array of attachment IDs"), nil
+				}
+				for _, value := range ids {
+					id, err := getIDArg(map[string]any{key: value}, key)
+					if err != nil {
+						return toolErrorResult("invalid_args: " + err.Error()), nil
+					}
+					values = append(values, strconv.FormatInt(id, 10))
+				}
 			case "all", "strict", "validate_only":
 				if enabled, _ := value.(bool); enabled {
 					values = []string{"true"}
@@ -147,6 +193,7 @@ func draftToolHandler(command, positional string) catalogToolHandler {
 					if json.Unmarshal([]byte(stderr), &refusal) == nil && refusal.Error == "draft_lint_failed" {
 						stderr = string(addSensitiveDraftWarnings(jsontext.Value(stderr), findings))
 					}
+					stderr = string(omitLargeDraftMIME(jsontext.Value(stderr)))
 					message += "\n" + stderr
 				}
 				return toolErrorResult(message), nil
@@ -157,7 +204,7 @@ func draftToolHandler(command, positional string) catalogToolHandler {
 		if raw.IsValid() && len(raw) > 0 {
 			switch raw[0] {
 			case '{':
-				raw = addSensitiveDraftWarnings(raw, findings)
+				raw = addSensitiveDraftWarnings(omitLargeDraftMIME(raw), findings)
 				return &toolResult{text: string(raw), structuredContent: raw}, nil
 			case '[':
 				return jsonResult(map[string]jsontext.Value{"data": raw})

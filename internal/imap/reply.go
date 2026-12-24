@@ -522,6 +522,9 @@ func BuildRichDraftReplacement(currentRaw []byte, body string, formatted *string
 		Subject: subject, MessageID: messageID,
 		InReplyTo: inReplyTo, References: references,
 	}
+	if richType == "multipart/mixed" && parsedCurrent.BodyHTML == "" && formatted == nil {
+		return renderMixedTextDraft(envelope, body, now, message.Body, richParams["boundary"])
+	}
 	if richType != "" {
 		return renderRichDraft(envelope, body, formatted, now, message.Body, richType, richParams, parsedCurrent)
 	}
