@@ -66,7 +66,8 @@ It applies to people and to what is derived from them:
   differ from the temperature that an administrator reads. A confirmed address
   of a visible account counts as the owner, and an address that only an
   invisible account confirms is a correspondent. Transcripts count as one
-  meeting when the visible sources join them. Completions show no temperature to
+  meeting when the visible sources join them: a choice that names a transcript or
+  an event of an invisible source neither joins nor separates them. Completions show no temperature to
   a user with limited sources;
 - a **day entry** linked to a person the user cannot see is hidden;
 - **operation history** lists only the sync runs of visible sources. Indexing,

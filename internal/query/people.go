@@ -573,12 +573,18 @@ FROM counted ORDER BY ` + order + ` LIMIT ? OFFSET ?`
 	}
 	if sourcescope.Restricted(ctx) {
 		// The cached scores compare the people of all sources.
+		activity, err := e.visibleActivityFor(ctx)
+		if err != nil {
+			return nil, err
+		}
+		scores, err := e.visibleScoresFor(ctx, activity)
+		if err != nil {
+			return nil, err
+		}
+		score := scores.byPerson[identity.CanonicalID]
 		for i := range response.Rows {
 			row := &response.Rows[i]
-			row.CurrentRelationshipTemperature, row.PeakRelationshipTemperature, row.PeakRelationshipYear, err = e.visibleScore(ctx, identity.CanonicalID)
-			if err != nil {
-				return nil, err
-			}
+			row.CurrentRelationshipTemperature, row.PeakRelationshipTemperature, row.PeakRelationshipYear = score.Current, score.Peak, score.PeakYear
 		}
 	}
 	return response, nil

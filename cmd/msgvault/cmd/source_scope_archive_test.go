@@ -595,3 +595,69 @@ func TestPeopleValuesCompareTheVisibleSources(t *testing.T) {
 		}
 	})
 }
+
+// TestMeetingsFollowTheVisibleChoices matches three transcripts of one meeting
+// and then changes what the user knows about them from another source.
+func TestMeetingsFollowTheVisibleChoices(t *testing.T) {
+	build := func(decide func(a *scopedArchive, copies [3]int64)) *scopedArchive {
+		return newScopedArchive(t, func(a *scopedArchive) {
+			when := scopedArchiveNoon.AddDate(0, 0, -2)
+			raw := fmt.Sprintf(`{"schema_version":1,"recording":{},"calendar_event":{"iCalUid":"copy@example.test","startsAt":%q}}`, when.Format(time.RFC3339))
+			var copies [3]int64
+			to := [3][]string{{"V5"}, {"V2", "V5"}, {"V2", "V5"}}
+			for i, source := range []int64{a.other, a.own, a.ownChat} {
+				copies[i] = a.message(t, source, fmt.Sprintf("copy-%d", i), "meeting", "meeting_transcript", when, "ME", to[i]...)
+				require.NoError(t, a.st.UpsertMessageRawWithFormat(copies[i], []byte(raw), "twenty_json"))
+			}
+			if decide != nil {
+				decide(a, copies)
+			}
+		})
+	}
+	choose := func(a *scopedArchive, left, right int64, decision string) {
+		_, err := a.st.DecideMeetingLinkContext(t.Context(), store.MeetingLinkRef{Kind: "msg", MessageID: left}, store.MeetingLinkRef{Kind: "msg", MessageID: right}, decision)
+		require.NoError(t, err)
+	}
+	plain := build(nil)
+	five := plain.participants["V5"]
+	reads := []string{
+		`POST /participants/search {"predicate":{}}`, `POST /participants/search {"predicate":{},"identity_query":"namev5"}`,
+		fmt.Sprintf("GET /participants/%d", five), fmt.Sprintf("POST /participants/%d/summary {}", five),
+		`POST /relationships {"show_all":true}`,
+		// The other source does not mention this person, so the calendar is whole.
+		fmt.Sprintf(`POST /relationships/%d/calendar {"year":%d}`, plain.participants["V2"], scopedArchiveNoon.Year()),
+	}
+	relationship := map[string]any{"participant_id": plain.participants["V2"]}
+	for name, decide := range map[string]func(a *scopedArchive, copies [3]int64){
+		"split from one copy": func(a *scopedArchive, copies [3]int64) { choose(a, copies[0], copies[1], "unlink") },
+		"split from two copies": func(a *scopedArchive, copies [3]int64) {
+			choose(a, copies[0], copies[1], "unlink")
+			choose(a, copies[0], copies[2], "unlink")
+		},
+		"join to another meeting": func(a *scopedArchive, copies [3]int64) {
+			choose(a, copies[0], a.meetings[0], "link")
+			choose(a, copies[0], copies[1], "link")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := build(decide)
+			for _, read := range reads {
+				status, want := plain.ask(t, scopedLimitedUser, read)
+				require.Equal(t, http.StatusOK, status, read)
+				status, got := changed.ask(t, scopedLimitedUser, read)
+				assert.Equal(t, http.StatusOK, status, read)
+				assert.Equal(t, scopedAnswer(want), scopedAnswer(got), read)
+			}
+			assert.Equal(t, scopedAnswer(plain.tools(t, scopedLimitedUser)(mcpserver.ToolGetPersonRelationship, relationship)),
+				scopedAnswer(changed.tools(t, scopedLimitedUser)(mcpserver.ToolGetPersonRelationship, relationship)))
+		})
+	}
+	t.Run("own split", func(t *testing.T) {
+		// A choice between two visible copies counts.
+		own := build(func(a *scopedArchive, copies [3]int64) { choose(a, copies[1], copies[2], "unlink") })
+		_, before := plain.ask(t, scopedLimitedUser, reads[2])
+		_, after := own.ask(t, scopedLimitedUser, reads[2])
+		assert.Contains(t, before, `"meeting_count":1,`)
+		assert.Contains(t, after, `"meeting_count":2,`)
+	})
+}

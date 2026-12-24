@@ -491,7 +491,11 @@ func (e *DuckDBEngine) searchPeople(
 			return nil, err
 		}
 		// The cached source rollups count meetings by the groups of all sources.
-		scores, regrouped = e.visibleScoresSQL(ctx, activity), activity.meetings != nil
+		visible, err := e.visibleScoresFor(ctx, activity)
+		if err != nil {
+			return nil, err
+		}
+		scores, regrouped = visible.relation, len(activity.meetings) > 0
 	}
 	candidates, candidateArgs := e.identityPeopleCandidatesSQL(ctx, request.Query, scores)
 	var queryText string

@@ -56,7 +56,7 @@ func participantEvidenceSQL(ctx context.Context, participants string) string {
 // its other members and its curated name. An identity without a visible member
 // has no row. The additional person_id is the smallest visible member, which
 // names the identity to the caller. scores is the relation of
-// visibleScoresSQL; without it a limited request reads every score as 0.
+// visibleScoresFor; without it a limited request reads every score as 0.
 func (e *DuckDBEngine) peopleDirectorySQL(ctx context.Context, scores string) string {
 	committed := "read_parquet('" + quoteIdentitySQLPath(e.parquetPath(identityindex.DatasetPeople)) + "')"
 	if !sourcescope.Restricted(ctx) {

@@ -55,6 +55,9 @@ type DuckDBEngine struct {
 	emailWorkMu   sync.Mutex
 	emailWorkMemo []*emailWorkPopulation
 
+	visibleMu   sync.Mutex
+	visibleMemo []visibleActivityMemo // Most recently used first.
+
 	db               *sql.DB
 	analyticsDir     string
 	sqlitePath       string        // Path to SQLite database for sqlite_scan queries

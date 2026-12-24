@@ -3,13 +3,13 @@ package query
 import (
 	"context"
 	"database/sql"
-	"errors"
+	"encoding/json"
 	"fmt"
-	"maps"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.kenn.io/msgvault/internal/identityindex"
@@ -32,10 +32,33 @@ type visibleActivity struct {
 	owners []int64
 	// senders names the other identities that sent the account's own messages.
 	senders []int64
-	// meetings replaces the cached groups, and is nil when these are the same.
-	meetings map[int64]int64
+	// meetings holds the transcripts whose group differs from the cached one.
+	meetings [][]int64
 	// effectiveAt is the time that every relationship score decays to.
 	effectiveAt time.Time
+
+	scoresMu sync.Mutex
+	scores   *visibleScores
+}
+
+// visibleScores holds the relationship scores of the people of one
+// visibleActivity.
+type visibleScores struct {
+	byPerson map[int64]visibleScore
+	relation string
+}
+
+type visibleScore struct {
+	Current, Peak, PeakYear int
+}
+
+// visibleActivityMemoEntries bounds the sets of sources that the engine
+// remembers. Users with the same sources share an entry.
+const visibleActivityMemoEntries = 16
+
+type visibleActivityMemo struct {
+	revision, key string
+	activity      *visibleActivity
 }
 
 func (e *DuckDBEngine) datasetSQL(dataset string) string {
@@ -70,9 +93,62 @@ func (e *DuckDBEngine) ownMessagesSQL(ctx context.Context) string {
 		WHERE m.is_from_me AND m.source_id IN ` + visibleSourcesSQL(ctx)
 }
 
-// visibleActivityFor reads the visible activity of a limited request. The
-// caller holds the cache read lock.
+// integerRowsSQL is the relation of one list column, row, for integer rows. One
+// string keeps the query small for the parser when there are many rows.
+func integerRowsSQL(rows [][]int64) (string, error) {
+	if len(rows) == 0 {
+		return "(SELECT []::BIGINT[] AS row WHERE false)", nil
+	}
+	encoded, err := json.Marshal(rows)
+	if err != nil {
+		return "", fmt.Errorf("encode integer rows: %w", err)
+	}
+	return `(SELECT unnest(from_json('` + string(encoded) + `', '["BIGINT[]"]')) AS row)`, nil
+}
+
+// visibleActivityFor returns the visible activity of a limited request. It
+// depends on the committed cache and on the set of sources only, so the engine
+// keeps it until the cache revision changes. The caller holds the cache read
+// lock.
 func (e *DuckDBEngine) visibleActivityFor(ctx context.Context) (*visibleActivity, error) {
+	state, err := ReadCacheSyncState(e.analyticsDir)
+	if err != nil {
+		return nil, fmt.Errorf("read committed cache state: %w", err)
+	}
+	sources := slices.Clone(sourcescope.IDs(ctx))
+	slices.Sort(sources)
+	grouper, _ := ctx.Value(meetingGrouperKey{}).(MeetingGrouper)
+	revision, key := state.Revision(), fmt.Sprint(slices.Compact(sources), grouper != nil)
+	find := func() *visibleActivity {
+		for i, entry := range e.visibleMemo {
+			if entry.revision == revision && entry.key == key {
+				e.visibleMemo = slices.Insert(slices.Delete(e.visibleMemo, i, i+1), 0, entry)
+				return entry.activity
+			}
+		}
+		return nil
+	}
+	e.visibleMu.Lock()
+	activity := find()
+	e.visibleMu.Unlock()
+	if activity != nil {
+		return activity, nil
+	}
+	if activity, err = e.readVisibleActivity(ctx); err != nil {
+		return nil, err
+	}
+	e.visibleMu.Lock()
+	defer e.visibleMu.Unlock()
+	if known := find(); known != nil {
+		return known, nil // Another request read the same values.
+	}
+	e.visibleMemo = slices.DeleteFunc(e.visibleMemo, func(entry visibleActivityMemo) bool { return entry.revision != revision })
+	e.visibleMemo = slices.Insert(e.visibleMemo, 0, visibleActivityMemo{revision, key, activity})
+	e.visibleMemo = e.visibleMemo[:min(len(e.visibleMemo), visibleActivityMemoEntries)]
+	return activity, nil
+}
+
+func (e *DuckDBEngine) readVisibleActivity(ctx context.Context) (*visibleActivity, error) {
 	hasActivity, err := hasNormalizedRelationshipActivity(e.analyticsDir)
 	if err != nil || !hasActivity {
 		return &visibleActivity{effectiveAt: time.Unix(0, 0).UTC()}, err
@@ -126,34 +202,35 @@ func (e *DuckDBEngine) queryIDs(ctx context.Context, query string) ([]int64, err
 	return slices.Compact(ids), rows.Err()
 }
 
-// visibleMeetingGroups returns the groups of the visible transcripts when they
-// differ from the cached ones, and else nil. Another source can only join
-// transcripts, so a transcript that the cache leaves alone stays alone.
-func (e *DuckDBEngine) visibleMeetingGroups(ctx context.Context) (map[int64]int64, error) {
+// visibleMeetingGroups returns the visible transcripts whose group differs from
+// the cached one, with the visible group. The choices of another source can
+// join transcripts and can also keep them apart, so the grouper decides on every
+// visible transcript.
+func (e *DuckDBEngine) visibleMeetingGroups(ctx context.Context) ([][]int64, error) {
 	rows, err := e.db.QueryContext(ctx, `SELECT g.message_id, g.group_id
 		FROM `+e.datasetSQL(identityindex.DatasetMeetingGroups)+` g JOIN messages m ON m.id = g.message_id
 		WHERE m.source_id IN `+visibleSourcesSQL(ctx)+`
-		QUALIFY count(*) OVER (PARTITION BY g.group_id) > 1
 		ORDER BY g.message_id`)
 	if err != nil {
 		return nil, fmt.Errorf("read visible meeting groups: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
+	var messages []int64
 	cached := map[int64]int64{}
 	for rows.Next() {
 		var message, group int64
 		if err := rows.Scan(&message, &group); err != nil {
 			return nil, fmt.Errorf("scan visible meeting group: %w", err)
 		}
+		messages = append(messages, message)
 		cached[message] = group
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate visible meeting groups: %w", err)
 	}
-	if len(cached) == 0 {
-		return nil, nil //nolint:nilnil // The cached groups join no visible transcripts.
+	if len(messages) == 0 {
+		return nil, nil
 	}
-	messages := slices.Sorted(maps.Keys(cached))
 	visible := map[int64]int64{}
 	if group, ok := ctx.Value(meetingGrouperKey{}).(MeetingGrouper); ok && group != nil {
 		visible, err = group(ctx, messages)
@@ -161,34 +238,53 @@ func (e *DuckDBEngine) visibleMeetingGroups(ctx context.Context) (map[int64]int6
 			return nil, fmt.Errorf("group visible meetings: %w", err)
 		}
 	}
-	// A visible group is a part of one cached group. Equal numbers of groups
-	// therefore mean equal groups.
-	parts, whole := map[[2]int64]bool{}, map[int64]bool{}
-	for _, message := range messages {
-		group, ok := visible[message]
-		if !ok {
-			group = message
-		}
-		visible[message] = group
-		parts[[2]int64{cached[message], group}] = true
-		whole[cached[message]] = true
-	}
-	if len(parts) == len(whole) {
-		return nil, nil //nolint:nilnil // The cached groups are correct.
-	}
-	return visible, nil
+	return changedMeetingGroups(messages, cached, visible), nil
 }
 
-// meetingsSQL is the relation of message_id and group_id.
-func (a *visibleActivity) meetingsSQL(cached string) string {
-	if a.meetings == nil {
-		return cached
+// changedMeetingGroups lists the messages whose visible group holds other
+// messages than their cached group. A group with the same messages keeps the
+// cached ID, which can name a message of another source. Each group ID is the
+// smallest message of its group, so kept and changed IDs do not collide.
+func changedMeetingGroups(messages []int64, cached, visible map[int64]int64) [][]int64 {
+	group := func(message int64) int64 {
+		if id, ok := visible[message]; ok {
+			return id
+		}
+		return message
 	}
-	rows := make([]string, 0, len(a.meetings))
-	for _, message := range slices.Sorted(maps.Keys(a.meetings)) {
-		rows = append(rows, fmt.Sprintf("(%d::BIGINT, %d::BIGINT)", message, a.meetings[message]))
+	visibleOf, cachedOf := map[int64]map[int64]bool{}, map[int64]map[int64]bool{}
+	add := func(sets map[int64]map[int64]bool, key, value int64) {
+		if sets[key] == nil {
+			sets[key] = map[int64]bool{}
+		}
+		sets[key][value] = true
 	}
-	return "(SELECT * FROM (VALUES " + strings.Join(rows, ",") + ") AS visible_meetings(message_id, group_id))"
+	for _, message := range messages {
+		add(visibleOf, cached[message], group(message))
+		add(cachedOf, group(message), cached[message])
+	}
+	var changed [][]int64
+	for _, message := range messages {
+		if len(visibleOf[cached[message]]) > 1 || len(cachedOf[group(message)]) > 1 {
+			changed = append(changed, []int64{message, group(message)})
+		}
+	}
+	return changed
+}
+
+// meetingsSQL is the relation of message_id and group_id. It names every
+// transcript that the cache names: DuckDB plans the scores badly, and can run
+// out of memory, when most transcripts have no row.
+func (a *visibleActivity) meetingsSQL(cached string) (string, error) {
+	if len(a.meetings) == 0 {
+		return cached, nil
+	}
+	changed, err := integerRowsSQL(a.meetings)
+	if err != nil {
+		return "", err
+	}
+	return "(SELECT g.message_id, coalesce(v.row[2], g.group_id) AS group_id FROM " + cached +
+		" g LEFT JOIN " + changed + " v ON v.row[1] = g.message_id)", nil
 }
 
 // visibleSparseActivitySQL is the stored activity of the visible sources. An
@@ -230,7 +326,7 @@ func (e *DuckDBEngine) limitActivitySQL(ctx context.Context, query string) (stri
 	if err != nil {
 		return "", err
 	}
-	return e.replaceActivitySQL(ctx, activity, query), nil
+	return e.replaceActivitySQL(ctx, activity, query)
 }
 
 func (e *DuckDBEngine) readsSharedActivity(query string) bool {
@@ -240,17 +336,21 @@ func (e *DuckDBEngine) readsSharedActivity(query string) bool {
 	}, func(relation string) bool { return strings.Contains(query, relation) })
 }
 
-func (e *DuckDBEngine) replaceActivitySQL(ctx context.Context, activity *visibleActivity, query string) string {
+func (e *DuckDBEngine) replaceActivitySQL(ctx context.Context, activity *visibleActivity, query string) (string, error) {
 	sparse := e.visibleSparseActivitySQL(ctx, activity)
 	groups := e.datasetSQL(identityindex.DatasetMeetingGroups)
+	meetings, err := activity.meetingsSQL(groups)
+	if err != nil {
+		return "", err
+	}
 	return strings.NewReplacer(
 		"relationship_activity_expanded", e.visibleActivitySQL(ctx, activity),
 		"relationship_owner_canonicals", "(SELECT unnest("+bigintListSQL(slices.Concat(activity.owners, activity.senders))+") AS canonical_id)",
 		"relationship_owner_event_messages", "(SELECT message_id FROM "+sparse+
 			" WHERE entry_kind IN ('event', 'meeting') AND is_owner AND NOT email_invite)",
 		e.datasetSQL(datasetOwnerParticipants), e.visibleOwnerParticipantsSQL(ctx),
-		groups, activity.meetingsSQL(groups),
-	).Replace(query)
+		groups, meetings,
+	).Replace(query), nil
 }
 
 // queryVisible runs a query over the activity that the request may read. The
@@ -263,27 +363,47 @@ func (e *DuckDBEngine) queryVisible(ctx context.Context, query string, args ...a
 	return e.db.QueryContext(ctx, query, args...)
 }
 
-// visibleScoresSQL ranks the people of the visible activity against each
-// other: canonical_id, current_temperature, peak_temperature and peak_year.
-func (e *DuckDBEngine) visibleScoresSQL(ctx context.Context, activity *visibleActivity) string {
-	return "(" + e.replaceActivitySQL(ctx, activity, identityindex.RelationshipTemperaturesSQL(
-		"relationship_activity_expanded", e.datasetSQL(identityindex.DatasetMeetingGroups), activity.effectiveAt)) + ")"
-}
-
-// visibleScore returns the current score, the peak score and its year of one
-// identity among the people of the visible activity.
-func (e *DuckDBEngine) visibleScore(ctx context.Context, canonicalID int64) (current, peak, year int, err error) {
-	activity, err := e.visibleActivityFor(ctx)
+// visibleScoresFor ranks the people of the visible activity against each other.
+// The relation holds canonical_id, current_temperature, peak_temperature and
+// peak_year. The scores live as long as the activity that they come from.
+func (e *DuckDBEngine) visibleScoresFor(ctx context.Context, activity *visibleActivity) (*visibleScores, error) {
+	activity.scoresMu.Lock()
+	scores := activity.scores
+	activity.scoresMu.Unlock()
+	if scores != nil {
+		return scores, nil
+	}
+	query, err := e.replaceActivitySQL(ctx, activity, identityindex.RelationshipTemperaturesSQL(
+		"relationship_activity_expanded", e.datasetSQL(identityindex.DatasetMeetingGroups), activity.effectiveAt))
 	if err != nil {
-		return 0, 0, 0, err
+		return nil, err
 	}
-	err = e.db.QueryRowContext(ctx, "SELECT current_temperature, peak_temperature, peak_year FROM "+
-		e.visibleScoresSQL(ctx, activity)+" WHERE canonical_id = ?", canonicalID).Scan(&current, &peak, &year)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, 0, 0, nil
-	}
+	rows, err := e.db.QueryContext(ctx, query)
 	if err != nil {
-		return 0, 0, 0, fmt.Errorf("read visible relationship score: %w", err)
+		return nil, fmt.Errorf("read visible relationship scores: %w", err)
 	}
-	return current, peak, year, nil
+	defer func() { _ = rows.Close() }()
+	scores = &visibleScores{byPerson: map[int64]visibleScore{}}
+	var people [][]int64
+	for rows.Next() {
+		var person int64
+		var score visibleScore
+		if err := rows.Scan(&person, &score.Current, &score.Peak, &score.PeakYear); err != nil {
+			return nil, fmt.Errorf("scan visible relationship score: %w", err)
+		}
+		scores.byPerson[person] = score
+		people = append(people, []int64{person, int64(score.Current), int64(score.Peak), int64(score.PeakYear)})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate visible relationship scores: %w", err)
+	}
+	relation, err := integerRowsSQL(people)
+	if err != nil {
+		return nil, err
+	}
+	scores.relation = "(SELECT row[1] AS canonical_id, row[2]::INTEGER AS current_temperature, row[3]::INTEGER AS peak_temperature, row[4]::INTEGER AS peak_year FROM " + relation + ")"
+	activity.scoresMu.Lock()
+	defer activity.scoresMu.Unlock()
+	activity.scores = scores
+	return scores, nil
 }
