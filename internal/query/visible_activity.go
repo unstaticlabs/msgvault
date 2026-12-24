@@ -78,14 +78,17 @@ func (e *DuckDBEngine) visibleActivityFor(ctx context.Context) (*visibleActivity
 		return &visibleActivity{effectiveAt: time.Unix(0, 0).UTC()}, err
 	}
 	activity := &visibleActivity{}
-	activity.owners, err = e.queryIDs(ctx, `SELECT DISTINCT canonical_id FROM (`+
-		identityindex.OwnerCanonicalsSQL("(SELECT participant_id FROM "+e.datasetSQL(datasetOwnerParticipants)+
-			" WHERE source_id IN "+visibleSourcesSQL(ctx)+")", e.canonicalParticipantsSQL())+`) ORDER BY 1`)
+	activity.owners, err = e.queryIDs(ctx, `SELECT c.canonical_id FROM `+e.canonicalParticipantsSQL()+` c
+		WHERE EXISTS (SELECT 1 FROM `+e.visibleOwnerParticipantsSQL(ctx)+` o WHERE o.participant_id = c.participant_id)
+		ORDER BY 1`)
 	if err != nil {
 		return nil, fmt.Errorf("read visible owners: %w", err)
 	}
-	activity.senders, err = e.queryIDs(ctx, `SELECT DISTINCT canonical_id FROM (`+e.ownMessagesSQL(ctx)+
-		`) WHERE NOT list_contains(`+bigintListSQL(activity.owners)+`, canonical_id) ORDER BY 1`)
+	activity.senders, err = e.queryIDs(ctx, `SELECT c.canonical_id FROM `+e.canonicalParticipantsSQL()+` c
+		WHERE NOT list_contains(`+bigintListSQL(activity.owners)+`, c.canonical_id)
+		  AND EXISTS (SELECT 1 FROM messages m WHERE m.is_from_me AND m.owner_participant_id = c.participant_id
+		              AND m.source_id IN `+visibleSourcesSQL(ctx)+`)
+		ORDER BY 1`)
 	if err != nil {
 		return nil, fmt.Errorf("read visible senders: %w", err)
 	}
@@ -105,6 +108,7 @@ func (e *DuckDBEngine) visibleActivityFor(ctx context.Context) (*visibleActivity
 	return activity, nil
 }
 
+// queryIDs reads one ordered column of IDs and leaves out the repeated ones.
 func (e *DuckDBEngine) queryIDs(ctx context.Context, query string) ([]int64, error) {
 	rows, err := e.db.QueryContext(ctx, query)
 	if err != nil {
@@ -119,7 +123,7 @@ func (e *DuckDBEngine) queryIDs(ctx context.Context, query string) ([]int64, err
 		}
 		ids = append(ids, id)
 	}
-	return ids, rows.Err()
+	return slices.Compact(ids), rows.Err()
 }
 
 // visibleMeetingGroups returns the groups of the visible transcripts when they
