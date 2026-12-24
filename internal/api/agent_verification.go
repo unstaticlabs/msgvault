@@ -319,7 +319,7 @@ func GrantReadsAttachment(ctx context.Context, loader MessageBodyLoader, grant *
 		if apiErr.GetStatus() != http.StatusForbidden {
 			return false, apiErr
 		}
-		return false, nil //nolint:nilerr // a masked file is an answer, not a failure
+		return false, nil // a masked file is an answer, not a failure
 	}
 	if withheld {
 		return false, nil

@@ -154,8 +154,8 @@ func (f attachDraftFixture) blobPath(content []byte) string {
 // otherMessage archives a message on another mailbox, or on this one when
 // source is nil.
 func (f attachDraftFixture) otherMessage(t *testing.T, source *store.Source, key, body string) int64 {
-	const from = "sender@example.test"
 	t.Helper()
+	const from = "sender@example.test"
 	if source == nil {
 		source = f.source
 	}
