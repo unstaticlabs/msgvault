@@ -84,7 +84,10 @@ partitioned by source:
   mentions: the archive keeps one record for each participant, whichever source
   supplied its values;
 - the links between participants, which decide what belongs to one identity;
-- scores computed over the whole archive, such as the relationship temperature;
+- scores computed over the whole archive, such as the relationship temperature
+  in people lists and profiles. The activity calendar is different: its ranks and
+  temperatures compare the people of the visible sources only, so they can differ
+  from the score in a list;
 - the order of the semantic people search: the text of a person profile holds
   the names of linked people and organizations, and these names can influence
   the order;

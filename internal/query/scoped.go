@@ -817,7 +817,8 @@ func (s *scopedAnalyticalEngine) RelationshipTimeline(ctx context.Context, reque
 }
 
 // RelationshipCalendar adds up every message of an identity. The API answers
-// only for one that the caller sees as a whole.
+// only for one that the caller sees as a whole. The scope in the context makes
+// the engine rank it among the people of the visible sources.
 func (s *scopedAnalyticalEngine) RelationshipCalendar(ctx context.Context, request RelationshipCalendarRequest) (*RelationshipCalendarResponse, error) {
 	analyzer, ok := s.inner.(RelationshipCalendarAnalyzer)
 	if !ok {
@@ -828,7 +829,7 @@ func (s *scopedAnalyticalEngine) RelationshipCalendar(ctx context.Context, reque
 		return nil, err
 	}
 	request.CanonicalID = canonical
-	return analyzer.RelationshipCalendar(ctx, request)
+	return analyzer.RelationshipCalendar(s.scopeContext(ctx), request)
 }
 
 func (s *scopedAnalyticalEngine) SearchFiles(ctx context.Context, request FileSearchRequest) (*FileSearchResponse, error) {
