@@ -3,11 +3,15 @@ package mcp
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/msgvault/internal/agentgrant"
+	"go.kenn.io/msgvault/internal/daemonclient"
 	"go.kenn.io/msgvault/internal/query/querytest"
 	"go.kenn.io/msgvault/internal/store"
 )
@@ -49,4 +53,24 @@ func TestEmailFamilyToolIsReadOnlyAndOwnerOnly(t *testing.T) {
 	}
 	assert.NotContains(toolsByName(t, rawListTools(t, delegated, false)), ToolGetEmailFamily,
 		"message.read must not expose the owner-only family read")
+}
+
+// A caller without the administrator role gets the refusal of the daemon, not
+// an internal error.
+func TestEmailFamilyToolReportsTheRoleRefusal(t *testing.T) {
+	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, err := w.Write([]byte(`{"error":"forbidden","message":"This operation requires the admin role"}`))
+		assert.NoError(t, err)
+	}))
+	t.Cleanup(daemon.Close)
+	client, err := daemonclient.New(daemonclient.Config{URL: daemon.URL, APIKey: "limited-key", AllowInsecure: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	opts := ServeOptions{Engine: &querytest.MockEngine{}, EmailFamilyBackend: client}
+	response := rawModernCall(t, opts, HTTPOptions{}, "tools/call", map[string]any{"name": ToolGetEmailFamily, "arguments": map[string]any{"message_id": 7}})
+	assert.Empty(t, response.Error)
+	assert.Equal(t, true, response.Result["isError"])
+	assert.Contains(t, fmt.Sprint(response.Result["content"]), "forbidden: This operation requires the admin role")
 }

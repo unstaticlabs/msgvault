@@ -36,7 +36,7 @@ func (h *handlers) getEmailFamily(ctx context.Context, req toolRequest) (*toolRe
 		return toolErrorResult("not_found"), nil
 	}
 	if err != nil {
-		return nil, newInternalError("get email family", err)
+		return dependencyError("get email family", err)
 	}
 	if family == nil {
 		return nil, newInternalError("get email family", errors.New("empty email family response"))
