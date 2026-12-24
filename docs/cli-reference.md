@@ -704,7 +704,8 @@ count. Run `draft-delete` to clear it: when the server confirms that the draft
 is gone, the command returns `already_absent` and frees the message. An IMAP
 draft also stops counting when a sync records that it left the mailbox. A sync
 does not record this if `imap_skip_folders` skips the Drafts folder, or if the
-sync ends with errors.
+sync ends with errors. If the UIDVALIDITY of a skipped Drafts folder changed,
+the message stays blocked, and no command frees it.
 
 `--idempotency-key` makes a retry after a lost response safe. Use up to 128
 bytes of printable text. Repeating the key for the same message and destination
@@ -712,7 +713,13 @@ returns the draft it created with the status `replayed`, as `draft-get` shows
 it without its content, and writes nothing. The replay reads the archive and
 does not contact the mail server. If that draft was deleted with `draft-delete`,
 or a sync recorded that it left its IMAP mailbox, the key returns
-`draft_discarded`; use a new key to draft another reply.
+`draft_discarded`; use a new key to draft another reply. Reusing a key with
+another body returns the old draft as `replayed` and ignores the new body.
+
+If the caller disconnects while the provider writes the draft, the daemon still
+finishes the write and records the draft, for up to one minute. The key does not
+cover a daemon crash or a provider connection that breaks during the write, nor
+a `remote_accepted_local_failed` result: check the mailbox before you retry.
 
 The daemon appends the composed message to the configured literal mailbox with
 the `\Draft` flag, then saves the local message and its `(mailbox, uidvalidity,

@@ -698,7 +698,9 @@ func (a *storeAPIAdapter) appendDraftReplyWithClient(
 	raw []byte,
 	emit func(api.CLIRunEvent) error,
 ) (imaplib.DraftAppendResult, error) {
-	receipt, err := client.AppendDraft(ctx, target.mailbox, raw)
+	writeCtx, cancelWrite := draftWriteContext(ctx)
+	defer cancelWrite()
+	receipt, err := client.AppendDraft(writeCtx, target.mailbox, raw)
 	if err != nil {
 		if emit != nil {
 			_ = emit(api.CLIRunEvent{Type: cliStreamStderr, Data: receipt.Code + "\n"})

@@ -696,7 +696,9 @@ func (a *storeAPIAdapter) runDraftEdit(
 	if err != nil {
 		return draftReplyError("claim_failed", err)
 	}
-	appendResult, err := client.AppendDraft(ctx, draft.CurrentReceipt.Mailbox, replacement.Raw)
+	appendCtx, cancelAppend := draftWriteContext(ctx)
+	defer cancelAppend()
+	appendResult, err := client.AppendDraft(appendCtx, draft.CurrentReceipt.Mailbox, replacement.Raw)
 	if err != nil {
 		code := appendResult.Code
 		if code == "" {
@@ -799,7 +801,9 @@ func (a *storeAPIAdapter) runDraftEdit(
 		}
 		return draftReplyError("cancelled", ctx.Err())
 	}
-	removed, err := client.RemoveDraft(ctx, imaplib.DraftReceipt{Mailbox: draft.CurrentReceipt.Mailbox, UIDValidity: draft.CurrentReceipt.UIDValidity, UID: draft.CurrentReceipt.UID})
+	removeCtx, cancelRemove := draftWriteContext(ctx)
+	defer cancelRemove()
+	removed, err := client.RemoveDraft(removeCtx, imaplib.DraftReceipt{Mailbox: draft.CurrentReceipt.Mailbox, UIDValidity: draft.CurrentReceipt.UIDValidity, UID: draft.CurrentReceipt.UID})
 	evidenceCtx, cancelCleanupEvidence := localDraftEvidenceContext(ctx)
 	defer cancelCleanupEvidence()
 	if err != nil || !removed.Complete {
@@ -888,7 +892,9 @@ func (a *storeAPIAdapter) runDraftDelete(
 	if absent {
 		status = draftStatusAlreadyAbsent
 	} else {
-		removed, err = client.RemoveDraft(ctx, draftProviderReceipt(draft.CurrentReceipt))
+		removeCtx, cancelRemove := draftWriteContext(ctx)
+		defer cancelRemove()
+		removed, err = client.RemoveDraft(removeCtx, draftProviderReceipt(draft.CurrentReceipt))
 	}
 	if err != nil || (!absent && !removed.Complete) {
 		evidenceCtx, cancel := localDraftEvidenceContext(ctx)
@@ -1305,7 +1311,9 @@ func (a *storeAPIAdapter) runDraftRecover(
 
 	cleanupObservation := originalObservation
 	if originalObservation.Present {
-		cleanupObservation, err = client.RemoveDraft(ctx, draftProviderReceipt(draft.Pending.OriginalReceipt))
+		removeCtx, cancelRemove := draftWriteContext(ctx)
+		defer cancelRemove()
+		cleanupObservation, err = client.RemoveDraft(removeCtx, draftProviderReceipt(draft.Pending.OriginalReceipt))
 		if err != nil || !cleanupObservation.Complete {
 			code := draftLifecycleObservationCode(cleanupObservation, "cleanup_incomplete")
 			if !cleanupObservation.WriteAttempted {

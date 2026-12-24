@@ -186,7 +186,9 @@ func (a *storeAPIAdapter) runGmailReplyDraft(
 	if strings.HasPrefix(threadID, "msgvault-archive:") {
 		threadID = ""
 	}
-	draft, err := client.CreateDraft(ctx, reply.Raw, threadID)
+	writeCtx, cancelWrite := draftWriteContext(ctx)
+	defer cancelWrite()
+	draft, err := client.CreateDraft(writeCtx, reply.Raw, threadID)
 	if err != nil {
 		return emitGmailDraftReplyFailure(emit, intent.JSON, target, messageIDValue, err)
 	}
@@ -1235,7 +1237,9 @@ func (a *storeAPIAdapter) runGmailDraftEdit(
 	if err != nil {
 		return draftReplyError("claim_failed", err)
 	}
-	updated, err := client.UpdateDraft(ctx, draft.CurrentReceipt.GmailDraftID, replacement.Raw, draft.CurrentReceipt.ThreadID)
+	writeCtx, cancelWrite := draftWriteContext(ctx)
+	defer cancelWrite()
+	updated, err := client.UpdateDraft(writeCtx, draft.CurrentReceipt.GmailDraftID, replacement.Raw, draft.CurrentReceipt.ThreadID)
 	if err != nil {
 		evidenceCtx, cancelEvidence := localDraftEvidenceContext(ctx)
 		defer cancelEvidence()
@@ -1309,7 +1313,9 @@ func (a *storeAPIAdapter) runGmailDraftDelete(
 	if err != nil {
 		return draftReplyError("claim_failed", err)
 	}
-	err = client.DeleteDraft(ctx, draft.CurrentReceipt.GmailDraftID)
+	writeCtx, cancelWrite := draftWriteContext(ctx)
+	defer cancelWrite()
+	err = client.DeleteDraft(writeCtx, draft.CurrentReceipt.GmailDraftID)
 	if err != nil {
 		evidenceCtx, cancelEvidence := localDraftEvidenceContext(ctx)
 		defer cancelEvidence()
