@@ -37,7 +37,7 @@ func replyDraftRequest(ctx context.Context, adapter *storeAPIAdapter, parentID i
 func liveManagedDraftCount(t *testing.T, st *store.Store, table string, sourceID int64) int {
 	t.Helper()
 	var count int
-	require.NoError(t, st.DB().QueryRow(st.Rebind(
+	require.NoError(t, st.DB().QueryRowContext(t.Context(), st.Rebind(
 		`SELECT COUNT(*) FROM `+table+` WHERE source_id = ? AND discarded_at IS NULL`,
 	), sourceID).Scan(&count))
 	return count
