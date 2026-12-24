@@ -780,9 +780,12 @@ func TestMCPDraftReplayNeedsNoArchivedFile(t *testing.T) {
 
 		require.NoError(os.Remove(f.blobPath([]byte("one"))))
 		replays(one, "the file is gone")
-		again := f.archive(t, f.parentID, "again.pdf", "application/pdf", []byte("one"))
+		again := f.archive(t, f.otherMessage(t, nil, "again", "again"), "one.pdf", "application/pdf", []byte("one"))
 		require.NotEqual(one, again)
 		replays(again, "the same file has a new row")
+		renamed := f.archive(t, f.parentID, "renamed.pdf", "application/pdf", []byte("one"))
+		text := mcpDraftResultText(t, reply(renamed))
+		assert.True(strings.HasPrefix(text, "idempotency_conflict"), "the same bytes with another name: %s", text)
 		_, err := f.store.DB().ExecContext(t.Context(), f.store.Rebind(`DELETE FROM attachments WHERE id = ?`), one)
 		require.NoError(err)
 		replays(one, "the row is gone")
@@ -861,4 +864,32 @@ func TestMCPDraftGetListsFilesWithoutName(t *testing.T) {
 	edit["revision"] = 2
 	draftToolSuccess(t, callDraftTool(t, session, mcpserver.ToolDraftEdit, edit))
 	check("edited")
+}
+
+func TestMCPDraftReplayWithAgentToken(t *testing.T) {
+	forEachDraftProvider(t, func(t *testing.T, f attachDraftFixture) {
+		t.Helper()
+		assert := assert.New(t)
+		content := []byte("\x00report")
+		first := f.archive(t, f.parentID, "report.pdf", "application/pdf", content)
+		copied := f.archive(t, f.otherMessage(t, nil, "copy", "a copy"), "report.pdf", "application/pdf", content)
+		codes := f.otherMessage(t, nil, "codes", "Your verification code is 482913")
+		same := f.archive(t, codes, "report.pdf", "application/pdf", content)
+		other := f.archive(t, codes, "other.pdf", "application/pdf", []byte("\x00other"))
+		reply := func(session *sdkmcp.ClientSession, id int64) string {
+			args := f.replyArgs(id)
+			args["idempotency_key"] = "k"
+			return mcpDraftResultText(t, callDraftTool(t, session, mcpserver.ToolDraftReply, args))
+		}
+		agent := f.agentSession(t, "draft.create", "attachment.read")
+		assert.Contains(reply(agent, first), `"status":"created"`)
+		assert.Contains(reply(agent, first), `"status":"replayed"`)
+		assert.Contains(reply(agent, copied), `"status":"replayed"`)
+		answer := reply(agent, same)
+		assert.True(strings.HasPrefix(answer, "idempotency_conflict"), answer)
+		assert.Equal(reply(agent, other), answer)
+		assert.Contains(reply(f.agentSession(t, "draft.create", "attachment.read", "verification.read"), same), `"status":"replayed"`)
+		require.NoError(t, os.Remove(f.blobPath(content)))
+		assert.Contains(reply(agent, first), `"status":"replayed"`)
+	})
 }

@@ -10,6 +10,7 @@ import (
 
 	"go.kenn.io/msgvault/internal/agentgrant"
 	"go.kenn.io/msgvault/internal/api"
+	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/store"
 )
 
@@ -32,10 +33,10 @@ func validDraftIdempotencyKey(key string) bool {
 }
 
 // settleKeyedReply answers a request whose idempotency key an earlier request
-// used, without a provider write and without a read of the archived files. The
-// same files replay the earlier draft, even if they left the archive or have
-// new row IDs since then. Other files are a conflict. With settled false and
-// no error the key is unused, and the returned ID is the one the new draft
+// used, without a provider write. The same files replay the earlier draft: the
+// same row IDs even if a file left the archive, or new row IDs whose files have
+// the same content and names. Other files are a conflict. With settled false
+// and no error the key is unused, and the returned ID is the one the new draft
 // takes; it is empty, for a generated ID, when the request has no key.
 func (a *storeAPIAdapter) settleKeyedReply(
 	ctx context.Context,
@@ -46,23 +47,25 @@ func (a *storeAPIAdapter) settleKeyedReply(
 	if target.idempotencyKey == "" {
 		return "", false, nil
 	}
-	hashes, err := a.draftAttachmentHashes(ctx, target)
-	if err != nil {
-		return "", false, err
-	}
 	keyedID := store.ReplyDraftIDForKey(target.source.ID, target.parent.ID, target.idempotencyKey)
 	earlierID, err := a.store.ReplyDraftForKeyContext(ctx, target.source.ID, keyedID)
 	if errors.Is(err, store.ErrReplyDraftNotFound) {
-		return store.ReplyDraftIDWithAttachments(keyedID, target.attachmentIDs, hashes), false, nil
+		return store.ReplyDraftIDWithAttachments(keyedID, target.attachmentIDs, target.attachmentFiles), false, nil
 	}
 	if err != nil {
 		return "", false, draftReplyError("draft_read_failed", err)
+	}
+	files := target.attachmentFiles
+	if files == nil {
+		if files, err = a.requestedDraftFiles(ctx, target); err != nil {
+			return "", false, err
+		}
 	}
 	show, gone, err := a.loadReplyDraft(ctx, target.source, earlierID, target.grant)
 	switch {
 	case err != nil:
 		return "", false, draftReplyError("draft_read_failed", err)
-	case show != nil && !store.ReplyDraftHasAttachments(earlierID, keyedID, target.attachmentIDs, hashes):
+	case show != nil && !store.ReplyDraftHasAttachments(earlierID, keyedID, target.attachmentIDs, files):
 		_ = show(emit, cliStreamStderr, draftStatusKeyConflict, asJSON)
 		return "", false, draftReplyError(draftStatusKeyConflict, errors.New("an earlier request used this idempotency key with other attachments"))
 	case gone:
@@ -79,10 +82,10 @@ func (a *storeAPIAdapter) settleKeyedReply(
 	return "", true, nil
 }
 
-// draftAttachmentHashes returns the content hashes of the files a request
-// names, or nil when the caller cannot look up every one of them.
-func (a *storeAPIAdapter) draftAttachmentHashes(ctx context.Context, target draftReplyTarget) ([]string, error) {
-	hashes := make([]string, len(target.attachmentIDs))
+// requestedDraftFiles identifies the files a request names, or returns nil when
+// the caller cannot attach every one of them now.
+func (a *storeAPIAdapter) requestedDraftFiles(ctx context.Context, target draftReplyTarget) ([]string, error) {
+	files := make([]string, len(target.attachmentIDs))
 	for i, id := range target.attachmentIDs {
 		attachment, err := a.findDraftAttachment(ctx, id, target.grant, target.source.ID)
 		if _, refused := errors.AsType[*draftAttachmentRefusedError](err); refused || err == nil && attachment.ContentHash == "" {
@@ -91,9 +94,29 @@ func (a *storeAPIAdapter) draftAttachmentHashes(ctx context.Context, target draf
 		if err != nil {
 			return nil, err
 		}
-		hashes[i] = strings.ToLower(attachment.ContentHash)
+		if target.grant != nil && !target.grant.HasPermission(agentgrant.PermissionVerificationRead) {
+			readable, err := a.grantAttachesFile(ctx, target.grant, attachment)
+			if err != nil || !readable {
+				return nil, err
+			}
+		}
+		files[i] = draftFileIdentity(attachment.ContentHash, draftFileName(attachment.Filename))
 	}
-	return hashes, nil
+	return files, nil
+}
+
+// grantAttachesFile applies the check that loadDraftAttachments applies to the
+// content of a file. A file that cannot be read cannot be attached.
+func (a *storeAPIAdapter) grantAttachesFile(ctx context.Context, grant *agentgrant.Grant, attachment query.AttachmentInfo) (bool, error) {
+	content, err := a.readDraftAttachment(ctx, attachment)
+	if err != nil {
+		return false, nil //nolint:nilerr // the row IDs decide without the file
+	}
+	readable, err := api.GrantReadsAttachment(ctx, a, grant, content, attachment)
+	if err != nil {
+		return false, draftReplyError("attachment_read_failed", err)
+	}
+	return readable, nil
 }
 
 // reserveReplyDraft keeps a parent message to one managed reply draft on each

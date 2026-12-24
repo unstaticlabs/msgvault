@@ -63,6 +63,9 @@ type draftReplyTarget struct {
 	attachmentWrites *[]store.AttachmentWrite
 	// attachmentIDs are the archived attachments the request named.
 	attachmentIDs []int64
+	// attachmentFiles identifies the content and name of each of them, once the
+	// files are read.
+	attachmentFiles []string
 	// idempotencyKey is the draft-reply retry key, empty when none was given.
 	idempotencyKey string
 	grant          *agentgrant.Grant

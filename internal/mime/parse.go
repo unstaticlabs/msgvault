@@ -463,11 +463,12 @@ func processMalformedOtherParts(parts []*enmime.Part) []Attachment {
 }
 
 // undeclaredFiles converts the parts that enmime could not place and that
-// processMalformedOtherParts does not take.
+// processMalformedOtherParts does not take. A part without a Content-Type is
+// plain text by default, so it is no file.
 func undeclaredFiles(parts []*enmime.Part) []Attachment {
 	var result []Attachment
 	for _, part := range parts {
-		if part.ContentType != malformedContentType && len(part.Content) > 0 {
+		if part.ContentType != "" && part.ContentType != malformedContentType && len(part.Content) > 0 {
 			result = append(result, makeAttachment(part, false))
 		}
 	}

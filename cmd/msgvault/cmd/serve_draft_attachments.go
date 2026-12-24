@@ -218,20 +218,29 @@ func (a *storeAPIAdapter) readDraftAttachment(ctx context.Context, attachment qu
 // type that would change the bytes on the way, such as text in a legacy
 // charset or an email with bare LF line ends, becomes a plain binary type.
 func draftAttachmentPart(attachment query.AttachmentInfo, content []byte) imaplib.ForwardAttachment {
-	name := attachment.Filename
-	name = strings.TrimSpace(name[strings.LastIndexAny(name, `/\`)+1:])
-	if name == "" {
-		name = "attachment"
-	}
 	mediaType, _, err := stdmime.ParseMediaType(attachment.MimeType)
 	if err != nil || strings.HasPrefix(mediaType, "multipart/") || strings.HasPrefix(mediaType, "text/") && !utf8.Valid(content) {
 		mediaType = "application/octet-stream"
 	}
-	part := imaplib.ForwardAttachment{Filename: name, ContentType: mediaType, Disposition: "attachment", Content: content}
+	part := imaplib.ForwardAttachment{Filename: draftFileName(attachment.Filename), ContentType: mediaType, Disposition: "attachment", Content: content}
 	if mediaType == "message/rfc822" && imaplib.ValidateForwardAttachment(part) != nil {
 		part.ContentType = "application/octet-stream"
 	}
 	return part
+}
+
+// draftFileName returns the name that an archived file gets in a draft.
+func draftFileName(name string) string {
+	name = strings.TrimSpace(name[strings.LastIndexAny(name, `/\`)+1:])
+	if name == "" {
+		return "attachment"
+	}
+	return name
+}
+
+// draftFileIdentity names one file of a request for an idempotency key.
+func draftFileIdentity(contentHash, name string) string {
+	return strings.ToLower(contentHash) + "\x00" + name
 }
 
 // attachArchivedFiles adds the archived attachments in ids to a new draft
@@ -253,6 +262,10 @@ func (a *storeAPIAdapter) attachArchivedFiles(ctx context.Context, target *draft
 		return draft, draftReplyError("unrepresentable_attachment", err)
 	}
 	target.attachmentWrites = &writes
+	target.attachmentFiles = make([]string, len(refs))
+	for i, ref := range refs {
+		target.attachmentFiles[i] = draftFileIdentity(ref.ContentHash, ref.Filename)
+	}
 	return draft, nil
 }
 

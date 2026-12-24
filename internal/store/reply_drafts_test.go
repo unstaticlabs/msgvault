@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"database/sql"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -247,6 +248,9 @@ func TestReplyDraftHasAttachmentsComparesTheFirstRequest(t *testing.T) {
 	assert.False(store.ReplyDraftHasAttachments(id, key, []int64{1, 2}, []string{"aa", "cc"}), "a row ID with another file")
 	assert.False(store.ReplyDraftHasAttachments(id, key, []int64{1}, nil))
 	assert.False(store.ReplyDraftHasAttachments(id, key, nil, nil))
+	idsOnly := id[:strings.LastIndex(id, "-")]
+	assert.True(store.ReplyDraftHasAttachments(idsOnly, key, []int64{2, 1}, []string{"aa", "bb"}), "an older draft ID records the rows only")
+	assert.False(store.ReplyDraftHasAttachments(idsOnly, key, []int64{9, 8}, []string{"aa", "bb"}))
 	assert.True(store.ReplyDraftHasAttachments(key, key, nil, []string{}))
 	assert.False(store.ReplyDraftHasAttachments(key, key, []int64{1}, nil))
 }

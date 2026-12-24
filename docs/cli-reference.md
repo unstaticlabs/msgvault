@@ -721,8 +721,9 @@ or a sync recorded that it left its IMAP mailbox, the key returns
 another body returns the old draft as `replayed` and ignores the new body.
 Reusing a key with other attachments writes nothing and returns
 `idempotency_conflict` with the ID and revision of the earlier draft. The same
-files replay the draft even if they left the archive or have new IDs since the
-first request.
+IDs replay the draft even if a file left the archive since the first request.
+New IDs replay it when each file is still in the archive and available to you,
+with the same content and name.
 
 If the caller disconnects while the provider writes the draft, the daemon still
 finishes the write and records the draft, for up to one minute. The key does not
@@ -1019,7 +1020,9 @@ options.
 `attachment_id`, `filename`, `mime_type`, and `size` in bytes. The `filename` is
 empty when a mail application gave the file no name. A file that the mail
 application did not mark as an attachment has no `attachment_id`: `draft-edit`
-keeps it but cannot remove it.
+keeps it but cannot remove it. The list can include signature and calendar
+parts. It can leave out a named `text/plain` part and a part with an unknown
+`Content-Disposition`; the draft still contains them.
 
 `draft-edit --body` replaces the note in a draft created by `draft-forward` and
 keeps the quoted text and attachments. For an email with plain-text and HTML
