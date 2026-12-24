@@ -143,7 +143,11 @@ func (a *storeAPIAdapter) loadDraftAttachments(
 			return nil, nil, refuseDraftAttachment("duplicate_attachment", "Attachment %d is a file that the draft already has or that the request names twice.", ids[i])
 		}
 		present[hash] = true
-		size += max(found[i].Size, 0) / 57 * 78 // base64 lines of the MIME part
+		encoded := max(found[i].Size, 0)
+		if !strings.HasPrefix(strings.ToLower(found[i].MimeType), "message/rfc822") {
+			encoded = encoded / 57 * 78 // base64 lines; an attached message keeps its bytes
+		}
+		size += encoded
 	}
 	if size > maxAttachedDraftBytes {
 		return nil, nil, draftTooLarge()

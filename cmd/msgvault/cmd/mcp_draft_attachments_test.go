@@ -535,6 +535,15 @@ func TestMCPDraftEditSwapsLargeAttachments(t *testing.T) {
 	})
 }
 
+func TestMCPDraftAttachLargeEmail(t *testing.T) {
+	// An attached email travels without base64, so 28 MiB fits the limit.
+	f := newAttachDraftFixture(t, sourceTypeGmail)
+	email := append([]byte("Subject: Large\r\n\r\n"), bytes.Repeat([]byte(strings.Repeat("x", 510)+"\r\n"), 28<<11)...)
+	id := f.archive(t, f.parentID, "large.eml", "message/rfc822", email)
+	draftToolSuccess(t, callDraftTool(t, f.ownerSession(t), mcpserver.ToolDraftCompose, f.composeArgs(id)))
+	assert.Len(t, f.providerFiles(t)["large.eml"], len(email))
+}
+
 func TestMCPDraftEditAttachmentsOnForward(t *testing.T) {
 	assert := assert.New(t)
 	f := newAttachDraftFixture(t, "imap")
