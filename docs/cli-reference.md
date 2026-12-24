@@ -1,5 +1,5 @@
 ---
-last_edited: "2026-12-16"
+last_edited: "2026-12-22"
 title: CLI Reference
 description: Complete command reference for all msgvault commands.
 ---
@@ -137,7 +137,7 @@ at the root:
 | `export <target>` | `export eml`, `export messages`, `export attachment`, `export attachments`, `export discord`, `export subset` |
 | `draft <action>` | `draft reply`, `draft compose`, `draft forward`, `draft get`, `draft edit`, `draft delete`, `draft recover`, `draft send-as` |
 | `account <action>` | `account list` (`ls`), `account update`, `account remove` (`rm`, `delete`), `account merge`, `account export-token` |
-| `deletion <action>` | `deletion stage`, `deletion list`, `deletion show`, `deletion cancel`, `deletion execute`, `deletion purge`, `deletion purge-deduped`, `deletion mark` |
+| `deletion <action>` | `deletion stage`, `deletion list`, `deletion show`, `deletion cancel`, `deletion execute`, `deletion purge`, `deletion purge-deduped`, `deletion mark`, `deletion mark-missing` |
 | `attachment <action>` | `attachment pack`, `attachment repack`, `attachment unpack`, `attachment verify`, `attachment purge-excluded`, `attachment archive-remote-images` |
 | `cache <action>` | `cache build`, `cache stats` |
 | `database <action>` | `database init`, `database migrate`, `database version` |
@@ -1949,7 +1949,7 @@ the source's `[[muesli]]` configuration (recordings are off by default).
 `recording_max_bytes` caps each file at 4 GiB by default, and the remote daemon
 also enforces `[server].muesli_recording_max_bytes` (also 4 GiB by default).
 Oversized recordings report a retryable error; raise both applicable caps and
-sync again. Missing, incomplete, or recently written files wait for a later sync
+sync again. Missing, empty, incomplete, or recently written files wait for a later sync
 without failing the meeting import, and the summary reports stored and deferred
 recordings. You do not need recording flags for manual sync, watch, scheduled
 sync, or the completion hook. See
@@ -2090,7 +2090,8 @@ msgvault backfill-discord-media 123456789012345678 --only-incomplete
 By default, the command scans every archived Discord message with attachments
 and skips downloads for messages that are already complete. If you omit the
 selector, guilds run sequentially with the same aggregate-failure behavior as
-`sync-discord`.
+`sync-discord`. Channels left out by the guild's `include` and `exclude`
+settings are not scanned.
 
 | Flag | Default | Description |
 |---|---|---|
@@ -2554,6 +2555,29 @@ msgvault sync-beeper --full
 | `--full` | `false` | Ignore stored cursors and re-fetch every message (repairs rows in place) |
 | `--no-media` | `false` | Skip attachment downloads for this run |
 
+### `source beeper sync repair-merged`
+
+Preview older cross-account merged-chat copies without changing the archive.
+The report counts copies eligible for hiding per account and lists retained
+candidates with their reasons. A copy is eligible only when the owning account
+has a matching live row and the archived payload, message content, sender,
+conversation policy tier, attachment, and transcript evidence agree. Missing or
+conflicting evidence leaves rows visible, for example a copy of a message that
+was later edited, a sender bound to a different person profile, or reactions
+and mentions stored under a different account's participants.
+
+```bash
+msgvault source beeper sync repair-merged
+msgvault source beeper sync repair-merged --yes
+msgvault source beeper sync repair-merged --undo <batch>
+```
+
+`--yes` rechecks the evidence and hides eligible copies atomically, returning a
+batch ID. Use `--undo` with that ID to restore the batch. The separate
+`msgvault deletion purge-deduped --all-hidden` operation permanently deletes
+all hidden duplicates, including these copies, and ends undo availability. It
+requires a separate interactive confirmation even when `--yes` is supplied.
+
 ### `sync-beeper reanchor`
 
 Preview and apply safe anchor recovery for a Beeper account whose local message
@@ -2922,7 +2946,7 @@ permissions. You can pass `primary`, a calendar ID, or an alias from
 | `calendar move` | Move an event to another calendar |
 | `calendar respond` | Set your RSVP for an event |
 | `calendar freebusy` | Show busy time ranges for calendars |
-| `calendar conflicts` | Find overlapping events in a time range |
+| `calendar conflicts` | Find overlapping busy times between two or more calendars |
 
 ```bash
 msgvault calendar create <calendar-id> --account <name|email> --summary <title> --from <start> --to <end>
@@ -2953,7 +2977,7 @@ msgvault calendar conflicts <calendar-id> --account <name|email> --from <start> 
 | `--original-start` | Update/delete/respond | Original occurrence start, RFC3339 or all-day date; required for single on a series ID and future edits |
 | `--destination` | Move | Required calendar ID or configured alias; standalone events only |
 | `--status` | Respond | Required self RSVP: `accepted`, `declined`, or `tentative` |
-| `--calendars` | Availability | Selected IDs or aliases; default is the positional calendar; at most 50 |
+| `--calendars` | Availability | IDs or aliases, at most 50 calendars. `freebusy` checks only these, or the positional calendar by default; `conflicts` compares them with the positional calendar and needs at least two different calendars |
 
 Commands return completed Google writes along with their archive message IDs. If
 a remote write partly fails or archiving fails, the command prints the receipts
@@ -3152,6 +3176,9 @@ An unreadable cached file or directory counts as an error and leaves the `.emlx`
 file to retry on the next import. Re-importing a partial message adds newly
 cached attachments to the existing message without creating a duplicate, and
 skips ingestion when the archived message already holds every cached attachment.
+If a cached file holds only the start of the attachment you already archived, the
+archived copy stays. An empty cached file also leaves it in place, unless the
+email records the attachment's size as 0.
 If both `N.emlx` and `N.partial.emlx` exist, the complete `N.emlx` copy wins.
 The summary prints how many partial files were read and how many attachments the
 run added.
@@ -3626,8 +3653,8 @@ layouts, finite limits, exact media matching and export coverage restrictions.
 
 ## import instagram
 
-Import retained personal Instagram inbox JSON and available media from an
-extracted Meta account download.
+Import retained personal Instagram inbox and message request JSON and available
+media from an extracted Meta account download.
 
 ```bash
 msgvault import instagram --account <handle> --self-name "<export display name>" <export-dir>
@@ -3641,8 +3668,9 @@ msgvault import instagram --account <handle> --self-name "<export display name>"
 
 Each run rereads the export with content-derived message keys, adding missing
 messages and media without deleting archived rows or stored blobs. Only
-numbered JSON inbox shards under `your_instagram_activity/messages/inbox` are
-supported; HTML, ZIP, and other layouts are ignored or rejected. See
+numbered JSON shards in `inbox` and `message_requests` under
+`your_instagram_activity/messages` are supported; HTML, ZIP, and other layouts
+are ignored or rejected. See
 [Instagram imports](usage/text-messages.md#import-instagram) for coverage and
 identity limits. Run local file imports on the daemon host.
 
@@ -4046,7 +4074,8 @@ plus `attachment_names` and `attachment_count` when available. Omitted fields
 indicate unavailable metadata, while `[]` and `0` mean known empty values.
 `attachment_names` lists rows currently available, and `attachment_count` can be
 higher while sync is still writing them. FTS adds `match_snippet` when SQLite
-can produce a query-specific excerpt. FTS keeps its bare array JSON output,
+can produce a query-specific excerpt, and `from_phone` when the sender has a
+phone number. FTS keeps its bare array JSON output,
 while vector and hybrid keep an object containing `results`. Every JSON result
 also includes the best-effort `hidden_text_present` flag, where `true` means the
 stored HTML likely hides readable text and `false` does not guarantee all text
@@ -5188,8 +5217,9 @@ accepts only `--json` and `--if-exists`. A login that already has a person is
 refused, or returned unchanged with `--if-exists return`. Organization accounts
 are refused. A value that does not validate is left out. An email another
 person's card or an unlinked participant holds is left out and reported. An
-email already linked to the new person's own participants is kept. A company
-that matches several organizations is left out. Add it with
+email already linked to the new person's own participants is kept. If several
+organizations match the company and `--org` could not pick one, the company is
+left out. Add it with
 `msgvault employment add --person <id> --organization <id>`. A blog that is a
 bare domain gets `https://`. A blog with another scheme, or one that is not a
 valid address, is left out. A profile with no name uses an observed name
@@ -5227,7 +5257,10 @@ not wait for a running sync or import.
 it, and records a reversible merge packet. Profiles with active CardDAV
 publication are rejected. `split` creates a new person and UID; repeat
 `--participant` to move multiple absorbed lineages, or omit it when the absorbed
-profile had no participants.
+profile had no participants. `merge-show` lists each review candidate's ID,
+field, state, and both values.
+Recorded values appear in quotes, including `""` for an empty string.
+If snapshot verification fails, both values appear as `(unavailable)`. `merge-candidate` takes that ID.
 
 | Merge flag | Applies to | Description |
 |---|---|---|
@@ -6150,9 +6183,13 @@ backend must support orphan pruning.
 
 ## multimodal
 
-Build, inspect, and search the optional visual attachment index. The workflow
-requires `[vector.multimodal]` configuration and explicit consent for hosted
-processing. Voyage also requires a probed capability manifest. See
+Build, inspect, and search the optional visual attachment index. When search by
+meaning is enabled and [`[vector.multimodal]`](configuration.md#vectormultimodal)
+is otherwise unconfigured (and does not set `enabled = false`), built-in local
+photo search runs automatically on schedule without a separate consent command.
+Hosted providers (`voyage`, `kit`, `vertex`) require `[vector.multimodal]`
+configuration and explicit consent via `multimodal build --yes`; Voyage also
+requires a probed capability manifest. See
 [Visual attachment search](usage/vector-search.md#visual-attachment-search).
 
 | Subcommand | Purpose |
@@ -6173,7 +6210,7 @@ msgvault multimodal search --image ./reference.png
 
 | Search flag | Default | Description |
 |---|---|---|
-| `--image <path>` | — | Use a local query image of at most 20 MiB instead of text |
+| `--image <path>` | — | Use a local query image of at most 20 MiB instead of text (hosted providers only) |
 | `--limit <count>` | `20` | Results to return; must be 1–100 |
 | `--cursor <value>` | — | Continue from an opaque result cursor |
 | `--sender-person <id>` | — | Attachments sent by one durable person |
@@ -6670,10 +6707,12 @@ and runtime files, or accepts that download automatically with `--yes`.
 message recipe keeps its index, while a different model requires
 `msgvault embeddings build --full-rebuild --yes`.
 
-Pass `--embedding-server URL --embedding-model MODEL --embedding-dimensions N` together to move search to an embedding server. Use the server's API base URL; msgvault posts to its Kit `/embed` route. With people search on, a dry run previews the move before you choose postures: the people search row lists `--retention-posture` and `--training-posture` in `required_flags`, and applying the move fails until you pass both. The JSON report gives the provider, model, endpoint, and dimension for each configured text and visual lane. A text lane with `local_only` set reports `local` as the provider and omits the endpoint.
+The [Nemotron message preset](usage/vector-search.md#use-nemotron-for-message-search) needs `--embedding-server` in this command and defaults to 4,096 dimensions on SQLite. It changes only message search. Switching with this command keeps the old index available during backfill.
+
+For other models, pass `--embedding-server URL --embedding-model MODEL --embedding-dimensions N` together to move search to an embedding server. Use the server's API base URL; msgvault posts to its Kit `/embed` route. With people search on, a dry run previews the move before you choose postures: the people search row lists `--retention-posture` and `--training-posture` in `required_flags`, and applying the move fails until you pass both. The JSON report gives the provider, model, endpoint, and dimension for each configured text and visual lane. A text lane with `local_only` set reports `local` as the provider and omits the endpoint.
 
 1. Setup prints the plan. Each moved lane names the server, what it sends, any stored key it will remove, and that its index rebuilds. One `server` consent covers the switch.
-2. Text search moves unless it uses Voyage contextual embeddings. Setup adds the Gemini task prefixes for `gemini-embedding-2` and the Nomic prefixes for `nomic-embed-text`, and no prefix for other models.
+2. Text search moves unless it uses Voyage contextual embeddings. Setup adds the expected document and query prefixes for `gemini-embedding-2`, `nomic-embed-text`, and known shared-server models (such as Nemotron and Nomic GGUF models), and no prefix for unrecognized models.
 3. Visual search moves only with `gemini-embedding-2` at 1024 dimensions. It stays on Voyage when Voyage's probe manifest authorizes still GIFs or cannot be read. The server skips videos over 120 seconds.
 4. Setup saves the config, clears an `api_key_env` setting for a different origin, and removes a stored credential bound to a different origin. If the server needs a key, add one with `msgvault credentials set vector.embeddings --stdin` or `msgvault credentials set vector.multimodal --stdin`.
 5. Setup restarts the daemon, records people search consent when people search is on, then builds the moved indexes. Semantic search is unavailable until the new text index finishes.
@@ -6698,7 +6737,7 @@ msgvault setup providers --yes
 
 | Flag                   | Default             | Description                                                                                                                                                                                                       |
 | ---------------------- | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--embedding-server` | absent | Embedding server API base URL; requires `--embedding-model` and `--embedding-dimensions`; cannot be combined with `--local-embeddings` |
+| `--embedding-server` | absent | Embedding server API base URL. Requires `--embedding-model` and, except for Nemotron, `--embedding-dimensions`. Incompatible with `--local-embeddings` |
 | `--embedding-model` | absent | Server embedding model |
 | `--embedding-dimensions` | absent | Positive vector width |
 | `--provider` | absent | Explicit people inference preset: `openai`, `openrouter`, or `venice`; requires model and privacy decisions |
@@ -7064,6 +7103,11 @@ The account argument accepts an identifier or a unique display name.
 `remove-account` refuses any source that participated in a merge, including the
 live destination, before asking for confirmation. The source records preserve
 merge provenance and prevent later imports from recreating a retired account.
+
+It also refuses if `deduplicate` hid a copy of this account's mail in another
+account, even if that account still shows a copy. The error gives one
+`msgvault deduplicate --undo` command covering every dedup run involved. Run it,
+then remove the account again.
 
 Attachment files are removed only when no other account references the same
 content hash. A Discord bot token stays stored while another registered guild
@@ -7448,6 +7492,48 @@ msgvault deletion mark --ids 101 --undo
 | `--ids` | (required) | Comma-separated internal message IDs to mark |
 | `--undo` | `false` | Clear the mark instead |
 
+## deletion mark-missing
+
+Mark messages of a file-imported mail source (Maildir, mbox, EML, or Apple Mail)
+deleted at the source when their Message-ID is no longer in the mail store. Pass
+a file that lists every Message-ID the source still holds, one per line; angle
+brackets and a notmuch `id:` prefix are accepted. Marked messages leave search,
+and `msgvault gc` purges them later. A marked message whose Message-ID is listed
+again is unmarked, including one you marked with `deletion mark`.
+
+The listing must cover every folder and file ever imported into the source. If
+you imported two mbox files under one identifier and list only one, the messages
+from the other are marked. Import first, then make the listing, then run this
+command, so mail that arrives in between is not marked.
+
+With [notmuch](https://notmuchmail.org/), pass `--exclude=false`. By default
+`notmuch search` leaves out mail tagged `deleted` or `spam`, even though the
+files are still there:
+
+```bash
+notmuch new
+notmuch search --exclude=false --output=messages '*' > present.txt
+msgvault deletion mark-missing present.txt --source-id 1 --dry-run
+```
+
+`--dry-run` lists the ID, date, and subject of every message that would be
+marked. A real run lists the first 20. To clear a wrong mark before you run
+`msgvault gc`, pass the ID to `msgvault deletion mark --undo --ids`, or run
+again with a complete listing.
+
+Messages without a Message-ID are never marked, and neither are messages whose
+Message-ID is longer than 189 bytes and not in the listing, because notmuch
+lists those under a hash. History kept only in the archive after a source merge
+is neither counted nor marked. The run refuses to mark more than
+`--max-fraction` of the source's live messages, so a truncated listing cannot
+mark everything; a refused run changes nothing.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--source-id` | (required) | Source to compare (see `msgvault account list`) |
+| `--dry-run` | `false` | List every message that would be marked, without changing anything |
+| `--max-fraction` | `0.02` | Refuse to mark more than this share of live messages (above `0`, at most `1` for no limit) |
+
 ## gc
 
 Permanently purge source-deleted messages from a SQLite archive, compact the
@@ -7526,7 +7612,10 @@ msgvault repair-encoding
 Report email messages whose canonical `sent_at` is missing, earlier than 1990,
 or more than 30 days in the future. Replacements are chosen in order from a
 plausible `Date` header, the oldest plausible `Received` timestamp, or stored
-source metadata.
+source metadata. Outlook PST messages imported by v0.28.0 or earlier have an
+`internal_date` thousands of years in the future. They get their real date back,
+even when their `sent_at` is right. The archived raw message does not change,
+so its `Date` header can still show the wrong year.
 
 By default, this runs as a read-only report. Pass `--apply` to write repaired
 dates to the archive and record a JSON audit ledger under your data directory.
@@ -7954,7 +8043,7 @@ msgvault import weechat <log-dir> --me <nick>
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--me` | Required | Your IRC nick; repeat for each nick you have used |
-| `--timezone` | Local zone on Unix | IANA timezone the logs were written in; required on Windows |
+| `--timezone` | Local zone on Unix | IANA timezone of local log times; UTC times ignore it; required on Windows |
 | `--settled` | `false` | WeeChat is not writing the logs: also import the last message of a log changed in the last three minutes |
 
 Re-imports add only the lines the archive lacks. The log directory must sit on

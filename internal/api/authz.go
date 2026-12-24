@@ -58,6 +58,8 @@ var operationMinimumRole = map[string]authz.Role{
 	"snoozeLoop":                          authz.RoleAdmin,
 	"startGoogleCardDAVSignIn":            authz.RoleAdmin,
 	"startMailSignIn":                     authz.RoleAdmin,
+	"reconnectGmailSource":                authz.RoleAdmin,
+	"completeMailSignIn":                  authz.RoleAdmin,
 	"suggestMeetingLinks":                 authz.RoleAdmin,
 	"writeDeliveryPolicy":                 authz.RoleAdmin,
 	"listCalendarEvents":                  authz.RoleViewer,

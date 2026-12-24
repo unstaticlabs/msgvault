@@ -247,3 +247,61 @@ func FuzzJSONLDClaims(f *testing.F) {
 		assert.NoError(t, err)
 	})
 }
+
+func TestFlightReservationIDConfirmationCode(t *testing.T) {
+	flight := `"reservationFor":{"@type":"Flight","flightNumber":"EX42"}`
+	for _, tc := range []struct {
+		name, ids, text, want string
+		markupOnly            bool
+	}{
+		{"reservation id", `"reservationId":"R7K9PQ"`, "Flight EX42 booked under R7K9PQ", "R7K9PQ", false},
+		{"reservation number wins", `"reservationNumber":"ABC123","reservationId":"R7K9PQ"`, "Flight EX42 booked under ABC123", "ABC123", false},
+		{"not in message text", `"reservationId":"R7K9PQ"`, "Flight EX42", "R7K9PQ", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := markup(`{"@context":"https://schema.org","@type":"FlightReservation",` + tc.ids + `,` + flight + `}`)
+			result := Extract(Input{HTML: body, Text: tc.text, Origin: "sender"})
+			require.Len(t, result.Records, 1)
+			record := result.Records[0]
+			assert.Equal(t, Field{Value: tc.want, Trust: "untrusted_text", Origin: "sender"}, record.Fields["confirmation_code"])
+			assert.Equal(t, tc.markupOnly, record.MarkupOnly)
+		})
+	}
+
+	result := Extract(Input{HTML: markup(`{"@context":"https://schema.org","@type":"FlightReservation","reservationId":" "}`)})
+	require.Len(t, result.Records, 1)
+	assert.Nil(t, result.Records[0].Fields["confirmation_code"].Value)
+	assert.Equal(t, 1, result.Records[0].Dropped)
+}
+
+func TestInvoiceMerchantPrefersProvider(t *testing.T) {
+	for _, tc := range []struct{ provider, want string }{
+		{`"provider":{"name":"Northgate Inn"},`, "Northgate Inn"},
+		{`"provider":{"name":"Westbridge Lodge"},`, "Westbridge Lodge"},
+		{`"provider":{"name":""},`, "City Bookings"},
+		{"", "City Bookings"},
+	} {
+		body := fmt.Sprintf(`{"@context":"https://schema.org","@type":"Invoice","confirmationNumber":"ROOM42",%s"broker":{"name":"City Bookings"}}`, tc.provider)
+		result := Extract(Input{HTML: markup(body)})
+		require.Len(t, result.Records, 1)
+		assert.Equal(t, tc.want, result.Records[0].Fields["merchant"].Value)
+	}
+}
+
+func TestInvoiceUnusableProvider(t *testing.T) {
+	for _, name := range []string{`"   "`, "null"} {
+		body := fmt.Sprintf(`{"@context":"https://schema.org","@type":"Invoice","provider":{"name":%s},"broker":{"name":"City Bookings"}}`, name)
+		result := Extract(Input{HTML: markup(body)})
+		require.Len(t, result.Records, 1)
+		assert.Equal(t, "City Bookings", result.Records[0].Fields["merchant"].Value, name)
+	}
+}
+
+func TestEmptyOrderNumberDropped(t *testing.T) {
+	result := Extract(Input{HTML: markup(`{"@context":"https://schema.org","@type":"Order","orderNumber":""}`)})
+	require.Len(t, result.Records, 1)
+	record := result.Records[0]
+	assert.Contains(t, record.Fields, "order_number")
+	assert.Nil(t, record.Fields["order_number"].Value)
+	assert.Equal(t, 1, record.Dropped)
+}

@@ -54,10 +54,10 @@ type EmailWorkUndoRequest struct {
 	SavedViewRevision int64              `json:"saved_view_revision,omitempty" minimum:"0"`
 }
 
-func (s *Server) registerEmailWorkActionRoutes(api huma.API) {
-	registerExploreRoute[EmailWorkActionRequest, EmailWorkActionPreview](api, "previewEmailWorkAction", "/explore/email-work/preview", "Review a fixed-target local link or handled confirmation", s.handleEmailWorkActionPreview)
-	registerAPIV1RawHumaJSONRouteWithRequest[EmailWorkActionRequest, EmailWorkActionResponse](api, "applyEmailWorkAction", http.MethodPost, "/explore/email-work/actions", "Save an undoable local email work assertion", s.handleEmailWorkActionApply)
-	registerAPIV1RawHumaJSONRouteWithRequest[EmailWorkUndoRequest, EmailWorkActionResponse](api, "undoEmailWorkAction", http.MethodPost, "/explore/email-work/undo", "Undo one reviewed local email work assertion", s.handleEmailWorkActionUndo)
+func registerEmailWorkActionRoutes(api huma.API) {
+	registerExploreRoute[EmailWorkActionRequest, EmailWorkActionPreview](api, "previewEmailWorkAction", "/explore/email-work/preview", "Review a fixed-target local link or handled confirmation", withServer((*Server).handleEmailWorkActionPreview))
+	registerAPIV1RawHumaJSONRouteWithRequest[EmailWorkActionRequest, EmailWorkActionResponse](api, "applyEmailWorkAction", http.MethodPost, "/explore/email-work/actions", "Save an undoable local email work assertion", withServer((*Server).handleEmailWorkActionApply))
+	registerAPIV1RawHumaJSONRouteWithRequest[EmailWorkUndoRequest, EmailWorkActionResponse](api, "undoEmailWorkAction", http.MethodPost, "/explore/email-work/undo", "Undo one reviewed local email work assertion", withServer((*Server).handleEmailWorkActionUndo))
 }
 
 func (s *Server) emailWorkActionWriter(w http.ResponseWriter) EmailWorkActionStore {

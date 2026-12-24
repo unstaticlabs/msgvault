@@ -3,10 +3,13 @@ package api
 import (
 	"database/sql"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"testing/fstest"
 
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/msgvault/internal/identityindex"
@@ -80,4 +83,45 @@ func ensureEmailWorkCacheFixtureDatasets(tb testing.TB, db *sql.DB, analyticsDir
 		_, err := db.ExecContext(tb.Context(), fmt.Sprintf("COPY (%s) TO '%s' (FORMAT PARQUET)", spec.selectSQL, strings.ReplaceAll(filepath.ToSlash(path), "'", "''")))
 		require.NoError(tb, err, "write typed empty work dataset")
 	}
+}
+
+type analyticsFixture struct {
+	mu    sync.Mutex
+	files fstest.MapFS
+}
+
+var analyticsFixtures sync.Map
+
+// cachedAnalyticsFixture returns a new directory holding the Parquet files that
+// build writes. Files are built once per key and copied for each test, because
+// deriving the relationship index costs far more than most tests that read it.
+// The key must cover every input that build uses.
+func cachedAnalyticsFixture(tb testing.TB, key string, build func(dir string)) string {
+	tb.Helper()
+	value, _ := analyticsFixtures.LoadOrStore(key, &analyticsFixture{})
+	fixture, ok := value.(*analyticsFixture)
+	require.True(tb, ok, "analytics fixture cache entry type")
+	func() {
+		// A build that fails its test leaves files nil, so the next test retries.
+		fixture.mu.Lock()
+		defer fixture.mu.Unlock()
+		if fixture.files != nil {
+			return
+		}
+		dir := tb.TempDir()
+		build(dir)
+		files := fstest.MapFS{}
+		require.NoError(tb, fs.WalkDir(os.DirFS(dir), ".", func(path string, entry fs.DirEntry, err error) error {
+			if err != nil || entry.IsDir() {
+				return err
+			}
+			data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(path)))
+			files[path] = &fstest.MapFile{Data: data, Mode: 0o600}
+			return err
+		}))
+		fixture.files = files
+	}()
+	dir := tb.TempDir()
+	require.NoError(tb, os.CopyFS(dir, fixture.files), "copy analytics fixture")
+	return dir
 }

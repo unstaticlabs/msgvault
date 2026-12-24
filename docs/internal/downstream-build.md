@@ -45,8 +45,9 @@ of deployment.
 The distribution retains multi-user sign-in and source visibility, calendar
 coverage, provider Inbox/read state, related-email grouping and exact-message
 Inbox archiving. Prefer native replacements when they preserve those outcomes.
-The [December integration record](2026-12-upstream-compatibility.md) describes
-the current contracts; earlier records ([November](2026-11-upstream-compatibility.md),
+The [0.29.0 integration record](2026-12-upstream-0.29-compatibility.md) describes
+the current contracts; earlier records ([December](2026-12-upstream-compatibility.md),
+[November](2026-11-upstream-compatibility.md),
 [October](2026-10-upstream-compatibility.md)) use historical schema numbers.
 
 The updater's release owner remains `unstaticlabs`, so a self-update cannot replace

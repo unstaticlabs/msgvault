@@ -24,8 +24,8 @@ type EmailWorkPrepareResponse struct {
 	CacheState string                      `json:"cache_state" enum:"ready,stale"`
 }
 
-func (s *Server) registerEmailWorkPreparationRoute(api huma.API) {
-	registerAPIV1RawHumaJSONRouteWithRequest[EmailWorkPrepareRequest, EmailWorkPrepareResponse](api, "prepareEmailWork", http.MethodPost, "/explore/email-work/prepare", "Prepare one resumable batch of archived email evidence", s.handleEmailWorkPrepare)
+func registerEmailWorkPreparationRoute(api huma.API) {
+	registerAPIV1RawHumaJSONRouteWithRequest[EmailWorkPrepareRequest, EmailWorkPrepareResponse](api, "prepareEmailWork", http.MethodPost, "/explore/email-work/prepare", "Prepare one resumable batch of archived email evidence", withServer((*Server).handleEmailWorkPrepare))
 }
 
 func (s *Server) handleEmailWorkPrepare(w http.ResponseWriter, r *http.Request) {

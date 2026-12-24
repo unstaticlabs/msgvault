@@ -1417,10 +1417,10 @@ type CalendarRequest struct {
 	Action       CalendarRequestAction `json:"action" validate:"required"`
 	AddAttendees []string              `json:"add_attendees,omitempty"`
 
-	// CalendarID Required for event mutations. For freebusy or conflicts, use this as the target or omit it and provide calendar_ids.
+	// CalendarID Required for event mutations. For freebusy, use this as the target or omit it and provide calendar_ids. conflicts needs calendar_ids.
 	CalendarID *string `json:"calendar_id,omitzero"`
 
-	// CalendarIds Availability target IDs. When nonempty, only these calendars are checked; calendar_id may be omitted.
+	// CalendarIds Availability target IDs. When nonempty, only these calendars are checked; calendar_id may be omitted. conflicts needs at least two different calendars.
 	CalendarIds []string        `json:"calendar_ids,omitempty"`
 	Destination *string         `json:"destination,omitzero"`
 	DryRun      *bool           `json:"dry_run,omitempty"`
@@ -6064,7 +6064,7 @@ type ExploreHTTPRequest struct {
 	Cursor              *string                         `json:"cursor,omitzero"`
 	Filters             []ExploreFilter                 `json:"filters,omitempty"`
 	Grouping            []ExploreGroupDimension         `json:"grouping,omitempty"`
-	Limit               *int64                          `json:"limit,omitempty" validate:"omitempty,gte=0,lte=500"`
+	Limit               *int64                          `json:"limit,omitempty" validate:"omitempty,gte=0,lte=5000"`
 	Presentation        *ExploreHTTPRequestPresentation `json:"presentation,omitempty"`
 
 	// Query Search query; full_text accepts standalone pipe-separated OR alternatives; other modes read pipes as text
@@ -6092,7 +6092,7 @@ func (e ExploreHTTPRequest) Validate() error {
 		}
 	}
 	if e.Limit != nil {
-		if err := typesValidator.Var(e.Limit, "omitempty,gte=0,lte=500"); err != nil {
+		if err := typesValidator.Var(e.Limit, "omitempty,gte=0,lte=5000"); err != nil {
 			errors = errors.Append("Limit", err)
 		}
 	}
@@ -7229,6 +7229,14 @@ func (g GmailIDsResponse) Validate() error {
 	return errors
 }
 
+type GmailReconnectRequest struct {
+	SourceID int64 `json:"source_id" validate:"gte=1"`
+}
+
+func (g GmailReconnectRequest) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(g))
+}
+
 type HealthResponse struct {
 	AnalyticsEngine  *string                 `json:"analytics_engine,omitzero"`
 	APISchemaVersion *string                 `json:"api_schema_version,omitzero"`
@@ -7491,6 +7499,7 @@ type HybridSearchItem struct {
 	MatchesTruncated  *bool                       `json:"matches_truncated,omitempty"`
 	MessageType       *string                     `json:"message_type,omitzero"`
 	ReadState         *HybridSearchItemReadState  `json:"read_state,omitempty"`
+	Recipients        *MessageRecipients          `json:"recipients,omitempty"`
 	Score             *ScoreBreakdown             `json:"score,omitempty"`
 	SentAt            string                      `json:"sent_at" validate:"required"`
 	SizeBytes         int64                       `json:"size_bytes"`
@@ -7524,6 +7533,13 @@ func (h HybridSearchItem) Validate() error {
 		if v, ok := any(h.ReadState).(runtime.Validator); ok {
 			if err := v.Validate(); err != nil {
 				errors = errors.Append("ReadState", err)
+			}
+		}
+	}
+	if h.Recipients != nil {
+		if v, ok := any(h.Recipients).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Recipients", err)
 			}
 		}
 	}
@@ -8851,8 +8867,19 @@ func (m MailFilesResponse) Validate() error {
 	return errors
 }
 
+type MailSignInCallbackRequest struct {
+	// Code Google's one-time code; empty when the user declined
+	Code  *string `json:"code,omitzero"`
+	State string  `json:"state" validate:"required"`
+}
+
+func (m MailSignInCallbackRequest) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(m))
+}
+
 type MailSignInEvent struct {
 	ErrorData *string `json:"error,omitzero"`
+	Loopback  *bool   `json:"loopback,omitempty"`
 	Readonly  *bool   `json:"readonly,omitempty"`
 	Type      string  `json:"type" validate:"required"`
 	URL       *string `json:"url,omitzero"`
@@ -9721,11 +9748,12 @@ type MergeRequest struct {
 }
 
 type MessageDetail struct {
-	Attachments []AttachmentInfo `json:"attachments" validate:"required"`
-	Bcc         []string         `json:"bcc,omitempty"`
-	Body        string           `json:"body" validate:"required"`
-	BodyHTML    *string          `json:"body_html,omitzero"`
-	BodyOmitted *bool            `json:"body_omitted,omitempty"`
+	AttachmentCount *int64           `json:"attachment_count,omitempty"`
+	Attachments     []AttachmentInfo `json:"attachments" validate:"required"`
+	Bcc             []string         `json:"bcc,omitempty"`
+	Body            string           `json:"body" validate:"required"`
+	BodyHTML        *string          `json:"body_html,omitzero"`
+	BodyOmitted     *bool            `json:"body_omitted,omitempty"`
 
 	// BodyText Stored plain-text body of a single message, which can be generated from HTML and is empty when no plain text is stored; conversation windows leave it unset. Older servers omit this field; body keeps its HTML fallback.
 	BodyText       *string             `json:"body_text,omitzero"`
@@ -9758,6 +9786,7 @@ type MessageDetail struct {
 	LinkedMessageIds []int64                 `json:"linked_message_ids,omitempty"`
 	MessageType      *string                 `json:"message_type,omitzero"`
 	ReadState        *MessageDetailReadState `json:"read_state,omitempty"`
+	Recipients       *MessageRecipients      `json:"recipients,omitempty"`
 	RelatedMessageID *int64                  `json:"related_message_id,omitempty"`
 	SenderAuth       *SenderAuthVerdict      `json:"sender_auth,omitempty"`
 
@@ -9837,6 +9866,13 @@ func (m MessageDetail) Validate() error {
 		if v, ok := any(m.ReadState).(runtime.Validator); ok {
 			if err := v.Validate(); err != nil {
 				errors = errors.Append("ReadState", err)
+			}
+		}
+	}
+	if m.Recipients != nil {
+		if v, ok := any(m.Recipients).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Recipients", err)
 			}
 		}
 	}
@@ -10041,6 +10077,41 @@ func (m MessageListResponse) Validate() error {
 	return errors
 }
 
+type MessageRecipients struct {
+	Bcc []Address `json:"bcc,omitempty"`
+	Cc  []Address `json:"cc,omitempty"`
+	To  []Address `json:"to,omitempty"`
+}
+
+func (m MessageRecipients) Validate() error {
+	var errors runtime.ValidationErrors
+	for i, item := range m.Bcc {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Bcc[%d]", i), err)
+			}
+		}
+	}
+	for i, item := range m.Cc {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Cc[%d]", i), err)
+			}
+		}
+	}
+	for i, item := range m.To {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("To[%d]", i), err)
+			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
 type MessageRecord struct {
 	Account              string     `json:"account" validate:"required"`
 	ConversationID       int64      `json:"conversation_id"`
@@ -10121,6 +10192,7 @@ func (m MessageReference) Validate() error {
 }
 
 type MessageSummary struct {
+	AttachmentCount   *int64                    `json:"attachment_count,omitempty"`
 	Bcc               []string                  `json:"bcc,omitempty"`
 	Cc                []string                  `json:"cc,omitempty"`
 	ConversationID    *int64                    `json:"conversation_id,omitempty"`
@@ -10136,6 +10208,7 @@ type MessageSummary struct {
 	Labels            []string                  `json:"labels" validate:"required"`
 	MessageType       *string                   `json:"message_type,omitzero"`
 	ReadState         *MessageSummaryReadState  `json:"read_state,omitempty"`
+	Recipients        *MessageRecipients        `json:"recipients,omitempty"`
 	SentAt            string                    `json:"sent_at" validate:"required"`
 	SizeBytes         int64                     `json:"size_bytes"`
 	Snippet           string                    `json:"snippet" validate:"required"`
@@ -10161,6 +10234,13 @@ func (m MessageSummary) Validate() error {
 		if v, ok := any(m.ReadState).(runtime.Validator); ok {
 			if err := v.Validate(); err != nil {
 				errors = errors.Append("ReadState", err)
+			}
+		}
+	}
+	if m.Recipients != nil {
+		if v, ok := any(m.Recipients).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Recipients", err)
 			}
 		}
 	}
@@ -15480,9 +15560,14 @@ func (p PersonMergeResult) Validate() error {
 }
 
 type PersonMergeReviewCandidate struct {
-	AbsorbedValueID   int64      `json:"absorbed_value_id"`
-	CreatedAt         time.Time  `json:"created_at" validate:"required"`
-	DefinitionID      int64      `json:"definition_id"`
+	// AbsorbedValue Absorbed value returned only by the merge detail read.
+	AbsorbedValue   *string   `json:"absorbed_value,omitzero"`
+	AbsorbedValueID int64     `json:"absorbed_value_id"`
+	CreatedAt       time.Time `json:"created_at" validate:"required"`
+	DefinitionID    int64     `json:"definition_id"`
+
+	// FieldLabel Field name returned by merge detail and merge creation, omitted from candidate decisions.
+	FieldLabel        *string    `json:"field_label,omitzero"`
 	ID                int64      `json:"id"`
 	MergeID           int64      `json:"merge_id"`
 	PersonID          int64      `json:"person_id"`
@@ -15490,7 +15575,10 @@ type PersonMergeReviewCandidate struct {
 	ReviewedAt        *time.Time `json:"reviewed_at,omitempty"`
 	ReviewedBy        *string    `json:"reviewed_by,omitzero"`
 	State             string     `json:"state" validate:"required"`
-	SurvivorValueID   int64      `json:"survivor_value_id"`
+
+	// SurvivorValue Survivor value returned only by the merge detail read.
+	SurvivorValue   *string `json:"survivor_value,omitzero"`
+	SurvivorValueID int64   `json:"survivor_value_id"`
 }
 
 func (p PersonMergeReviewCandidate) Validate() error {
@@ -18546,6 +18634,7 @@ type SourceStatus struct {
 	LastSuccessfulSync    *SyncRunStatus     `json:"last_successful_sync,omitempty"`
 	LastSyncAt            *string            `json:"last_sync_at" validate:"required"`
 	LatestSync            *SyncRunStatus     `json:"latest_sync,omitempty"`
+	NeedsSignIn           *bool              `json:"needs_sign_in,omitempty"`
 	NextSyncAt            *string            `json:"next_sync_at" validate:"required"`
 	Schedule              *string            `json:"schedule,omitzero"`
 	Scheduled             bool               `json:"scheduled"`

@@ -155,6 +155,9 @@ type SourceStatus struct {
 	// failing, which takes several failures in a row.
 	ConsecutiveFailures int     `json:"consecutive_failures,omitzero"`
 	FailingSince        *string `json:"failing_since,omitempty"`
+	// NeedsSignIn reports a Gmail source whose latest sync failed because its
+	// Google sign-in expired, was revoked, or is missing.
+	NeedsSignIn bool `json:"needs_sign_in,omitzero"`
 	// Unresolved summarizes the messages a source's syncs or imports
 	// left out until a later run brings them in.
 	Unresolved *UnresolvedSummary `json:"unresolved,omitempty"`
@@ -383,8 +386,17 @@ type BodySearchContext struct {
 	ContextSnippetsTruncated bool `json:"context_snippets_truncated,omitzero"`
 }
 
+// MessageRecipients keeps display names separate from addresses.
+type MessageRecipients struct {
+	To  []query.Address `json:"to,omitempty"`
+	Cc  []query.Address `json:"cc,omitempty"`
+	Bcc []query.Address `json:"bcc,omitempty"`
+}
+
 // MessageSummary represents a message in list responses.
 type MessageSummary struct {
+	Recipients *MessageRecipients `json:"recipients,omitempty" doc:"Recipient names and addresses from query engine responses for GET /messages/filter, /messages/{id}, /search/domains, /search/fast, and /search/deep."`
+
 	ID                int64    `json:"id"`
 	SourceID          int64    `json:"source_id,omitzero"`
 	SourceMessageID   string   `json:"source_message_id,omitempty"`
@@ -403,6 +415,7 @@ type MessageSummary struct {
 	Snippet           string   `json:"snippet"`
 	Labels            []string `json:"labels"`
 	HasAttach         bool     `json:"has_attachments"`
+	AttachmentCount   *int     `json:"attachment_count,omitzero" nullable:"false"`
 	HiddenTextPresent bool     `json:"hidden_text_present"`
 	SizeBytes         int64    `json:"size_bytes"`
 	InboxState        string   `json:"inbox_state,omitempty" enum:"inbox,outside,unknown"`
@@ -542,7 +555,6 @@ type hybridSearchItem struct {
 	MessageSummary
 
 	AttachmentNames []string `json:"attachment_names,omitzero"`
-	AttachmentCount *int     `json:"attachment_count,omitzero" nullable:"false"`
 
 	Score            *scoreBreakdown     `json:"score,omitzero" nullable:"false"`
 	Matches          []hybridSearchMatch `json:"matches,omitempty"`
@@ -715,6 +727,7 @@ func messageDetailFromQuery(qMsg *query.MessageDetail) MessageDetail {
 		From:              from,
 		FromEmail:         fromEmail,
 		FromName:          fromName,
+		Recipients:        &MessageRecipients{To: qMsg.To, Cc: qMsg.Cc, Bcc: qMsg.Bcc},
 		To:                toAddrs,
 		Cc:                ccAddrs,
 		Bcc:               bccAddrs,
@@ -2467,6 +2480,7 @@ func (s *Server) sourceStatus(ctx context.Context, statusStore SourceStatusStore
 		return SourceStatus{}, fmt.Errorf("get latest sync: %w", err)
 	}
 	status.LatestSync = syncRunStatus(latest)
+	status.NeedsSignIn = s.gmailNeedsSignIn(source, latest)
 	if err := s.hydrateSyncRunStatus(ctx, statusStore, status.LatestSync); err != nil {
 		return SourceStatus{}, err
 	}
@@ -3808,6 +3822,7 @@ func toMessageSummaryFromQuery(m query.MessageSummary) MessageSummary {
 		FromEmail:         m.FromEmail,
 		FromName:          m.FromName,
 		FromPhone:         m.FromPhone,
+		Recipients:        &MessageRecipients{To: m.To, Cc: m.Cc, Bcc: m.Bcc},
 		To:                formatQueryAddresses(m.To),
 		Cc:                formatQueryAddresses(m.Cc),
 		Bcc:               formatQueryAddresses(m.Bcc),
@@ -3816,6 +3831,7 @@ func toMessageSummaryFromQuery(m query.MessageSummary) MessageSummary {
 		Snippet:           m.Snippet,
 		Labels:            labels,
 		HasAttach:         m.HasAttachments,
+		AttachmentCount:   new(m.AttachmentCount),
 		HiddenTextPresent: m.HiddenTextPresent,
 		SizeBytes:         m.SizeEstimate,
 		InboxState:        providerStateValue(m.InboxState),

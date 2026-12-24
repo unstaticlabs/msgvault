@@ -66,7 +66,9 @@ import (
 // Version 46 adds cached domain membership.
 // Version 47 adds the downstream email-work datasets (delivery facts, seeds,
 // local assertions) and their revision-pinned recovery journals.
-const CacheSchemaVersion = 47
+// Version 48 combines it with upstream version 47, which re-extracts mail records
+// so merchant prefers the provider.
+const CacheSchemaVersion = 48
 
 // CacheSyncState is the commit marker written after a complete analytics
 // cache publication. SQLite remains authoritative; these watermarks only

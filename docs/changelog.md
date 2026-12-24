@@ -1,5 +1,5 @@
 ---
-last_edited: "2026-12-21"
+last_edited: "2026-12-24"
 title: Changelog
 description: Release history for msgvault
 ---
@@ -10,7 +10,7 @@ All notable changes to msgvault, grouped by release.
 
 Downstream build (`-usl` tag).
 
-This build combines upstream 0.28.0 and later fixes with the existing
+This build combines upstream 0.29.0 with the existing
 downstream Inbox, calendar and multi-user workflows.
 
 - Upgrade runs the archive migration on first start and rebuilds the analytics

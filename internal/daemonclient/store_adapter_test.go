@@ -1817,7 +1817,7 @@ func TestGetMessage_Success(t *testing.T) {
 	assert.Equal("Test Subject", msg.Subject, "Subject")
 	assert.Equal("Hello, world!", msg.Body, "Body")
 	assert.Equal(new(int64(43)), msg.RelatedMessageID)
-	assert.Equal(msg.RelatedMessageID, queryDetailFromAPIMessage(msg).RelatedMessageID)
+	assert.Equal(msg.RelatedMessageID, queryDetailFromAPIMessage(msg, nil).RelatedMessageID)
 	require.Len(msg.Attachments, 1, "len(Attachments)")
 	assert.Equal("doc.pdf", msg.Attachments[0].Filename, "Attachments[0].Filename")
 }
@@ -2202,7 +2202,7 @@ func TestDaemonMessageDetailsPreserveCalendarHistoryState(t *testing.T) {
 	must.NoError(err)
 	must.NotNil(message.CalendarState)
 	check.Equal("superseded", message.CalendarState.Status)
-	detail := queryDetailFromAPIMessage(message)
+	detail := queryDetailFromAPIMessage(message, nil)
 	must.NotNil(detail.CalendarState)
 	check.Equal("confirmed", detail.CalendarState.SourceStatusBeforeSuperseded)
 	check.Equal("series", detail.CalendarState.RecurringEventID)

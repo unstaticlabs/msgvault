@@ -33,6 +33,7 @@ const apiSortDirectionDesc = "desc"
 const (
 	exploreDefaultLimit       = 100
 	exploreMaxLimit           = 500
+	exploreEntryMaxLimit      = 5000
 	exploreSearchModeFullText = "full_text"
 	exploreSearchModeSemantic = "semantic"
 	exploreSearchModeHybrid   = "hybrid"
@@ -126,7 +127,7 @@ type ExploreHTTPRequest struct {
 	Presentation        string                  `json:"presentation,omitempty" enum:"table,timeline,files,conversations"`
 	Sort                []ExploreSort           `json:"sort,omitempty"`
 	Cursor              string                  `json:"cursor,omitempty"`
-	Limit               int                     `json:"limit,omitzero" minimum:"0" maximum:"500"`
+	Limit               int                     `json:"limit,omitzero" minimum:"0" maximum:"5000"`
 	CandidateSnapshotID string                  `json:"candidate_snapshot_id,omitempty"`
 }
 
@@ -274,13 +275,13 @@ type explorePrepared struct {
 	searchDeletionScope string
 }
 
-func (s *Server) registerExploreRoutes(api huma.API) {
-	registerExploreRoute[ExploreHTTPRequest, ExploreHTTPResponse](api, "explore", "/explore", "Explore canonical archive entries", s.handleExplore)
-	registerExploreRoute[ExploreGroupsHTTPRequest, ExploreGroupsHTTPResponse](api, "exploreGroups", "/explore/groups", "Group canonical archive entries", s.handleExploreGroups)
-	registerExploreRoute[ExplorePreflightRequest, ExplorePreflightResponse](api, "preflightExploreSelection", "/explore/preflight", "Preflight a revision-pinned analytical selection", s.handleExplorePreflight)
-	registerExploreRoute[ExploreMatchCountsRequest, ExploreMatchCountsResponse](api, "countExploreMatches", "/explore/match-counts", "Count exact lexical matches in visible rows", s.handleExploreMatchCounts)
-	s.registerExploreFilesRoute(api)
-	s.registerEmailWorkRoutes(api)
+func registerExploreRoutes(api huma.API) {
+	registerExploreRoute[ExploreHTTPRequest, ExploreHTTPResponse](api, "explore", "/explore", "Explore canonical archive entries", withServer((*Server).handleExplore))
+	registerExploreRoute[ExploreGroupsHTTPRequest, ExploreGroupsHTTPResponse](api, "exploreGroups", "/explore/groups", "Group canonical archive entries", withServer((*Server).handleExploreGroups))
+	registerExploreRoute[ExplorePreflightRequest, ExplorePreflightResponse](api, "preflightExploreSelection", "/explore/preflight", "Preflight a revision-pinned analytical selection", withServer((*Server).handleExplorePreflight))
+	registerExploreRoute[ExploreMatchCountsRequest, ExploreMatchCountsResponse](api, "countExploreMatches", "/explore/match-counts", "Count exact lexical matches in visible rows", withServer((*Server).handleExploreMatchCounts))
+	registerExploreFilesRoute(api)
+	registerEmailWorkRoutes(api)
 }
 
 func registerExploreRoute[Req any, Resp any](api huma.API, operationID, path, summary string, handler http.HandlerFunc) {
@@ -883,8 +884,8 @@ func (s *Server) prepareExploreRequest(w http.ResponseWriter, r *http.Request, r
 	if request.Limit == 0 {
 		request.Limit = exploreDefaultLimit
 	}
-	if request.Limit < 1 || request.Limit > exploreMaxLimit {
-		writeError(w, http.StatusBadRequest, "invalid_limit", fmt.Sprintf("limit must be between 1 and %d", exploreMaxLimit))
+	if request.Limit < 1 || request.Limit > exploreEntryMaxLimit {
+		writeError(w, http.StatusBadRequest, "invalid_limit", fmt.Sprintf("limit must be between 1 and %d", exploreEntryMaxLimit))
 		return explorePrepared{}, false
 	}
 	if err := validateExploreSearchPair(request.Query, request.SearchMode); err != nil {
@@ -1006,6 +1007,7 @@ func (s *Server) writeExploreFilterError(w http.ResponseWriter, err error, fallb
 }
 
 func canonicalScopedExploreHash(request ExploreHTTPRequest, scope *ExploreFilter) string {
+	request.Limit = 0
 	if scope == nil {
 		return canonicalExploreHash(request)
 	}

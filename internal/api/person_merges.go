@@ -53,7 +53,7 @@ type PersonMergeProfile struct {
 	ETag   string       `json:"etag"`
 }
 
-func (s *Server) registerPersonMergeRoutes(api huma.API) {
+func registerPersonMergeRoutes(api huma.API) {
 	merge := rawAPIV1Operation("mergePersons", http.MethodPost, "/people/{id}/merge",
 		"Merge one durable person profile into another")
 	addPersonIDParameter(&merge)
@@ -65,7 +65,7 @@ func (s *Server) registerPersonMergeRoutes(api huma.API) {
 	addErrorResponses(api, merge.Responses, http.StatusBadRequest, http.StatusConflict,
 		http.StatusNotFound, http.StatusPreconditionRequired, http.StatusInternalServerError,
 		http.StatusServiceUnavailable)
-	registerRawHumaRoute(api, merge, s.handleMergePersons)
+	registerRawHumaRoute(api, merge, withServer((*Server).handleMergePersons))
 
 	split := rawAPIV1Operation("splitPersonMerge", http.MethodPost, "/people/{id}/split",
 		"Split absorbed participant lineage into a new person")
@@ -79,7 +79,7 @@ func (s *Server) registerPersonMergeRoutes(api huma.API) {
 	addErrorResponses(api, split.Responses, http.StatusBadRequest, http.StatusConflict,
 		http.StatusNotFound, http.StatusPreconditionRequired, http.StatusInternalServerError,
 		http.StatusServiceUnavailable)
-	registerRawHumaRoute(api, split, s.handleSplitPersonMerge)
+	registerRawHumaRoute(api, split, withServer((*Server).handleSplitPersonMerge))
 
 	list := rawAPIV1Operation("listPersonMerges", http.MethodGet, "/people/{id}/merges",
 		"List merge history for a durable person")
@@ -90,7 +90,7 @@ func (s *Server) registerPersonMergeRoutes(api huma.API) {
 	list.Responses = jsonResponsesFor[PersonMergesResponse](api)
 	addErrorResponses(api, list.Responses, http.StatusNotFound, http.StatusInternalServerError,
 		http.StatusServiceUnavailable)
-	registerRawHumaRoute(api, list, s.handleListPersonMerges)
+	registerRawHumaRoute(api, list, withServer((*Server).handleListPersonMerges))
 
 	detail := rawAPIV1Operation("getPersonMerge", http.MethodGet, "/person-merges/{merge_id}",
 		"Inspect one durable person merge")
@@ -98,7 +98,7 @@ func (s *Server) registerPersonMergeRoutes(api huma.API) {
 	detail.Responses = jsonResponsesFor[store.PersonMergeDetail](api)
 	addErrorResponses(api, detail.Responses, http.StatusBadRequest, http.StatusNotFound,
 		http.StatusInternalServerError, http.StatusServiceUnavailable)
-	registerRawHumaRoute(api, detail, s.handleGetPersonMerge)
+	registerRawHumaRoute(api, detail, withServer((*Server).handleGetPersonMerge))
 
 	snapshot := rawAPIV1Operation("getPersonMergeSnapshot", http.MethodGet,
 		"/person-merges/{merge_id}/snapshot", "Read and verify one person merge snapshot")
@@ -107,7 +107,7 @@ func (s *Server) registerPersonMergeRoutes(api huma.API) {
 	addNoStoreHeader(snapshot.Responses[httpStatusKey(http.StatusOK)])
 	addErrorResponses(api, snapshot.Responses, http.StatusBadRequest, http.StatusNotFound,
 		http.StatusInternalServerError, http.StatusServiceUnavailable)
-	registerRawHumaRoute(api, snapshot, s.handleGetPersonMergeSnapshot)
+	registerRawHumaRoute(api, snapshot, withServer((*Server).handleGetPersonMergeSnapshot))
 
 	decision := rawAPIV1Operation("decidePersonMergeCandidate", http.MethodPost,
 		"/person-merge-candidates/{candidate_id}/decision",
@@ -120,7 +120,7 @@ func (s *Server) registerPersonMergeRoutes(api huma.API) {
 	addErrorResponses(api, decision.Responses, http.StatusBadRequest, http.StatusConflict,
 		http.StatusNotFound, http.StatusPreconditionRequired, http.StatusInternalServerError,
 		http.StatusServiceUnavailable)
-	registerRawHumaRoute(api, decision, s.handleDecidePersonMergeCandidate)
+	registerRawHumaRoute(api, decision, withServer((*Server).handleDecidePersonMergeCandidate))
 }
 
 func (s *Server) handleMergePersons(w http.ResponseWriter, r *http.Request) {

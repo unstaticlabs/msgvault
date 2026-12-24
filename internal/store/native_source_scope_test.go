@@ -62,6 +62,61 @@ func TestMessagingRoutesScopeBeforePagination(t *testing.T) {
 	assertions.Empty(page.Routes.Items)
 }
 
+func TestMessagingRoutesScopeMergedSenderChatsAndCursor(t *testing.T) {
+	assert, require := assert.New(t), require.New(t)
+	st := testutil.NewTestStore(t)
+	person, peer := messagingPerson(t, st, "merged-peer")
+	mergedEvidence := func(account string) store.MessagingRouteEvidence {
+		return store.MessagingRouteEvidence{
+			ChatID: account, AccountID: account, Network: "signal", ProviderType: "single", Merged: true, ObservedAt: time.Now().UTC(),
+		}
+	}
+	// The peer is only a sender in these merged chats, not a member.
+	merged := func(account string) (int64, int64) {
+		source, err := st.GetOrCreateSource("beeper", account)
+		require.NoError(err)
+		id, err := st.EnsureConversationWithType(source.ID, account, "direct_chat", "Synthetic chat")
+		require.NoError(err)
+		require.NoError(st.SetConversationMessagingRouteEvidence(t.Context(), id, mergedEvidence(account)))
+		_, err = st.UpsertMessageContext(t.Context(), &store.Message{
+			SourceID: source.ID, SourceMessageID: "incoming", ConversationID: id,
+			MessageType: "beeper", SenderID: sql.NullInt64{Int64: peer, Valid: true},
+		})
+		require.NoError(err)
+		return source.ID, id
+	}
+	_, hiddenChat := merged("hidden-account")
+	allowed, visibleChat := merged("visible-account")
+
+	all, err := st.GetPersonMessagingRoutesContext(t.Context(), store.PersonMessagingRouteQuery{PersonUID: person.VCardUID})
+	require.NoError(err)
+	require.Len(all.Routes.Items, 2)
+
+	scoped := sourcescope.WithSourceIDs(t.Context(), []int64{allowed})
+	page, err := st.GetPersonMessagingRoutesContext(scoped, store.PersonMessagingRouteQuery{PersonUID: person.VCardUID, Limit: 1})
+	require.NoError(err)
+	require.Len(page.Routes.Items, 1)
+	assert.Equal(visibleChat, page.Routes.Items[0].ConversationID)
+	assert.False(page.Routes.HasMore)
+
+	// A chat that is gone sorts last. The page after a cursor in a hidden
+	// source must not show whether that hidden chat is gone.
+	after := store.PersonMessagingRouteQuery{PersonUID: person.VCardUID, AfterConversationID: hiddenChat}
+	for _, gone := range []bool{false, true} {
+		evidence := mergedEvidence("hidden-account")
+		evidence.Gone = gone
+		require.NoError(st.SetConversationMessagingRouteEvidence(t.Context(), hiddenChat, evidence))
+		page, err := st.GetPersonMessagingRoutesContext(scoped, after)
+		require.NoError(err)
+		require.Len(page.Routes.Items, 1, "gone=%t", gone)
+		assert.Equal(visibleChat, page.Routes.Items[0].ConversationID)
+	}
+
+	none, err := st.GetPersonMessagingRoutesContext(sourcescope.WithSourceIDs(t.Context(), nil), store.PersonMessagingRouteQuery{PersonUID: person.VCardUID})
+	require.NoError(err)
+	assert.Empty(none.Routes.Items)
+}
+
 func TestPersonTierCountsOnlyAuthorizedSourceEvents(t *testing.T) {
 	assertions := assert.New(t)
 	requirements := require.New(t)

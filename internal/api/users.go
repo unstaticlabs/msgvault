@@ -40,10 +40,10 @@ type UserSourcesRequest struct {
 	SourceIDs []int64 `json:"source_ids"`
 }
 
-func (s *Server) registerUserRoutes(apiV1 huma.API) {
-	registerAPIV1RawHumaJSONRoute[UserListResponse](apiV1, "listUsers", http.MethodGet, "/users", "List users and their visible sources", s.handleListUsers)
-	registerAPIV1RawHumaJSONRouteWithRequest[UserPatchRequest, UserSummary](apiV1, "patchUser", http.MethodPatch, "/users/{id}", "Disable or re-enable a user", s.handlePatchUser)
-	registerAPIV1RawHumaJSONRouteWithRequest[UserSourcesRequest, UserSummary](apiV1, "setUserSources", http.MethodPut, "/users/{id}/sources", "Replace the sources a user may read", s.handleSetUserSources)
+func registerUserRoutes(apiV1 huma.API) {
+	registerAPIV1RawHumaJSONRoute[UserListResponse](apiV1, "listUsers", http.MethodGet, "/users", "List users and their visible sources", withServer((*Server).handleListUsers))
+	registerAPIV1RawHumaJSONRouteWithRequest[UserPatchRequest, UserSummary](apiV1, "patchUser", http.MethodPatch, "/users/{id}", "Disable or re-enable a user", withServer((*Server).handlePatchUser))
+	registerAPIV1RawHumaJSONRouteWithRequest[UserSourcesRequest, UserSummary](apiV1, "setUserSources", http.MethodPut, "/users/{id}/sources", "Replace the sources a user may read", withServer((*Server).handleSetUserSources))
 }
 
 func (s *Server) userSummary(r *http.Request, user *store.User) (UserSummary, error) {

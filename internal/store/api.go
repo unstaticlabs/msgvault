@@ -49,12 +49,13 @@ var participantDisplaySQL = func() string {
 		participantNameValueSQL("p.display_name") + `)`
 	address := `COALESCE(` + participantSenderAddressSQL + `,` +
 		participantContactValueSQL(ContactAddressPhone, "p.phone_number") + `)`
-	return `COALESCE(CASE
-		WHEN NULLIF(TRIM(` + name + `), '') IS NOT NULL
-		 AND NULLIF(` + address + `, '') IS NOT NULL
-		THEN ` + name + ` || ' <' || ` + address + ` || '>'
-		ELSE COALESCE(NULLIF(` + address + `, ''), NULLIF(TRIM(` + name + `), ''), ` + participantIdentifierSQL + `, '')
-	END, '')`
+	// Evaluate the eligibility checks once; repeating them makes PostgreSQL compile thousands of query functions.
+	return `(WITH display_values AS MATERIALIZED (SELECT ` + name + ` AS name, ` + address + ` AS address)
+		SELECT COALESCE(CASE
+			WHEN NULLIF(TRIM(name), '') IS NOT NULL AND NULLIF(address, '') IS NOT NULL
+			THEN name || ' <' || address || '>'
+			ELSE COALESCE(NULLIF(address, ''), NULLIF(TRIM(name), ''), ` + participantIdentifierSQL + `, '')
+		END, '') FROM display_values)`
 }()
 
 var (
@@ -103,6 +104,7 @@ type APIMessage struct {
 	Snippet              string
 	Labels               []string
 	HasAttachments       bool
+	AttachmentCount      int
 	HiddenTextPresent    bool
 	SizeEstimate         int64
 	DeletedAt            *time.Time
@@ -233,7 +235,7 @@ func (s *Store) ListMessagesContext(ctx context.Context, offset, limit int, sour
 		LEFT JOIN participants p ON p.id = COALESCE(m.sender_id, mr.participant_id)
 		LEFT JOIN conversations c ON c.id = m.conversation_id
 		WHERE %s
-		ORDER BY COALESCE(m.sent_at, m.received_at, m.internal_date) DESC, m.id DESC
+		ORDER BY COALESCE(m.sent_at, m.received_at, m.internal_date) DESC NULLS LAST, m.id DESC
 		LIMIT ? OFFSET ?
 	`, participantSummarySenderSQL, LiveMessagesWhere("m", true)+scope)
 
@@ -641,7 +643,7 @@ type searchOperator struct {
 
 const MaxExploreCandidateMessageIDs = 10_000
 
-const messageSearchDateOrder = "COALESCE(m.sent_at, m.received_at, m.internal_date) DESC, m.id DESC"
+const messageSearchDateOrder = "COALESCE(m.sent_at, m.received_at, m.internal_date) DESC NULLS LAST, m.id DESC"
 
 type messageSearchSQL struct {
 	operators  []searchOperator
@@ -977,6 +979,15 @@ func (s *Store) buildMessageSearchCriteria(q *search.Query, ftsAvailable, rowIDs
 			AND LOWER(l2.name) LIKE ? ESCAPE '\'
 		)`)
 		args = append(args, arg)
+	}
+	for _, lbl := range q.ExactLabels {
+		conditions = append(conditions, `EXISTS (
+			SELECT 1 FROM message_labels ml2
+			JOIN labels l2 ON l2.id = ml2.label_id
+			WHERE ml2.message_id = m.id
+			AND LOWER(l2.name) = LOWER(?)
+		)`)
+		args = append(args, lbl)
 	}
 
 	// Excluded criteria (-word, -op:value). Placed after positive operators so
