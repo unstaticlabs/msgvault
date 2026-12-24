@@ -483,7 +483,7 @@ func TestCacheEvidenceLimitsCuratedNames(t *testing.T) {
 func (a *scopedArchive) joinMeetings(t *testing.T, source int64, meetings [2]int64, to ...string) {
 	t.Helper()
 	note := func(id int64) store.MeetingLinkRef {
-		return store.MeetingLinkRef{Kind: "msg", OccurrenceRef: store.OccurrenceRef{MessageID: id}}
+		return store.MeetingLinkRef{Kind: "msg", MessageID: id}
 	}
 	copied := a.message(t, source, "joining-meeting", "meeting", "meeting_transcript", scopedArchiveNoon, "ME", to...)
 	for _, meeting := range meetings {
