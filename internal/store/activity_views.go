@@ -189,6 +189,8 @@ func (s *Store) PersonDaysContext(
 			entryWhere = append(entryWhere, "e.local_date <= ?")
 			entryArgs = append(entryArgs, request.To)
 		}
+		entryScope, entryScopeArgs := dailyNoteScopeClause(ctx, "e.id")
+		entryArgs = append(entryArgs, entryScopeArgs...)
 		query := `
 			WITH event_links AS (
 				SELECT aep.local_date, aep.message_id,
@@ -208,7 +210,7 @@ func (s *Store) PersonDaysContext(
 				SELECT e.local_date, COUNT(*) AS entry_count
 				FROM daily_note_entries e
 				JOIN daily_note_entry_persons target ON target.entry_id = e.id
-				WHERE ` + strings.Join(entryWhere, " AND ") + `
+				WHERE ` + strings.Join(entryWhere, " AND ") + entryScope + `
 				GROUP BY e.local_date
 			),
 			days AS (

@@ -328,7 +328,6 @@ func TestMembersCannotReachHiddenPeopleThroughWrites(t *testing.T) {
 		{"PATCH", "/api/v1/people/" + hidden, `{"display_name":"Renamed"}`},
 		{"POST", "/api/v1/people", `{"participant_id":` + itoa(f.unseenPerson.participant) + `}`},
 		{"POST", "/api/v1/people", `{"participant_id":` + itoa(f.sharedPerson.participant) + `}`},
-		{"POST", "/api/v1/people/" + own + "/merge", `{"absorbed_person_id":` + hidden + `}`},
 		{"POST", "/api/v1/person-relationships", `{"source_person_id":` + own + `,"target_person_id":` + hidden + `,"relationship_type_slug":"friend"}`},
 		{"POST", "/api/v1/employments", `{"person_id":` + hidden + `,"organization_id":` + itoa(f.seenPerson.organization) + `,"source":"user"}`},
 		{"POST", "/api/v1/days/" + scopeDay + "/entries", `{"body":"note","person_ids":[` + hidden + `]}`},

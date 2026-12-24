@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -140,9 +141,6 @@ func (s *Server) handleMergePersons(w http.ResponseWriter, r *http.Request) {
 			"absorbed_person_id must name a different positive person ID")
 		return
 	}
-	if !s.requireVisibleRecords(w, r, store.ScopedPerson, body.AbsorbedPersonID) {
-		return
-	}
 	revisions, ok := personMergeIfMatch(w, r, survivorID, body.AbsorbedPersonID)
 	if !ok {
 		return
@@ -151,12 +149,26 @@ func (s *Server) handleMergePersons(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	result, err := profiles.MergePersonsContext(r.Context(), store.PersonMergeRequest{
+	request := store.PersonMergeRequest{
 		SurvivorID: survivorID, AbsorbedID: body.AbsorbedPersonID,
 		ExpectedSurvivorRevision: revisions[survivorID],
 		ExpectedAbsorbedRevision: revisions[body.AbsorbedPersonID],
 		IdempotencyKey:           idempotencyKey, Actor: apiPersonMergeActor,
-	})
+	}
+	if refused := s.recordAccessError(r.Context(), store.ScopedPerson, body.AbsorbedPersonID); refused != nil {
+		// A merge removes the absorbed person. A retry of a recorded merge
+		// answers from the record, as it does for an unrestricted caller.
+		recorded, err := s.recordedPersonMerge(r.Context(), request)
+		if err != nil {
+			s.writePersonMergeError(w, err)
+			return
+		}
+		if !recorded {
+			writeAPIHTTPError(w, refused)
+			return
+		}
+	}
+	result, err := profiles.MergePersonsContext(r.Context(), request)
 	if err != nil {
 		s.writePersonMergeError(w, err)
 		return
@@ -165,6 +177,17 @@ func (s *Server) handleMergePersons(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(etagHeaderName, personETag(result.Person))
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, result)
+}
+
+// recordedPersonMerge reports whether the archive already did this exact merge.
+func (s *Server) recordedPersonMerge(ctx context.Context, request store.PersonMergeRequest) (bool, error) {
+	reader, ok := s.store.(interface {
+		PersonMergeRecordedContext(ctx context.Context, request store.PersonMergeRequest) (bool, error)
+	})
+	if !ok {
+		return false, nil
+	}
+	return reader.PersonMergeRecordedContext(ctx, request)
 }
 
 func (s *Server) handleSplitPersonMerge(w http.ResponseWriter, r *http.Request) {

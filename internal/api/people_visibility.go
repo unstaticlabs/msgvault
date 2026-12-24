@@ -20,12 +20,6 @@ type RecordVisibilityStore interface {
 	VisibleRecordsContext(ctx context.Context, record store.ScopedRecord, ids []int64) (map[int64]bool, error)
 }
 
-// Node kinds of a person network.
-const (
-	networkNodePerson       = "person"
-	networkNodeOrganization = "organization"
-)
-
 var errRecordVisibilityUnavailable = errors.New("record visibility is unavailable")
 
 // scopedRecordOperations names the record each by-ID operation addresses with
@@ -190,9 +184,14 @@ func (s *Server) requireVisibleReference(ctx context.Context, w http.ResponseWri
 // alone.
 type unlinkedParticipants struct{}
 
+// clusterParticipants resolves a participant reference to its linked
+// participants, without the person bound to them.
+type clusterParticipants struct{ resolver.ClusterStore }
+
 // resolveReference resolves the participants of a person reference. One outside
 // the caller's sources is linked to nothing, like a missing one, so a read
-// limited to it finds none of the messages of its linked participants.
+// limited to it finds none of the messages of its linked participants. A person
+// outside the caller's sources joins no participants either.
 func (s *Server) resolveReference(
 	ctx context.Context, profiles any, reference resolver.Reference, directions []personscope.Direction,
 ) (resolver.Resolution, error) {
@@ -205,7 +204,18 @@ func (s *Server) resolveReference(
 			profiles = unlinkedParticipants{}
 		}
 	}
-	return resolver.Resolve(ctx, profiles, reference, directions)
+	resolved, err := resolver.Resolve(ctx, profiles, reference, directions)
+	if err != nil || reference.Kind != resolver.ReferenceParticipant || resolved.PersonID == 0 {
+		return resolved, err
+	}
+	sees, err := s.visibleRecords(ctx, store.ScopedPerson, []int64{resolved.PersonID})
+	if err != nil || sees(resolved.PersonID) {
+		return resolved, err
+	}
+	if clusters, ok := profiles.(resolver.ClusterStore); ok {
+		return resolver.Resolve(ctx, clusterParticipants{clusters}, reference, directions)
+	}
+	return resolver.Resolve(ctx, unlinkedParticipants{}, reference, directions)
 }
 
 // keepVisibleAttributes drops the values that refer to a person outside the
@@ -313,59 +323,4 @@ func keepVisible[T any](
 		}
 	}
 	return kept, nil
-}
-
-// visibleNetwork keeps the part of a person network the caller reaches from
-// the root through visible people and organizations only.
-func (s *Server) visibleNetwork(ctx context.Context, graph store.PersonNetwork) (store.PersonNetwork, error) {
-	if !principalFromContext(ctx).Scoped() {
-		return graph, nil
-	}
-	byKind := map[string][]int64{}
-	for _, node := range graph.Nodes {
-		byKind[node.Kind] = append(byKind[node.Kind], node.EntityID)
-	}
-	seesPerson, err := s.visibleRecords(ctx, store.ScopedPerson, byKind[networkNodePerson])
-	if err != nil {
-		return store.PersonNetwork{}, err
-	}
-	seesOrganization, err := s.visibleRecords(ctx, store.ScopedOrganization, byKind[networkNodeOrganization])
-	if err != nil {
-		return store.PersonNetwork{}, err
-	}
-	visible, reached := map[string]bool{}, map[string]bool{}
-	for _, node := range graph.Nodes {
-		sees := seesOrganization
-		if node.Kind == networkNodePerson {
-			sees = seesPerson
-		}
-		visible[node.ID] = sees(node.EntityID)
-		if node.Kind == networkNodePerson && node.EntityID == graph.RootPersonID {
-			reached[node.ID] = visible[node.ID]
-		}
-	}
-	for grew := true; grew; {
-		grew = false
-		for _, edge := range graph.Edges {
-			if !visible[edge.SourceNodeID] || !visible[edge.TargetNodeID] ||
-				reached[edge.SourceNodeID] == reached[edge.TargetNodeID] {
-				continue
-			}
-			reached[edge.SourceNodeID], reached[edge.TargetNodeID] = true, true
-			grew = true
-		}
-	}
-	nodes, edges := make([]store.NetworkNode, 0, len(graph.Nodes)), make([]store.NetworkEdge, 0, len(graph.Edges))
-	for _, node := range graph.Nodes {
-		if reached[node.ID] {
-			nodes = append(nodes, node)
-		}
-	}
-	for _, edge := range graph.Edges {
-		if reached[edge.SourceNodeID] && reached[edge.TargetNodeID] {
-			edges = append(edges, edge)
-		}
-	}
-	graph.Nodes, graph.Edges = nodes, edges
-	return graph, nil
 }

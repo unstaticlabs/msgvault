@@ -11,6 +11,7 @@ import (
 	"cloud.google.com/go/civil"
 	"go.kenn.io/kit/civiltime"
 	"go.kenn.io/msgvault/internal/identityindex"
+	"go.kenn.io/msgvault/internal/sourcescope"
 )
 
 type civilDayCorrection struct {
@@ -122,6 +123,15 @@ func (e *DuckDBEngine) exploreGroups(ctx context.Context, request ExploreGroupRe
 	if err != nil {
 		return nil, err
 	}
+	limited := sourcescope.Restricted(ctx)
+	if limited {
+		if request.Dimension == groupByParticipant {
+			spec = spec.byVisibleIdentity()
+		}
+		if request.Dimension == groupByParticipant || request.GroupKey != "" {
+			spec.cte = "), " + e.visibleIdentityCTE(ctx) + spec.cte
+		}
+	}
 	state, err := ReadCacheSyncState(e.analyticsDir)
 	if err != nil {
 		return nil, fmt.Errorf("read committed cache state: %w", err)
@@ -133,7 +143,7 @@ func (e *DuckDBEngine) exploreGroups(ctx context.Context, request ExploreGroupRe
 	overview := request.GroupKey != "" && request.Dimension != timeGranularityDay
 	var queryText string
 	var args []any
-	if canUseExploreGroupTotals(request) {
+	if !limited && canUseExploreGroupTotals(request) {
 		label := "group_key"
 		if request.Dimension == "participant" {
 			label = spec.label
@@ -193,7 +203,7 @@ func (e *DuckDBEngine) exploreGroups(ctx context.Context, request ExploreGroupRe
 				args = append(args, zone)
 			}
 			aggregateExtra = ", MIN(occurred_at) AS first_at, " + spec.groupBy + " AS selected_group_value, CAST(to_json(list_sort(list_transform(map_entries(histogram(" + bucket + ")), lambda e: struct_pack(bucket := e.key, count := e.value)))) AS VARCHAR) AS activity"
-			pageExtra += ", first_at, activity, (" + e.exploreGroupPeopleSQL(spec, request.Dimension) + ") AS people"
+			pageExtra += ", first_at, activity, (" + e.exploreGroupPeopleSQL(spec, request.Dimension, limited) + ") AS people"
 		}
 
 		queryText += spec.cte + `
@@ -260,17 +270,30 @@ func canUseExploreGroupTotals(request ExploreGroupRequest) bool {
 		len(request.Explore.Context.AdditionalMailingListGroups) == 0 && !request.Explore.SentOnly && !request.Explore.PersonInteractionsOnly
 }
 
-func (e *DuckDBEngine) exploreGroupPeopleSQL(spec groupExpressions, dimension string) string {
+func (e *DuckDBEngine) exploreGroupPeopleSQL(spec groupExpressions, dimension string, limited bool) string {
 	restriction := "le.entry_key IN (SELECT entry_key FROM selected_entries) AND NOT a.is_owner"
+	edges := func(restriction string) string {
+		return `WITH selected_entries AS (
+ SELECT entry_key FROM ` + spec.source + spec.fromSuffix + ` WHERE ` + spec.groupBy + ` = selected_group_value
+ ), edges AS (` + sqlActivityEntryEdges("a.canonical_id AS person_id", "a.is_direct AND "+restriction, "(a.is_direct OR a.is_conversation_member) AND "+restriction) + `
+ ), top_people AS (
+`
+	}
+	if limited {
+		others := ""
+		if dimension == groupByParticipant {
+			others = " WHERE CAST(vp.visible_id AS VARCHAR) <> group_key"
+		}
+		return edges(restriction) + ` SELECT CAST(vp.visible_id AS VARCHAR) AS key, '' AS label, COUNT(DISTINCT entry_key)::BIGINT AS count
+ FROM edges JOIN visible_identities vp ON vp.canonical_id = edges.person_id` + others + `
+ GROUP BY vp.visible_id ORDER BY count DESC, vp.visible_id LIMIT 3
+ ) SELECT CAST(to_json(COALESCE(list(struct_pack(key := key, label := label, count := count)), [])) AS VARCHAR) FROM top_people`
+	}
 	if dimension == "participant" {
 		restriction += " AND CAST(a.canonical_id AS VARCHAR) <> group_key"
 	}
 	label := "COALESCE(" + sqlIndexedPersonGroupLabelExpr(e.parquetPath(identityindex.DatasetPeople)) + ", " + sqlPersonGroupLabelExpr(e.parquetPath(datasetParticipants), e.parquetPath(datasetParticipantClusters), e.parquetPath(datasetPersonDisplayNames)) + ")"
-	return `WITH selected_entries AS (
- SELECT entry_key FROM ` + spec.source + spec.fromSuffix + ` WHERE ` + spec.groupBy + ` = selected_group_value
- ), edges AS (` + sqlActivityEntryEdges("a.canonical_id AS person_id", "a.is_direct AND "+restriction, "(a.is_direct OR a.is_conversation_member) AND "+restriction) + `
- ), top_people AS (
- SELECT person_id, CAST(person_id AS VARCHAR) AS group_key, COUNT(DISTINCT entry_key)::BIGINT AS count
+	return edges(restriction) + ` SELECT person_id, CAST(person_id AS VARCHAR) AS group_key, COUNT(DISTINCT entry_key)::BIGINT AS count
  FROM edges GROUP BY person_id ORDER BY count DESC, person_id LIMIT 3
  ), labeled AS (
  SELECT group_key AS key, ` + label + ` AS label, count FROM top_people

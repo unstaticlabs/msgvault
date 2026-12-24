@@ -6,12 +6,18 @@ description: Let several people use one archive, each seeing only the accounts b
 One msgvault archive can serve several people. Each person is a **user**;
 users have a role (`viewer`, `member`, or `admin`) and a set of **visible
 sources** — the accounts whose messages they may read. Administrators see
-every source; everyone else sees exactly the sources an administrator bound
-to them, and a user with no bound source sees no messages at all.
+every source; everyone else reads the messages of the sources an administrator
+bound to them, and a user with no bound source sees no messages at all.
+
+!!! warning "The limit by source is not complete yet"
+    Some values come from the whole archive, as
+    [What is still shared](#what-is-still-shared) lists. Do not use a limited
+    account to keep a source secret from its user: keep such a source in a
+    separate archive.
 
 ## What is scoped and what is shared
 
-Visibility applies to everything derived from messages: search in every
+Visibility applies to the reads derived from messages: search in every
 mode, Explore, aggregates, message and conversation detail, files and
 attachment bytes, the text views, statistics, document search, visual search,
 source status, and the MCP tools. A message or file from an invisible source
@@ -37,7 +43,8 @@ It applies to people and to what is derived from them:
   messaging routes, relationships and the person network, and a request that
   names a person in its body or its query;
 - an **organization** is hidden when it employs, or employed, a person the user
-  cannot see. An organization with no employment on record stays visible;
+  cannot see. An organization with no employment on record stays visible. A
+  directory search matches the names of visible organizations only;
 - an **identity** is a participant with everything linked to it. A user links or
   unlinks participants, and accepts a match, only when no invisible source
   mentions the identity. The activity calendar and the relationship score need
@@ -45,10 +52,11 @@ It applies to people and to what is derived from them:
 - a **participant** is one address or number, and is visible when a visible
   source mentions it. Of an identity that is visible in part, the user sees the
   visible participants only: their names, addresses and activity, under the ID of
-  the smallest of them. Search and completions match those values, and order the
-  results by visible activity. A curated name appears when the whole identity is
-  visible. Any other participant is *not found*, also when it is linked to a
-  visible one, and a filter on it matches nothing;
+  the smallest of them. Search, completions and groups match those values, and
+  order and page the results by them. A curated name appears, and matches a
+  search, only when the user can see the person it belongs to. Any other
+  participant is *not found*, also when it is linked to a visible one, and a
+  filter on it matches nothing;
 - an **identity match candidate** is visible when every source and both sides
   behind it are visible. A match with an address-book card names no source and
   is hidden;
@@ -65,9 +73,21 @@ books, runs, conflicts and publications; the history of person merges; and task
 search in a connected task service. The web interface leaves these blocks out, or
 says that they are for administrators, when another user signs in.
 
+## What is still shared
+
 Some parts of the archive are shared between users on purpose, or are not yet
 partitioned by source:
 
+- the names, addresses and numbers of a participant that a visible source
+  mentions: the archive keeps one record for each participant, whichever source
+  supplied its values;
+- the links between participants, which decide what belongs to one identity;
+- scores computed over the whole archive, such as the relationship temperature;
+- the existence of a partly visible identity: its activity calendar and
+  relationship score answer as absent, although some of its messages are
+  visible;
+- changed rights: a new role or a new set of sources can take up to 30 seconds
+  to apply;
 - attachment blobs, which are content-addressed and deduplicated across
   sources: a user reads a blob when any visible source holds it;
 - Saved Views, which are definitions, not results — running one applies the

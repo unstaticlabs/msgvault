@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/msgvault/internal/activity"
 	"go.kenn.io/msgvault/internal/beeperidentity"
+	"go.kenn.io/msgvault/internal/sourcescope"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/testutil"
 	"go.kenn.io/msgvault/internal/testutil/storetest"
@@ -565,6 +566,13 @@ func TestPersonMerge_CandidateDecisionRejectedAndConflicts(t *testing.T) {
 	wrongPerson.ExpectedPersonRevision = f.unrelated.Revision
 	_, err = f.store.DecidePersonMergeCandidateContext(ctx, wrongPerson)
 	require.ErrorIs(err, store.ErrPersonMergeCandidateState)
+	// A limited request cannot tell the candidate of another person from none.
+	limited, missing := sourcescope.WithSourceIDs(ctx, []int64{1}), wrongPerson
+	missing.CandidateID = 987654321
+	for _, request := range []store.PersonMergeCandidateDecisionRequest{wrongPerson, missing} {
+		_, err = f.store.DecidePersonMergeCandidateContext(limited, request)
+		require.ErrorIs(err, store.ErrPersonMergeCandidateNotFound)
+	}
 	rejected, err := f.store.DecidePersonMergeCandidateContext(ctx, base)
 	require.NoError(err)
 	assert.Equal("rejected", rejected.State)

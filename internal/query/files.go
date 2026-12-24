@@ -10,6 +10,7 @@ import (
 	"go.kenn.io/msgvault/internal/filemeta"
 	"go.kenn.io/msgvault/internal/identityindex"
 	"go.kenn.io/msgvault/internal/personscope"
+	"go.kenn.io/msgvault/internal/sourcescope"
 )
 
 const maxFileSearchLimit = 500
@@ -311,6 +312,10 @@ func (e *DuckDBEngine) GroupFiles(ctx context.Context, request FileGroupRequest)
 	limit := request.Page.Limit
 	if limit == 0 {
 		limit = defaultExploreLimit
+	}
+	if sourcescope.Restricted(ctx) && request.Dimension == groupByParticipant {
+		spec = spec.byVisibleIdentity()
+		spec.cte = ", " + e.visibleIdentityCTE(ctx) + ")" + spec.cte
 	}
 	queryText := population + spec.cte + `
 , grouped AS (

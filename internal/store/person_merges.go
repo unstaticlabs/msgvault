@@ -308,6 +308,23 @@ func (s *Store) MergePersonsContext(
 	})
 }
 
+// PersonMergeRecordedContext reports whether a merge with the same idempotency
+// key and the same content is recorded. MergePersonsContext then returns the
+// recorded result.
+func (s *Store) PersonMergeRecordedContext(ctx context.Context, request PersonMergeRequest) (bool, error) {
+	hash, err := personMergeRequestHash(request)
+	if err != nil {
+		return false, err
+	}
+	var count int
+	err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM person_merges WHERE idempotency_key = ? AND request_hash = ?`,
+		strings.TrimSpace(request.IdempotencyKey), hash).Scan(&count)
+	if err != nil {
+		return false, fmt.Errorf("find recorded person merge: %w", err)
+	}
+	return count > 0, nil
+}
+
 func (s *Store) mergePersonsOnce(
 	ctx context.Context, request PersonMergeRequest,
 ) (*PersonMergeResult, error) {

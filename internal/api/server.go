@@ -1182,7 +1182,7 @@ func (s *Server) queryEngineForContext(ctx context.Context) query.Engine {
 	if state == nil {
 		return nil
 	}
-	return scopeEngine(state.engine, principalFromContext(ctx))
+	return s.scopeEngine(state.engine, principalFromContext(ctx))
 }
 
 func (s *Server) analyticsModeForContext(ctx context.Context) string {

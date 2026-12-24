@@ -90,7 +90,7 @@ func (f peopleScopeFixture) referenceRequests() map[string]referenceRequest {
 			`{"losing_organization_id":%,"losing_revision":1}`), http.MethodPost, organizationRevision),
 		"createPerson participant_id": post(participant, "/api/v1/people", `{"participant_id":%}`),
 		"mergePersons absorbed_person_id": with(post(person, pathsOf("people", own.id, "/merge")[0],
-			`{"absorbed_person_id":%}`), http.MethodPost, personRevision),
+			`{"absorbed_person_id":%}`), http.MethodPost, personRevision+`, "person-%-r1"`),
 		"splitPersonMerge participant_ids": wants(with(post(participant, pathsOf("people", own.id, "/split")[0],
 			`{"merge_id":`+itoa(f.ownMerge)+`,"participant_ids":[%]}`), http.MethodPost, personRevision), "person_split_invalid_participants"),
 		"decidePersonMergeCandidate person_id": with(post(person, "/api/v1/person-merge-candidates/1/decision",
@@ -340,4 +340,51 @@ func TestEveryRecordRouteChecksVisibility(t *testing.T) {
 	for name := range requests {
 		assert.True(covered[name], "%s is not a reference of an operation open to limited users", name)
 	}
+}
+
+// TestMergeRetryAnswersFromTheRecord repeats a merge after it removed the
+// absorbed person.
+func TestMergeRetryAnswersFromTheRecord(t *testing.T) {
+	require, assert := require.New(t), assert.New(t)
+	f := newPeopleScopeFixture(t)
+	absorbed, _, err := f.st.CreatePersonFromParticipantContext(t.Context(), f.mention(t, "SEENTWIN", f.seen.message))
+	require.NoError(err)
+	own, err := f.st.GetPersonContext(t.Context(), f.seenPerson.id)
+	require.NoError(err)
+	merge := func(id int64, key string) (int, string) {
+		headers := withKey(routeScopeMember, "Idempotency-Key", key, "If-Match",
+			`"person-`+itoa(own.ID)+`-r`+itoa(own.Revision)+`", "person-`+itoa(id)+`-r`+itoa(absorbed.Revision)+`"`)
+		response := performSessionRequest(t, f.srv, http.MethodPost, "/api/v1/people/"+itoa(own.ID)+"/merge",
+			[]byte(`{"absorbed_person_id":`+itoa(id)+`}`), headers, false)
+		return response.Code, response.Body.String()
+	}
+	status, first := merge(absorbed.ID, "retry")
+	require.Equal(http.StatusOK, status, first)
+	status, again := merge(absorbed.ID, "retry")
+	require.Equal(http.StatusOK, status, again)
+	assert.Contains(again, `"display_name":"SEENNAME"`)
+	_, missing := merge(987654321, "retry")
+	for _, other := range []struct {
+		id  int64
+		key string
+	}{{absorbed.ID, "new"}, {f.unseenPerson.id, "retry"}, {f.unseenPerson.id, "new"}} {
+		status, body := merge(other.id, other.key)
+		assert.Equal(http.StatusNotFound, status, body)
+		assert.Equal(missing, body)
+	}
+}
+
+func TestPersonDaysCountVisibleNotesOnly(t *testing.T) {
+	f := newPeopleScopeFixture(t)
+	_, err := f.st.CreateDailyNoteEntryContext(t.Context(), store.DailyNoteEntryInput{
+		LocalDate: "2026-05-05", Body: "Synthetic", Author: "user", PersonIDs: []int64{f.seenPerson.id, f.unseenPerson.id},
+	})
+	require.NoError(t, err)
+	path := "/api/v1/people/" + itoa(f.seenPerson.id) + "/days"
+	_, body := f.get(t, routeScopeAdmin, path)
+	assert.Contains(t, body, "2026-05-05")
+	_, body = f.get(t, routeScopeLimited, path)
+	assert.Contains(t, body, scopeDay)
+	assert.NotContains(t, body, "2026-05-05")
+	assert.Contains(t, body, `"total_count":1`)
 }

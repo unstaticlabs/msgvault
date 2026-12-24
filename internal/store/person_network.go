@@ -233,7 +233,7 @@ func (s *Store) readPersonNetworkLayerSources(
 			return nil, fmt.Errorf("%w: unknown node kind %q", ErrPersonNetworkInvalid, node.Kind)
 		}
 	}
-	query, args := s.personNetworkLayerSourcesQuery(people, organizations, seen, includeEnded, limit)
+	query, args := s.personNetworkLayerSourcesQuery(ctx, people, organizations, seen, includeEnded, limit)
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("read person network layer: %w", err)
@@ -259,7 +259,7 @@ func (s *Store) readPersonNetworkLayerSources(
 // order the public response uses: node kind, node label, node ID, edge kind,
 // edge ID. Labels sort bytewise so SQL and Go agree on the prefix.
 func (s *Store) personNetworkLayerSourcesQuery(
-	people, organizations []int64, seen map[string][]int64, includeEnded bool, limit int,
+	ctx context.Context, people, organizations []int64, seen map[string][]int64, includeEnded bool, limit int,
 ) (string, []any) {
 	collation := s.bytewiseTextCollation()
 	ctes := make([]string, 0, 4)
@@ -289,7 +289,14 @@ func (s *Store) personNetworkLayerSourcesQuery(
 	// frontier node probes its adjacency index instead of the planner
 	// scanning every edge and filtering by the small frontier set.
 	// PostgreSQL treats CROSS JOIN plus WHERE as an ordinary inner join.
+	// The scope of the request applies before the limits of the graph.
 	branches := make([]string, 0, 4)
+	scoped := make([]any, 0)
+	reach := func(scope func(context.Context, string) (string, []any), column string) string {
+		clause, values := scope(ctx, column)
+		scoped = append(scoped, values...)
+		return clause
+	}
 	if len(people) > 0 {
 		addCTE("frontier_people", people)
 		branches = append(branches,
@@ -298,18 +305,18 @@ func (s *Store) personNetworkLayerSourcesQuery(
 			 FROM frontier_people frontier
 			 CROSS JOIN person_relationships relationship
 			 JOIN persons target_person ON target_person.id = relationship.target_person_id
-			 WHERE relationship.source_person_id = frontier.id AND `+relationshipFilter,
+			 WHERE relationship.source_person_id = frontier.id AND `+relationshipFilter+reach(personScopeClause, "relationship.target_person_id"),
 			`SELECT 'relationship', relationship.id, 'person', relationship.source_person_id,
 			        `+personLabel("source_person")+`
 			 FROM frontier_people frontier
 			 CROSS JOIN person_relationships relationship
 			 JOIN persons source_person ON source_person.id = relationship.source_person_id
-			 WHERE relationship.target_person_id = frontier.id AND `+relationshipFilter,
+			 WHERE relationship.target_person_id = frontier.id AND `+relationshipFilter+reach(personScopeClause, "relationship.source_person_id"),
 			`SELECT 'employment', employment.id, 'organization', employment.organization_id, organization.name
 			 FROM frontier_people frontier
 			 CROSS JOIN employments employment
 			 JOIN organizations organization ON organization.id = employment.organization_id
-			 WHERE employment.person_id = frontier.id AND `+employmentFilter,
+			 WHERE employment.person_id = frontier.id AND `+employmentFilter+reach(organizationScopeClause, "employment.organization_id"),
 		)
 	}
 	if len(organizations) > 0 {
@@ -319,7 +326,7 @@ func (s *Store) personNetworkLayerSourcesQuery(
 			 FROM frontier_organizations frontier
 			 CROSS JOIN employments employment
 			 JOIN persons person ON person.id = employment.person_id
-			 WHERE employment.organization_id = frontier.id AND `+employmentFilter,
+			 WHERE employment.organization_id = frontier.id AND `+employmentFilter+reach(personScopeClause, "employment.person_id"),
 		)
 	}
 	nodeOrder := `node_kind` + collation + `, node_label` + collation + `, node_id`
@@ -335,7 +342,7 @@ func (s *Store) personNetworkLayerSourcesQuery(
 		WHERE candidate_rank = 1
 		ORDER BY ` + nodeOrder + `, edge_kind` + collation + `, edge_id
 		LIMIT ?`
-	return query, append(args, limit)
+	return query, append(append(args, scoped...), limit)
 }
 
 func (s *Store) hydratePersonNetworkLayerCandidates(

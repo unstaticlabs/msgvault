@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -312,7 +313,13 @@ func (s *Store) selectDirectoryPeopleTx(ctx context.Context, tx *loggedTx, query
 	}
 	target, chunkSize := query.limit+1, directoryRawCandidateChunkSize(query.limit)
 	verified := make([]directoryPersonCandidate, 0, target)
-	for query.all || len(verified) < target {
+	// The index ranks a match with the saved words of every organization. A
+	// limited request can rank it lower, so it reads and sorts every match.
+	reorder := sourcescope.Restricted(ctx) && len(query.terms) > 0
+	if reorder {
+		rawAfter = nil
+	}
+	for reorder || query.all || len(verified) < target {
 		raw, err := s.selectDirectoryRawCandidateChunkTx(ctx, tx, querySQL, args, rawAfter, chunkSize, query.sort)
 		if err != nil {
 			return nil, err
@@ -330,11 +337,26 @@ func (s *Store) selectDirectoryPeopleTx(ctx context.Context, tx *loggedTx, query
 			return nil, err
 		}
 		verified = append(verified, raw...)
-		if (!query.all && len(verified) >= target) || rawCount < chunkSize {
+		if (!reorder && !query.all && len(verified) >= target) || rawCount < chunkSize {
 			break
 		}
 		rawAfter = &directoryRawCandidateCursor{quality: lastRaw.quality, sortKey: lastRaw.sortKey, orderName: lastRaw.orderName, personID: lastRaw.summary.ID}
 		chunkSize *= 2
+	}
+	if reorder {
+		slices.SortFunc(verified, func(left, right directoryPersonCandidate) int {
+			if directoryRawCandidateFollows(left, right.rawCursor(), query.sort) {
+				return 1
+			}
+			return -1
+		})
+		if after != nil {
+			verified = slices.DeleteFunc(verified, func(candidate directoryPersonCandidate) bool {
+				return !directoryRawCandidateFollows(candidate, directoryRawCandidateCursor{
+					quality: after.Quality, sortKey: after.SortKey, orderName: after.OrderKey, personID: after.PersonID,
+				}, query.sort)
+			})
+		}
 	}
 	if !query.all && len(verified) > target {
 		verified = verified[:target]
@@ -463,6 +485,12 @@ func (s *Store) selectDirectoryRawCandidateChunkTx(ctx context.Context, tx *logg
 	return candidates, nil
 }
 
+func (candidate directoryPersonCandidate) rawCursor() directoryRawCandidateCursor {
+	return directoryRawCandidateCursor{
+		quality: candidate.quality, sortKey: candidate.sortKey, orderName: candidate.orderName, personID: candidate.summary.ID,
+	}
+}
+
 func directoryRawCandidateFollows(candidate directoryPersonCandidate, after directoryRawCandidateCursor, order string) bool {
 	if candidate.quality != after.quality {
 		return candidate.quality > after.quality
@@ -575,6 +603,17 @@ func (s *Store) verifyDirectoryCandidateTokensTx(ctx context.Context, tx *logged
 	for _, candidate := range candidates {
 		ids = append(ids, candidate.summary.ID)
 	}
+	if sourcescope.Restricted(ctx) {
+		// The saved tokens include organizations that the request may not see.
+		searchable, err := s.directorySearchTokensTx(ctx, tx, ids)
+		if err != nil {
+			return nil, err
+		}
+		for id, words := range searchable {
+			tokens[id] = slices.Collect(maps.Keys(words))
+		}
+		return matchDirectoryCandidates(candidates, tokens, terms), nil
+	}
 	membership, args, err := s.meetingIDsMembership("person_id", ids)
 	if err != nil {
 		return nil, err
@@ -599,6 +638,10 @@ func (s *Store) verifyDirectoryCandidateTokensTx(ctx context.Context, tx *logged
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate directory candidate tokens: %w", err)
 	}
+	return matchDirectoryCandidates(candidates, tokens, terms), nil
+}
+
+func matchDirectoryCandidates(candidates []directoryPersonCandidate, tokens map[int64][]string, terms []string) []directoryPersonCandidate {
 	verified := make([]directoryPersonCandidate, 0, len(candidates))
 	for _, candidate := range candidates {
 		quality, matches := directoryCandidateQuality(tokens[candidate.summary.ID], terms)
@@ -607,7 +650,7 @@ func (s *Store) verifyDirectoryCandidateTokensTx(ctx context.Context, tx *logged
 			verified = append(verified, candidate)
 		}
 	}
-	return verified, nil
+	return verified
 }
 
 func directoryCandidateQuality(tokens, terms []string) (int, bool) {

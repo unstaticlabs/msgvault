@@ -32,9 +32,16 @@ const groupByParticipant = "participant"
 // NewScopedEngine confines every query on inner to the given sources. The
 // wrapper exposes exactly the optional interfaces inner implements, so
 // capability detection in callers keeps working; TestScopedEngineParity
-// enforces that for the production engines.
+// enforces that for the production engines. It shows no curated person name;
+// NewScopedEngineWithPeople shows those that the archive store admits.
 func NewScopedEngine(inner Engine, visible []int64) Engine {
-	base := &scopedEngine{inner: inner, visible: slices.Clone(visible), set: make(map[int64]struct{}, len(visible))}
+	return NewScopedEngineWithPeople(inner, visible, nil)
+}
+
+// NewScopedEngineWithPeople is NewScopedEngine with the rule that decides which
+// people the caller may read in full.
+func NewScopedEngineWithPeople(inner Engine, visible []int64, people PeopleVisibility) Engine {
+	base := &scopedEngine{inner: inner, visiblePeople: people, visible: slices.Clone(visible), set: make(map[int64]struct{}, len(visible))}
 	for _, id := range visible {
 		base.set[id] = struct{}{}
 	}
@@ -60,6 +67,8 @@ type scopedEngine struct {
 	inner   Engine
 	visible []int64
 	set     map[int64]struct{}
+	// visiblePeople is nil when nothing can decide on curated names.
+	visiblePeople PeopleVisibility
 }
 
 func (s *scopedEngine) sees(id int64) bool {
@@ -158,6 +167,16 @@ func (s *scopedEngine) restrictContext(analytical Context) Context {
 // them.
 type identityScoper interface {
 	visibleIdentities(ctx context.Context, participantIDs []int64) (map[int64]visibleIdentity, error)
+	shownNamesContext(ctx context.Context, visible PeopleVisibility) (context.Context, error)
+}
+
+// peopleContext is scopeContext for the readers that name people.
+func (s *scopedEngine) peopleContext(ctx context.Context) (context.Context, error) {
+	ctx = s.scopeContext(ctx)
+	if scoper, ok := s.inner.(identityScoper); ok {
+		return scoper.shownNamesContext(ctx, s.visiblePeople)
+	}
+	return ctx, nil
 }
 
 func (s *scopedEngine) identities(ctx context.Context, ids []int64) (map[int64]visibleIdentity, error) {
@@ -548,19 +567,22 @@ func (s *scopedAnalyticalEngine) ExploreGroups(ctx context.Context, request Expl
 		return nil, err
 	}
 	request.Explore = explore
-	if request.Dimension != groupByParticipant {
-		response, err := s.explorer().ExploreGroups(ctx, request)
-		return s.nameGroups(ctx, response, err, false)
-	}
-	if id, err := strconv.ParseInt(request.GroupKey, 10, 64); err == nil {
-		inside, err := s.cacheIdentity(ctx, id)
+	participants := request.Dimension == groupByParticipant
+	if id, err := strconv.ParseInt(request.GroupKey, 10, 64); err == nil && participants {
+		// Any visible participant of an identity selects its group.
+		identities, err := s.identities(ctx, []int64{id})
 		if err != nil {
 			return nil, err
 		}
-		request.GroupKey = strconv.FormatInt(inside, 10)
+		if identity := identities[id]; identity.Seen {
+			id = identity.PersonID
+		} else {
+			id = noVisibleParticipant
+		}
+		request.GroupKey = strconv.FormatInt(id, 10)
 	}
-	response, err := s.explorer().ExploreGroups(ctx, request)
-	return s.nameGroups(ctx, response, err, true)
+	response, err := s.explorer().ExploreGroups(s.scopeContext(ctx), request)
+	return s.labelGroups(ctx, response, err, participants)
 }
 
 func (s *scopedAnalyticalEngine) ExploreSelectionStats(ctx context.Context, request ExploreSelectionRequest) (*ExploreSelectionStats, error) {
@@ -603,53 +625,47 @@ func (s *scopedAnalyticalEngine) cacheIdentity(ctx context.Context, id int64) (i
 	return noVisibleParticipant, nil
 }
 
-// nameGroups names the identities of an answer by what the caller sees of them.
-func (s *scopedAnalyticalEngine) nameGroups(
+// labelGroups adds the names that the caller may read to an answer whose keys
+// are visible participants.
+func (s *scopedAnalyticalEngine) labelGroups(
 	ctx context.Context, response *ExploreGroupResponse, err error, participants bool,
 ) (*ExploreGroupResponse, error) {
 	if err != nil || response == nil {
 		return response, err
 	}
+	labels := map[string]*string{}
 	var ids []int64
-	collect := func(key string) {
+	collect := func(key string, label *string) {
 		if id, err := strconv.ParseInt(key, 10, 64); err == nil {
-			ids = append(ids, id)
+			ids, labels[key] = append(ids, id), label
 		}
 	}
+	rows, people := []ExploreGroupRow{}, []ExploreGroupCoParticipant{}
 	if participants {
-		for _, row := range response.Rows {
-			collect(row.Key)
-		}
+		rows = response.Rows
 	}
 	if response.Overview != nil {
-		for _, person := range response.Overview.CoParticipants {
-			collect(person.Key)
-		}
+		people = response.Overview.CoParticipants
 	}
-	identities, err := s.identities(ctx, ids)
+	for i := range rows {
+		collect(rows[i].Key, &rows[i].Label)
+	}
+	for i := range people {
+		collect(people[i].Key, &people[i].Label)
+	}
+	if len(ids) == 0 {
+		return response, nil
+	}
+	named, err := s.peopleContext(ctx)
 	if err != nil {
 		return nil, err
 	}
-	name := func(key, label *string) {
-		id, _ := strconv.ParseInt(*key, 10, 64)
-		identity, ok := identities[id]
-		if ok && identity.Whole {
-			return
-		}
-		if !ok {
-			identity = visibleIdentity{PersonID: noVisibleParticipant, Label: "Unknown person"}
-		}
-		*key, *label = strconv.FormatInt(identity.PersonID, 10), identity.Label
+	identities, err := s.identities(named, ids)
+	if err != nil {
+		return nil, err
 	}
-	if participants {
-		for i := range response.Rows {
-			name(&response.Rows[i].Key, &response.Rows[i].Label)
-		}
-	}
-	if response.Overview != nil {
-		for i := range response.Overview.CoParticipants {
-			name(&response.Overview.CoParticipants[i].Key, &response.Overview.CoParticipants[i].Label)
-		}
+	for _, id := range ids {
+		*labels[strconv.FormatInt(id, 10)] = identities[id].Label
 	}
 	return response, nil
 }
@@ -665,13 +681,21 @@ func (s *scopedAnalyticalEngine) SearchPeople(ctx context.Context, request Perso
 		return nil, err
 	}
 	request.Explore = explore
-	return s.people().SearchPeople(s.scopeContext(ctx), request)
+	named, err := s.peopleContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.people().SearchPeople(named, request)
 }
 
 // GetPerson and GetPersonSummary read the participants that the caller names.
 // The API passes the ones that the store admits.
 func (s *scopedAnalyticalEngine) GetPerson(ctx context.Context, id int64, analyticalContext Context, clusterMemberIDs []int64) (*PersonSummary, error) {
-	return s.people().GetPerson(s.scopeContext(ctx), id, s.restrictContext(analyticalContext), clusterMemberIDs)
+	named, err := s.peopleContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.people().GetPerson(named, id, s.restrictContext(analyticalContext), clusterMemberIDs)
 }
 
 func (s *scopedAnalyticalEngine) GetPersonSummary(ctx context.Context, id int64, explore ExploreRequest, clusterMemberIDs []int64) (*PersonSearchResponse, error) {
@@ -679,7 +703,11 @@ func (s *scopedAnalyticalEngine) GetPersonSummary(ctx context.Context, id int64,
 	if err != nil {
 		return nil, err
 	}
-	return s.people().GetPersonSummary(s.scopeContext(ctx), id, explore, clusterMemberIDs)
+	named, err := s.peopleContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.people().GetPersonSummary(named, id, explore, clusterMemberIDs)
 }
 
 func (s *scopedAnalyticalEngine) SearchDomains(ctx context.Context, request DomainSearchRequest) (*DomainSearchResponse, error) {
@@ -709,7 +737,11 @@ func (s *scopedAnalyticalEngine) CompletePeople(ctx context.Context, request Peo
 	if !ok {
 		return nil, ErrNotImplemented
 	}
-	return completer.CompletePeople(s.scopeContext(ctx), request)
+	named, err := s.peopleContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return completer.CompletePeople(named, request)
 }
 
 func (s *scopedAnalyticalEngine) ListPersonInboxes(ctx context.Context, request PersonInboxRequest) (*PersonInboxResponse, error) {
@@ -764,7 +796,11 @@ func (s *scopedAnalyticalEngine) Relationships(ctx context.Context, request Rela
 		return nil, err
 	}
 	request.Context = explore.Context
-	return s.relationships().Relationships(s.scopeContext(ctx), request)
+	named, err := s.peopleContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.relationships().Relationships(named, request)
 }
 
 func (s *scopedAnalyticalEngine) RelationshipTimeline(ctx context.Context, request RelationshipTimelineRequest) (*RelationshipTimelineResponse, error) {
@@ -818,8 +854,8 @@ func (s *scopedAnalyticalEngine) GroupFiles(ctx context.Context, request FileGro
 		return nil, err
 	}
 	request.Explore = explore
-	response, err := grouper.GroupFiles(ctx, request)
-	return s.nameGroups(ctx, response, err, request.Dimension == groupByParticipant)
+	response, err := grouper.GroupFiles(s.scopeContext(ctx), request)
+	return s.labelGroups(ctx, response, err, request.Dimension == groupByParticipant)
 }
 
 // QuerySQL cannot be confined to a set of sources.

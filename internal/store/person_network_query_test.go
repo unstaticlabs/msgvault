@@ -102,7 +102,7 @@ func TestPersonNetworkLayerQueryProbesAdjacencyIndexes(t *testing.T) {
 			require := require.New(t)
 			assert := assert.New(t)
 			query, args := st.personNetworkLayerSourcesQuery(
-				test.people, test.organizations, test.seen, test.includeEnded, 501)
+				t.Context(), test.people, test.organizations, test.seen, test.includeEnded, 501)
 			rows, err := st.db.QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+query, args...)
 			require.NoError(err)
 			defer func() { require.NoError(rows.Close()) }()

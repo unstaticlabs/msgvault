@@ -3,7 +3,9 @@ package query
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -50,8 +52,9 @@ func participantEvidenceSQL(ctx context.Context, participants string) string {
 // canonical ID with its label, members and search values. An unrestricted
 // request reads the committed dataset. For a request limited to some sources,
 // a row holds what the visible members say: an identity that another source
-// mentions too loses its other members, its curated name and its score, and an
-// identity without a visible member has no row. The additional person_id is the
+// mentions too, or whose curated name shownNamesContext does not list, loses
+// its other members, its curated name and its score. An identity without a
+// visible member has no row. The additional person_id is the
 // smallest visible member, which names the identity to the caller.
 func (e *DuckDBEngine) peopleDirectorySQL(ctx context.Context) string {
 	committed := "read_parquet('" + quoteIdentitySQLPath(e.parquetPath(identityindex.DatasetPeople)) + "')"
@@ -64,6 +67,7 @@ func (e *DuckDBEngine) peopleDirectorySQL(ctx context.Context) string {
 		visible[i] = strconv.FormatInt(id, 10)
 	}
 	rollups := "list_filter(d.source_rollups, lambda r: list_contains([" + strings.Join(visible, ",") + "]::BIGINT[], r.source_id))"
+	shown := shownNamesSQL(ctx)
 	return `(
 	WITH evidence AS (` + participantEvidenceSQL(ctx, "") + `
 	), member AS (
@@ -76,7 +80,8 @@ func (e *DuckDBEngine) peopleDirectorySQL(ctx context.Context) string {
 		GROUP BY m.canonical_id
 	), scoped AS (
 		SELECT d.*, i.person_id, i.visible_ids, ` + rollups + ` AS visible_rollups,
-		       NOT i.elsewhere AND len(i.visible_ids) = len(d.member_ids) AS whole,
+		       NOT i.elsewhere AND len(i.visible_ids) = len(d.member_ids)
+		       AND len(list_filter(d.search_primitives, lambda p: p.source = 'person' AND NOT list_contains(` + shown + `, p.participant_id))) = 0 AS whole,
 		       list_filter(d.search_primitives, lambda p: p.source <> 'person' AND list_contains(i.visible_ids, p.participant_id)) AS visible_primitives
 		FROM ` + committed + ` d JOIN identity i USING (canonical_id)
 	), named AS (
@@ -110,12 +115,13 @@ type visibleIdentity struct {
 	// CanonicalID names the identity inside the cache. It can be a participant
 	// that the caller does not see; PersonID is the smallest one it does see.
 	CanonicalID, PersonID int64
-	// Label is the name that the visible participants give.
+	// Label is the curated name if the caller may read it, and else the name
+	// that the visible participants give.
 	Label string
 	// Seen reports that the caller sees the requested participant itself.
 	Seen bool
 	// Whole reports that the caller sees every participant of the identity, and
-	// that no other source mentions any of them.
+	// that no other source mentions any of them, and may read the curated name.
 	Whole bool
 }
 
@@ -136,6 +142,7 @@ func (e *DuckDBEngine) visibleIdentities(ctx context.Context, participantIDs []i
 	}
 	defer release()
 	clusters := "read_parquet('" + quoteIdentitySQLPath(e.parquetPath(datasetParticipantClusters)) + "')"
+	names, shown := quoteIdentitySQLPath(e.parquetPath(datasetPersonDisplayNames)), shownNamesSQL(ctx)
 	rows, err := e.db.QueryContext(ctx, `WITH clusters AS (
 		SELECT participant_id, canonical_id FROM `+clusters+`
 	), requested AS (
@@ -148,12 +155,16 @@ func (e *DuckDBEngine) visibleIdentities(ctx context.Context, participantIDs []i
 	), evidence AS (`+participantEvidenceSQL(ctx, "SELECT participant_id FROM member")+`
 	), identity AS (
 		SELECT m.canonical_id, min(m.participant_id) FILTER (WHERE v.seen) AS person_id,
-		       coalesce(bool_and(v.seen AND NOT v.elsewhere), FALSE) AND count(*) = count(v.participant_id) AS whole
+		       coalesce(bool_and(v.seen AND NOT v.elsewhere), FALSE) AND count(*) = count(v.participant_id)
+		       AND NOT coalesce(bool_or(m.participant_id IN (SELECT participant_id FROM read_parquet('`+names+`'))
+		           AND NOT list_contains(`+shown+`, m.participant_id)), FALSE) AS whole
 		FROM member m LEFT JOIN evidence v USING (participant_id)
 		GROUP BY m.canonical_id
 	), labeled AS (
-		SELECT i.*, `+sqlPersonDisplayLabelExpr(
-		sqlClusterBestNameExpr("pbn.id IN (SELECT m.participant_id FROM member m JOIN evidence v USING (participant_id) WHERE v.seen AND m.canonical_id = i.canonical_id)"), "pb")+` AS label
+		SELECT i.*, COALESCE(`+sqlPersonNameOverrideExpr(e.parquetPath(datasetPersonDisplayNames),
+		"list_contains("+shown+", pnv.participant_id) AND pnv.participant_id IN (SELECT participant_id FROM member WHERE canonical_id = i.canonical_id)")+
+		`, `+sqlPersonDisplayLabelExpr(
+		sqlClusterBestNameExpr("pbn.id IN (SELECT m.participant_id FROM member m JOIN evidence v USING (participant_id) WHERE v.seen AND m.canonical_id = i.canonical_id)"), "pb")+`) AS label
 		FROM identity i JOIN participants pb ON pb.id = i.person_id
 	)
 	SELECT r.id, l.canonical_id, l.person_id, l.label, coalesce(v.seen, FALSE), l.whole
@@ -174,4 +185,103 @@ func (e *DuckDBEngine) visibleIdentities(ctx context.Context, participantIDs []i
 		return nil, fmt.Errorf("iterate visible identities: %w", err)
 	}
 	return visible, nil
+}
+
+// PeopleVisibility reports which people a request limited to some sources may
+// read in full. The archive store decides it: the cache does not hold all the
+// evidence that ties a person to a source.
+type PeopleVisibility func(ctx context.Context, personIDs []int64) (map[int64]bool, error)
+
+type shownNamesKey struct{}
+
+// shownNamesSQL lists the participants whose curated person name the request
+// may read. It is empty unless shownNamesContext recorded the answer.
+func shownNamesSQL(ctx context.Context) string {
+	shown, _ := ctx.Value(shownNamesKey{}).([]int64)
+	return bigintListSQL(shown)
+}
+
+func bigintListSQL(ids []int64) string {
+	values := make([]string, len(ids))
+	for i, id := range ids {
+		values[i] = strconv.FormatInt(id, 10)
+	}
+	return "[" + strings.Join(values, ",") + "]::BIGINT[]"
+}
+
+// shownNamesContext records the curated names that a limited request may read.
+// The cache proposes the people whose participants no other source mentions, and
+// visible decides. Without a decision no curated name is shown or searched.
+func (e *DuckDBEngine) shownNamesContext(ctx context.Context, visible PeopleVisibility) (context.Context, error) {
+	if visible == nil || e.analyticsDir == "" {
+		return ctx, nil
+	}
+	participants, err := e.curatedParticipants(ctx)
+	if err != nil || len(participants) == 0 {
+		return ctx, err
+	}
+	people := slices.Sorted(maps.Keys(participants))
+	allowed, err := visible(ctx, people)
+	if err != nil {
+		return nil, fmt.Errorf("check visible people: %w", err)
+	}
+	shown := []int64{}
+	for _, person := range people {
+		if allowed[person] {
+			shown = append(shown, participants[person]...)
+		}
+	}
+	return context.WithValue(ctx, shownNamesKey{}, shown), nil
+}
+
+// curatedParticipants returns the participants of each person that has a curated
+// name and whose participants only the visible sources mention.
+func (e *DuckDBEngine) curatedParticipants(ctx context.Context) (map[int64][]int64, error) {
+	release, err := e.acquireQuerySlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	names := "read_parquet('" + quoteIdentitySQLPath(e.parquetPath(datasetPersonDisplayNames)) + "')"
+	rows, err := e.db.QueryContext(ctx, `WITH evidence AS (`+participantEvidenceSQL(ctx, "SELECT participant_id FROM "+names)+`)
+	SELECT n.person_id, n.participant_id FROM `+names+` n LEFT JOIN evidence v USING (participant_id)
+	QUALIFY coalesce(bool_and(v.seen AND NOT v.elsewhere) OVER (PARTITION BY n.person_id), FALSE)
+	    AND count(*) OVER (PARTITION BY n.person_id) = count(v.participant_id) OVER (PARTITION BY n.person_id)`)
+	if err != nil {
+		return nil, fmt.Errorf("read curated people: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	participants := map[int64][]int64{}
+	for rows.Next() {
+		var person, participant int64
+		if err := rows.Scan(&person, &participant); err != nil {
+			return nil, fmt.Errorf("scan curated person: %w", err)
+		}
+		participants[person] = append(participants[person], participant)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate curated people: %w", err)
+	}
+	return participants, nil
+}
+
+// visibleIdentityCTE names every identity that a visible source mentions by its
+// smallest visible participant, so that groups sort and page by the ID that the
+// caller reads.
+func (e *DuckDBEngine) visibleIdentityCTE(ctx context.Context) string {
+	return `visible_identities AS MATERIALIZED (
+	SELECT coalesce(vc.canonical_id, ve.participant_id) AS canonical_id, min(ve.participant_id) AS visible_id
+	FROM (` + participantEvidenceSQL(ctx, "") + `) ve
+	LEFT JOIN read_parquet('` + quoteIdentitySQLPath(e.parquetPath(datasetParticipantClusters)) + `') vc ON vc.participant_id = ve.participant_id
+	WHERE ve.seen GROUP BY 1
+`
+}
+
+// byVisibleIdentity groups the participant dimension by the visible ID. The
+// scoped engine adds the labels to the page.
+func (spec groupExpressions) byVisibleIdentity() groupExpressions {
+	spec.key, spec.groupBy = "CAST(visible_id AS VARCHAR)", "visible_id"
+	spec.label, spec.pageLabel = "''", ""
+	spec.fromSuffix = " JOIN visible_identities vi ON vi.canonical_id = " + spec.source + ".person_id"
+	return spec
 }

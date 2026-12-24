@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/msgvault/internal/operations"
 	"go.kenn.io/msgvault/internal/peoplesweep"
+	"go.kenn.io/msgvault/internal/sourcescope"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/testutil"
 )
@@ -446,4 +447,44 @@ func operationStableIDKey(t *testing.T, id operations.StableID) string {
 	value, ok := id.Text()
 	require.True(t, ok)
 	return string(id.Kind()) + ":" + value
+}
+
+// TestOperationHistoryKeepsOnlySourceRunsForALimitedRequest seeds one run of
+// every kind and gives the request every source.
+func TestOperationHistoryKeepsOnlySourceRunsForALimitedRequest(t *testing.T) {
+	require, assert := require.New(t), assert.New(t)
+	st := testutil.NewTestStore(t)
+	seedAllOperationHistoryKinds(t, st, time.Date(2026, 8, 29, 2, 0, 0, 0, time.UTC))
+	sources, err := st.ListSources("")
+	require.NoError(err)
+	ids := make([]int64, 0, len(sources))
+	for _, source := range sources {
+		ids = append(ids, source.ID)
+	}
+	limited := sourcescope.WithSourceIDs(t.Context(), ids)
+
+	all, err := st.ListRuns(t.Context(), operations.Query{Limit: 100})
+	require.NoError(err)
+	kinds := map[operations.Kind]bool{}
+	for _, run := range all.Runs {
+		kind := run.ID.Kind()
+		kinds[kind] = true
+		_, err := st.GetRun(limited, run.ID)
+		if kind == operations.KindSourceSync {
+			require.NoError(err)
+			continue
+		}
+		require.ErrorIs(err, store.ErrOperationRunNotFound, kind)
+		only, err := st.ListRuns(limited, operations.Query{Kinds: []operations.Kind{kind}, Limit: 100})
+		require.NoError(err)
+		assert.Empty(only.Runs, kind)
+	}
+	assert.Len(kinds, len(allOperationHistoryKinds))
+	visible, err := st.ListRuns(limited, operations.Query{Limit: 100})
+	require.NoError(err)
+	require.NotEmpty(visible.Runs)
+	for _, run := range visible.Runs {
+		assert.Equal(operations.KindSourceSync, run.ID.Kind())
+	}
+	assert.Equal([]operations.Kind{operations.KindSourceSync}, visible.AvailableKinds)
 }
