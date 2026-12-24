@@ -40,6 +40,8 @@ const (
 	// draftLifecycleAbsent marks a managed draft that sync saw leave its
 	// mailbox and that msgvault has not discarded.
 	draftLifecycleAbsent = "absent"
+	// draftStatusDeleted reports a delete that removed the provider draft.
+	draftStatusDeleted = "deleted"
 )
 
 type draftLifecycleReceipt struct {
@@ -606,7 +608,7 @@ func (a *storeAPIAdapter) runCLIDraftLifecycle(
 		defer a.releaseDraftSourceAndRefreshCache(ctx, source, execution)
 		status := "edited"
 		if intent.Operation == api.CLIRunDraftDeleteCommand {
-			status = "deleted"
+			status = draftStatusDeleted
 		} else {
 			intent.lint = draftlint.Check(draftlint.Input{Kind: draftEditLintKind(replacement.Raw), Channel: keyEmail, Body: intent.Body})
 		}
@@ -881,7 +883,7 @@ func (a *storeAPIAdapter) runDraftDelete(
 	if err != nil {
 		return draftReplyError("claim_failed", err)
 	}
-	status, removed := "deleted", inspection
+	status, removed := draftStatusDeleted, inspection
 	absent := draftUIDAbsent(inspection)
 	if absent {
 		status = draftStatusAlreadyAbsent
@@ -1229,7 +1231,7 @@ func (a *storeAPIAdapter) runDraftRecover(
 		refreshScheduled = true
 		status := "edited"
 		if finished.DiscardedAt != nil {
-			status = "deleted"
+			status = draftStatusDeleted
 		}
 		output, outputErr := a.draftRecoveryOutput(evidenceCtx, finished, status, nil, nil, grant)
 		if outputErr != nil {
@@ -1349,7 +1351,7 @@ func (a *storeAPIAdapter) runDraftRecover(
 	refreshScheduled = true
 	status := "edited"
 	if finished.DiscardedAt != nil {
-		status = "deleted"
+		status = draftStatusDeleted
 	}
 	output, err := a.draftRecoveryOutput(evidenceCtx, finished, status, nil, draftLifecycleObservationOutput(cleanupObservation), grant)
 	if err != nil {
