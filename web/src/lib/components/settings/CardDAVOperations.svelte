@@ -4,6 +4,7 @@
     Card,
     Checkbox,
     Chip,
+    ScrollBox,
     SettingsSection,
     Spinner,
     StatusDot,
@@ -13,6 +14,7 @@
   } from '@kenn-io/kit-ui';
   import { getContext } from 'svelte';
   import { cardDAVRepairCopy } from '../../carddav/account-settings';
+  import CardDAVBindingConflicts from './CardDAVBindingConflicts.svelte';
   import { scheduleSummary } from '../../settings/cron';
 
   import type { CardDAVBook, CardDAVBookRoles, CardDAVController } from '../../carddav/controller.svelte';
@@ -98,14 +100,14 @@
           ><span aria-hidden="true"><StatusDot status={status.credential_configured ? 'idle' : 'unclean'} /></span>
           {status.credential_configured ? 'Credential ready' : 'Credential needs attention'}</span
         >
-        <span>{status.enabled ? 'Scheduled sync enabled' : 'Scheduled sync disabled'}</span>
-        <span
+        <span class="status-detail">{status.enabled ? 'Scheduled sync enabled' : 'Scheduled sync disabled'}</span>
+        <span class="status-detail"
           >{#if status.scheduled && status.schedule}Scheduled · <span title={status.schedule}
               >{scheduleSummary(status.schedule)}</span
             >{:else if status.scheduled}Scheduled · Schedule unavailable{:else}Manual sync only{/if}</span
         >
         {#if status.next_scheduled_at}
-          <span
+          <span class="status-detail"
             >Next run <time datetime={status.next_scheduled_at} title={status.next_scheduled_at}
               >{formatTimestamp(status.next_scheduled_at)}</time
             ></span
@@ -156,6 +158,15 @@
     {/if}
     {#if controller.syncError}<p class="notice notice--error" role="alert">{controller.syncError}</p>{/if}
     {#if controller.syncStatus}<p class="notice notice--success" role="status">{controller.syncStatus}</p>{/if}
+    {#if (controller.bindingConflicts ?? 0) > 0}
+      <div class="notice notice--warning">
+        <CardDAVBindingConflicts {controller}>
+          {#snippet sentence()}<span role="status"
+              >{controller.bindingConflicts?.toLocaleString()} CardDAV binding {controller.bindingConflicts === 1 ? 'conflict' : 'conflicts'} archive‑wide as of the last manual sync.</span
+            >{/snippet}
+        </CardDAVBindingConflicts>
+      </div>
+    {/if}
     {#if controller.syncUnknown}
       <div class="notice notice--error" role="alert">
         <span>Current CardDAV sync state is unknown. Refresh state before starting another sync.</span>
@@ -197,7 +208,7 @@
     {#if controller.bookError}<p class="notice notice--error" role="alert">{controller.bookError}</p>{/if}
     {#if controller.bookStatus}<p class="notice notice--success" role="status">{controller.bookStatus}</p>{/if}
     {#if controller.booksUnknown}<p class="notice notice--error" role="alert">
-        Current address-book roles are unknown. Retry book state before editing.
+        Couldn't load address book settings. Retry before editing.
       </p>{/if}
     {#if !controller.booksLoading && controller.books.length === 0}<p>No discovered address books.</p>{/if}
     <div class="book-list">
@@ -206,7 +217,7 @@
         {@const draft = controller.bookDraft(book.id)}
         <Card level="default" padding="sm" class="book-card" ariaLabel={`Address book ${book.name}`} title={book.name}>
           {#snippet actions()}{#if book.needs_full_reconcile}<Chip size="sm" tone="warning" uppercase={false}
-                >Next sync reconciles this book</Chip
+                >Address book will be rechecked on next sync</Chip
               >{/if}{/snippet}
           {#if book.connection}<p>Connection: {book.connection}</p>{/if}
           <div class="role-controls">
@@ -265,9 +276,11 @@
     {/if}
     {#if !controller.runsLoading && controller.runs.length === 0}<p>No CardDAV sync history yet.</p>{/if}
     {#if controller.runs.length > 0}
-      <!-- svelte-ignore a11y_no_noninteractive_tabindex (the overflow region must accept keyboard focus) -->
-      <div class="history-scroll" role="region" aria-label="Scrollable CardDAV sync history" tabindex="0">
-        <Table ariaLabel="CardDAV sync history" zebra={false} class="history-table" unsorted>
+      {#if controller.runs.some((run) => (run.binding_conflicts ?? 0) > 0)}
+        <p class="helper">Review archive-wide binding conflicts with <code>msgvault carddav bind-participants --dry-run</code>.</p>
+      {/if}
+      <ScrollBox class="history-scroll" axis="x" label="Scrollable CardDAV sync history">
+        <Table aria-label="CardDAV sync history" zebra={false} class="history-table" unsorted>
           {#snippet header()}
             <TableHeaderCell label="Connection" />
             <TableHeaderCell label="Result" />
@@ -291,14 +304,16 @@
               >
               <td>{historyRun.trigger === 'scheduled' ? 'Scheduled' : 'Manual'}</td>
               <td
-                >{counters(historyRun)}{#if historyRun.error_message}<span class="error-copy"
+                >{counters(historyRun)}{#if historyRun.binding_conflicts !== undefined && historyRun.binding_conflicts > 0}<span class="conflict-copy"
+                    >{historyRun.binding_conflicts.toLocaleString()} binding conflict{historyRun.binding_conflicts === 1 ? '' : 's'} archive‑wide as of this run</span
+                  >{/if}{#if historyRun.error_message}<span class="error-copy"
                     >{historyRun.error_message}</span
                   >{/if}</td
               >
             </tr>
           {/each}
         </Table>
-      </div>
+      </ScrollBox>
     {/if}
     {#if controller.runsPageError}<p class="notice notice--error" role="alert">{controller.runsPageError}</p>{/if}
     {#if controller.nextBeforeID !== undefined || controller.runsPageError}
@@ -334,6 +349,10 @@
     align-items: center;
     gap: var(--space-2);
   }
+  /* StatusDot's 6px width plus the gap beside it. */
+  .status-detail {
+    padding-inline-start: calc(6px + var(--space-2));
+  }
   .actions,
   .role-controls {
     display: flex;
@@ -350,6 +369,10 @@
     margin: 0;
     color: var(--text-muted);
     font-size: var(--font-size-sm);
+  }
+  .helper code {
+    font-size: var(--font-size-xs);
+    overflow-wrap: anywhere;
   }
   .notice {
     display: flex;
@@ -371,21 +394,30 @@
     background: var(--status-success-bg);
     color: var(--status-success-ink);
   }
+  .notice--warning {
+    border-color: var(--status-warning-ink);
+    background: var(--status-warning-bg);
+    color: var(--status-warning-ink);
+  }
   .error-copy {
     display: block;
     color: var(--text-danger);
     font-size: var(--font-size-sm);
   }
-  .history-scroll {
-    overflow: auto;
+  .conflict-copy {
+    display: block;
+    font-size: var(--font-size-sm);
+  }
+  :global(.kit-scrollbox.history-scroll) {
     border: 1px solid var(--border-muted);
     border-radius: var(--radius-md);
   }
-  .history-scroll:focus-visible {
+  :global(.history-scroll .kit-scrollbox__viewport:focus-visible) {
     outline: var(--focus-ring);
-    outline-offset: var(--focus-ring-offset, 2px);
+    outline-offset: -2px;
   }
-  .history-scroll :global(.history-table) {
+  :global(.history-scroll .history-table),
+  :global(.history-scroll .history-table .kit-table-viewport) {
     overflow: visible;
     flex: none;
   }

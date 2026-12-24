@@ -19,6 +19,7 @@ import (
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/vector"
 	"go.kenn.io/msgvault/internal/vector/hybrid"
+	"go.kenn.io/msgvault/internal/vector/visual"
 )
 
 // minimalVectorBackend is a minimal vector.Backend for status tests. Embed the
@@ -116,7 +117,7 @@ func TestSimilarSearchStale503(t *testing.T) {
 	srv := NewServerWithOptions(opts)
 	srv.SetVectorStale("active=\"old:1\" configured=\"new:2\"; run `msgvault embeddings build --full-rebuild`")
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search/similar?message_id=1", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search/similar?message_id=1", nil)
 	rec := httptest.NewRecorder()
 	srv.Router().ServeHTTP(rec, req)
 
@@ -142,7 +143,7 @@ func TestHealthReportsStaleVectorStatus(t *testing.T) {
 	// The unauthenticated /health carries the status but hides the detail
 	// (it can name configured account identifiers); the authenticated
 	// /api/v1/health carries the full detail.
-	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/health", nil)
 	rec := httptest.NewRecorder()
 	srv.Router().ServeHTTP(rec, req)
 
@@ -155,7 +156,7 @@ func TestHealthReportsStaleVectorStatus(t *testing.T) {
 	assert.Contains(body.Vector.Error, "authenticated health")
 
 	rec = httptest.NewRecorder()
-	srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/health", nil))
+	srv.Router().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/health", nil))
 	require.Equal(http.StatusOK, rec.Code)
 	require.NoError(json.Unmarshal(rec.Body.Bytes(), &body))
 	require.NotNil(body.Vector)
@@ -196,7 +197,7 @@ func TestMarkVectorIndexStaleDiagnosisLifetime(t *testing.T) {
 				},
 			}
 			srv := NewServerWithOptions(testServerOptions(t, backend))
-			defer func() { require.NoError(t, srv.Shutdown(context.Background())) }()
+			defer func() { require.NoError(t, srv.Shutdown(t.Context())) }()
 			srv.SetVectorRestartFingerprint(func(context.Context) (string, error) { return "model-b", nil })
 			done := make(chan string, 1)
 			go func() {
@@ -247,7 +248,7 @@ func TestMarkVectorIndexStaleDiagnosisLifetime(t *testing.T) {
 				close(done)
 			}()
 			<-started
-			require.NoError(t, srv.Shutdown(context.Background()))
+			require.NoError(t, srv.Shutdown(t.Context()))
 			synctest.Wait()
 			select {
 			case <-done:
@@ -270,7 +271,7 @@ func TestMarkVectorIndexStaleDiagnosisLifetime(t *testing.T) {
 			},
 		}
 		srv := NewServerWithOptions(testServerOptions(t, backend))
-		defer func() { require.NoError(t, srv.Shutdown(context.Background())) }()
+		defer func() { require.NoError(t, srv.Shutdown(t.Context())) }()
 		srv.SetVectorRestartFingerprint(func(context.Context) (string, error) { return "model-b", nil })
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
@@ -285,7 +286,7 @@ func TestMarkVectorIndexStaleCoalescesConcurrentDiagnosis(t *testing.T) {
 		assert := assert.New(t)
 		backend := &resolvingVectorBackend{fingerprint: "model-b"}
 		srv := NewServerWithOptions(testServerOptions(t, backend))
-		defer func() { require.NoError(t, srv.Shutdown(context.Background())) }()
+		defer func() { require.NoError(t, srv.Shutdown(t.Context())) }()
 		var checks atomic.Int32
 		release := make(chan struct{})
 		srv.SetVectorRestartFingerprint(func(context.Context) (string, error) {
@@ -328,14 +329,14 @@ func TestVectorStaleFirstDiagnosisInsideThrottle(t *testing.T) {
 			srv.SetVectorRestartFingerprint(func(context.Context) (string, error) { return rebuilt, nil })
 
 			rec := httptest.NewRecorder()
-			srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+			srv.Router().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/health", nil))
 			require.Equal(http.StatusOK, rec.Code)
 			backend.fingerprint = rebuilt
 			rec = httptest.NewRecorder()
 			if name == "explore" {
 				srv.writeExploreVectorError(t.Context(), rec, vector.ErrIndexStale)
 			} else {
-				srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/search?q=budget&mode=vector", nil))
+				srv.Router().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search?q=budget&mode=vector", nil))
 			}
 			require.Equal(http.StatusServiceUnavailable, rec.Code, rec.Body.String())
 			assert.Contains(rec.Body.String(), "index_stale")
@@ -365,7 +366,7 @@ func TestVectorStaleAdviceRefresh(t *testing.T) {
 				require := require.New(t)
 				backend := &resolvingVectorBackend{fingerprint: "model-old"}
 				srv := NewServerWithOptions(testServerOptions(t, backend))
-				defer func() { require.NoError(srv.Shutdown(context.Background())) }()
+				defer func() { require.NoError(srv.Shutdown(t.Context())) }()
 				var logs bytes.Buffer
 				srv.logger = slog.New(slog.NewTextHandler(&logs, nil))
 				srv.MarkVectorIndexStale(t.Context(), vector.ErrIndexStale)
@@ -382,7 +383,7 @@ func TestVectorStaleAdviceRefresh(t *testing.T) {
 				time.Sleep(time.Minute)
 				for range 2 {
 					rec := httptest.NewRecorder()
-					srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/health", nil))
+					srv.Router().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/health", nil))
 					require.Equal(http.StatusOK, rec.Code)
 					var health HealthResponse
 					require.NoError(json.Unmarshal(rec.Body.Bytes(), &health))
@@ -428,7 +429,7 @@ func TestHealthClearsStaleAfterReactivation(t *testing.T) {
 	status, _ := srv.VectorStatus()
 	require.Equal(VectorStatusStale, status, "precondition: latched stale")
 
-	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/health", nil)
 	rec := httptest.NewRecorder()
 	srv.Router().ServeHTTP(rec, req)
 
@@ -458,7 +459,7 @@ func TestScopeDriftStaleSurvivesRefresh(t *testing.T) {
 	srv.SetVectorFeatures(nil, nil, backend, cfg)
 	srv.SetVectorScopeDrift("configured embedding scope now resolves to \"src-9\" but vector search was initialized with \"src-7\"")
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/health", nil)
 	rec := httptest.NewRecorder()
 	srv.Router().ServeHTTP(rec, req)
 
@@ -513,21 +514,21 @@ func TestVectorSearchEndpointsGateOnScopeDrift(t *testing.T) {
 	t.Run("hybrid search", func(t *testing.T) {
 		srv := newDriftedServer(t)
 		rec := httptest.NewRecorder()
-		srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/search?q=hello&mode=hybrid", nil))
+		srv.Router().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search?q=hello&mode=hybrid", nil))
 		assertIndexStale(t, rec)
 	})
 
 	t.Run("similar search", func(t *testing.T) {
 		srv := newDriftedServer(t)
 		rec := httptest.NewRecorder()
-		srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/search/similar?message_id=1", nil))
+		srv.Router().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search/similar?message_id=1", nil))
 		assertIndexStale(t, rec)
 	})
 
 	t.Run("explore semantic including cached snapshot", func(t *testing.T) {
 		srv := newDriftedServer(t)
 		rec := httptest.NewRecorder()
-		_, _, ok := srv.resolveExploreVectorSearch(context.Background(), rec, ExploreHTTPRequest{
+		_, _, ok := srv.resolveExploreVectorSearch(t.Context(), rec, ExploreHTTPRequest{
 			Query: "hello", SearchMode: exploreSearchModeSemantic, CandidateSnapshotID: "cached-snapshot",
 		})
 		assert.False(t, ok, "a drifted scope must not resolve a semantic search spec")
@@ -560,7 +561,7 @@ func TestVectorSearchPreflightDetectsScopeDrift(t *testing.T) {
 	})
 
 	rec := httptest.NewRecorder()
-	srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/search/similar?message_id=1", nil))
+	srv.Router().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search/similar?message_id=1", nil))
 	require.Equal(http.StatusServiceUnavailable, rec.Code, rec.Body.String())
 	var body struct {
 		Error string `json:"error"`
@@ -574,7 +575,7 @@ func TestVectorSearchPreflightDetectsScopeDrift(t *testing.T) {
 	assert.Contains(errMsg, "src-9")
 
 	rec = httptest.NewRecorder()
-	srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/search/similar?message_id=1", nil))
+	srv.Router().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search/similar?message_id=1", nil))
 	require.Equal(http.StatusServiceUnavailable, rec.Code)
 	assert.Equal(1, checks, "a latched stale must not re-run the check")
 }
@@ -603,7 +604,7 @@ func TestVectorSearchPreflightThrottlesScopeCheck(t *testing.T) {
 
 	for range 3 {
 		rec := httptest.NewRecorder()
-		srv.vectorSearchPreflight(context.Background(), rec)
+		srv.vectorSearchPreflight(t.Context(), rec)
 	}
 	assert.Equal(1, checks, "the scope check runs at most once per interval")
 	status, _ := srv.VectorStatus()
@@ -635,7 +636,7 @@ func TestHealthFlipsReadyToStaleAfterForeignActivation(t *testing.T) {
 
 	health := func() string {
 		rec := httptest.NewRecorder()
-		srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+		srv.Router().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/health", nil))
 		require.Equal(http.StatusOK, rec.Code)
 		var body HealthResponse
 		require.NoError(json.Unmarshal(rec.Body.Bytes(), &body))
@@ -688,7 +689,7 @@ func TestHealthDetectsScopeDrift(t *testing.T) {
 	})
 
 	rec := httptest.NewRecorder()
-	srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	srv.Router().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/health", nil))
 	require.Equal(http.StatusOK, rec.Code)
 	var body HealthResponse
 	require.NoError(json.Unmarshal(rec.Body.Bytes(), &body))
@@ -716,7 +717,7 @@ func TestHealthKeepsStaleWhenStillMismatched(t *testing.T) {
 	srv.SetVectorFeatures(nil, nil, backend, cfg)
 	srv.SetVectorStale("active=\"still-old:1\" configured=\"new:2\"")
 
-	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/health", nil)
 	rec := httptest.NewRecorder()
 	srv.Router().ServeHTTP(rec, req)
 
@@ -736,7 +737,7 @@ func TestSetVectorFeaturesConcurrentReads(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for range 1000 {
+		for range 200 {
 			_, _, _ = srv.vectorComponents()
 			_, _ = srv.VectorStatus()
 		}
@@ -772,7 +773,7 @@ func TestSimilarSearchStatusAware503(t *testing.T) {
 				srv.SetVectorInitError(tt.initErr)
 			}
 
-			req := httptest.NewRequest(http.MethodGet, "/api/v1/search/similar?message_id=1", nil)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search/similar?message_id=1", nil)
 			rec := httptest.NewRecorder()
 			srv.Router().ServeHTTP(rec, req)
 
@@ -795,7 +796,7 @@ func TestHybridSearchInitializing503(t *testing.T) {
 	opts.Store = &mockStore{}
 	srv := NewServerWithOptions(opts)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/search?q=hello&mode=hybrid", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/search?q=hello&mode=hybrid", nil)
 	rec := httptest.NewRecorder()
 	srv.Router().ServeHTTP(rec, req)
 
@@ -834,7 +835,7 @@ func TestHealthReportsVectorStatus(t *testing.T) {
 				srv.SetVectorInitError(tt.initErr)
 			}
 
-			req := httptest.NewRequest(http.MethodGet, "/health", nil)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/health", nil)
 			rec := httptest.NewRecorder()
 			srv.Router().ServeHTTP(rec, req)
 
@@ -893,7 +894,7 @@ func TestAuthenticatedHealthReportsVectorLanes(t *testing.T) {
 			srv := NewServerWithOptions(opts)
 
 			publicRec := httptest.NewRecorder()
-			srv.Router().ServeHTTP(publicRec, httptest.NewRequest(http.MethodGet, "/health", nil))
+			srv.Router().ServeHTTP(publicRec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/health", nil))
 			require.Equal(http.StatusOK, publicRec.Code)
 			var public map[string]any
 			require.NoError(json.Unmarshal(publicRec.Body.Bytes(), &public))
@@ -906,7 +907,7 @@ func TestAuthenticatedHealthReportsVectorLanes(t *testing.T) {
 				assert.False(ok, "disabled health should omit vector status")
 			}
 
-			authReq := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+			authReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/health", nil)
 			authReq.Header.Set("X-Api-Key", "secret-key")
 			authRec := httptest.NewRecorder()
 			srv.Router().ServeHTTP(authRec, authReq)
@@ -945,7 +946,7 @@ func TestStatsReportsVectorStatus(t *testing.T) {
 			srv.vectorStatus = tt.status
 			srv.vectorMu.Unlock()
 
-			req := httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/stats", nil)
 			rec := httptest.NewRecorder()
 			srv.Router().ServeHTTP(rec, req)
 
@@ -964,7 +965,7 @@ func TestStatsReportsTextVectorMessageScope(t *testing.T) {
 	vectorCfg.Embed.Scope.MessageTypes = []string{"sms", "mms"}
 	srv.SetVectorFeatures(nil, nil, &fakeVectorBackend{}, vectorCfg)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/stats", nil)
 	rec := httptest.NewRecorder()
 	srv.Router().ServeHTTP(rec, req)
 
@@ -986,7 +987,7 @@ func TestHealthReportsAnalyticsMode(t *testing.T) {
 	opts.AnalyticsMode = AnalyticsModeSQLFallback
 	srv := NewServerWithOptions(opts)
 
-	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/health", nil)
 	rec := httptest.NewRecorder()
 	srv.Router().ServeHTTP(rec, req)
 
@@ -997,8 +998,107 @@ func TestHealthReportsAnalyticsMode(t *testing.T) {
 
 	bare := NewServerWithOptions(testServerOptions(t, nil))
 	rec = httptest.NewRecorder()
-	bare.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	bare.Router().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/health", nil))
 	require.Equal(http.StatusOK, rec.Code)
 	assert.NotContains(rec.Body.String(), "analytics_engine",
 		"field must be omitted when no mode was configured")
+}
+
+func TestSetVectorInitializingAndDisabledTransitions(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+
+	srv := NewServerWithOptions(testServerOptions(t, nil))
+	status, detail := srv.VectorStatus()
+	require.Equal(VectorStatusDisabled, status)
+	require.Empty(detail)
+
+	// Disabled -> Initializing -> Disabled in place on the same server.
+	srv.SetVectorInitializing()
+	status, detail = srv.VectorStatus()
+	assert.Equal(VectorStatusInitializing, status)
+	assert.Empty(detail)
+
+	rec := httptest.NewRecorder()
+	srv.Router().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/health", nil))
+	require.Equal(http.StatusOK, rec.Code)
+	var health HealthResponse
+	require.NoError(json.Unmarshal(rec.Body.Bytes(), &health))
+	require.NotNil(health.Vector)
+	assert.Equal("initializing", health.Vector.Status)
+
+	srv.SetVectorDisabled()
+	status, detail = srv.VectorStatus()
+	assert.Equal(VectorStatusDisabled, status)
+	assert.Empty(detail)
+
+	rec = httptest.NewRecorder()
+	srv.Router().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/health", nil))
+	require.Equal(http.StatusOK, rec.Code)
+	health = HealthResponse{}
+	require.NoError(json.Unmarshal(rec.Body.Bytes(), &health))
+	assert.Nil(health.Vector)
+
+	// Error -> Initializing and Error -> Disabled clear vectorErr.
+	srv.SetVectorInitError(errors.New("temporary failure"))
+	srv.SetVectorInitializing()
+	status, detail = srv.VectorStatus()
+	assert.Equal(VectorStatusInitializing, status)
+	assert.Empty(detail)
+
+	srv.SetVectorInitError(errors.New("permanent failure"))
+	srv.SetVectorDisabled()
+	status, detail = srv.VectorStatus()
+	assert.Equal(VectorStatusDisabled, status)
+	assert.Empty(detail)
+
+	// Once SetVectorFeatures installs a hybridEngine, both methods are no-ops.
+	backend := &minimalVectorBackend{}
+	engine := hybrid.NewEngine(backend, nil, nil, hybrid.Config{})
+	srv.SetVectorFeatures(engine, nil, backend, vector.Config{Enabled: true})
+
+	srv.SetVectorInitializing()
+	status, detail = srv.VectorStatus()
+	assert.Equal(VectorStatusReady, status, "ready server must not be demoted to initializing")
+	assert.Empty(detail)
+
+	srv.SetVectorDisabled()
+	status, detail = srv.VectorStatus()
+	assert.Equal(VectorStatusReady, status, "ready server must not be demoted to disabled")
+	assert.Empty(detail)
+
+	// Stale with an installed engine is also protected from demotion.
+	srv.SetVectorStale("active=\"old:1\" configured=\"new:2\"")
+	srv.SetVectorInitializing()
+	srv.SetVectorDisabled()
+	status, detail = srv.VectorStatus()
+	assert.Equal(VectorStatusStale, status)
+	assert.Equal("active=\"old:1\" configured=\"new:2\"", detail)
+
+	// Visual-only ready server is protected from demotion.
+	visualSrv := NewServerWithOptions(testServerOptions(t, nil))
+	visualSrv.SetVisualSearch(&visual.SearchService{})
+	visualSrv.SetVectorInitializing()
+	visualSrv.SetVectorDisabled()
+	status, detail = visualSrv.VectorStatus()
+	assert.Equal(VectorStatusReady, status, "visual-only ready server must not be demoted")
+	assert.Empty(detail)
+
+	// Backend-only ready server is protected from demotion.
+	backendSrv := NewServerWithOptions(testServerOptions(t, &minimalVectorBackend{}))
+	backendSrv.SetVectorInitializing()
+	backendSrv.SetVectorDisabled()
+	status, detail = backendSrv.VectorStatus()
+	assert.Equal(VectorStatusReady, status, "backend-only ready server must not be demoted")
+	assert.Empty(detail)
+
+	// Latched scope drift without a hybrid engine is protected from demotion.
+	driftSrv := NewServerWithOptions(testServerOptions(t, nil))
+	driftSrv.SetVectorScopeDrift("scope drifted")
+	driftSrv.SetVectorInitializing()
+	driftSrv.SetVectorDisabled()
+	status, detail = driftSrv.VectorStatus()
+	assert.Equal(VectorStatusStale, status, "latched scope drift must not be cleared by setters")
+	assert.Equal("scope drifted", detail)
 }

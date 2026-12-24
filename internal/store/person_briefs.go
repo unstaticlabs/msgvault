@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"go.kenn.io/msgvault/internal/peoplesweep"
 )
 
 var (
@@ -18,6 +20,9 @@ var (
 	// ErrPersonBriefNotFound reports that the requested brief version does not
 	// exist, including the case where no version is current.
 	ErrPersonBriefNotFound = errors.New("person brief not found")
+	// ErrPersonBriefVersionChanged reports that a rejection named a version a
+	// newer one has since replaced, so nothing was rejected.
+	ErrPersonBriefVersionChanged = errors.New("person brief version is no longer current")
 )
 
 // Brief version statuses. At most one version per person is current; a
@@ -98,6 +103,7 @@ type PersonBriefInsert struct {
 	Model                     string
 	ModelVersion              string
 	ProviderPolicyFingerprint string
+	EventMemorySourceVersion  int
 	Boundary                  jsontext.Value
 	Structured                jsontext.Value
 	RenderedText              string
@@ -111,14 +117,16 @@ type PersonBriefInsert struct {
 // a later status event invalidated the evidence's source; the reader shows the
 // item as unsupported rather than hiding it.
 type PersonBriefEvidencePointer struct {
-	Ordinal     int       `json:"ordinal"`
-	EvidenceID  int64     `json:"evidence_id"`
-	EvidenceKey string    `json:"evidence_key"`
-	SourceRef   string    `json:"source_ref"`
-	SourceURL   string    `json:"source_url"`
-	Directness  string    `json:"directness"`
-	EventTime   time.Time `json:"event_time"`
-	Supported   bool      `json:"evidence_supported"`
+	// PacketEvidenceID joins saved structure to aligned pointers on API reads.
+	PacketEvidenceID string    `json:"-"`
+	Ordinal          int       `json:"ordinal"`
+	EvidenceID       int64     `json:"evidence_id"`
+	EvidenceKey      string    `json:"evidence_key"`
+	SourceRef        string    `json:"source_ref"`
+	SourceURL        string    `json:"source_url"`
+	Directness       string    `json:"directness"`
+	EventTime        time.Time `json:"event_time"`
+	Supported        bool      `json:"evidence_supported"`
 }
 
 // PersonBriefEligibility is one enrolled and tracked person with the metadata a
@@ -334,16 +342,21 @@ func (s *Store) GetPersonBriefContext(
 
 // ListPersonBriefVersionsContext returns a bounded newest-first version history.
 func (s *Store) ListPersonBriefVersionsContext(
-	ctx context.Context, personID int64, limit int,
+	ctx context.Context, personID int64, beforeVersion, limit int,
 ) ([]PersonBrief, error) {
 	if limit < 1 || limit > maxPersonBriefVersionList {
 		return nil, fmt.Errorf("list person brief versions: limit must be between 1 and %d",
 			maxPersonBriefVersionList)
 	}
-	rows, err := s.db.QueryContext(ctx, s.Rebind(`SELECT `+personBriefColumns+`
-		FROM person_briefs WHERE person_id = ?
-		ORDER BY version DESC
-		LIMIT ?`), personID, limit)
+	query := `SELECT ` + personBriefColumns + ` FROM person_briefs WHERE person_id = ?`
+	args := []any{personID}
+	if beforeVersion > 0 {
+		query += ` AND version < ?`
+		args = append(args, beforeVersion)
+	}
+	query += ` ORDER BY version DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, s.Rebind(query), args...)
 	if err != nil {
 		return nil, fmt.Errorf("list person brief versions: %w", err)
 	}
@@ -362,14 +375,26 @@ func (s *Store) ListPersonBriefVersionsContext(
 	return briefs, nil
 }
 
+// HasOlderPersonBriefVersionContext reports whether a person has an older version.
+func (s *Store) HasOlderPersonBriefVersionContext(ctx context.Context, personID int64, beforeVersion int) (bool, error) {
+	var exists bool
+	err := s.db.QueryRowContext(ctx, s.Rebind(`SELECT EXISTS (SELECT 1 FROM person_briefs WHERE person_id = ? AND version < ?)`), personID, beforeVersion).Scan(&exists)
+	if err != nil {
+		return false, fmt.Errorf("check older person brief version: %w", err)
+	}
+	return exists, nil
+}
+
 // ListPersonBriefEvidenceContext returns the version's cited archive items in
 // ordinal order, each carrying the support the latest status event reports.
 func (s *Store) ListPersonBriefEvidenceContext(
 	ctx context.Context, briefID int64,
 ) ([]PersonBriefEvidencePointer, error) {
+	erasurePending := s.evidenceErasurePendingContext(ctx)
 	rows, err := s.db.QueryContext(ctx, s.Rebind(`
 		SELECT pointer.ordinal, evidence.id, evidence.evidence_key, evidence.source_ref,
 		       evidence.source_url, evidence.directness, evidence.event_time,
+		       evidence.source_version, evidence.content_sha256,
 		       (SELECT event.supported
 		        FROM person_fact_evidence_status_events event
 		        JOIN person_fact_generations generation ON generation.id = event.generation_id
@@ -389,18 +414,20 @@ func (s *Store) ListPersonBriefEvidenceContext(
 	pointers := make([]PersonBriefEvidencePointer, 0)
 	for rows.Next() {
 		var (
-			pointer   PersonBriefEvidencePointer
-			eventTime nullableTimestamp
-			supported sql.NullBool
+			sourceVersion, contentSHA256 string
+			pointer                      PersonBriefEvidencePointer
+			eventTime                    nullableTimestamp
+			supported                    sql.NullBool
 		)
 		if err := rows.Scan(&pointer.Ordinal, &pointer.EvidenceID, &pointer.EvidenceKey,
 			&pointer.SourceRef, &pointer.SourceURL, &pointer.Directness,
-			&eventTime, &supported); err != nil {
+			&eventTime, &sourceVersion, &contentSHA256, &supported); err != nil {
 			return nil, fmt.Errorf("scan person brief evidence: %w", err)
 		}
 		if eventTime.Valid {
 			pointer.EventTime = eventTime.Time
 		}
+		pointer.PacketEvidenceID = peoplesweep.PersonSweepEvidenceID(pointer.SourceRef, sourceVersion, contentSHA256)
 		// No status event means nothing has invalidated the source yet.
 		pointer.Supported = !supported.Valid || supported.Bool
 		pointers = append(pointers, pointer)
@@ -408,25 +435,41 @@ func (s *Store) ListPersonBriefEvidenceContext(
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate person brief evidence: %w", err)
 	}
+	if err := s.redactDeletedMessageBriefEvidence(ctx, ReadDBContext(ctx, s.db.DB), erasurePending, pointers); err != nil {
+		return nil, err
+	}
 	return pointers, nil
 }
 
 // RejectPersonBriefContext rejects the current version. The row keeps its
 // structure and rendered text; only the owner's verdict is recorded, and the
 // next regeneration produces the next version.
+//
+// A positive version rejects only that version, in the same statement that
+// checks it is current, so a generation landing first cannot redirect the
+// rejection to a version the owner never saw. If that version is already
+// rejected, it is returned unchanged: a retry after a lost response succeeds
+// without touching a newer version. If a newer version replaced it,
+// ErrPersonBriefVersionChanged reports that nothing was rejected. Zero
+// rejects whichever version is current.
 func (s *Store) RejectPersonBriefContext(
-	ctx context.Context, personID int64, reason string, at time.Time,
+	ctx context.Context, personID int64, version int, reason string, at time.Time,
 ) (*PersonBrief, error) {
 	if at.IsZero() {
 		return nil, errors.New("reject person brief: rejection time is required")
 	}
 	var brief *PersonBrief
 	err := s.withTxContext(ctx, func(tx *loggedTx) error {
-		result, err := tx.ExecContext(ctx, `UPDATE person_briefs
+		update := `UPDATE person_briefs
 			SET status = ?, rejected_at = ?, rejected_reason = ?
-			WHERE person_id = ? AND status = ?`,
-			PersonBriefStatusRejected, at.UTC(), strings.TrimSpace(reason),
-			personID, PersonBriefStatusCurrent)
+			WHERE person_id = ? AND status = ?`
+		args := []any{PersonBriefStatusRejected, at.UTC(), strings.TrimSpace(reason),
+			personID, PersonBriefStatusCurrent}
+		if version > 0 {
+			update += ` AND version = ?`
+			args = append(args, version)
+		}
+		result, err := tx.ExecContext(ctx, update, args...)
 		if err != nil {
 			return fmt.Errorf("reject person %d brief: %w", personID, err)
 		}
@@ -434,17 +477,31 @@ func (s *Store) RejectPersonBriefContext(
 		if err != nil {
 			return fmt.Errorf("reject person %d brief: %w", personID, err)
 		}
-		if changed == 0 {
+		if changed == 0 && version == 0 {
 			return fmt.Errorf("person %d has no current brief: %w", personID, ErrPersonBriefNotFound)
 		}
-		row := tx.QueryRowContext(ctx, `SELECT `+personBriefColumns+`
+		query := `SELECT ` + personBriefColumns + `
 			FROM person_briefs WHERE person_id = ? AND status = ?
-			ORDER BY version DESC LIMIT 1`, personID, PersonBriefStatusRejected)
-		rejected, err := scanPersonBrief(row)
+			ORDER BY version DESC LIMIT 1`
+		args = []any{personID, PersonBriefStatusRejected}
+		if version > 0 {
+			query = `SELECT ` + personBriefColumns + `
+				FROM person_briefs WHERE person_id = ? AND version = ?`
+			args = []any{personID, version}
+		}
+		named, err := scanPersonBrief(tx.QueryRowContext(ctx, query, args...))
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("person %d has no brief version %d: %w",
+				personID, version, ErrPersonBriefNotFound)
+		}
 		if err != nil {
 			return err
 		}
-		brief = &rejected
+		if named.Status != PersonBriefStatusRejected {
+			return fmt.Errorf("person %d brief version %d: %w",
+				personID, version, ErrPersonBriefVersionChanged)
+		}
+		brief = &named
 		return nil
 	})
 	if err != nil {
@@ -505,7 +562,23 @@ func (s *Store) insertPersonBriefTx(
 		input.PersonID).Scan(&nextVersion); err != nil {
 		return PersonBrief{}, fmt.Errorf("read next person %d brief version: %w", input.PersonID, err)
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE person_briefs
+	if input.EventMemorySourceVersion > 0 {
+		result, err := tx.ExecContext(ctx, `UPDATE person_briefs
+			SET status = ?, superseded_at = ?
+			WHERE person_id = ? AND version = ? AND status = ?`,
+			PersonBriefStatusSuperseded, generatedAt, input.PersonID,
+			input.EventMemorySourceVersion, PersonBriefStatusCurrent)
+		if err != nil {
+			return PersonBrief{}, fmt.Errorf("supersede event memory source brief for person %d: %w", input.PersonID, err)
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return PersonBrief{}, fmt.Errorf("supersede event memory source brief for person %d: %w", input.PersonID, err)
+		}
+		if changed != 1 {
+			return PersonBrief{}, errors.Join(peoplesweep.ErrBriefEventMemoryChanged, peoplesweep.ErrInvalidStructuredOutput)
+		}
+	} else if _, err := tx.ExecContext(ctx, `UPDATE person_briefs
 		SET status = ?, superseded_at = ?
 		WHERE person_id = ? AND status = ?`,
 		PersonBriefStatusSuperseded, generatedAt, input.PersonID,
@@ -593,6 +666,9 @@ func (s *Store) getPersonBriefEnrollmentTx(
 func validatePersonBriefInsert(input PersonBriefInsert) error {
 	if input.PersonID <= 0 || input.GenerationID <= 0 {
 		return errors.New("apply person brief: person and generation are required")
+	}
+	if input.EventMemorySourceVersion < 0 {
+		return errors.New("apply person brief: event memory source version must not be negative")
 	}
 	if strings.TrimSpace(input.ProgramID) == "" || strings.TrimSpace(input.ProgramVersion) == "" ||
 		strings.TrimSpace(input.ProgramFingerprint) == "" {

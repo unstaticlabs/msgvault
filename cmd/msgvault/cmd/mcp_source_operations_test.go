@@ -4,12 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json/v2"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 
 	"go.kenn.io/msgvault/internal/api"
 	"go.kenn.io/msgvault/internal/config"
+	"go.kenn.io/msgvault/internal/conversationpolicy"
 	"go.kenn.io/msgvault/internal/daemonclient"
 	mcpserver "go.kenn.io/msgvault/internal/mcp"
 	"go.kenn.io/msgvault/internal/mcpdiscovery"
@@ -38,6 +41,7 @@ func operationMCPSession(t *testing.T, backend *daemonMCPOperations, families []
 	opts := daemonMCPServeOptions(ctx, backend.client, nil)
 	opts.OperationWriteFamilies = families
 	opts.AllowProfileWrites = slices.Contains(families, mcpserver.OperationFamilyRecords)
+	opts.AllowCardDAVWrites = slices.Contains(families, mcpserver.OperationFamilyCardDAV)
 	done := make(chan error, 1)
 	go func() {
 		done <- mcpserver.ServeHTTPWithOptions(ctx, opts, mcpserver.HTTPOptions{Addr: "127.0.0.1:0", DiscoveryDirectory: directory, AllowWrites: true})
@@ -66,8 +70,18 @@ func operationMCPSession(t *testing.T, backend *daemonMCPOperations, families []
 
 func sourceOperationFixture(t *testing.T, fixture *api.Server) *daemonMCPOperations {
 	t.Helper()
-	server := httptest.NewServer(fixture.Router())
+	return sourceOperationHandlerFixture(t, fixture, fixture.Router())
+}
+
+func sourceOperationHandlerFixture(t *testing.T, fixture *api.Server, handler http.Handler) *daemonMCPOperations {
+	t.Helper()
+	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 10*time.Second)
+		defer cancel()
+		require.NoError(t, fixture.Shutdown(ctx))
+	})
 	client, err := daemonclient.New(daemonclient.Config{URL: server.URL, AllowInsecure: true})
 	require.NoError(t, err)
 	capabilities, err := client.MCPCapabilities(t.Context())
@@ -92,7 +106,7 @@ func mcpSQLiteStoreWithPath(t *testing.T) (*store.Store, string) {
 	st := testutil.NewSQLiteTestStore(t)
 	var sequence int
 	var name, path string
-	requirements.NoError(st.DB().QueryRow("PRAGMA database_list").Scan(&sequence, &name, &path))
+	requirements.NoError(st.DB().QueryRowContext(t.Context(), "PRAGMA database_list").Scan(&sequence, &name, &path))
 	requirements.NotEmpty(path)
 	return st, path
 }
@@ -209,6 +223,20 @@ func TestMCPSlackPolicySDKUsesRealDaemonAndApproval(t *testing.T) {
 	assertions.False(reloaded.Slack.DMsEnabled())
 }
 
+const validSlackSettingsReceipt = `{"pending_restart":false,"settings":[{"key":"slack.dms","group":"sources","label":"Direct messages","description":"Include one-to-one direct messages","kind":"boolean","value":{"boolean":true}},{"key":"slack.group_dms","group":"sources","label":"Group direct messages","description":"Include group direct messages","kind":"boolean","value":{"boolean":true}},{"key":"slack.channels","group":"sources","label":"Channels","description":"Included channel selectors","kind":"string_array","value":{"strings":["C_EXAMPLE"]}},{"key":"slack.exclude_channels","group":"sources","label":"Excluded channels","description":"Excluded channel selectors","kind":"string_array","value":{"strings":[]}}]}`
+
+func TestMCPSlackPolicyWriteMissingETagRemainsUncertain(t *testing.T) {
+	requirements, assertions := require.New(t), assert.New(t)
+	var settings slackSettingsResponse
+	requirements.NoError(json.Unmarshal([]byte(validSlackSettingsReceipt), &settings))
+	result := &mcpserver.OperationResult{Output: settings}
+	result = slackPolicyProjection(result, true)
+	requirements.True(result.IsError)
+	data, err := json.Marshal(result.Output)
+	requirements.NoError(err)
+	assertions.JSONEq(`{"error":"operation_receipt_unavailable","operation_may_have_completed":true}`, string(data))
+}
+
 func TestMCPSlackPolicyCommittedBeforeCredentialCleanupFailure(t *testing.T) {
 	requirements, assertions := require.New(t), assert.New(t)
 	directory := t.TempDir()
@@ -273,7 +301,7 @@ func TestMCPPersonNameClearAndStaleRevisionUseOwnerCAS(t *testing.T) {
 	result, err = backend.ExecuteOperation(t.Context(), "set_person_display_name", map[string]any{"person_id": person.ID, "etag": edit.ETag, "display_name": "Stale Example"})
 	requirements.NoError(err)
 	assertions.True(result.IsError)
-	current, err := st.GetPersonContext(context.Background(), person.ID)
+	current, err := st.GetPersonContext(t.Context(), person.ID)
 	requirements.NoError(err)
 	assertions.Nil(current.DisplayName)
 }
@@ -361,11 +389,7 @@ func TestMCPPersonCommittedRenameWithMissingETagRemainsUncertain(t *testing.T) {
 	requirements.True(result.IsError)
 	data, err := json.Marshal(result.Output)
 	requirements.NoError(err)
-	var receipt struct {
-		Uncertain bool `json:"operation_may_have_completed"`
-	}
-	requirements.NoError(json.Unmarshal(data, &receipt))
-	assertions.True(receipt.Uncertain)
+	assertions.JSONEq(`{"error":"operation_receipt_unavailable","operation_may_have_completed":true}`, string(data))
 	current, err := st.GetPerson(person.ID)
 	requirements.NoError(err)
 	assertions.Equal(new("Committed Example"), current.DisplayName)
@@ -460,25 +484,41 @@ func TestMCPParticipantIdentityRetainsRealLinkedCluster(t *testing.T) {
 	st, dbPath := mcpSQLiteStoreWithPath(t)
 	primary, err := st.EnsureParticipantByIdentifier("email", "primary@example.com", "Primary Example")
 	requirements.NoError(err)
-	const secondaryKey = "beeper:example-account:whatsapp:example-service-account:@example:example.com"
+	const account = "example-account"
+	const beeperUser = "@example:example.com"
+	secondaryKey := fmt.Sprintf("beeper:%d:%s:%d:%s", len(account), account, len(beeperUser), beeperUser)
+	beeperSource, err := st.GetOrCreateSource("beeper", account)
+	requirements.NoError(err)
+	beeperConversation, err := st.EnsureConversationWithType(beeperSource.ID, "synthetic-chat", "direct_chat", "Synthetic Chat")
+	requirements.NoError(err)
+	requirements.NoError(st.SetConversationPolicyOverride(t.Context(), beeperSource.ID, "synthetic-chat", conversationpolicy.Full))
 	secondary, err := st.EnsureParticipantByIdentifier("beeper", secondaryKey, "Secondary Example")
 	requirements.NoError(err)
 	service, err := st.ResolveCommunicationServiceContext(t.Context(), "whatsapp")
 	requirements.NoError(err)
-	requirements.NoError(st.ClassifyParticipantIdentifierServiceContext(t.Context(), "beeper", secondaryKey, &service.ID, new("account"), new("example-whatsapp-account")))
+	requirements.NoError(st.ClassifyParticipantIdentifierServiceContext(t.Context(), "beeper", secondaryKey, &service.ID, nil, nil))
+	requirements.NoError(st.EnsureConversationParticipantContext(t.Context(), beeperConversation, secondary, "member"))
+	_, err = st.RecordContactObservationContext(t.Context(), secondary, store.ParticipantContactObservationInput{
+		SourceID: &beeperSource.ID, ConversationID: &beeperConversation,
+		AddressKind: store.ContactAddressProviderIdentity, ServiceSlug: new("whatsapp"),
+		ProviderUserID: &secondaryKey,
+		OriginalValue:  secondaryKey,
+		Envelope:       store.ValueEnvelopeInput{Source: store.ProvenanceArchiveObservation, SourceRef: new("beeper:" + account + ":" + beeperUser)},
+	})
+	requirements.NoError(err)
 	_, err = st.LinkParticipants(primary, secondary)
 	requirements.NoError(err)
 	source, err := st.GetOrCreateSource("gmail", "sender@example.com")
 	requirements.NoError(err)
-	conversation, err := st.EnsureConversation(source.ID, "synthetic-thread", "Synthetic Thread")
+	conversation, err := st.EnsureConversation(t.Context(), source.ID, "synthetic-thread", "Synthetic Thread")
 	requirements.NoError(err)
 	for index, participant := range []int64{primary, secondary} {
 		_, err = st.UpsertMessage(&store.Message{SourceID: source.ID, ConversationID: conversation, SourceMessageID: []string{"synthetic-primary", "synthetic-secondary"}[index], MessageType: "email", SenderID: sql.NullInt64{Int64: participant, Valid: true}, SentAt: sql.NullTime{Time: time.Date(2026, 9, index+1, 12, 0, 0, 0, time.UTC), Valid: true}, Subject: sql.NullString{String: "Synthetic subject", Valid: true}})
 		requirements.NoError(err)
 	}
-	_, err = buildCache(dbPath, analytics, true)
+	_, err = buildCache(t.Context(), dbPath, analytics, true)
 	requirements.NoError(err)
-	engine, err := query.NewDuckDBEngine(analytics, "", nil)
+	engine, err := query.NewDuckDBEngine(t.Context(), analytics, "", nil)
 	requirements.NoError(err)
 	t.Cleanup(func() {
 		assertions.NoError(engine.Close())
@@ -508,8 +548,8 @@ func TestMCPParticipantIdentityRetainsRealLinkedCluster(t *testing.T) {
 	requirements.NotNil(secondaryIdentity)
 	assertions.Equal(secondaryKey, secondaryIdentity.Value)
 	assertions.Equal(new("whatsapp"), secondaryIdentity.ServiceSlug)
-	assertions.Equal(new("account"), secondaryIdentity.ScopeKind)
-	assertions.Equal(new("example-whatsapp-account"), secondaryIdentity.ScopeValue)
+	assertions.Nil(secondaryIdentity.ScopeKind)
+	assertions.Nil(secondaryIdentity.ScopeValue)
 }
 
 func TestMCPSourceToolsRequireActualRoutesAndRequestFields(t *testing.T) {
@@ -574,7 +614,7 @@ func TestMCPCacheJobStatusRetainsRealLifecycle(t *testing.T) {
 		started <- struct{}{}
 		select {
 		case <-release:
-			_, err := buildCache(dbPath, filepath.Join(directory, "analytics"), true)
+			_, err := buildCache(ctx, dbPath, filepath.Join(directory, "analytics"), true)
 			return err
 		case <-ctx.Done():
 			return ctx.Err()
@@ -616,7 +656,7 @@ func TestMCPCacheJobStatusRetainsRealLifecycle(t *testing.T) {
 		assertions.NotNil(status.FinishedAt)
 	}
 	failedJobs := newCacheBuildJobs(t.Context(), nil, func(context.Context, buildCacheMode) error {
-		_, err := buildCache(filepath.Join(directory, "missing", "archive.db"), filepath.Join(directory, "failed-analytics"), true)
+		_, err := buildCache(t.Context(), filepath.Join(directory, "missing", "archive.db"), filepath.Join(directory, "failed-analytics"), true)
 		return err
 	})
 	failedJobs.logger = slog.New(slog.DiscardHandler)
@@ -634,4 +674,106 @@ func TestMCPCacheJobStatusRetainsRealLifecycle(t *testing.T) {
 	assertions.Equal(api.CacheBuildFailed, status.Status)
 	requirements.NotNil(status.ErrorData)
 	assertions.NotContains(*status.ErrorData, directory)
+}
+
+func TestListChangesRequiresAllFilterCapabilities(t *testing.T) {
+	fixture := api.NewServerWithOptions(api.ServerOptions{Config: &config.Config{}, Logger: slog.New(slog.DiscardHandler)})
+	backend := sourceOperationFixture(t, fixture)
+	for _, param := range []string{"person_id", "source_id", "conversation_id", "incoming_only"} {
+		t.Run(param, func(t *testing.T) {
+			requirements := require.New(t)
+			capabilities, err := backend.client.MCPCapabilities(t.Context())
+			requirements.NoError(err)
+			found := false
+			for i := range capabilities.Routes {
+				route := &capabilities.Routes[i]
+				if route.OperationID == "listChangedMessages" {
+					found = true
+					requirements.Contains(route.QueryParameters, param)
+					route.QueryParameters = slices.DeleteFunc(route.QueryParameters, func(name string) bool { return name == param })
+				}
+			}
+			requirements.True(found)
+			assert.NotContains(t, newDaemonMCPOperations(backend.client, capabilities).capabilities(), "list_changes")
+		})
+	}
+}
+
+func TestListChangesPreservesActionableRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name, code, want string
+		status           int
+		delegated        bool
+	}{
+		{"owner invalid cursor", "invalid_cursor", "invalid_cursor", http.StatusBadRequest, false},
+		{"owner rate limit", "rate_limit_exceeded", "rate_limit_exceeded", http.StatusTooManyRequests, false},
+		{"owner person missing", "person_not_found", "person_not_found", http.StatusNotFound, false},
+		{"owner empty person", "person_scope_empty", "person_scope_empty", http.StatusUnprocessableEntity, false},
+		{"owner invalid source ID", "invalid_source_id", "invalid_source_id", http.StatusBadRequest, false},
+		{"owner person scope unavailable", "person_scope_unavailable", "person_scope_unavailable", http.StatusServiceUnavailable, false},
+		{"owner permission denied", "permission_denied", "operation_refused", http.StatusForbidden, false},
+		{"owner agent busy", "agent_read_busy", "operation_refused", http.StatusServiceUnavailable, false},
+		{"owner source scope unavailable", "source_scope_unavailable", "operation_refused", http.StatusServiceUnavailable, false},
+		{"owner internal error", "internal_error", "operation_refused", http.StatusInternalServerError, false},
+		{"delegated permission denied", "permission_denied", "permission_denied", http.StatusForbidden, true},
+		{"delegated agent busy", "agent_read_busy", "agent_read_busy", http.StatusServiceUnavailable, true},
+		{"delegated source scope unavailable", "source_scope_unavailable", "source_scope_unavailable", http.StatusServiceUnavailable, true},
+		{"delegated internal error", "internal_error", "internal_error", http.StatusInternalServerError, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requirements := require.New(t)
+			client := newMCPDaemonClient(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(`{"error":"` + tc.code + `"}`))
+			})
+			backend := &daemonMCPOperations{client: client, delegated: tc.delegated}
+			result, handled, err := backend.executeSourceOperation(t.Context(), "list_changes", nil)
+			requirements.NoError(err)
+			requirements.True(handled)
+			requirements.True(result.IsError)
+			data, err := json.Marshal(result.Output)
+			requirements.NoError(err)
+			assert.JSONEq(t, `{"error":"`+tc.want+`","operation_may_have_completed":false}`, string(data))
+		})
+	}
+}
+
+func TestListChangesReturnsLargeArchivedSnippet(t *testing.T) {
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	st := testutil.NewTestStore(t)
+	source, err := st.GetOrCreateSource("gmail", "large@example.com")
+	requirements.NoError(err)
+	conversation, err := st.EnsureConversationWithType(source.ID, "large-thread", "email_thread", "Large thread")
+	requirements.NoError(err)
+	snippet := strings.Repeat("x", (1<<20)+1)
+	id, err := st.UpsertMessage(&store.Message{
+		SourceID: source.ID, SourceMessageID: "large-message", ConversationID: conversation,
+		MessageType: "email", Snippet: sql.NullString{String: snippet, Valid: true},
+	})
+	requirements.NoError(err)
+	_, err = st.DB().ExecContext(t.Context(), st.Rebind("UPDATE messages SET content_changed_at = '2020-01-01 00:00:00.000' WHERE id = ?"), id)
+	requirements.NoError(err)
+	backend := sourceOperationFixture(t, api.NewServerWithOptions(api.ServerOptions{Config: &config.Config{}, Store: st, Logger: slog.New(slog.DiscardHandler)}))
+	result, err := backend.ExecuteOperation(t.Context(), "list_changes", map[string]any{"limit": 1, "source_ids": []int64{source.ID}})
+	requirements.NoError(err)
+	page := operationOutput[generated.ChangesResponse](t, result)
+	requirements.Len(page.Messages, 1)
+	assertions.Equal(id, page.Messages[0].ID)
+	requirements.NotNil(page.Messages[0].Snippet)
+	assertions.Equal(snippet, *page.Messages[0].Snippet)
+}
+
+func TestOtherMCPOperationsStillLimitResponseSize(t *testing.T) {
+	requirements := require.New(t)
+	client := newMCPDaemonClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(strings.Repeat("x", (1<<20)+1)))
+	})
+	result, err := readMCPOperationJSON[generated.SourceStatusResponse](t.Context(), client, http.MethodGet, "/api/v1/sources/status", nil, http.StatusOK)
+	requirements.NoError(err)
+	requirements.True(result.IsError)
+	data, err := json.Marshal(result.Output)
+	requirements.NoError(err)
+	assert.JSONEq(t, `{"error":"operation_response_limit_exceeded","operation_may_have_completed":false}`, string(data))
 }

@@ -17,7 +17,7 @@ func TestCardDAVPublicationStateSourceDoesNotCopyMutationEvidence(t *testing.T) 
 	assert := assert.New(t)
 	st, _, book := newCardDAVResourceStore(t)
 	var personID int64
-	require.NoError(st.DB().QueryRow(`INSERT INTO persons (vcard_uid, display_name)
+	require.NoError(st.DB().QueryRowContext(t.Context(), `INSERT INTO persons (vcard_uid, display_name)
 		VALUES ('safe-source-person', 'Safe Source Person') RETURNING id`).Scan(&personID))
 	snapshot, err := st.LoadPersonVCardSnapshotContext(t.Context(), personID)
 	require.NoError(err)
@@ -44,7 +44,7 @@ func TestCardDAVPublicationPreparePersistsExactCreateIntent(t *testing.T) {
 
 	st, account, book := newCardDAVResourceStore(t)
 	var personID int64
-	require.NoError(st.DB().QueryRow(`INSERT INTO persons (vcard_uid, display_name)
+	require.NoError(st.DB().QueryRowContext(t.Context(), `INSERT INTO persons (vcard_uid, display_name)
 		VALUES ('local-person', 'Local Person') RETURNING id`).Scan(&personID))
 	snapshot, err := st.LoadPersonVCardSnapshotContext(t.Context(), personID)
 	require.NoError(err)
@@ -166,10 +166,10 @@ func TestCardDAVPublicationCommitMarksExistingLocalResourceByOrderingEvidence(t 
 	})
 	require.NoError(err)
 	require.Equal(store.CardDAVMutationUpdate, pending.PendingOperation)
-	_, err = st.DB().Exec(st.Rebind(`UPDATE carddav_publications SET created_at = ? WHERE person_id = ?`),
+	_, err = st.DB().ExecContext(t.Context(), st.Rebind(`UPDATE carddav_publications SET created_at = ? WHERE person_id = ?`),
 		"2020-01-01 00:00:00", *resource.PersonID)
 	require.NoError(err)
-	_, err = st.DB().Exec(st.Rebind(`UPDATE carddav_resources SET created_at = ? WHERE id = ?`),
+	_, err = st.DB().ExecContext(t.Context(), st.Rebind(`UPDATE carddav_resources SET created_at = ? WHERE id = ?`),
 		"2020-01-02 00:00:00", resource.ID)
 	require.NoError(err)
 	updated := remote
@@ -188,7 +188,7 @@ func TestCardDAVPublicationRejectsAmbiguousMappedResource(t *testing.T) {
 	require := require.New(t)
 
 	st, account, book := newCardDAVResourceStore(t)
-	first := remoteResource(book.CanonicalURL+"first.vcf", "first", "Duplicate",
+	first := remoteResource(book.CanonicalURL+"first.vcf", "10000000-0000-4000-8000-000000000001", "Duplicate",
 		"duplicate@example.test", `"one"`)
 	_, err := st.ApplyCardDAVSyncPlanContext(t.Context(), store.CardDAVSyncPlan{
 		AddressBookID: book.ID, ConnectionGeneration: account.ConnectionGeneration,
@@ -198,7 +198,7 @@ func TestCardDAVPublicationRejectsAmbiguousMappedResource(t *testing.T) {
 	firstResource, err := st.GetCardDAVResourceContext(t.Context(), book.ID, first.Href)
 	require.NoError(err)
 	require.NotNil(firstResource.PersonID)
-	second := remoteResource(book.CanonicalURL+"second.vcf", "second", "Duplicate",
+	second := remoteResource(book.CanonicalURL+"second.vcf", first.RemoteUID, "Duplicate",
 		"duplicate@example.test", `"two"`)
 	_, err = st.ApplyCardDAVSyncPlanContext(t.Context(), store.CardDAVSyncPlan{
 		AddressBookID: book.ID, ConnectionGeneration: account.ConnectionGeneration,

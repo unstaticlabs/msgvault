@@ -116,7 +116,7 @@ type SearchMode string
 const (
 	// MaxExploreCandidateMessageIDs is the shared cross-engine transfer ceiling
 	// for ranked search candidates projected by DuckDB.
-	MaxExploreCandidateMessageIDs = 10_000
+	MaxExploreCandidateMessageIDs = store.MaxExploreCandidateMessageIDs
 
 	SearchNone     SearchMode = ""
 	SearchFullText SearchMode = "full_text"
@@ -202,8 +202,9 @@ type EmailWorkSummary struct {
 // after Context has been applied; other modalities retain durable item units.
 type EntryRow struct {
 	EmailWork                  *EmailWorkSummary `json:"email_work,omitempty"`
-	InboxState                 string            `json:"inbox_state,omitempty" enum:"inbox,outside,unknown"`
-	ReadState                  string            `json:"read_state,omitempty" enum:"read,unread,unknown"`
+	SenderLabel                string            `json:"sender_label,omitempty"`
+	InboxState                 string            `json:"inbox_state,omitempty" enum:"inbox,outside,unknown" doc:"Provider Inbox membership last observed by sync; missing observations are unknown."`
+	ReadState                  string            `json:"read_state,omitempty" enum:"unread,read,unknown" doc:"Provider read status last observed by sync; separate from msgvault local read state."`
 	Key                        string            `json:"key"`
 	Kind                       EntryKind         `json:"kind"`
 	AnchorMessageID            *int64            `json:"anchor_message_id,omitzero" nullable:"false"`
@@ -236,6 +237,9 @@ type EntryRow struct {
 	// owner can be identified or every participant on the entry is the owner:
 	// never guessed from participant_ids[0] alone.
 	CounterpartParticipantID *int64 `json:"counterpart_participant_id,omitzero" nullable:"false"`
+	// CounterpartLabel names CounterpartParticipantID with the label
+	// participant_labels uses. It is empty when the counterpart is unknown.
+	CounterpartLabel string `json:"counterpart_label,omitempty"`
 }
 
 type ExploreResponse struct {
@@ -276,7 +280,25 @@ type ExploreGroupRequest struct {
 	Page     PageSpec `json:"page"`
 }
 
+type ExploreGroupActivity struct {
+	Bucket string `json:"bucket"`
+	Count  int64  `json:"count"`
+}
+
+type ExploreGroupCoParticipant struct {
+	Key   string `json:"key"`
+	Label string `json:"label"`
+	Count int64  `json:"count"`
+}
+
+type ExploreGroupOverview struct {
+	FirstAt        time.Time                   `json:"first_at"`
+	Activity       []ExploreGroupActivity      `json:"activity"`
+	CoParticipants []ExploreGroupCoParticipant `json:"co_participants"`
+}
+
 type ExploreGroupRow struct {
+	TotalItems     int64     `json:"total_items,omitempty,omitzero"`
 	Key            string    `json:"key"`
 	Label          string    `json:"label"`
 	Count          int64     `json:"count"`
@@ -287,10 +309,11 @@ type ExploreGroupRow struct {
 }
 
 type ExploreGroupResponse struct {
-	Rows             []ExploreGroupRow `json:"rows"`
-	TotalCount       int64             `json:"total_count"`
-	CacheRevision    string            `json:"cache_revision"`
-	SearchProvenance SearchProvenance  `json:"search_provenance"`
+	Overview         *ExploreGroupOverview `json:"overview,omitempty"`
+	Rows             []ExploreGroupRow     `json:"rows"`
+	TotalCount       int64                 `json:"total_count"`
+	CacheRevision    string                `json:"cache_revision"`
+	SearchProvenance SearchProvenance      `json:"search_provenance"`
 }
 
 type ExploreSelectionRequest struct {

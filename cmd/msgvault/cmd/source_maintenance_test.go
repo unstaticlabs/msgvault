@@ -99,8 +99,9 @@ func TestSourceMaintenanceCLIRejectsInvalidUpdatesBeforeDaemon(t *testing.T) {
 			cmd.SetOut(&output)
 			cmd.SetErr(&output)
 			cmd.SetArgs(append([]string{source.Identifier}, tc.flags...))
-			require.ErrorContains(cmd.Execute(), tc.want)
-			assert.False(cmd.SilenceUsage, "invalid flags must return a local usage error")
+			err = cmd.Execute()
+			require.ErrorContains(err, tc.want)
+			assert.Equal(2, ExitCode(err), "invalid flags must return a local usage error")
 			assert.Zero(requests.Load(), "invalid flags must not contact the daemon")
 		})
 	}
@@ -113,7 +114,7 @@ func TestSourceMergeCLIReportsAccessChangesThroughNativeDaemon(t *testing.T) {
 	requirements.NoError(err)
 	into, err := st.GetOrCreateSource("beeper", "destination-fixture")
 	requirements.NoError(err)
-	conversation, err := st.EnsureConversation(from.ID, "fixture-thread", "Fixture history")
+	conversation, err := st.EnsureConversation(t.Context(), from.ID, "fixture-thread", "Fixture history")
 	requirements.NoError(err)
 	messageID, err := st.UpsertMessage(&store.Message{SourceID: from.ID, ConversationID: conversation, SourceMessageID: "fixture-message", MessageType: "beeper"})
 	requirements.NoError(err)
@@ -129,7 +130,7 @@ func TestSourceMergeCLIReportsAccessChangesThroughNativeDaemon(t *testing.T) {
 	server := api.NewServer(cfg, &storeAPIAdapter{store: st, config: cfg, logger: testLoggerValue()}, nil, testLoggerValue())
 	httpServer := httptest.NewServer(server.Router())
 	t.Cleanup(httpServer.Close)
-	t.Cleanup(func() { requirements.NoError(server.Shutdown(context.Background())) })
+	t.Cleanup(func() { requirements.NoError(server.Shutdown(context.WithoutCancel(t.Context()))) })
 	ctx := configureRemoteDaemonForTest(t, httpServer.URL)
 	run := func(flags ...string) string {
 		var output bytes.Buffer

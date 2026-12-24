@@ -17,6 +17,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"go.kenn.io/msgvault/internal/testutil"
 )
 
 func TestDiscoveryCollectionComparisonNormalizesOriginAndPath(t *testing.T) {
@@ -26,7 +28,7 @@ func TestDiscoveryCollectionComparisonNormalizesOriginAndPath(t *testing.T) {
 	right, err := url.Parse("HTTPS://CONTACTS.example:443/book")
 	require.NoError(t, err)
 
-	assert.True(t, sameCollectionURL(left, right))
+	assert.True(t, SameCollectionURL(left, right))
 }
 
 func TestDAVWritePrivilegeDoesNotGrantCollectionMembershipChanges(t *testing.T) {
@@ -84,6 +86,13 @@ func TestDiscoverUsesDirectPrincipalAndEnumeratesCapabilities(t *testing.T) {
 					<C:address-data-type content-type="text/vcard" version="3.0"/>
 					<C:address-data-type content-type="application/json" version="9.9"/>
 				</C:supported-address-data>
+			</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+			<D:response><D:href>/dav/books/alice/work/</D:href><D:propstat><D:prop>
+				<D:resourcetype><D:collection/><C:addressbook/></D:resourcetype>
+				<D:current-user-privilege-set>
+					<D:privilege><D:bind/></D:privilege>
+					<D:privilege><D:write/></D:privilege>
+				</D:current-user-privilege-set>
 			</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`)
 		default:
 			http.NotFound(w, r)
@@ -93,7 +102,7 @@ func TestDiscoverUsesDirectPrincipalAndEnumeratesCapabilities(t *testing.T) {
 
 	discovery, err := Discover(t.Context(), newFixtureClient(t, server.URL, "alice", "secret"), server.URL+"/dav")
 	require.NoError(err)
-	require.Len(discovery.Books, 1)
+	require.Len(discovery.Books, 2)
 	assert.Equal("/dav/principals/alice/", discovery.PrincipalURL.Path)
 	assert.Equal("/dav/books/alice/", discovery.HomeURL.Path)
 	book := discovery.Books[0]
@@ -108,6 +117,7 @@ func TestDiscoverUsesDirectPrincipalAndEnumeratesCapabilities(t *testing.T) {
 	assert.True(book.Capabilities.Update)
 	assert.True(book.Capabilities.DeleteKnown)
 	assert.False(book.Capabilities.Delete)
+	assert.Equal(book.Capabilities, discovery.Books[1].Capabilities, "DAV:write and DAV:bind still require DAV:unbind outside iCloud")
 	assert.Equal([]string{
 		"PROPFIND /dav depth=0",
 		"PROPFIND /dav/principals/alice/ depth=0",
@@ -514,6 +524,6 @@ func TestDiscoverRejectsCrossOriginDiscoveryResponseHrefWithoutFallback(t *testi
 func writeMultiStatus(t *testing.T, w http.ResponseWriter, responses string) {
 	t.Helper()
 	w.WriteHeader(http.StatusMultiStatus)
-	_, err := fmt.Fprintf(w, `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">%s</D:multistatus>`, strings.TrimSpace(responses))
+	_, err := fmt.Fprint(w, testutil.DAVMultiStatus(strings.TrimSpace(responses), cardDAVNamespace))
 	require.NoError(t, err)
 }

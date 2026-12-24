@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -40,21 +41,23 @@ type ReconcileConfig struct {
 }
 
 type WorkItem struct {
-	Candidate store.VisualCandidate
-	Document  DocumentInput
-	Claim     store.VisualWorkClaim
+	policyContext context.Context
+	Candidate     store.VisualCandidate
+	Document      DocumentInput
+	Claim         store.VisualWorkClaim
 }
 
 type ReconcileResult struct {
-	SourceFence     int64
-	CandidateOwners int64
-	Claimed         int64
-	AlreadyCurrent  int64
-	ActiveClaims    int64
-	Terminal        int64
-	Retryable       int64
-	Tombstoned      int64
-	Work            []WorkItem
+	PageLimitReached bool
+	SourceFence      int64
+	CandidateOwners  int64
+	Claimed          int64
+	AlreadyCurrent   int64
+	ActiveClaims     int64
+	Terminal         int64
+	Retryable        int64
+	Tombstoned       int64
+	Work             []WorkItem
 }
 
 type Reconciler struct {
@@ -66,6 +69,11 @@ type Reconciler struct {
 	// re-reading the blobs of) everything already processed. In-memory:
 	// a restart costs one linear catch-up scan, never quadratic work.
 	scanCursor int64
+	// scanBaseline is the consumer baseline scanCursor was advanced under.
+	// Reopening reconciliation moves the baseline, and messages before the
+	// cursor were scanned before it, so the scan restarts.
+	scanBaseline  int64
+	policyContext context.Context
 }
 
 // Activate makes the reconciler's generation searchable only after callers
@@ -75,6 +83,13 @@ type Reconciler struct {
 // their journal consumers — a retired generation left registered would pin
 // journal pruning forever and its vectors would accumulate unreachably.
 func (r *Reconciler) Activate(ctx context.Context) ([]store.VisualGeneration, error) {
+	ctx = store.WithConversationPolicyWorkFrom(ctx, r.policyContext)
+	var captureErr error
+	ctx, captureErr = r.archive.CaptureConversationPolicyWork(ctx)
+	if captureErr != nil {
+		return nil, captureErr
+	}
+
 	highWater, err := r.archive.AttachmentChangeHighWater(ctx)
 	if err != nil {
 		return nil, err
@@ -102,6 +117,12 @@ func (r *Reconciler) NeedsFullReconcile(ctx context.Context) (bool, error) {
 // full-reconciliation cursor. It is the operator path for retryable provider
 // failures and explicit re-attempts of terminal provider decisions.
 func (r *Reconciler) RetryOwner(ctx context.Context, messageID int64, blobHash string) (ReconcileResult, error) {
+	var captureErr error
+	ctx, captureErr = r.archive.CaptureConversationPolicyWork(ctx)
+	if captureErr != nil {
+		return ReconcileResult{}, captureErr
+	}
+
 	blobHash = strings.ToLower(strings.TrimSpace(blobHash))
 	if messageID <= 0 || len(blobHash) != 64 {
 		return ReconcileResult{}, errors.New("visual retry requires a positive message ID and SHA-256 hash")
@@ -192,9 +213,19 @@ func (r *Reconciler) otherWorkersActive(ctx context.Context, result *ReconcileRe
 // by a live qualifying occurrence. Changes racing the scan remain after the
 // baseline and are repaired by Replay.
 func (r *Reconciler) FullReconcile(ctx context.Context) (ReconcileResult, error) {
+	var captureErr error
+	ctx, captureErr = r.captureReconciliationPolicy(ctx)
+	if captureErr != nil {
+		return ReconcileResult{}, captureErr
+	}
+
 	consumer, _, err := r.archive.RegisterAttachmentChangeConsumer(ctx, r.config.ConsumerKey)
 	if err != nil {
 		return ReconcileResult{}, err
+	}
+	if consumer.BaselineSequence != r.scanBaseline {
+		r.scanCursor = 0
+		r.scanBaseline = consumer.BaselineSequence
 	}
 	sourceFence := consumer.BaselineSequence
 	if consumer.ReconciliationComplete {
@@ -208,6 +239,7 @@ func (r *Reconciler) FullReconcile(ctx context.Context) (ReconcileResult, error)
 	pages := 0
 	for after := r.scanCursor; ; {
 		if pages >= maxPages {
+			result.PageLimitReached = true
 			// Bounded pass: resume from the cursor next time. Completion,
 			// tombstoning, and the fence advance only happen when the scan
 			// truly reaches the end.
@@ -270,10 +302,17 @@ func (r *Reconciler) FullReconcile(ctx context.Context) (ReconcileResult, error)
 // is durable. An error leaves the cursor untouched, so the complete page is
 // retried at least once.
 func (r *Reconciler) Replay(ctx context.Context) (ReconcileResult, error) {
+	var captureErr error
+	ctx, captureErr = r.captureReconciliationPolicy(ctx)
+	if captureErr != nil {
+		return ReconcileResult{}, captureErr
+	}
+
 	result := ReconcileResult{Work: make([]WorkItem, 0)}
 	maxPages := r.maxScanPages()
 	for pages := 0; ; pages++ {
 		if pages >= maxPages {
+			result.PageLimitReached = true
 			// Bounded pass: the consumer cursor holds the frontier and the
 			// remaining journal lag keeps activation gated until a later
 			// pass drains it.
@@ -284,6 +323,9 @@ func (r *Reconciler) Replay(ctx context.Context) (ReconcileResult, error) {
 			return ReconcileResult{}, err
 		}
 		if len(changes) == 0 {
+			if err := r.repairSourceFence(ctx); err != nil {
+				return ReconcileResult{}, err
+			}
 			return result, r.sweepStalePublications(ctx, &result)
 		}
 		messageIDs := affectedMessageIDs(changes)
@@ -324,13 +366,28 @@ func (r *Reconciler) Replay(ctx context.Context) (ReconcileResult, error) {
 	}
 }
 
+// repairSourceFence moves the generation fence up to the consumer cursor. A
+// fence advance that failed after its page or full scan was acknowledged has
+// no journal entry left to retry it, and a stale fence keeps activation gated.
+// Every entry at or below the cursor already has a durable decision.
+func (r *Reconciler) repairSourceFence(ctx context.Context) error {
+	consumer, err := r.archive.GetAttachmentChangeConsumer(ctx, r.config.ConsumerKey)
+	if err != nil {
+		return err
+	}
+	if !consumer.ReconciliationComplete {
+		return nil
+	}
+	return r.archive.AdvanceVisualGenerationSourceFence(ctx, r.config.GenerationID, consumer.LastSequence)
+}
+
 // sweepStalePublications re-evaluates publications the source-invalidation
 // triggers marked stale in place. Message subject and body changes never
 // enter the shared attachment journal — that journal's event kinds belong to
 // attachment lifecycle — so context staleness is swept here, one bounded page
 // per replay, after the journal is drained.
 func (r *Reconciler) sweepStalePublications(ctx context.Context, result *ReconcileResult) error {
-	messageIDs, err := r.archive.ListStaleVisualMessageIDs(ctx, r.config.GenerationID, r.config.PageSize)
+	messageIDs, err := r.archive.ListStaleVisualMessageIDs(ctx, r.config.GenerationID, 1000)
 	if err != nil {
 		return err
 	}
@@ -349,6 +406,13 @@ func (r *Reconciler) sweepStalePublications(ctx context.Context, result *Reconci
 	if err != nil {
 		return err
 	}
+	order := make(map[int64]int, len(messageIDs))
+	for i, id := range messageIDs {
+		order[id] = i
+	}
+	sort.SliceStable(candidates.Candidates, func(i, j int) bool {
+		return order[candidates.Candidates[i].Owner.MessageID] < order[candidates.Candidates[j].Owner.MessageID]
+	})
 	// The sweep is the retry path: retryable outcomes are re-claimed here,
 	// after the baseline completed, one bounded page per replay.
 	if err := r.reconcileCandidates(ctx, candidates.Candidates, sourceFence, result, false); err != nil {
@@ -410,6 +474,13 @@ func (r *Reconciler) reconcileCandidates(
 			if err := r.archive.RejectVisualPublication(ctx, claim, store.VisualOutcome{
 				Kind: kind, Reason: string(eligibility.Reason),
 			}); err != nil {
+				// The journal holds a later change for this owner: that
+				// page reconciles it. Any other failure, such as a text
+				// edit racing the claim, keeps this page pending so the
+				// outcome is recorded on the next pass.
+				if errors.Is(err, store.ErrVisualSourceJournaled) {
+					continue
+				}
 				return err
 			}
 			if kind == OutcomeTerminal {
@@ -419,12 +490,18 @@ func (r *Reconciler) reconcileCandidates(
 			}
 			continue
 		}
-		messageContext, err := r.archive.GetVisualMessageContext(ctx, candidate.Owner.MessageID)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
+		var messageContext store.VisualMessageContext
+		var contentStamp *string
+		if !r.config.ContextPolicy.ExcludeContext {
+			var err error
+			messageContext, err = r.archive.GetVisualMessageContext(ctx, candidate.Owner.MessageID)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					continue
+				}
+				return err
 			}
-			return err
+			contentStamp = &messageContext.ContentStamp
 		}
 		document, _, err := AssembleDocument(AssembleRequest{
 			Owner: owner, Media: eligibility.Media,
@@ -466,8 +543,18 @@ func (r *Reconciler) reconcileCandidates(
 		if getErr != nil && !errors.Is(getErr, sql.ErrNoRows) {
 			return getErr
 		}
+		// The journal holds a later change for this owner: that page
+		// reconciles it. A claim fenced here is refused at prepare on every
+		// pass, and the page would never be acknowledged.
+		journaled, err := r.archive.VisualOwnerChangedAfter(ctx, candidate.Owner, sourceFence)
+		if err != nil {
+			return err
+		}
+		if journaled {
+			continue
+		}
 		claim, acquired, err := r.claimWithStamp(ctx, candidate.Owner, document.Revision,
-			sourceFence, &messageContext.ContentStamp)
+			sourceFence, contentStamp)
 		if err != nil {
 			return err
 		}
@@ -493,7 +580,7 @@ func (r *Reconciler) reconcileCandidates(
 			continue
 		}
 		result.Claimed++
-		result.Work = append(result.Work, WorkItem{Candidate: candidate, Document: document, Claim: claim})
+		result.Work = append(result.Work, WorkItem{Candidate: candidate, Document: document, Claim: claim, policyContext: ctx})
 	}
 	return nil
 }
@@ -676,4 +763,26 @@ func rejectionRevision(candidate store.VisualCandidate, reason EligibilityReason
 		writeRevisionField(hash, value)
 	}
 	return hex.EncodeToString(hash.Sum(nil))
+}
+
+// A policy transition invalidates the bounded discovery frontier as well as
+// publications. The next ordinary pass must revisit newly eligible low IDs.
+func (r *Reconciler) captureReconciliationPolicy(ctx context.Context) (context.Context, error) {
+	ctx, err := r.archive.CaptureConversationPolicyWork(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := store.CheckConversationPolicyAdmission(ctx); err != nil {
+		return nil, err
+	}
+	if r.policyContext != nil {
+		if err := store.CheckConversationPolicyAdmission(store.WithConversationPolicyWorkFrom(ctx, r.policyContext)); err != nil {
+			if !errors.Is(err, store.ErrConversationPolicyStale) {
+				return nil, err
+			}
+			r.scanCursor = 0
+		}
+	}
+	r.policyContext = ctx
+	return ctx, nil
 }

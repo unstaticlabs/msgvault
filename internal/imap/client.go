@@ -81,6 +81,18 @@ func WithFolderFilter(include, exclude []string) Option {
 	return func(c *Client) {
 		c.folderFilterInclude = include
 		c.folderFilterExclude = exclude
+		c.savedFolderExclusions = false
+	}
+}
+
+// WithSavedFolderExclusions excludes the account's saved imap_skip_folders.
+// Unlike a --skip-folder override, saved exclusions that skip only Trash or
+// Junk still let the sync reconcile deletions in the folders it scans.
+func WithSavedFolderExclusions(exclude []string) Option {
+	return func(c *Client) {
+		c.folderFilterInclude = nil
+		c.folderFilterExclude = exclude
+		c.savedFolderExclusions = true
 	}
 }
 
@@ -128,8 +140,10 @@ type Client struct {
 	selectedNumMessages         uint32               // EXISTS count from the last SELECT
 	mailboxCache                []string             // cached list of selectable mailboxes
 	messageListCache            []gmailapi.MessageID // full message ID list, built once per session
-	trashMailbox                string               // cached trash mailbox name
-	junkMailbox                 string               // cached junk/spam mailbox name
+	trashMailboxes              map[string]bool      // LIST-advertised \Trash mailboxes, or fallback Trash names
+	trashMailbox                string               // cached primary trash mailbox name
+	junkMailboxes               map[string]bool      // LIST-advertised \Junk mailboxes, or fallback Junk names
+	junkMailbox                 string               // cached primary junk/spam mailbox name
 	allMailFolder               string               // mailbox with \All attribute (empty if not detected)
 	advertisedOutgoingMailboxes map[string]bool      // unambiguous LIST-advertised \Sent or \Drafts placement
 	advertisedSentMailboxes     map[string]bool      // unambiguous LIST-advertised \Sent placement
@@ -147,6 +161,8 @@ type Client struct {
 	since                       time.Time            // IMAP SINCE date filter (zero = no filter)
 	before                      time.Time            // IMAP BEFORE date filter (zero = no filter)
 
+	mailboxAttrs map[string][]imap.MailboxAttr // LIST attributes by selectable mailbox
+
 	relocationCandidateLoader func(context.Context, []string) ([]RelocationCandidate, error)
 	relocationTargets         map[string]gmailapi.MessageRelocationTarget
 
@@ -155,9 +171,18 @@ type Client struct {
 	aliasLoader     func(mailbox string, uids []uint32) (map[string]string, error)
 	aliasLoadWarned bool // one failing load must not warn once per request
 
+	// storedMembershipLoader reads archived flags so a listing on a server
+	// without mod-sequences can refresh flags of messages it already holds.
+	// Nil disables the refresh.
+	storedMembershipLoader func(ctx context.Context, mailbox string, uidValidity uint32, uids []uint32) (map[uint32]StoredMembership, error)
+
 	// folderFilter overrides which mailboxes are included in the sync.
 	// Zero-valued (empty include and exclude) means "all mailboxes".
 	folderFilterInclude, folderFilterExclude []string
+
+	// savedFolderExclusions marks folderFilterExclude as the account's saved
+	// imap_skip_folders list rather than a one-run --skip-folder override.
+	savedFolderExclusions bool
 
 	forceFullEnumeration  bool
 	priorFolderStates     map[string]FolderState // saved states from the last completed sync
@@ -183,7 +208,12 @@ type Client struct {
 	connectRetryInitialInterval time.Duration
 	connectRetryNotify          backoff.Notify
 	commandLimiter              *rate.Limiter
+	commandNow                  func() time.Time
+	commandSleep                func(context.Context, time.Duration) error
 	tlsConfig                   *tls.Config
+	watchHint                   func()
+	idleDoneTimeout             time.Duration
+	idleRenewInterval           time.Duration
 }
 
 // NewClient creates a new IMAP client.
@@ -216,14 +246,6 @@ func (c *Client) LabelsSnapshotComplete() bool {
 	return c.labelMapComplete &&
 		c.config != nil &&
 		!c.labelsSnapshotFilteredLocked()
-}
-
-// LabelsSnapshotFiltered reports whether folder or date filters explicitly
-// constrain the mailbox membership view.
-func (c *Client) LabelsSnapshotFiltered() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.labelsSnapshotFilteredLocked()
 }
 
 func (c *Client) labelsSnapshotFilteredLocked() bool {
@@ -311,6 +333,9 @@ func isRetryableTransportError(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
+	if _, ok := errors.AsType[*retryableConnectError](err); ok {
+		return true
+	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
@@ -322,6 +347,14 @@ func isRetryableTransportError(err error) bool {
 		return errors.Is(err, errno)
 	})
 }
+
+// A greeting failure can hide the socket EOF in the IMAP library's error.
+// Preserve the transport probe's classification across retry exhaustion without
+// changing the error text or discarding its underlying cause.
+type retryableConnectError struct{ err error }
+
+func (e *retryableConnectError) Error() string { return e.err.Error() }
+func (e *retryableConnectError) Unwrap() error { return e.err }
 
 // connect establishes and authenticates the IMAP connection. Caller must hold mu.
 func (c *Client) connect(ctx context.Context) error {
@@ -371,6 +404,30 @@ func (c *Client) connect(ctx context.Context) error {
 		}
 	}
 
+	// go-imap sends UTF-8 mailbox names when IMAP4rev2 is advertised. A
+	// server advertising both revisions still uses rev1 mailbox syntax until
+	// ENABLE IMAP4rev2 (RFC 9051 section 6.1.1), so negotiate it before any
+	// mailbox command. Otherwise LIST succeeds but STATUS/SELECT of non-ASCII
+	// names can fail, preventing a complete incremental baseline.
+	if caps := conn.Caps(); caps.Has(imap.CapIMAP4rev1) && caps.Has(imap.CapIMAP4rev2) {
+		if err := waitAuthenticationContext(ctx, conn, func() error {
+			if err := c.waitCommand(ctx); err != nil {
+				return err
+			}
+			data, err := conn.Enable(imap.CapIMAP4rev2).Wait()
+			if err != nil {
+				return fmt.Errorf("ENABLE IMAP4rev2: %w", err)
+			}
+			if data == nil || !data.Caps.Has(imap.CapIMAP4rev2) {
+				return errors.New("server did not enable IMAP4rev2")
+			}
+			return nil
+		}); err != nil {
+			_ = conn.Close()
+			return fmt.Errorf("enable IMAP4rev2 mailbox encoding: %w", err)
+		}
+	}
+
 	c.conn = conn
 	c.selectedMailbox = ""
 	c.selectedUIDValidity = 0
@@ -390,6 +447,9 @@ func (c *Client) connectTransport(ctx context.Context) (*imapclient.Client, erro
 		conn, retry, err := c.connectTransportOnce(ctx)
 		if err != nil && (!retry || ctx.Err() != nil) {
 			return conn, backoff.Permanent(err)
+		}
+		if err != nil && retry {
+			err = &retryableConnectError{err: err}
 		}
 		return conn, err
 	}, backoff.WithBackOff(policy), backoff.WithMaxTries(4), backoff.WithMaxElapsedTime(0),
@@ -419,11 +479,30 @@ func (c *Client) connectTransportOnce(ctx context.Context) (*imapclient.Client, 
 	addr := c.config.Addr()
 	c.logger.Debug("connecting to IMAP server", "addr", addr, "tls", c.config.TLS, "starttls", c.config.STARTTLS)
 
-	imapOpts := &imapclient.Options{
-		UnilateralDataHandler: &imapclient.UnilateralDataHandler{
-			Vanished: c.captureQresyncVanished,
-		},
+	handler := &imapclient.UnilateralDataHandler{Vanished: c.captureQresyncVanished}
+	if c.watchHint != nil {
+		// Capture the callback, not the mutable client field: decoder handlers
+		// run until the dedicated transport has been closed and joined.
+		hint := c.watchHint
+		handler.Mailbox = func(*imapclient.UnilateralDataMailbox) { hint() }
+		handler.Expunge = func(uint32) { hint() }
+		handler.Fetch = func(msg *imapclient.FetchMessageData) {
+			hint()
+			// The IMAP decoder hands FETCH to this callback. Consume without
+			// retaining literals so it can keep decoding IDLE updates/DONE.
+			for {
+				// Next drains any unread literal before advancing to the next item.
+				if item := msg.Next(); item == nil {
+					break
+				}
+			}
+		}
+		handler.Vanished = func(uids imap.UIDSet, earlier bool) {
+			c.captureQresyncVanished(uids, earlier)
+			hint()
+		}
 	}
+	imapOpts := &imapclient.Options{UnilateralDataHandler: handler}
 	rawConn, err := (&net.Dialer{Timeout: 30 * time.Second}).DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, isRetryableTransportError(err), fmt.Errorf("dial IMAP %s: %w", addr, err)
@@ -627,11 +706,16 @@ func (c *Client) selectMailbox(ctx context.Context, mailbox string) error {
 // server advertises support. Sending extended LIST options to legacy servers
 // can make otherwise valid mailbox enumeration fail.
 func (c *Client) listOptionsLocked() *imap.ListOptions {
-	if !c.conn.Caps().Has(imap.CapSpecialUse) {
+	if !c.connCaps().Has(imap.CapSpecialUse) {
 		return nil
 	}
 	return &imap.ListOptions{ReturnSpecialUse: true}
 }
+
+var (
+	commonJunkMailboxes  = []string{"Spam", "[Gmail]/Spam", "Junk", "Junk Email", "Junk E-mail"}
+	commonTrashMailboxes = []string{Trash, "[Gmail]/Trash", "Deleted Items", "Deleted Messages"}
+)
 
 // listMailboxesLocked returns all selectable mailboxes, caching the result.
 // Also detects special-use attributes (\Trash, \All) for later use.
@@ -647,11 +731,13 @@ func (c *Client) listMailboxesLocked(ctx context.Context) ([]string, error) {
 	}
 
 	var names []string
+	c.mailboxAttrs = make(map[string][]imap.MailboxAttr, len(items))
 	for _, item := range items {
 		if hasAttr(item.Attrs, imap.MailboxAttrNoSelect) {
 			continue
 		}
 		names = append(names, item.Mailbox)
+		c.mailboxAttrs[item.Mailbox] = item.Attrs
 		// Received-mail roles deny outgoing trust regardless of how the
 		// mailbox is advertised or configured. RFC 6154 roles describe
 		// intended use, not authorship proof, so this records every LIST
@@ -696,49 +782,64 @@ func (c *Client) listMailboxesLocked(ctx context.Context) ([]string, error) {
 				}
 			}
 		}
-		if c.trashMailbox == "" && hasAttr(item.Attrs, imap.MailboxAttrTrash) {
-			c.trashMailbox = item.Mailbox
+		if hasAttr(item.Attrs, imap.MailboxAttrTrash) {
+			if c.trashMailboxes == nil {
+				c.trashMailboxes = make(map[string]bool)
+			}
+			c.trashMailboxes[item.Mailbox] = true
+			if c.trashMailbox == "" {
+				c.trashMailbox = item.Mailbox
+			}
 		}
 		if c.allMailFolder == "" && hasAttr(item.Attrs, imap.MailboxAttrAll) {
 			c.allMailFolder = item.Mailbox
 		}
-		if c.junkMailbox == "" && hasAttr(item.Attrs, imap.MailboxAttrJunk) {
-			c.junkMailbox = item.Mailbox
+		if hasAttr(item.Attrs, imap.MailboxAttrJunk) {
+			if c.junkMailboxes == nil {
+				c.junkMailboxes = make(map[string]bool)
+			}
+			c.junkMailboxes[item.Mailbox] = true
+			if c.junkMailbox == "" {
+				c.junkMailbox = item.Mailbox
+			}
 		}
 		if c.archiveMailbox == "" && hasAttr(item.Attrs, imap.MailboxAttrArchive) {
 			c.archiveMailbox = item.Mailbox
 		}
 	}
 
-	// Fallback: look for common junk/spam folder names
-	if c.junkMailbox == "" {
-		for _, candidate := range []string{
-			"Spam", "[Gmail]/Spam",
-			"Junk", "Junk Email", "Junk E-mail",
-		} {
+	// Fallback: look for common junk/spam folder names when no mailbox
+	// advertises \Junk, skipping folders with non-discard special-use roles.
+	if len(c.junkMailboxes) == 0 {
+		for _, candidate := range commonJunkMailboxes {
 			for _, mb := range names {
-				if strings.EqualFold(mb, candidate) {
-					c.junkMailbox = mb
-					break
+				if strings.EqualFold(mb, candidate) && !hasNonDiscardRole(c.mailboxAttrs[mb]) {
+					if c.junkMailboxes == nil {
+						c.junkMailboxes = make(map[string]bool)
+					}
+					c.junkMailboxes[mb] = true
+					if c.junkMailbox == "" {
+						c.junkMailbox = mb
+					}
 				}
-			}
-			if c.junkMailbox != "" {
-				break
 			}
 		}
 	}
 
-	// Fallback: look for common trash folder names
-	if c.trashMailbox == "" {
-		for _, candidate := range []string{Trash, "[Gmail]/Trash", "Deleted Items", "Deleted Messages"} {
+	// Fallback: look for common trash folder names when no mailbox
+	// advertises \Trash, skipping folders with non-discard special-use roles.
+	if len(c.trashMailboxes) == 0 {
+		for _, candidate := range commonTrashMailboxes {
 			for _, mb := range names {
-				if strings.EqualFold(mb, candidate) {
-					c.trashMailbox = mb
-					break
+				if strings.EqualFold(mb, candidate) && !hasNonDiscardRole(c.mailboxAttrs[mb]) {
+					if c.trashMailboxes == nil {
+						c.trashMailboxes = make(map[string]bool)
+					}
+					c.trashMailboxes[mb] = true
+					if c.trashMailbox == "" {
+						c.trashMailbox = mb
+					}
 				}
-			}
-			if c.trashMailbox != "" {
-				break
 			}
 		}
 	}
@@ -831,8 +932,11 @@ func (c *Client) isGmailAllMailLayoutLocked() bool {
 // QRESYNC connection.
 func (c *Client) clearMailboxDiscoveryLocked() {
 	c.mailboxCache = nil
+	c.mailboxAttrs = nil
 	c.trashMailbox = ""
+	c.trashMailboxes = nil
 	c.junkMailbox = ""
+	c.junkMailboxes = nil
 	c.allMailFolder = ""
 	c.archiveMailbox = ""
 	c.advertisedOutgoingMailboxes = nil
@@ -1344,13 +1448,12 @@ func (c *Client) buildMessageListCache(ctx context.Context) error {
 				// Gmail's All Mail contains every message except Trash
 				// and Spam. Enumerate those alongside All Mail to catch
 				// messages only in those folders, but only when each
-				// canonical mailbox remains in the effective folder filter.
+				// mailbox remains in the effective folder filter.
 				listMailboxes = []string{c.allMailFolder}
-				if slices.Contains(allMailboxes, c.trashMailbox) {
-					listMailboxes = append(listMailboxes, c.trashMailbox)
-				}
-				if slices.Contains(allMailboxes, c.junkMailbox) {
-					listMailboxes = append(listMailboxes, c.junkMailbox)
+				for _, mailbox := range allMailboxes {
+					if mailbox != c.allMailFolder && (c.trashMailboxes[mailbox] || c.junkMailboxes[mailbox]) {
+						listMailboxes = append(listMailboxes, mailbox)
+					}
 				}
 			}
 		}
@@ -1428,10 +1531,11 @@ func (c *Client) buildMessageListCache(ctx context.Context) error {
 			return c.finalizeMessageListLocked(ctx, allMailboxes, qresyncMessages)
 		}
 	}
-	if trackFolders && !c.labelsSnapshotFilteredLocked() {
-		// A clean full scan publishes the complete current topology. Keep a
-		// non-nil empty slice so zero current mailboxes still reaches the
-		// authoritative store apply and retires the prior topology.
+	scopedSnapshot := c.scannedMailboxSnapshotLocked()
+	authoritativeSnapshot := trackFolders && (!c.labelsSnapshotFilteredLocked() || scopedSnapshot)
+	if authoritativeSnapshot {
+		// Publish every selected mailbox, including a non-nil empty set.
+		// Scoped applies preserve every mailbox outside this set.
 		c.observedMailboxDeltas = make([]MailboxDelta, 0, len(allMailboxes))
 	}
 
@@ -1450,7 +1554,7 @@ func (c *Client) buildMessageListCache(ctx context.Context) error {
 		len(c.config.Folders) == 0 &&
 		len(c.folderFilterInclude) == 0 &&
 		len(c.folderFilterExclude) == 0
-	buildMembershipMap := c.allMailFolder != "" || fullScanWithoutAll
+	buildMembershipMap := c.allMailFolder != "" || fullScanWithoutAll || scopedSnapshot
 
 	// Resolve every mailbox's enumeration plan up front so the label map and
 	// the listing below agree. Only the no-\All path takes shortcuts; with an
@@ -1521,6 +1625,9 @@ func (c *Client) buildMessageListCache(ctx context.Context) error {
 							Incremental: true,
 						})
 						unchangedFolders++
+						// Flag changes move neither UIDNEXT nor the message
+						// count, so "unchanged" here says nothing about flags.
+						c.refreshKnownFlagsLocked(ctx, mailbox, status, scan)
 						return true
 					}
 				}
@@ -1587,6 +1694,9 @@ func (c *Client) buildMessageListCache(ctx context.Context) error {
 				VanishedUIDs: append([]imap.UID(nil), scan.vanished...),
 				Reset:        reset,
 			})
+			if planned && !reset {
+				c.refreshKnownFlagsLocked(ctx, mailbox, trackState, scan)
+			}
 		}
 		c.logger.Debug("listed mailbox", "mailbox", mailbox, "count", len(uids))
 		return true
@@ -1614,7 +1724,6 @@ func (c *Client) buildMessageListCache(ctx context.Context) error {
 		}
 	}
 	statusesComplete := folderStatusesCoverMailboxes(allMailboxes, folderStatuses)
-	authoritativeSnapshot := trackFolders && !c.labelsSnapshotFilteredLocked()
 	if authoritativeSnapshot && (!statusesComplete || !labelMapComplete || !enumerationComplete) {
 		labelMapComplete = false
 		c.observedFolderStates = nil

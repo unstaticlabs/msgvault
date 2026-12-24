@@ -73,6 +73,9 @@ func TestSourceSetupFailuresAreRecorded(t *testing.T) {
 		{"twilio", "work", "account_sid", func(ctx context.Context, st *store.Store) error {
 			return runConfiguredTwilioSync(ctx, st, config.TwilioSource{Identifier: "work"})
 		}},
+		{"bland", "work", "has no API key", func(ctx context.Context, st *store.Store) error {
+			return runConfiguredBlandSync(ctx, st, config.BlandSource{Identifier: "work"})
+		}},
 		{"plaud", "work", "owner differs", func(ctx context.Context, st *store.Store) error {
 			return runConfiguredPlaudSync(ctx, st, config.PlaudSource{Identifier: "work", AccountEmail: "changed@example.com"})
 		}},
@@ -96,7 +99,7 @@ func TestSourceSetupFailuresAreRecorded(t *testing.T) {
 			_, err := st.Store.GetOrCreateSource(tt.sourceType, tt.identifier)
 			require.NoError(err)
 			if tt.sourceType == "plaud" {
-				_, err = registerPlaudAccount(st.Store, tt.identifier, "owner@example.com", "owner@example.com")
+				_, err = registerPlaudAccount(t.Context(), st.Store, tt.identifier, "owner@example.com", "owner@example.com")
 				require.NoError(err)
 			}
 			require.ErrorContains(tt.run(ctx, st.Store), tt.wantError)

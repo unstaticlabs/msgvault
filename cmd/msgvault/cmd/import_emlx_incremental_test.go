@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/testutil/email"
 )
@@ -41,7 +42,8 @@ func TestImportEmlxCacheFailurePreservesSuccessfulImport(t *testing.T) {
 			requirements.NoError(err)
 			t.Cleanup(func() { requirements.NoError(st.Close()) })
 			var count int
-			requirements.NoError(st.DB().QueryRow(
+			requirements.NoError(st.DB().QueryRowContext(
+				t.Context(),
 				`SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'cachepersistedneedle'`).Scan(&count))
 			assertions.Equal(1, count, "cache failure must leave the imported message searchable")
 		})
@@ -85,7 +87,8 @@ func TestImportEmlxCommandFullReconcileRepairsSearch(t *testing.T) {
 				r.NoError(err)
 				defer func() { r.NoError(st.Close()) }()
 				var n int
-				r.NoError(st.DB().QueryRow(
+				r.NoError(st.DB().QueryRowContext(
+					t.Context(),
 					`SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'reconcilecommandneedle'`).Scan(&n))
 				return n
 			}
@@ -95,7 +98,7 @@ func TestImportEmlxCommandFullReconcileRepairsSearch(t *testing.T) {
 			r.Equal(1, indexed())
 			st, err := store.Open(filepath.Join(home, "msgvault.db"))
 			r.NoError(err)
-			_, err = st.DB().Exec(`DELETE FROM messages_fts`)
+			_, err = st.DB().ExecContext(t.Context(), `DELETE FROM messages_fts`)
 			r.NoError(err)
 			r.NoError(st.Close())
 
@@ -107,4 +110,28 @@ func TestImportEmlxCommandFullReconcileRepairsSearch(t *testing.T) {
 			a.Equal(1, indexed(), "--full-reconcile repairs the search entry")
 		})
 	}
+}
+
+func TestImportEmlxNoBuildCacheSkipsCacheRefresh(t *testing.T) {
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	account := filepath.Join(home, "Mail", "V10", "11111111-2222-3333-4444-555555555555")
+	raw := email.NewMessage().From("sender@example.test").To("owner@example.test").
+		Header("Message-ID", "<no-cache-emlx@example.test>").Body("skipcacheemlx").Bytes()
+	emlxBudgetWriteFile(t, filepath.Join(account, "Inbox.mbox"), "1.emlx", raw)
+
+	run := emlxBudgetCommand(t, home)
+	_, err = run(account, "--identifier", "owner@example.test", "--no-build-cache")
+	require.NoError(t, err)
+
+	readiness, err := query.InspectCacheReadiness(filepath.Join(home, "analytics"))
+	require.NoError(t, err)
+	assert.Equal(t, query.CacheAbsent, readiness, "--no-build-cache must skip creating the analytics cache")
+
+	st, err := store.Open(filepath.Join(home, "msgvault.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	var count int
+	require.NoError(t, st.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM messages`).Scan(&count))
+	assert.Equal(t, 1, count)
 }

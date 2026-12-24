@@ -99,6 +99,88 @@ func TestPullBudgetChargesPartialBodiesOnResponseLimit(t *testing.T) {
 	assert.Equal(2, requests)
 }
 
+func TestAddressBookMultigetReturnsResponseLimit(t *testing.T) {
+	assertions, requirements := assert.New(t), require.New(t)
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		assertions.Equal("REPORT", r.Method)
+		w.WriteHeader(http.StatusMultiStatus)
+		_, _ = io.WriteString(w, strings.Repeat("x", 2048))
+	}))
+	t.Cleanup(server.Close)
+	collection := mustParseURL(t, server.URL+"/contacts/")
+	client, err := NewClient(ClientOptions{CredentialOrigin: collection, ResponseBytes: 1024})
+	requirements.NoError(err)
+	client.allowPrivateOrigin = true
+	remote := &davRemote{client: client}
+	_, _, err = remote.fetchMembers(t.Context(), davCollection{SupportsMultiget: true}, collection,
+		[]string{server.URL + "/contacts/a.vcf", server.URL + "/contacts/b.vcf"}, &Budget{remaining: 1 << 20})
+	requirements.ErrorIs(err, ErrResponseLimit)
+	assertions.Equal(1, requests)
+}
+
+func TestCalendarMultigetSplitsOversizedResponses(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		members       int
+		resourceBytes int
+		responseBytes int64
+		budgetBytes   int64
+		wantBatches   []int
+		wantErr       error
+	}{
+		{"split", 17, 4 << 10, 64 << 10, 1 << 20, []int{17, 8, 9}, nil},
+		{"recursive split", 4, 700, 1024, 1 << 20, []int{4, 2, 1, 1, 2, 1, 1}, nil},
+		{"single resource", 1, 2048, 1024, 1 << 20, []int{1}, ErrResponseLimit},
+		{"shared budget", 2, 700, 1024, 1500, []int{2, 1}, ErrOperationLimit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertions, requirements := assert.New(t), require.New(t)
+			raw := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:example@example.org\r\nDTSTART:20270314T130000Z\r\nDESCRIPTION:" + strings.Repeat("x", tc.resourceBytes-160) + "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+			var batches []int
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request struct {
+					Hrefs []string `xml:"href"`
+				}
+				if !assertions.NoError(xml.NewDecoder(r.Body).Decode(&request)) {
+					return
+				}
+				batches = append(batches, len(request.Hrefs))
+				var body strings.Builder
+				for _, href := range request.Hrefs {
+					body.WriteString(testutil.DAVPropResponse(href, `<D:getetag>"v1"</D:getetag><C:calendar-data><![CDATA[`+raw+`]]></C:calendar-data>`))
+				}
+				w.WriteHeader(http.StatusMultiStatus)
+				_, _ = io.WriteString(w, testutil.DAVMultiStatus(body.String(), "urn:ietf:params:xml:ns:caldav"))
+			}))
+			t.Cleanup(server.Close)
+			collection := mustParseURL(t, server.URL+"/calendar/")
+			client, err := NewClient(ClientOptions{CredentialOrigin: collection, ResponseBytes: tc.responseBytes})
+			requirements.NoError(err)
+			client.allowPrivateOrigin = true
+			remote := &davRemote{client: client, calendar: true}
+			hrefs := make([]string, tc.members)
+			for i := range hrefs {
+				hrefs[i] = fmt.Sprintf("%s%d.ics", collection, i)
+			}
+			members, missing, err := remote.fetchMembers(t.Context(), davCollection{SupportsMultiget: true}, collection, hrefs, &Budget{remaining: tc.budgetBytes})
+			if tc.wantErr != nil {
+				requirements.ErrorIs(err, tc.wantErr)
+			} else {
+				requirements.NoError(err)
+				assertions.Empty(missing)
+				requirements.Len(members, tc.members)
+				for i, member := range members {
+					assertions.Equal(hrefs[i], member.Href)
+					assertions.Equal(raw, string(member.Body))
+				}
+			}
+			assertions.Equal(tc.wantBatches, batches)
+		})
+	}
+}
+
 func TestPullBudgetChargesRedirectResponseBodies(t *testing.T) {
 	t.Parallel()
 	assert := assert.New(t)
@@ -203,7 +285,7 @@ func TestSyncContinuesAfterOneBookFailsAndReconcilesPublications(t *testing.T) {
 	require.Len(books, 2)
 	require.NoError(st.SetCardDAVBookRolesContext(t.Context(), books[1].ID, store.CardDAVBookRoles{
 		IsWriteTarget: true, IsSubscribed: true,
-	}))
+	}, nil))
 	var personID int64
 	require.NoError(st.DB().QueryRow(`INSERT INTO persons (vcard_uid) VALUES ('local-only') RETURNING id`).Scan(&personID))
 	_, err = st.DB().Exec(st.Rebind(`INSERT INTO carddav_publications (person_id, desired) VALUES (?, FALSE)`), personID)
@@ -304,21 +386,21 @@ func syncRequestToken(body string) string {
 }
 
 func syncResponse(events, token string) string {
-	return `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">` + events + `<D:sync-token>` + token + `</D:sync-token></D:multistatus>`
+	return testutil.DAVMultiStatus(events+`<D:sync-token>`+token+`</D:sync-token>`, cardDAVNamespace)
 }
 
 func changedResponse(href, etag string) string {
-	return `<D:response><D:href>` + href + `</D:href><D:propstat><D:prop><D:getetag>` + etag + `</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`
+	return testutil.DAVPropResponse(href, `<D:getetag>`+etag+`</D:getetag>`)
 }
 
 func cardResponse(href, etag, uid string) string {
-	return `<D:response><D:href>` + href + `</D:href><D:propstat><D:prop><D:getetag>` + etag + `</D:getetag><C:address-data>BEGIN:VCARD&#13;
+	return testutil.DAVPropResponse(href, `<D:getetag>`+etag+`</D:getetag><C:address-data>BEGIN:VCARD&#13;
 VERSION:4.0&#13;
-UID:` + uid + `&#13;
-FN:` + uid + `&#13;
-EMAIL:` + uid + `@example.test&#13;
+UID:`+uid+`&#13;
+FN:`+uid+`&#13;
+EMAIL:`+uid+`@example.test&#13;
 END:VCARD&#13;
-</C:address-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`
+</C:address-data>`)
 }
 
 func writeDAVXML(t *testing.T, w http.ResponseWriter, body string) {
@@ -350,7 +432,7 @@ func TestSyncRecordsOneSucceededManualRunWithExactCounters(t *testing.T) {
 
 	result, err := service.Sync(t.Context(), SyncOptions{Full: true})
 	require.NoError(err)
-	assert.Equal(SyncResult{Books: 1, Created: 1}, result)
+	assert.Equal(SyncResult{Books: 1, Created: 1, BindingConflicts: new(0)}, result)
 
 	runs, err := st.ListCardDAVSyncRunsContext(t.Context(), 10, nil, store.AllCardDAVAccounts)
 	require.NoError(err)
@@ -395,17 +477,22 @@ func TestSyncCancellationFinishesRunWithUncancelledCleanupContext(t *testing.T) 
 	t.Cleanup(server.Close)
 	service, st, _ := newPullService(t, server, true)
 	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
+	type outcome struct {
+		result SyncResult
+		err    error
+	}
+	done := make(chan outcome, 1)
 	go func() {
-		_, err := service.Sync(ctx, SyncOptions{})
-		done <- err
+		result, err := service.Sync(ctx, SyncOptions{})
+		done <- outcome{result, err}
 	}()
 	<-requestStarted
 	cancel()
 
-	err := <-done
+	completed := <-done
 	close(releaseRequest)
-	require.ErrorIs(err, context.Canceled)
+	require.ErrorIs(completed.err, context.Canceled)
+	assert.Nil(completed.result.BindingConflicts)
 	runs, err := st.ListCardDAVSyncRunsContext(t.Context(), 10, nil, store.AllCardDAVAccounts)
 	require.NoError(err)
 	require.Len(runs, 1)
@@ -445,7 +532,7 @@ func TestSyncTotalFailureRecordsSafeFailedTerminalState(t *testing.T) {
 
 	result, err := service.Sync(t.Context(), SyncOptions{})
 	require.Error(err)
-	assert.Equal(SyncResult{}, result)
+	assert.Equal(SyncResult{BindingConflicts: new(0)}, result)
 	assert.Equal("CardDAV server request failed.", err.Error())
 	runs, listErr := st.ListCardDAVSyncRunsContext(t.Context(), 10, nil, store.AllCardDAVAccounts)
 	require.NoError(listErr)
@@ -506,7 +593,7 @@ func TestSyncJoinsExecutionAndFinishFailuresWithoutReplay(t *testing.T) {
 
 	result, err := service.Sync(t.Context(), SyncOptions{})
 	require.Error(err)
-	assert.Equal(SyncResult{}, result)
+	assert.Equal(SyncResult{BindingConflicts: new(0)}, result)
 	var statusErr *StatusError
 	require.ErrorAs(err, &statusErr, "execution error must remain inspectable")
 	require.ErrorContains(err, "injected finish failure")
@@ -539,6 +626,176 @@ func TestSyncEmptyTokenReturnsMembersAndAdvancesToken(t *testing.T) {
 	resource, err := st.GetCardDAVResourceContext(t.Context(), book.ID, server.URL+"/books/personal/alice.vcf")
 	require.NoError(err)
 	assert.Equal(`"one"`, resource.RemoteETag)
+}
+
+func TestSyncSkipsGroupCards(t *testing.T) {
+	t.Parallel()
+	const (
+		apple    = "/books/personal/team.vcf"
+		standard = "/books/personal/family.vcf"
+		legacy   = "/books/personal/legacy.vcf"
+		person   = "/books/personal/alice.vcf"
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "REPORT", r.Method)
+		body := readRequestBody(t, r)
+		if strings.Contains(body, "sync-collection") {
+			events := changedResponse(apple, `"1"`) + changedResponse(standard, `"2"`) + changedResponse(legacy, `"4"`)
+			if syncRequestToken(body) == "" {
+				events += changedResponse(person, `"3"`)
+				writeDAVXML(t, w, syncResponse(events, "initial"))
+				return
+			}
+			assert.Equal(t, "initial", syncRequestToken(body))
+			writeDAVXML(t, w, syncResponse(events, "incremental"))
+			return
+		}
+		cards := cardResponseRaw(apple, `"1"`, "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:team\r\nFN:Team\r\n"+
+			"X-ADDRESSBOOKSERVER-KIND:group\r\nX-ADDRESSBOOKSERVER-MEMBER:urn:uuid:alice\r\nEND:VCARD\r\n") +
+			cardResponseRaw(standard, `"2"`, "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:family\r\nFN:Family\r\n"+
+				"kind:GrOuP\r\nMEMBER:urn:uuid:alice\r\nEMAIL:alice@example.test\r\nEND:VCARD\r\n") +
+			cardResponseRaw(legacy, `"4"`, "BEGIN:VCARD\r\nVERSION:2.1\r\nUID:legacy\r\nFN:Legacy\r\n"+
+				"X-ADDRESSBOOKSERVER-KIND;ENCODING=QUOTED-PRINTABLE:=67roup\r\nEND:VCARD\r\n")
+		if strings.Contains(body, person) {
+			cards += cardResponseRaw(person, `"3"`, "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:alice\r\nFN:Alice\r\n"+
+				"KIND:individual\r\nEMAIL:alice@example.test\r\nEND:VCARD\r\n")
+		}
+		writeDAVXML(t, w, syncResponse(cards, ""))
+	}))
+	t.Cleanup(server.Close)
+	service, st, book := newPullService(t, server, true)
+	result, err := service.Sync(t.Context(), SyncOptions{Full: true})
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.Created)
+	books, err := st.ListCardDAVAddressBooksContext(t.Context(), book.AccountID)
+	require.NoError(t, err)
+	require.Len(t, books, 1)
+	account, err := st.GetCardDAVAccountByIDContext(t.Context(), book.AccountID)
+	require.NoError(t, err)
+	seed := integrationRemoteResource(server.URL+apple, "team", `"old"`)
+	_, err = st.ApplyCardDAVSyncPlanContext(t.Context(), store.CardDAVSyncPlan{
+		AddressBookID: book.ID, ConnectionGeneration: account.ConnectionGeneration,
+		SyncRevision: books[0].SyncRevision, NextSyncToken: "initial", Upserts: []store.CardDAVRemoteResource{seed},
+	})
+	require.NoError(t, err)
+	_, err = st.GetCardDAVResourceContext(t.Context(), book.ID, seed.Href)
+	require.NoError(t, err)
+	result, err = service.Sync(t.Context(), SyncOptions{})
+	require.NoError(t, err)
+	assert.Zero(t, result.Created+result.Updated)
+	books, err = st.ListCardDAVAddressBooksContext(t.Context(), book.AccountID)
+	require.NoError(t, err)
+	require.Len(t, books, 1)
+	assert.Equal(t, "incremental", books[0].SyncToken)
+	for _, href := range []string{apple, standard, legacy} {
+		_, err := st.GetCardDAVResourceContext(t.Context(), book.ID, server.URL+href)
+		require.ErrorIs(t, err, store.ErrCardDAVResourceNotFound)
+	}
+	contact, err := st.GetCardDAVResourceContext(t.Context(), book.ID, server.URL+person)
+	require.NoError(t, err)
+	assert.NotNil(t, contact.PersonID)
+}
+
+func TestPublishDoesNotAdoptGroupAtCreateHref(t *testing.T) {
+	t.Parallel()
+	const group = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:person\r\nFN:Family\r\nKIND:group\r\nEND:VCARD\r\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPut:
+			assert.Equal(t, "*", r.Header.Get("If-None-Match"))
+			assert.Empty(t, r.Header.Get("If-Match"))
+			w.WriteHeader(http.StatusPreconditionFailed)
+		case http.MethodGet:
+			w.Header().Set("ETag", `"group"`)
+			_, _ = io.WriteString(w, group)
+		default:
+			assert.Fail(t, "unexpected method", "%s", r.Method)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	t.Cleanup(server.Close)
+	service, st, book := newPullService(t, server, false)
+	var personID int64
+	err := st.DB().QueryRowContext(t.Context(), st.Rebind(`INSERT INTO persons (vcard_uid, display_name)
+		VALUES (?, ?) RETURNING id`), "person", "Alice Example").Scan(&personID)
+	require.NoError(t, err)
+	require.ErrorIs(t, service.PublishPerson(t.Context(), personID), ErrGroupCard)
+	_, err = st.GetCardDAVResourceContext(t.Context(), book.ID, book.CanonicalURL+"person.vcf")
+	require.ErrorIs(t, err, store.ErrCardDAVResourceNotFound)
+	_, err = st.GetCardDAVPublicationContext(t.Context(), personID)
+	require.ErrorIs(t, err, store.ErrCardDAVPublicationNotFound)
+	require.NoError(t, service.UnpublishPerson(t.Context(), personID))
+}
+
+func TestSyncRecoversPendingGroupBeforeImport(t *testing.T) {
+	for _, rollbackFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rollbackFails=%t", rollbackFails), func(t *testing.T) {
+			const group = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:person\r\nFN:Family\r\nKIND:group\r\nEND:VCARD\r\n"
+			const contact = "/books/personal/bob.vcf"
+			ready := false
+			puts, reports := 0, 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodPut:
+					puts++
+					w.WriteHeader(http.StatusPreconditionFailed)
+				case http.MethodGet:
+					if !ready {
+						w.WriteHeader(http.StatusGatewayTimeout)
+						return
+					}
+					w.Header().Set("ETag", `"group"`)
+					_, _ = io.WriteString(w, group)
+				case "REPORT":
+					reports++
+					body := readRequestBody(t, r)
+					if strings.Contains(body, "sync-collection") {
+						writeDAVXML(t, w, syncResponse(changedResponse(contact, `"contact"`), "token"))
+					} else {
+						writeDAVXML(t, w, syncResponse(cardResponse(contact, `"contact"`, "bob"), ""))
+					}
+				default:
+					assert.Fail(t, "unexpected method", "%s", r.Method)
+				}
+			}))
+			t.Cleanup(server.Close)
+			service, st, book := newPullService(t, server, true)
+			var personID int64
+			err := st.DB().QueryRowContext(t.Context(), st.Rebind(`INSERT INTO persons (vcard_uid, display_name) VALUES (?, ?) RETURNING id`), "person", "Alice").Scan(&personID)
+			require.NoError(t, err)
+			require.Error(t, service.PublishPerson(t.Context(), personID))
+			pending, err := st.GetCardDAVPublicationContext(t.Context(), personID)
+			require.NoError(t, err)
+			require.Equal(t, store.CardDAVMutationCreate, pending.PendingOperation)
+			if rollbackFails {
+				query := `CREATE TRIGGER reject_group_rollback BEFORE DELETE ON carddav_publications BEGIN SELECT RAISE(FAIL, 'rollback rejected'); END`
+				if st.IsPostgreSQL() {
+					_, err = st.DB().ExecContext(t.Context(), `CREATE FUNCTION reject_group_rollback() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'rollback rejected'; END $$`)
+					require.NoError(t, err)
+					query = `CREATE TRIGGER reject_group_rollback BEFORE DELETE ON carddav_publications FOR EACH ROW EXECUTE FUNCTION reject_group_rollback()`
+				}
+				_, err = st.DB().ExecContext(t.Context(), query)
+				require.NoError(t, err)
+			}
+			ready = true
+			result, err := service.Sync(t.Context(), SyncOptions{})
+			if rollbackFails {
+				var syncErr *cardDAVSyncError
+				require.ErrorAs(t, err, &syncErr)
+				require.ErrorContains(t, syncErr.Unwrap(), "rollback rejected")
+				assert.Zero(t, reports)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, 1, result.Created)
+				resource, err := st.GetCardDAVResourceContext(t.Context(), book.ID, server.URL+contact)
+				require.NoError(t, err)
+				assert.NotNil(t, resource.PersonID)
+				_, err = st.GetCardDAVPublicationContext(t.Context(), personID)
+				require.ErrorIs(t, err, store.ErrCardDAVPublicationNotFound)
+			}
+			assert.Equal(t, 1, puts)
+		})
+	}
 }
 
 func TestSyncMultigetUsesBatchesOfOneHundred(t *testing.T) {
@@ -960,6 +1217,18 @@ func TestParseRemoteResourceDecodesTextContactValues(t *testing.T) {
 	assert.Equal([]string{"+1,202"}, resource.Phones)
 }
 
+func TestParseRemoteResourceDecodesLegacyTransferEncoding(t *testing.T) {
+	t.Parallel()
+	body := []byte("BEGIN:VCARD\r\nVERSION:2.1\r\nUID:legacy\r\nFN:Legacy\r\n" +
+		"EMAIL;ENCODING=QUOTED-PRINTABLE:alex=40example.test\r\n" +
+		"TEL;ENCODING=QUOTED-PRINTABLE:+1=20202=20555=200100\r\nEND:VCARD\r\n")
+
+	resource, err := parseRemoteResource("https://contacts.example/legacy.vcf", `"one"`, body)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"alex@example.test"}, resource.Emails)
+	assert.Equal(t, []string{"+1 202 555 0100"}, resource.Phones)
+}
+
 // googleLikeState drives a fake with Google's observed CardDAV behavior:
 // sync-collection rejects an empty token with a JSON 400, addressbook-query
 // answers with an empty multistatus even when the book has members, and
@@ -978,7 +1247,7 @@ type googleLikeState struct {
 }
 
 func multiStatusBody(responses string) string {
-	return `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">` + responses + `</D:multistatus>`
+	return testutil.DAVMultiStatus(responses, cardDAVNamespace)
 }
 
 // untaggedResponse is a member whose getetag is absent and whose resourcetype
@@ -1072,7 +1341,7 @@ func TestInitialSyncFallsBackToEnumeratedSnapshotWhenEmptyTokenIsRejected(t *tes
 
 	result, err := service.Sync(t.Context(), SyncOptions{})
 	require.NoError(err)
-	assert.Equal(SyncResult{Books: 1, Created: 2}, result)
+	assert.Equal(SyncResult{Books: 1, Created: 2, BindingConflicts: new(0)}, result)
 	assert.Equal([]string{
 		"REPORT sync-collection ",
 		"PROPFIND 0",
@@ -1096,7 +1365,7 @@ func TestInitialSyncFallsBackToEnumeratedSnapshotWhenEmptyTokenIsRejected(t *tes
 	state.mu.Unlock()
 	result, err = service.Sync(t.Context(), SyncOptions{})
 	require.NoError(err)
-	assert.Equal(SyncResult{Books: 1, Updated: 1}, result)
+	assert.Equal(SyncResult{Books: 1, Updated: 1, BindingConflicts: new(0)}, result)
 	assert.Equal([]string{
 		"REPORT sync-collection token-1",
 		"REPORT addressbook-multiget /books/personal/alice.vcf",
@@ -1118,7 +1387,7 @@ func TestGoogleInitialSyncSkipsEmptyTokenSyncCollection(t *testing.T) {
 
 	result, err := service.Sync(t.Context(), SyncOptions{Full: true})
 	require.NoError(err)
-	assert.Equal(SyncResult{Books: 1, Created: 2}, result)
+	assert.Equal(SyncResult{Books: 1, Created: 2, BindingConflicts: new(0)}, result)
 	assert.Equal([]string{
 		"PROPFIND 0",
 		"PROPFIND 1",
@@ -1138,7 +1407,7 @@ func TestGoogleInitialSyncSkipsEmptyTokenSyncCollection(t *testing.T) {
 	state.mu.Unlock()
 	result, err = service.Sync(t.Context(), SyncOptions{})
 	require.NoError(err)
-	assert.Equal(SyncResult{Books: 1}, result)
+	assert.Equal(SyncResult{Books: 1, BindingConflicts: new(0)}, result)
 	assert.Equal([]string{"REPORT sync-collection token-1"}, state.requests)
 }
 
@@ -1165,7 +1434,7 @@ func TestGoogleInvalidTokenReconcileUsesEnumeratedSnapshot(t *testing.T) {
 
 	result, err := service.Sync(t.Context(), SyncOptions{})
 	require.NoError(err)
-	assert.Equal(SyncResult{Books: 1, Created: 2}, result)
+	assert.Equal(SyncResult{Books: 1, Created: 2, BindingConflicts: new(0)}, result)
 	assert.Equal([]string{
 		"PROPFIND 0",
 		"PROPFIND 1",
@@ -1263,7 +1532,7 @@ func TestGoogleSnapshotNeverUsesAddressbookQuery(t *testing.T) {
 
 	result, err := service.Sync(t.Context(), SyncOptions{Full: true})
 	require.NoError(err)
-	assert.Equal(SyncResult{Books: 1, Created: 2}, result)
+	assert.Equal(SyncResult{Books: 1, Created: 2, BindingConflicts: new(0)}, result)
 	assert.NotContains(state.requests, "REPORT addressbook-query",
 		"Google's empty addressbook-query must never become a replace-all plan")
 	assert.Equal([]string{
@@ -1290,7 +1559,7 @@ func TestEnumeratedSnapshotWarnsWhenCollectionOmitsSyncToken(t *testing.T) {
 
 	result, err := service.Sync(t.Context(), SyncOptions{})
 	require.NoError(err)
-	assert.Equal(SyncResult{Books: 1, Created: 2}, result)
+	assert.Equal(SyncResult{Books: 1, Created: 2, BindingConflicts: new(0)}, result)
 	assert.Contains(logged.String(), "level=WARN")
 	assert.Contains(logged.String(), "no sync token")
 	books, err := st.ListCardDAVAddressBooksContext(t.Context(), store.AllCardDAVAccounts)
@@ -1304,7 +1573,7 @@ func TestEnumeratedSnapshotWarnsWhenCollectionOmitsSyncToken(t *testing.T) {
 	state.mu.Unlock()
 	result, err = service.Sync(t.Context(), SyncOptions{})
 	require.NoError(err)
-	assert.Equal(SyncResult{Books: 1}, result)
+	assert.Equal(SyncResult{Books: 1, BindingConflicts: new(0)}, result)
 	assert.Equal([]string{
 		"PROPFIND 0",
 		"PROPFIND 1",
@@ -1363,4 +1632,34 @@ func (s *Service) dav() *davRemote {
 		panic("service does not use the CardDAV remote")
 	}
 	return remote
+}
+
+func TestCardDAVSyncPersistsBindingConflictCount(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewTestStore(t)
+	allowed := true
+	_, books, err := st.ReplaceCardDAVDiscoveryContext(t.Context(), store.CardDAVDiscoveryInput{
+		BaseURL: "https://memory.test", Username: "alice", PrincipalURL: "https://memory.test/principal/", HomeURL: "https://memory.test/books/",
+		Books: []store.CardDAVDiscoveredBook{{CanonicalURL: "https://memory.test/books/personal/", DisplayName: "Personal", CanCreate: &allowed}},
+	})
+	require.NoError(err)
+	_, err = st.EnsureParticipant("shared@example.test", "Shared", "example.test")
+	require.NoError(err)
+
+	remote := newMemoryRemote()
+	for _, uid := range []string{"first", "second"} {
+		body := []byte("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:" + uid + "\r\nFN:Person\r\nEMAIL:shared@example.test\r\nEND:VCARD\r\n")
+		remote.set(books[0].CanonicalURL+uid+".vcf", body)
+	}
+	service := NewRemoteService(st, remote)
+	result, err := service.Sync(t.Context(), SyncOptions{Trigger: store.CardDAVSyncTriggerScheduled})
+	require.NoError(err)
+	require.NotNil(result.BindingConflicts)
+	assert.Equal(1, *result.BindingConflicts)
+
+	runs, err := st.ListCardDAVSyncRunsContext(t.Context(), 10, nil, store.AllCardDAVAccounts)
+	require.NoError(err)
+	require.Len(runs, 1)
+	assert.Equal(new(int64(1)), runs[0].BindingConflicts)
 }

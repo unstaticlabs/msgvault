@@ -40,12 +40,12 @@ Examples:
 			if len(args) > 0 {
 				flagTeam = args[0]
 			}
-			s, cleanup, err := openWritableStoreAndInitForIngestInvocation(state)
+			s, cleanup, err := openWritableStoreAndInitForIngestInvocation(cmd.Context(), state)
 			if err != nil {
 				return err
 			}
 			defer cleanup()
-			sources, err := resolveSlackSyncSources(s, flagTeam)
+			sources, err := resolveSlackSyncSources(cmd.Context(), s, flagTeam)
 			if err != nil {
 				return err
 			}
@@ -62,12 +62,12 @@ Examples:
 					runErrors = append(runErrors, fmt.Errorf("%s: malformed slack identifier", src.Identifier))
 					continue
 				}
-				token, terr := slack.LoadToken(cfg.TokensDir(), teamID, userID)
+				client, terr := slack.LoadClient("", cfg.TokensDir(), teamID, userID)
 				if terr != nil {
 					runErrors = append(runErrors, fmt.Errorf("%s: %w", teamID, terr))
 					continue
 				}
-				imp := slack.NewImporter(s, slack.NewClient("", token), teamID)
+				imp := slack.NewImporter(s, client, teamID)
 				sum, berr := imp.BackfillMedia(ctx, slackImportOptions(teamID, userID, state.cfg))
 				if ctx.Err() != nil {
 					break
@@ -81,7 +81,7 @@ Examples:
 			return slackMediaBackfillExit(
 				ctx.Err(),
 				runErrors,
-				rebuildCacheAfterWrite(cfg.DatabaseDSN(), state),
+				rebuildCacheAfterWrite(ctx, cfg.DatabaseDSN(), state),
 			)
 		},
 	}

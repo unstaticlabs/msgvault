@@ -12,15 +12,15 @@ for (const width of [390, 1280]) {
       ],
     })));
     await expect(page.getByRole('grid', { name: 'Messages results' })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Remove Inbox filter' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Remove Provider Inbox filter' })).toBeVisible();
     await page.getByRole('button', { name: 'Filter', exact: true }).click();
-    await expect(page.getByRole('combobox', { name: 'Inbox: In inbox' })).toBeVisible();
-    await expect(page.getByRole('combobox', { name: 'Read status: Unread' })).toBeVisible();
+    await expect(page.getByRole('checkbox', { name: 'In Inbox' })).toBeChecked();
+    await expect(page.getByRole('checkbox', { name: 'Unread at provider' })).toBeChecked();
     await page.screenshot({ path: info.outputPath(`mailbox-toolbar-${width}.png`), fullPage: true });
     await page.keyboard.press('Escape');
-    await page.getByRole('button', { name: 'Remove Read status filter' }).click();
-    await expect(page.getByRole('button', { name: 'Remove Inbox filter' })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Remove Read status filter' })).toHaveCount(0);
+    await page.getByRole('button', { name: 'Remove Provider read status filter' }).click();
+    await expect(page.getByRole('button', { name: 'Remove Provider Inbox filter' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Remove Provider read status filter' })).toHaveCount(0);
   });
 
   test(`Saved view recovery preserves the original until explicit save at ${width}px`, async ({ page }, info) => {

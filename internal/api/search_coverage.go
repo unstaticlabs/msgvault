@@ -113,7 +113,9 @@ func (s *Server) handleSearchCoverage(w http.ResponseWriter, r *http.Request) {
 		s.writeExploreError(r.Context(), w, err)
 		return
 	}
-	contextHash := searchCoverageContextHash(ctx)
+	// The scoped engine narrows the counts below this context, so the caller's
+	// sources are part of the key.
+	contextHash := searchCoverageContextHash(ctx) + fmt.Sprint(visibleSources(r.Context(), nil))
 	if entry, found := state.getCoverage(searchCoverageCacheKey(contextHash, probe.CacheRevision, *generation)); found {
 		response.EligibleCount, response.EmbeddedCount = entry.EligibleCount, entry.EmbeddedCount
 		response.CacheRevision = probe.CacheRevision
@@ -404,7 +406,8 @@ func (s *Server) searchCoverageActions(
 		actions = append(actions, SearchCoverageActionRetry)
 	}
 	if fullBuildAvailable {
-		if _, ok := s.store.(CLIRunner); ok && s.cfg != nil && s.cfg.Vector.Enabled {
+		_, _, cfg := s.vectorComponents()
+		if _, ok := s.store.(CLIRunner); ok && s.cfg != nil && cfg.Enabled {
 			actions = append(actions, SearchCoverageActionBuildIndex)
 		}
 	}

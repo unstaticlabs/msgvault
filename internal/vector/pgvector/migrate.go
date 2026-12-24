@@ -7,6 +7,9 @@ import (
 	"database/sql"
 	_ "embed"
 	"fmt"
+	"regexp"
+
+	"github.com/jackc/pgx/v5"
 )
 
 //go:embed schema.sql
@@ -34,11 +37,13 @@ type migrateExecer interface {
 // rights on its own schema can bring up the embedding tables. This differs
 // from the read-only SkipMigrate path, which suppresses ALL DDL.
 //
-// The defaultDim argument is informational: a per-dimension HNSW index
-// will be created lazily for the first generation that exercises a new
-// dimension. If defaultDim > 0, Migrate eagerly creates the index for
-// that dimension so the first ANN query doesn't pay the index build.
+// A positive defaultDim eagerly prepares both HNSW indexes when supported.
+// CreateGeneration handles other widths lazily. Wider vectors use exact search.
 func Migrate(ctx context.Context, db migrateExecer, defaultDim int, skipExtension bool) error {
+	return migrate(ctx, db, defaultDim, skipExtension, "")
+}
+
+func migrate(ctx context.Context, db migrateExecer, defaultDim int, skipExtension bool, extensionSchema string) error {
 	// CREATE EXTENSION runs OUTSIDE the maintenance tx: it is fast and is
 	// gated by skipExtension (a non-superuser would be rejected before any
 	// DDL we care about). Keeping it on the pool keeps the gate observable.
@@ -77,8 +82,17 @@ func Migrate(ctx context.Context, db migrateExecer, defaultDim int, skipExtensio
 		ADD COLUMN IF NOT EXISTS source_basis SMALLINT NOT NULL DEFAULT 0`); err != nil {
 		return fmt.Errorf("add embeddings.source_basis: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, schemaSQL); err != nil {
+	if _, err := tx.ExecContext(ctx, `
+		ALTER TABLE IF EXISTS embeddings
+		ADD COLUMN IF NOT EXISTS embedding_revision BIGINT NOT NULL DEFAULT 0`); err != nil {
+		return fmt.Errorf("add embeddings.embedding_revision: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, qualifyVectorSQL(schemaSQL, extensionSchema)); err != nil {
 		return fmt.Errorf("apply pgvector schema: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS document_vector_embeddings;
+		DROP TABLE IF EXISTS document_vector_backend_generations`); err != nil {
+		return fmt.Errorf("drop retired document vectors: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `
 		ALTER TABLE embedding_document_progress
@@ -122,17 +136,29 @@ func Migrate(ctx context.Context, db migrateExecer, defaultDim int, skipExtensio
 	if defaultDim > 0 {
 		// EnsureVectorIndex opens its own statement_timeout-disabling tx
 		// (HNSW builds are slow), so it runs after the migrate tx commits.
-		if err := EnsureVectorIndex(ctx, db, defaultDim); err != nil {
+		if err := EnsureVectorIndex(ctx, db, defaultDim, extensionSchema); err != nil {
 			return err
 		}
-		if err := EnsurePersonVectorIndex(ctx, db, defaultDim); err != nil {
-			return err
-		}
-		if err := EnsureDocumentVectorIndex(ctx, db, defaultDim); err != nil {
+		if err := EnsurePersonVectorIndex(ctx, db, defaultDim, extensionSchema); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// pgvector stores float32 vectors beyond the vector_cosine_ops HNSW
+// limit. Keep their full width and rank by cosine distance without an ANN
+// index. See https://github.com/pgvector/pgvector#hnsw and #vector-type.
+const (
+	maxHNSWDimensions   = 2000
+	maxVectorDimensions = 16000
+)
+
+func useHNSW(dim int) (bool, error) {
+	if dim <= 0 || dim > maxVectorDimensions {
+		return false, fmt.Errorf("invalid dimension %d: pgvector supports 1 to %d", dim, maxVectorDimensions)
+	}
+	return dim <= maxHNSWDimensions, nil
 }
 
 // EnsureVectorIndex creates a partial HNSW cosine index restricted to
@@ -140,9 +166,10 @@ func Migrate(ctx context.Context, db migrateExecer, defaultDim int, skipExtensio
 // with different dimensions coexist in the same embeddings table — the
 // expression cast `(embedding::vector(dim))` only fires for rows that
 // already match, so a 4-dim row never trips a 768-dim index. Idempotent.
-func EnsureVectorIndex(ctx context.Context, db migrateExecer, dim int) error {
-	if dim <= 0 {
-		return fmt.Errorf("invalid dimension %d", dim)
+// Exact-only dimensions need no index.
+func EnsureVectorIndex(ctx context.Context, db migrateExecer, dim int, extensionSchema string) error {
+	if enabled, err := useHNSW(dim); err != nil || !enabled {
+		return err
 	}
 	// vector_cosine_ops matches the cosine-similarity distance operator
 	// (<=>) used by Search. HNSW build cost is modest for empty
@@ -172,7 +199,7 @@ func EnsureVectorIndex(ctx context.Context, db migrateExecer, dim int) error {
 	if _, err := tx.ExecContext(ctx, "SET LOCAL statement_timeout = 0"); err != nil {
 		return fmt.Errorf("disable statement_timeout for hnsw index: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, stmt); err != nil {
+	if _, err := tx.ExecContext(ctx, qualifyVectorSQL(stmt, extensionSchema)); err != nil {
 		return fmt.Errorf("create hnsw index for dim %d: %w", dim, err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -187,37 +214,12 @@ func VectorIndexName(dim int) string {
 	return fmt.Sprintf("idx_embeddings_hnsw_d%d", dim)
 }
 
-// EnsureDocumentVectorIndex creates the dedicated per-dimension cosine HNSW
-// index for attachment-document vectors. It never indexes message embeddings.
-func EnsureDocumentVectorIndex(ctx context.Context, db migrateExecer, dim int) error {
-	if dim <= 0 {
-		return fmt.Errorf("invalid document vector dimension %d", dim)
-	}
-	stmt := fmt.Sprintf(
-		`CREATE INDEX IF NOT EXISTS %s
-		   ON document_vector_embeddings
-		USING hnsw ((embedding::vector(%d)) vector_cosine_ops)
-		   WHERE dimension = %d`,
-		DocumentVectorIndexName(dim), dim, dim,
-	)
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin document hnsw index tx for dim %d: %w", dim, err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, "SET LOCAL statement_timeout = 0"); err != nil {
-		return fmt.Errorf("disable statement_timeout for document hnsw index: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, stmt); err != nil {
-		return fmt.Errorf("create document hnsw index for dim %d: %w", dim, err)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit document hnsw index for dim %d: %w", dim, err)
-	}
-	return nil
-}
+var vectorTypeName = regexp.MustCompile(`\b(vector|vector_cosine_ops)\b`)
 
-// DocumentVectorIndexName returns the dedicated dimension-specific HNSW name.
-func DocumentVectorIndexName(dim int) string {
-	return fmt.Sprintf("idx_document_vector_embeddings_hnsw_d%d", dim)
+func qualifyVectorSQL(statement, schema string) string {
+	if schema == "" {
+		return statement
+	}
+	prefix := pgx.Identifier{schema}.Sanitize() + "."
+	return vectorTypeName.ReplaceAllStringFunc(statement, func(name string) string { return prefix + name })
 }

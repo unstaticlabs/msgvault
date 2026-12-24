@@ -16,12 +16,11 @@ import (
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/daemonclient"
 	"go.kenn.io/msgvault/internal/emailtags"
-	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/testutil"
 )
 
 type nativeTagsStore struct {
-	*store.Store
+	api.MessageStore
 
 	change  *emailtags.MessageTagChange
 	failure *emailtags.MessageTagError
@@ -39,7 +38,7 @@ func (s *nativeTagsStore) MessageTags(ctx context.Context, id int64, change *ema
 func TestMessageTagsClientPreservesPartialResult(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
-	st := &nativeTagsStore{Store: testutil.NewTestStore(t)}
+	st := &nativeTagsStore{MessageStore: testutil.NewTestStore(t)}
 	srv := httptest.NewServer(api.NewServer(&config.Config{}, st, nil, slog.New(slog.DiscardHandler)).Router())
 	t.Cleanup(srv.Close)
 	c, err := daemonclient.New(daemonclient.Config{URL: srv.URL, AllowInsecure: true, HTTPClient: srv.Client()})
@@ -78,14 +77,14 @@ func TestMessageTagsClientPreservesLargePartialError(t *testing.T) {
 				Tags: []string{"INBOX", "Label_42"}, Before: []string{"INBOX"}, Verified: tc.verified,
 			}
 			// A valid label catalog can exceed the daemon client's 64 KiB error-body cap.
-			for i := range 1000 {
+			for i := range 200 {
 				observed.AvailableTags = append(observed.AvailableTags, emailtags.MessageTag{
-					ID: fmt.Sprintf("Label_%d", i), Name: strings.Repeat("Example label ", 8),
+					ID: fmt.Sprintf("Label_%d", i), Name: strings.Repeat("Example label ", 32),
 				})
 			}
 			st := &nativeTagsStore{
-				Store:   testutil.NewTestStore(t),
-				failure: emailtags.Failure(tc.code, tc.message, observed, nil),
+				MessageStore: testutil.NewTestStore(t),
+				failure:      emailtags.Failure(tc.code, tc.message, observed, nil),
 			}
 			srv := httptest.NewServer(api.NewServer(&config.Config{}, st, nil, slog.New(slog.DiscardHandler)).Router())
 			t.Cleanup(srv.Close)
@@ -101,7 +100,7 @@ func TestMessageTagsClientPreservesLargePartialError(t *testing.T) {
 			assert.Equal([]string{"INBOX", "Label_42"}, result.Tags)
 			assert.Equal([]string{"INBOX"}, result.Before)
 			assert.Equal(tc.verified, result.Verified)
-			assert.Len(observed.AvailableTags, 1000, "writing an error must preserve the provider's result")
+			assert.Len(observed.AvailableTags, 200, "writing an error must preserve the provider's result")
 		})
 	}
 }
@@ -123,7 +122,7 @@ func TestMessageTagsClientPreservesLargeIMAPError(t *testing.T) {
 			if verified {
 				code, message = "remote_accepted_local_failed", "Provider tags were verified but could not be saved locally; sync the account"
 			}
-			st := &nativeTagsStore{Store: testutil.NewTestStore(t), failure: emailtags.Failure(code, message, observed, nil)}
+			st := &nativeTagsStore{MessageStore: testutil.NewTestStore(t), failure: emailtags.Failure(code, message, observed, nil)}
 			srv := httptest.NewServer(api.NewServer(&config.Config{}, st, nil, slog.New(slog.DiscardHandler)).Router())
 			t.Cleanup(srv.Close)
 			c, err := daemonclient.New(daemonclient.Config{URL: srv.URL, AllowInsecure: true, HTTPClient: srv.Client()})

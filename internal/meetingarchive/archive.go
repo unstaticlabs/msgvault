@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"go.kenn.io/msgvault/internal/meetingcontent"
 	"go.kenn.io/msgvault/internal/meetingidentity"
 	"go.kenn.io/msgvault/internal/store"
 )
@@ -108,7 +109,7 @@ func (a *Archiver) Upsert(
 		}
 	}
 
-	existing, err := a.store.MessageMetadataBatch(snapshot.SourceID, []string{snapshot.SourceMessageID})
+	existing, err := a.store.MessageMetadataBatch(ctx, snapshot.SourceID, []string{snapshot.SourceMessageID})
 	if err != nil {
 		return Result{}, fmt.Errorf("lookup existing meeting: %w", err)
 	}
@@ -120,7 +121,7 @@ func (a *Archiver) Upsert(
 	if organizerAddress == "" {
 		organizerAddress = organizer.Phone
 	}
-	expectedIsFromMe, err := a.expectedIsFromMe(snapshot, organizer)
+	expectedIsFromMe, err := a.expectedIsFromMe(ctx, snapshot, organizer)
 	if err != nil {
 		return Result{}, err
 	}
@@ -246,7 +247,7 @@ func (a *Archiver) Unchanged(ctx context.Context, snapshot Snapshot) (bool, erro
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	existing, err := a.store.MessageMetadataBatch(snapshot.SourceID, []string{snapshot.SourceMessageID})
+	existing, err := a.store.MessageMetadataBatch(ctx, snapshot.SourceID, []string{snapshot.SourceMessageID})
 	if err != nil {
 		return false, fmt.Errorf("lookup existing meeting: %w", err)
 	}
@@ -255,15 +256,15 @@ func (a *Archiver) Unchanged(ctx context.Context, snapshot Snapshot) (bool, erro
 		return false, nil
 	}
 	organizer, attendees := normalizedPeople(snapshot)
-	expectedIsFromMe, err := a.expectedIsFromMe(snapshot, organizer)
+	expectedIsFromMe, err := a.expectedIsFromMe(ctx, snapshot, organizer)
 	if err != nil {
 		return false, err
 	}
 	return a.storedMatches(ctx, snapshot, existingMessage, expectedIsFromMe, organizer, attendees)
 }
 
-func (a *Archiver) expectedIsFromMe(snapshot Snapshot, organizer Person) (bool, error) {
-	identities, err := meetingidentity.ForSource(a.store, snapshot.SourceID, snapshot.AccountEmail)
+func (a *Archiver) expectedIsFromMe(ctx context.Context, snapshot Snapshot, organizer Person) (bool, error) {
+	identities, err := meetingidentity.ForSource(ctx, a.store, snapshot.SourceID, snapshot.AccountEmail)
 	if err != nil {
 		return false, err
 	}
@@ -276,13 +277,13 @@ func (a *Archiver) expectedIsFromMe(snapshot Snapshot, organizer Person) (bool, 
 
 // storedMatches treats an unreadable stored copy as changed so Upsert repairs it.
 func (a *Archiver) storedMatches(ctx context.Context, snapshot Snapshot, existing store.MessageMetadataRecord, expectedIsFromMe bool, organizer Person, attendees []Person) (bool, error) {
-	storedRaw, rawErr := a.store.GetMessageRaw(existing.ID)
+	storedRaw, rawErr := a.store.GetMessageRawContext(ctx, existing.ID)
 	match := rawErr == nil && bytes.Equal(storedRaw, snapshot.Raw) && JSONEvidenceEqual([]byte(existing.Metadata.String), snapshot.Metadata)
 	if !match {
 		return false, nil
 	}
 	if organizer.ParticipantID == 0 {
-		storedIsFromMe, attributionErr := a.store.GetMessageIsFromMe(existing.ID)
+		storedIsFromMe, attributionErr := a.store.GetMessageIsFromMe(ctx, existing.ID)
 		match = attributionErr == nil && storedIsFromMe == expectedIsFromMe
 		if !match {
 			return false, nil
@@ -339,16 +340,7 @@ func emailDomain(email string) string {
 // FormatTranscriptLine renders "[mm:ss] Speaker: text", or "[h:mm:ss]" past
 // the first hour. Callers pick their own label for an unnamed speaker.
 func FormatTranscriptLine(offset time.Duration, speaker, text string) string {
-	if offset < 0 {
-		offset = 0
-	}
-	total := int(offset.Seconds())
-	h, m, s := total/3600, (total%3600)/60, total%60
-	stamp := fmt.Sprintf("[%02d:%02d]", m, s)
-	if h > 0 {
-		stamp = fmt.Sprintf("[%d:%02d:%02d]", h, m, s)
-	}
-	return stamp + " " + speaker + ": " + text
+	return meetingcontent.FormatTranscriptLine(offset, speaker, text)
 }
 
 // Snippet is the preview stored with a meeting: the trimmed body cut to 200 runes.

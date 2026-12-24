@@ -33,13 +33,20 @@ func TestToolSummariesCoverRegistries(t *testing.T) {
 	}
 	for _, definition := range fixedOperationalDefinitions() {
 		assertions.Contains(byName, definition.definition.name)
+		if definition.writes {
+			assertions.NotEqual("read", byName[definition.definition.name].Security, definition.definition.name)
+			assertions.NotEmpty(byName[definition.definition.name].Flag, definition.definition.name)
+		}
 	}
 	for _, summary := range summaries {
-		if permission, ok := agentReadToolPermission(summary.Name); ok {
+		if permission, ok := agentToolPermission(summary.Name); ok {
 			assertions.Equal(string(permission), summary.GrantPermission)
 		}
 	}
 	assertions.Equal("owner-only", byName[ToolQuerySQL].GrantPermission)
+	for _, name := range []string{"list_deletions", "get_deletion", "get_docbank_attachment_status"} {
+		assertions.Equal("owner-only", byName[name].GrantPermission)
+	}
 	assertions.Equal("message.read", byName[ToolGetMessage].GrantPermission)
 	assertions.Equal("--allow-profile-writes", byName[ToolPromotePerson].Flag)
 	tools := rawListTools(t, ServeOptions{Engine: &querytest.MockEngine{}}, false)
@@ -55,7 +62,7 @@ func TestToolSummariesCoverRegistries(t *testing.T) {
 func TestToolClassWriteGates(t *testing.T) {
 	assertions := assert.New(t)
 	opts := ServeOptions{
-		AllowProfileWrites: true, AllowIdentityDecisions: true, AllowIdentityScoring: true,
+		AllowProfileWrites: true, AllowDeliveryPolicyWrites: true, AllowIdentityDecisions: true, AllowIdentityScoring: true,
 		AllowMailboxWrites: true, InboxArchiver: struct{ InboxArchiver }{},
 		AllowPersonMerges: true, AllowCardDAVWrites: true, AllowCalendarWrites: true, AllowKataWrites: true,
 	}

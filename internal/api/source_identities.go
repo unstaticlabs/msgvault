@@ -45,6 +45,12 @@ func (s *Server) handleSourceIdentities(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// A source hidden from a user reads exactly like one that does not exist.
+	if !s.requestPrincipal(r).Sees(sourceID) {
+		writeError(w, http.StatusNotFound, "source_not_found", "Source not found")
+		return
+	}
+
 	source, err := catalog.GetSourceByIDContext(r.Context(), sourceID)
 	switch {
 	case errors.Is(err, store.ErrSourceNotFound):

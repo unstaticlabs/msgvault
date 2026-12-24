@@ -4,7 +4,9 @@ package sqliteutil
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 
@@ -13,6 +15,18 @@ import (
 
 // Available reports whether this build includes the SQLite driver.
 const Available = true
+
+// IsSQLitePermissionError checks the system errno that go-sqlite3 stores
+// on its errors without exposing it through Unwrap.
+func IsSQLitePermissionError(err error) bool {
+	sqliteErr, ok := errors.AsType[sqlite3.Error](err)
+	return ok && (sqliteErr.Code == sqlite3.ErrPerm || errors.Is(sqliteErr.SystemErrno, os.ErrPermission))
+}
+
+// DefaultJournalSizeLimit bounds how large SQLite keeps a reset WAL file on
+// disk after a checkpoint returns to frame 0. 64 MiB leaves headroom for
+// ordinary sync writes while reclaiming multi-GB WAL spikes automatically.
+const DefaultJournalSizeLimit int64 = 64 << 20
 
 var registerDriverOnce sync.Once
 
@@ -37,12 +51,16 @@ func RegisterFunctions(conn *sqlite3.SQLiteConn) error {
 	return nil
 }
 
-// DriverName returns a go-sqlite3 driver whose every connection exposes the
-// deterministic functions used by Store queries.
+// DriverName returns a go-sqlite3 driver whose every connection configures
+// journal_size_limit and exposes the deterministic functions used by Store
+// queries.
 func DriverName() string {
 	registerDriverOnce.Do(func() {
 		sql.Register(driverName, &sqlite3.SQLiteDriver{
 			ConnectHook: func(conn *sqlite3.SQLiteConn) error {
+				if err := setJournalSizeLimit(conn, DefaultJournalSizeLimit); err != nil {
+					return err
+				}
 				if err := RegisterFunctions(conn); err != nil {
 					return err
 				}
@@ -51,6 +69,17 @@ func DriverName() string {
 		})
 	})
 	return driverName
+}
+
+func setJournalSizeLimit(conn *sqlite3.SQLiteConn, limitBytes int64) error {
+	rows, err := conn.Query(fmt.Sprintf("PRAGMA journal_size_limit = %d", limitBytes), nil)
+	if err != nil {
+		return fmt.Errorf("set journal_size_limit: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close journal_size_limit result: %w", err)
+	}
+	return nil
 }
 
 // timestampKey returns an exact sortable instant, or SQL NULL for absent,

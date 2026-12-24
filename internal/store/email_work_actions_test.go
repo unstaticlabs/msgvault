@@ -1,7 +1,6 @@
 package store_test
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -25,13 +24,13 @@ func localWorkActionFixture(t *testing.T) (*store.Store, store.EmailWorkActionIn
 		requirements.NoError(err)
 		id, err := st.UpsertMessage(linkageMessage(t, st, source.ID, key))
 		requirements.NoError(err)
-		seed, err := st.EmailWorkSeedForMessage(context.Background(), id)
+		seed, err := st.EmailWorkSeedForMessage(t.Context(), id)
 		requirements.NoError(err)
 		input.Targets = append(input.Targets, store.EmailWorkActionTarget{UID: seed.UID, SourceID: source.ID})
 		ids = append(ids, id)
 	}
 	var err error
-	input.Snapshot, err = st.EmailWorkRecoverySnapshot(context.Background())
+	input.Snapshot, err = st.EmailWorkRecoverySnapshot(t.Context())
 	requirements.NoError(err)
 	return st, input, ids
 }
@@ -40,7 +39,7 @@ func TestEmailWorkLocalActionNativeCreateRetryUndo(t *testing.T) {
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	st, input, _ := localWorkActionFixture(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	before, err := st.DerivedDataRevision()
 	requirements.NoError(err)
 	created, err := st.CreateEmailWorkAction(ctx, input)
@@ -85,7 +84,7 @@ func TestEmailWorkLocalActionStalePreviewAndInvalidTargets(t *testing.T) {
 			requirements := require.New(t)
 			assertions := assert.New(t)
 			st, input, ids := localWorkActionFixture(t)
-			ctx := context.Background()
+			ctx := t.Context()
 			switch mutation {
 			case "new-mail":
 				_, err := st.UpsertMessage(linkageMessage(t, st, input.Targets[0].SourceID, "later"))
@@ -93,7 +92,7 @@ func TestEmailWorkLocalActionStalePreviewAndInvalidTargets(t *testing.T) {
 			case "changed-evidence":
 				requirements.NoError(st.UpsertMessageRaw(ids[0], []byte("Message-ID: <changed@example.test>\r\n\r\n[QA]")))
 			case "removed-anchor":
-				_, err := st.DB().Exec(st.Rebind(`DELETE FROM messages WHERE id=?`), ids[0])
+				_, err := st.DB().ExecContext(t.Context(), st.Rebind(`DELETE FROM messages WHERE id=?`), ids[0])
 				requirements.NoError(err)
 				// Even a freshly captured snapshot cannot make a tombstoned target valid.
 				input.Snapshot, err = st.EmailWorkRecoverySnapshot(ctx)
@@ -116,7 +115,7 @@ func TestEmailWorkLocalActionStalePreviewAndInvalidTargets(t *testing.T) {
 			requirements.Error(err)
 			assertions.True(errors.Is(err, store.ErrEmailWorkActionChanged) || errors.Is(err, store.ErrEmailWorkActionInvalid), err)
 			var count int
-			requirements.NoError(st.DB().QueryRow(`SELECT COUNT(*) FROM email_work_actions`).Scan(&count))
+			requirements.NoError(st.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM email_work_actions`).Scan(&count))
 			if mutation == "changed-actor" || mutation == "changed-targets" {
 				assertions.Equal(1, count)
 			} else {
@@ -130,7 +129,7 @@ func TestEmailWorkLocalUndoPreservesOtherAssertions(t *testing.T) {
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	st, input, _ := localWorkActionFixture(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	first, err := st.CreateEmailWorkAction(ctx, input)
 	requirements.NoError(err)
 	staleSnapshot, err := st.EmailWorkRecoverySnapshot(ctx)
@@ -152,13 +151,13 @@ func TestEmailWorkLocalUndoPreservesOtherAssertions(t *testing.T) {
 	assertions.Equal(second, current)
 	assertions.True(current.Active)
 	// Only opaque seeds and local provenance are retained after a hard delete.
-	_, err = st.DB().Exec(`DELETE FROM messages`)
+	_, err = st.DB().ExecContext(t.Context(), `DELETE FROM messages`)
 	requirements.NoError(err)
 	current, err = st.EmailWorkAction(ctx, second.UID)
 	requirements.NoError(err)
 	assertions.Equal(second, current)
 	var live sql.NullInt64
-	requirements.NoError(st.DB().QueryRow(st.Rebind(`SELECT live_message_id FROM email_work_seeds WHERE uid=?`), second.Targets[0]).Scan(&live))
+	requirements.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(`SELECT live_message_id FROM email_work_seeds WHERE uid=?`), second.Targets[0]).Scan(&live))
 	assertions.False(live.Valid)
 }
 
@@ -192,21 +191,21 @@ func TestEmailWorkLocalActionStorageFailureRollsBackJournalAndRevision(t *testin
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	st, input, _ := localWorkActionFixture(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	before, err := st.DerivedDataRevision()
 	requirements.NoError(err)
 	trigger := `CREATE TRIGGER reject_local_target BEFORE INSERT ON email_work_action_targets BEGIN SELECT RAISE(ABORT,'synthetic storage failure'); END`
 	if st.IsPostgreSQL() {
 		trigger = `CREATE FUNCTION reject_local_target() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic storage failure'; END; $$; CREATE TRIGGER reject_local_target BEFORE INSERT ON email_work_action_targets FOR EACH ROW EXECUTE FUNCTION reject_local_target()`
 	}
-	_, err = st.DB().Exec(trigger)
+	_, err = st.DB().ExecContext(t.Context(), trigger)
 	requirements.NoError(err)
 	_, err = st.CreateEmailWorkAction(ctx, input)
 	requirements.ErrorContains(err, "synthetic storage failure")
 	var count int
-	requirements.NoError(st.DB().QueryRow(`SELECT COUNT(*) FROM email_work_actions`).Scan(&count))
+	requirements.NoError(st.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM email_work_actions`).Scan(&count))
 	assertions.Zero(count, "action insertion must roll back with failed target insertion")
-	requirements.NoError(st.DB().QueryRow(`SELECT COUNT(*) FROM email_work_action_targets`).Scan(&count))
+	requirements.NoError(st.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM email_work_action_targets`).Scan(&count))
 	assertions.Zero(count)
 	after, err := st.DerivedDataRevision()
 	requirements.NoError(err)
@@ -220,7 +219,7 @@ func TestEmailWorkLocalRecoveryRejectsChangedSavedDefinitionInsideTransaction(t 
 	requirements := require.New(t)
 	assertions := assert.New(t)
 	st, input, _ := localWorkActionFixture(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	definition := store.SavedViewInput{Name: "[QA] Related email", SchemaVersion: 1, CanonicalState: json.RawMessage(`{"filters":[{"field":"row_unit","operator":"eq","values":["email_work_item"]}]}`)}
 	view, err := st.CreateSavedView(ctx, definition)
 	requirements.NoError(err)

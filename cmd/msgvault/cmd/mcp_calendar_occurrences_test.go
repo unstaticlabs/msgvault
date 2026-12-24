@@ -44,7 +44,7 @@ func TestMCPArchivedOccurrencesUseSelectedAndGrantedCalendars(t *testing.T) {
 	other, err := st.GetOrCreateSource("gcal", "second@example.test")
 	requirements.NoError(err)
 	coverage := fmt.Sprintf(`{"calendar_id":"studio@example.test","time_zone":"UTC","occurrence_coverage":{"start":"2027-03-01T00:00:00Z","end":"2027-04-01T00:00:00Z","complete":true,"refreshed_at":%q,"status":"complete"}}`, time.Now().UTC().Format(time.RFC3339))
-	requirements.NoError(st.UpdateSourceSyncConfig(public.ID, coverage))
+	requirements.NoError(st.UpdateSourceSyncConfig(t.Context(), public.ID, coverage))
 	add := func(src *store.Source, key, subject, raw string) int64 {
 		t.Helper()
 		id, err := st.PersistMessage(&store.MessagePersistData{Message: &store.Message{SourceID: src.ID, SourceMessageID: key, MessageType: "calendar_event", Subject: sql.NullString{String: subject, Valid: true}}, Conversation: &store.ConversationPersistData{SourceConversationID: key, ConversationType: "calendar", Title: subject}, RawFormat: "gcal_json", RawMIME: []byte(raw)})
@@ -67,9 +67,9 @@ func TestMCPArchivedOccurrencesUseSelectedAndGrantedCalendars(t *testing.T) {
 	owner, err := daemonclient.New(daemonclient.Config{URL: daemon.URL, APIKey: cfg.Server.APIKey, AllowInsecure: true, HTTPClient: daemon.Client()})
 	requirements.NoError(err)
 	t.Cleanup(func() { assertions.NoError(owner.Close()) })
-	sourceGrant := func(permission string) mcpserver.ServeOptions {
+	sourceGrant := func(permissions ...string) mcpserver.ServeOptions {
 		t.Helper()
-		issued, err := owner.IssueAgentToken(ctx, "studio reader", []string{permission}, []int64{public.ID}, nil, time.Time{})
+		issued, err := owner.IssueAgentToken(ctx, "studio reader", permissions, []int64{public.ID}, nil, nil, time.Time{})
 		requirements.NoError(err)
 		client, err := daemonclient.New(daemonclient.Config{URL: daemon.URL, AgentToken: issued.Secret, AllowInsecure: true, HTTPClient: daemon.Client()})
 		requirements.NoError(err)
@@ -83,7 +83,7 @@ func TestMCPArchivedOccurrencesUseSelectedAndGrantedCalendars(t *testing.T) {
 	requirements.NoError(err)
 	t.Cleanup(func() { assertions.NoError(memberClient.Close()) })
 	memberSession := openCalendarArchiveSession(t, daemonMCPServeOptions(ctx, memberClient, nil))
-	member := openCalendarArchiveSession(t, sourceGrant("message.read"))
+	member := openCalendarArchiveSession(t, sourceGrant("calendar.event.read", "search.read"))
 	searchOnly := openCalendarArchiveSession(t, sourceGrant("search.read"))
 	for _, tc := range []struct {
 		session *sdkmcp.ClientSession

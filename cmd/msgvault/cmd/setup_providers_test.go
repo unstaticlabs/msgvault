@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -19,9 +20,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/docbank/document/voyage"
 	"go.kenn.io/docbank/document/voyage/voyagetest"
+	"go.kenn.io/kit/agentsetup"
 	"go.kenn.io/kit/embedlocal"
 	"go.kenn.io/msgvault/internal/config"
-	"go.kenn.io/msgvault/internal/documentindex"
 	"go.kenn.io/msgvault/internal/peoplesweep"
 	"go.kenn.io/msgvault/internal/providercredentials"
 	"go.kenn.io/msgvault/internal/store"
@@ -56,6 +57,7 @@ type setupProvidersFixture struct {
 	input   io.Reader
 	tty     bool
 	confirm bool
+	google  func() error
 }
 
 func newSetupProvidersFixture(t *testing.T, content string) *setupProvidersFixture {
@@ -113,7 +115,7 @@ func TestSetupProvidersRejectsUnusableVisualManifest(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			assert := assert.New(t)
 			require := require.New(t)
-			fixture := newSetupProvidersFixture(t, setupProvidersMinimalConfig)
+			fixture := newSetupProvidersFixture(t, setupProvidersMinimalConfig+"\n[vector.multimodal]\nprovider = \"voyage\"\nenabled = false\n")
 			fixture.env[setupVoyageKeyEnv] = setupProvidersTestKey
 			path := filepath.Join(fixture.dir, setupVoyageManifestName)
 			if kind == "malformed" {
@@ -160,7 +162,7 @@ func TestSetupProvidersRejectsUnusableVisualManifest(t *testing.T) {
 func TestSetupProvidersPreservesInvalidDisabledVisualSettings(t *testing.T) {
 	for _, test := range []struct{ name, settings, reason string }{
 		{"provider", `provider = "custom"`, "vector.multimodal.provider"},
-		{"endpoint", `endpoint = "https://custom.example.com/v1"`, "vector.multimodal.endpoint"},
+		{"endpoint", `endpoint = "https://sample-user:sample-password@custom.example.com/v1?key=sample-secret#sample-fragment"`, "vector.multimodal.endpoint"},
 		{"media", "include_images = false\ninclude_video = false\ninclude_animated_gifs = false", "at least one document media type"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -184,6 +186,9 @@ func TestSetupProvidersPreservesInvalidDisabledVisualSettings(t *testing.T) {
 				}
 			}
 			assert.Contains(findLane(t, result.Report, laneVisualSearch).Reason, test.reason)
+			for _, secret := range []string{"sample-user", "sample-password", "sample-secret", "sample-fragment"} {
+				assert.NotContains(output, secret)
+			}
 		})
 	}
 }
@@ -305,65 +310,6 @@ func TestSetupProvidersCompletesEnabledVisualManifestPath(t *testing.T) {
 	}
 }
 
-func TestSetupDocumentConsentMatchesCompletePolicy(t *testing.T) {
-	require := require.New(t)
-	c := config.NewDefaultConfig()
-	c.HomeDir = t.TempDir()
-	c.Attachments.Documents.Enabled = true
-	c.Attachments.Documents.RetentionPosture = documentindex.RetentionZDR
-	c.Attachments.Documents.TrainingPosture = documentindex.TrainingOptedOut
-	_, profile, err := documentProfileForConfig(&c.Attachments.Documents, commandCapabilityManifest(t, c.Attachments.Documents.MaxPagesPerDocument))
-	require.NoError(err)
-	manifest, err := os.ReadFile(writeCommandCapabilityManifest(t, c.Attachments.Documents.MaxPagesPerDocument))
-	require.NoError(err)
-	require.NoError(os.WriteFile(setupMistralManifestPath(c), manifest, 0o600))
-	st := testutil.NewSQLiteTestStore(t)
-	_, err = st.EnsureDocumentExtractionProfile(t.Context(), profile)
-	require.NoError(err)
-	assert.False(t, setupConsentFromStore(t.Context(), c, st).Documents)
-	require.NoError(st.RecordDocumentProviderConsent(t.Context(), store.DocumentProviderConsent{
-		ProfileID: profile.ID, ProfileFingerprint: profile.Fingerprint,
-		RetentionPosture: profile.RetentionPosture, TrainingPosture: profile.TrainingPosture,
-	}))
-	assert.True(t, setupConsentFromStore(t.Context(), c, st).Documents)
-	for _, field := range []string{"provider", "model", "region", "retention", "training", "spool limit", "scope", "normalization", "missing manifest"} {
-		t.Run(field, func(t *testing.T) {
-			assert := assert.New(t)
-
-			changed := *c
-			documents := &changed.Attachments.Documents
-			switch field {
-			case "provider":
-				documents.Provider = "other"
-			case "model":
-				documents.Model = "other-model"
-			case "region":
-				documents.Region = "other-region"
-			case "retention":
-				documents.RetentionPosture = documentindex.RetentionStandard
-			case "training":
-				documents.TrainingPosture = documentindex.TrainingDefaultOptOut
-			case "spool limit":
-				documents.MaxSpoolBytes++
-			case "scope":
-				documents.Scope.MessageTypes = []string{"email"}
-			case "normalization":
-				documents.MaxNormalizedChars--
-			case "missing manifest":
-				changed.HomeDir = t.TempDir()
-			}
-			consent := setupConsentFromStore(t.Context(), &changed, st)
-			assert.False(consent.Documents)
-			lane := documentsLane(&changed, setupEnvironment{consent: consent, lookupEnv: func(string) (string, bool) { return setupProvidersTestKey, true }})
-			assert.Equal(laneStatePending, lane.State)
-			assert.Equal(consentMissing, lane.Consent)
-		})
-	}
-	_, err = st.RetireDocumentExtractionProfile(t.Context(), profile.ID)
-	require.NoError(err)
-	assert.False(t, setupConsentFromStore(t.Context(), c, st).Documents)
-}
-
 func (f *setupProvidersFixture) personProviderDeps(t *testing.T) personProviderCommandDeps {
 	t.Helper()
 	assert := assert.New(t)
@@ -400,6 +346,7 @@ func (f *setupProvidersFixture) deps(t *testing.T) setupProvidersDeps {
 		readConfigFile: func() (config.ConfigFile, error) {
 			return config.ReadConfigFile(f.path)
 		},
+		googleCredentials: f.google,
 		editConfigTables: func(etag string, edits []config.TableEdit) (config.ConfigFile, error) {
 			return config.EditConfigTables(f.path, etag, edits)
 		},
@@ -477,6 +424,47 @@ const setupProvidersMinimalConfig = `# operator comment survives setup
 data_dir = "{{DIR}}/data"
 `
 
+func TestSetupHelpNamesSearchByMeaning(t *testing.T) {
+	for _, test := range []struct {
+		command string
+		want    []string
+	}{
+		{command: "status", want: []string{"Report every optional lane: search by meaning,"}},
+		{command: "providers", want: []string{
+			"VOYAGE_API_KEY search by meaning with Voyage contextual embeddings",
+			"OPENAI_API_KEY search by meaning on the OpenAI-compatible path",
+			"Use the shared local embedding server for search by meaning",
+		}},
+	} {
+		t.Run(test.command, func(t *testing.T) {
+			fixture := newSetupProvidersFixture(t, setupProvidersMinimalConfig)
+			output, err := fixture.run(t, test.command, "--help")
+			require.NoError(t, err, output)
+			for _, want := range test.want {
+				assert.Contains(t, strings.Join(strings.Fields(output), " "), want)
+			}
+		})
+	}
+}
+
+func TestSetupDependentReasonsNameSearchByMeaning(t *testing.T) {
+	assert, require := assert.New(t), require.New(t)
+	fixture := newSetupProvidersFixture(t, setupProvidersMinimalConfig)
+	fixture.env[setupVoyageKeyEnv] = setupProvidersTestKey
+	output, err := fixture.run(t, "providers", "--yes", "--json")
+	require.NoError(err, output)
+	var result setupProvidersOutput
+	require.NoError(json.Unmarshal([]byte(output), &result))
+	index := slices.IndexFunc(result.Plan, func(lane setupLanePlan) bool { return lane.Lane == lanePersonSearch })
+	require.NotEqual(-1, index, "provider plan: %s", lanePersonSearch)
+	assert.Contains(result.Plan[index].Reason, "search by meaning", "provider plan: %s", lanePersonSearch)
+	output, err = fixture.run(t, "status", "--json")
+	require.NoError(err, output)
+	var report laneReport
+	require.NoError(json.Unmarshal([]byte(output), &report))
+	assert.Contains(findLane(t, report, lanePersonSearch).Reason, "search by meaning", "status: %s", lanePersonSearch)
+}
+
 func TestSetupProvidersPreservesPosturesUnlessFlagsOverride(t *testing.T) {
 	for name, override := range map[string]bool{"preserve": false, "override": true} {
 		t.Run(name, func(t *testing.T) {
@@ -487,72 +475,20 @@ func TestSetupProvidersPreservesPosturesUnlessFlagsOverride(t *testing.T) {
 [vector.people]
 retention_posture = "zero_data_retention"
 training_posture = "no_training"
-[attachments.documents]
-retention_posture = "zdr"
-training_posture = "opted-out"
 `)
 			fixture.env[setupVoyageKeyEnv] = setupProvidersTestKey
-			fixture.env["MISTRAL_API_KEY"] = setupProvidersTestKey
 			args := []string{"providers", "--yes"}
-			peopleRetention, documentTraining := "zero_data_retention", "opted-out"
+			peopleRetention := "zero_data_retention"
 			if override {
-				args = append(args, "--retention-posture", setupPostureDeclared, "--document-training", documentindex.TrainingDefaultOptOut)
-				peopleRetention, documentTraining = setupPostureDeclared, documentindex.TrainingDefaultOptOut
+				args = append(args, "--retention-posture", setupPostureDeclared)
+				peopleRetention = setupPostureDeclared
 			}
 			output, err := fixture.run(t, args...)
 			require.NoError(err, output)
 			loaded := fixture.load(t)
 			assert.Equal(peopleRetention, loaded.Vector.People.RetentionPosture)
 			assert.Equal("no_training", loaded.Vector.People.TrainingPosture)
-			assert.Equal("zdr", loaded.Attachments.Documents.RetentionPosture)
-			assert.Equal(documentTraining, loaded.Attachments.Documents.TrainingPosture)
-			assert.Contains(output, "retention=zdr, training="+documentTraining)
 		})
-	}
-}
-
-func TestSetupProvidersResolvesUnknownDocumentPostures(t *testing.T) {
-	cfg := testConfigValue()
-
-	for _, enabled := range []bool{false, true} {
-		for _, explicit := range []bool{false, true} {
-			t.Run(fmt.Sprintf("enabled=%t/explicit=%t", enabled, explicit), func(t *testing.T) {
-				assert := assert.New(t)
-				require := require.New(t)
-				savedTraining, wantTraining := documentindex.TrainingUnknown, documentindex.TrainingDefaultOptOut
-				if explicit {
-					savedTraining, wantTraining = documentindex.TrainingOptedOut, documentindex.TrainingOptedOut
-				}
-				fixture := newSetupProvidersFixture(t, setupProvidersMinimalConfig+fmt.Sprintf(`
-[attachments.documents]
-enabled = %t
-retention_posture = "unknown"
-training_posture = %q
-`, enabled, savedTraining))
-				fixture.env["MISTRAL_API_KEY"] = setupProvidersTestKey
-				args := []string{"providers", "--yes"}
-				wantRetention := documentindex.RetentionStandard
-				if explicit {
-					args = append(args, "--document-retention", documentindex.RetentionZDR)
-					wantRetention = documentindex.RetentionZDR
-				}
-				output, err := fixture.run(t, args...)
-				require.NoError(err, output)
-				loaded := fixture.load(t)
-				assert.True(loaded.Attachments.Documents.Enabled)
-				assert.Equal(wantRetention, loaded.Attachments.Documents.RetentionPosture)
-				assert.Equal(wantTraining, loaded.Attachments.Documents.TrainingPosture)
-				assert.Contains(output, "retention="+wantRetention+", training="+wantTraining)
-				if explicit {
-					previous := cfg
-					cfg = loaded
-					t.Cleanup(func() { cfg = previous })
-					testCtx := testInvocationContext(t.Context(), loaded, invocationOptions{})
-					_, _, _, _, err := configuredDocumentProfile(writeCommandCapabilityManifest(t, loaded.Attachments.Documents.MaxPagesPerDocument), invocationFromContext(testCtx))
-					require.NoError(err)
-				}
-			})
-		}
 	}
 }
 
@@ -569,17 +505,12 @@ enabled = true
 endpoint = %q
 model = "embedding-test"
 dimension = 768
-[attachments.documents]
-enabled = true
-retention_posture = "zdr"
-training_posture = "opted-out"
 `, endpoint))
 			before := fixture.readConfig(t)
 			output, err := fixture.run(t, "providers", "--yes")
 			require.NoError(err, output)
 			assert.Equal(before, fixture.readConfig(t))
 			assert.False(fixture.load(t).Vector.People.Enabled)
-			assert.False(fixture.load(t).Attachments.Documents.Index.Embeddings.Enabled)
 			assert.Contains(output, "custom hosted provider")
 		})
 	}
@@ -631,43 +562,6 @@ func TestSetupProvidersPostgresRequiresCompiledBackend(t *testing.T) {
 	}
 }
 
-func TestSetupStatusConfiguredVectorLanesRequireCompiledBackend(t *testing.T) {
-	cfg := testConfigValue()
-	require := require.New(t)
-
-	fixture := newSetupProvidersFixture(t, setupProvidersMinimalConfig)
-	fixture.env[setupVoyageKeyEnv] = setupProvidersTestKey
-	fixture.env["MISTRAL_API_KEY"] = setupProvidersTestKey
-	fixture.writeVisualManifest(t, filepath.Join(fixture.dir, setupVoyageManifestName), voyage.CapabilityQueryText)
-	output, err := fixture.run(t, "providers", "--yes")
-	require.NoError(err, output)
-	loaded := fixture.load(t)
-	previous := cfg
-	cfg = loaded
-	t.Cleanup(func() { cfg = previous })
-	for _, dsn := range []string{"", "postgres://localhost/setup_test"} {
-		t.Run(dsn, func(t *testing.T) {
-			assert := assert.New(t)
-			loaded.Data.DatabaseURL = dsn
-			report := buildLaneReport(loaded, setupEnvironment{
-				lookupEnv: fixture.lookupEnv, fileExists: func(path string) bool { return fixture.files[path] },
-				consent: &setupConsentState{Documents: true, Visual: true, PersonSemantic: true, DocumentEmbedding: true, QueryEmbedding: true},
-			})
-			startupErr := precheckVectorFeatures(loaded.DatabaseDSN(), loaded)
-			for _, name := range []string{laneTextSearch, lanePersonSearch, laneVisualSearch, laneDocumentVectors} {
-				lane := findLane(t, report, name)
-				if startupErr != nil {
-					assert.Equal(laneStatePending, lane.State, name)
-					assert.Contains(lane.Reason, "not compiled in", name)
-					assert.Contains(lane.Reason, "rebuild", name)
-				} else {
-					assert.Equal(laneStateOn, lane.State, name)
-				}
-			}
-		})
-	}
-}
-
 func TestSetupProvidersRequiresExplicitSensitiveDecision(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
@@ -689,121 +583,6 @@ func TestSetupProvidersRequiresExplicitSensitiveDecision(t *testing.T) {
 	require.NoError(err)
 	assert.True(consented)
 	assert.True(profile.AllowSensitive)
-}
-
-func TestSetupStatusReportsMissingHostedCredentials(t *testing.T) {
-	assert := assert.New(t)
-	require := require.New(t)
-	fixture := newSetupProvidersFixture(t, setupProvidersMinimalConfig)
-	for _, key := range []string{setupVoyageKeyEnv, "MISTRAL_API_KEY", setupOpenAIKeyEnv} {
-		fixture.env[key] = setupProvidersTestKey
-	}
-	fixture.writeVisualManifest(t, filepath.Join(fixture.dir, setupVoyageManifestName), voyage.CapabilityQueryText)
-	_, err := fixture.run(t, append([]string{"providers", "--yes", "--allow-sensitive"}, explicitOpenAISetupFlags()...)...)
-	require.NoError(err)
-	for lane, key := range map[string]string{
-		laneTextSearch: setupVoyageKeyEnv, lanePersonSearch: setupVoyageKeyEnv, laneDocumentVectors: setupVoyageKeyEnv,
-		laneVisualSearch: setupVoyageKeyEnv, laneDocuments: "MISTRAL_API_KEY", lanePeopleInference: setupOpenAIKeyEnv,
-	} {
-		fixture.env[key] = "  "
-		output, err := fixture.run(t, "status", "--json")
-		require.NoError(err, output)
-		var report laneReport
-		require.NoError(json.Unmarshal([]byte(output), &report))
-		status := findLane(t, report, lane)
-		assert.Equal(laneStatePending, status.State)
-		assert.Contains(status.Reason, key)
-		assert.Contains(status.Reason, "not set")
-		fixture.env[key] = setupProvidersTestKey
-		output, err = fixture.run(t, "status", "--json")
-		require.NoError(err, output)
-		require.NoError(json.Unmarshal([]byte(output), &report))
-		restored := findLane(t, report, lane)
-		assert.NotContains(restored.Reason, "not set")
-		wantState := laneStateOn
-		if restored.Consent == consentMissing || restored.Consent == consentUnknown {
-			wantState = laneStatePending
-		}
-		assert.Equal(wantState, restored.State)
-	}
-}
-
-func TestSetupReportsResolveStoredVectorCredentials(t *testing.T) {
-	for _, test := range []struct {
-		name, stored, environment, want string
-	}{
-		{name: "missing", want: laneStatePending},
-		{name: "environment", environment: setupProvidersTestKey, want: laneStateOn},
-		{name: "stored", stored: "matching", want: laneStateOn},
-		{name: "other provider", stored: "other provider", want: laneStatePending},
-		{name: "other endpoint", stored: "other endpoint", environment: setupProvidersTestKey, want: laneStatePending},
-		{name: "unreadable store", stored: "malformed", environment: setupProvidersTestKey, want: laneStatePending},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			assert := assert.New(t)
-			require := require.New(t)
-			fixture := newSetupProvidersFixture(t, setupProvidersMinimalConfig)
-			fixture.env[setupVoyageKeyEnv] = setupProvidersTestKey
-			fixture.writeVisualManifest(t, filepath.Join(fixture.dir, setupVoyageManifestName), voyage.CapabilityQueryText)
-			output, err := fixture.run(t, "providers", "--yes")
-			require.NoError(err, output)
-			loaded := fixture.load(t)
-			loaded.Vector.People.Enabled = true
-			loaded.Attachments.Documents.Enabled = true
-			loaded.Attachments.Documents.Index.Embeddings.Enabled = true
-			t.Setenv(setupVoyageKeyEnv, test.environment)
-			fixture.env[setupVoyageKeyEnv] = test.environment
-			snapshot, err := providercredentials.Read(loaded.TokensDir())
-			require.NoError(err)
-			if test.stored != "" {
-				for id, endpoint := range map[string]string{
-					providercredentials.VectorEmbeddingsID: loaded.Vector.Embeddings.Endpoint,
-					providercredentials.VectorMultimodalID: loaded.Vector.Multimodal.Endpoint,
-				} {
-					if test.stored == "other provider" {
-						id = providercredentials.PersonEnrichmentID("other-provider")
-					}
-					if test.stored == "other endpoint" {
-						endpoint = "https://other.example.com/v1"
-					}
-					snapshot, err = providercredentials.Put(loaded.TokensDir(), snapshot.ETag, id, endpoint, "synthetic-stored-key")
-					require.NoError(err)
-				}
-				if test.stored == "malformed" {
-					require.NoError(os.WriteFile(filepath.Join(loaded.TokensDir(), providercredentials.Filename), []byte("invalid JSON"), 0o600))
-				}
-			}
-			consent := &setupConsentState{Visual: true, PersonSemantic: true, DocumentEmbedding: true, QueryEmbedding: true}
-			deps := defaultSetupStatusDeps()
-			deps.config = func() *config.Config { return loaded }
-			readEnvironment := deps.environment
-			deps.environment = func(command *cobra.Command, c *config.Config) setupEnvironment {
-				env := readEnvironment(command, c)
-				env.consent = consent
-				return env
-			}
-			command := newSetupStatusCommand(deps)
-			command.SetArgs([]string{"--json"})
-			var out bytes.Buffer
-			command.SetOut(&out)
-			require.NoError(command.ExecuteContext(t.Context()))
-			var status laneReport
-			require.NoError(json.Unmarshal(out.Bytes(), &status))
-			assert.NotContains(out.String(), "synthetic-stored-key")
-			out.Reset()
-			providerDeps := fixture.deps(t)
-			providerDeps.consentState = func(context.Context, *config.Config) *setupConsentState { return consent }
-			require.NoError(writeSetupProvidersResult(command, providerDeps, loaded, &setupProvidersPlan{}, setupProvidersOptions{jsonOutput: true}, false, nil))
-			var result setupProvidersOutput
-			require.NoError(json.Unmarshal(out.Bytes(), &result))
-			assert.NotContains(out.String(), "synthetic-stored-key")
-			for _, report := range []laneReport{status, result.Report} {
-				for _, name := range []string{laneTextSearch, laneVisualSearch, lanePersonSearch, laneDocumentVectors} {
-					assert.Equal(test.want, findLane(t, report, name).State, name)
-				}
-			}
-		})
-	}
 }
 
 func TestSetupReportsCheckStoredPeopleCredential(t *testing.T) {
@@ -830,6 +609,7 @@ func TestSetupReportsCheckStoredPeopleCredential(t *testing.T) {
 			}
 			consent := &setupConsentState{PersonInference: true}
 			deps := defaultSetupStatusDeps()
+			deps.agents = nil
 			deps.config = func() *config.Config { return loaded }
 			readEnvironment := deps.environment
 			deps.environment = func(command *cobra.Command, c *config.Config) setupEnvironment {
@@ -865,47 +645,6 @@ func TestSetupReportsCheckStoredPeopleCredential(t *testing.T) {
 			if kind == "missing" {
 				assert.NoDirExists(loaded.TokensDir(), "status must not create credential directories")
 			}
-		})
-	}
-}
-
-func TestSetupStatusConsentGatedLanesRequireActiveConsent(t *testing.T) {
-	require := require.New(t)
-
-	fixture := newSetupProvidersFixture(t, setupProvidersMinimalConfig)
-	for _, key := range []string{setupVoyageKeyEnv, "MISTRAL_API_KEY", setupOpenAIKeyEnv} {
-		fixture.env[key] = setupProvidersTestKey
-	}
-	fixture.writeVisualManifest(t, filepath.Join(fixture.dir, setupVoyageManifestName), voyage.CapabilityQueryText)
-	output, err := fixture.run(t, append([]string{"providers", "--yes", "--allow-sensitive"}, explicitOpenAISetupFlags()...)...)
-	require.NoError(err, output)
-	loaded := fixture.load(t)
-	for _, test := range []struct {
-		consent                *setupConsentState
-		wantConsent, wantState string
-	}{
-		{wantConsent: consentUnknown, wantState: laneStatePending},
-		{consent: &setupConsentState{}, wantConsent: consentMissing, wantState: laneStatePending},
-		{consent: &setupConsentState{
-			Documents: true, Visual: true, PersonInference: true, PersonSemantic: true,
-			DocumentEmbedding: true, QueryEmbedding: true,
-		}, wantConsent: consentActive, wantState: laneStateOn},
-	} {
-		t.Run(test.wantConsent, func(t *testing.T) {
-			assert := assert.New(t)
-			report := buildLaneReport(loaded, setupEnvironment{
-				lookupEnv: fixture.lookupEnv, fileExists: func(path string) bool { return fixture.files[path] },
-				consent: test.consent,
-			})
-			for _, name := range []string{lanePersonSearch, laneVisualSearch, laneDocuments, laneDocumentVectors, lanePeopleInference} {
-				lane := findLane(t, report, name)
-				assert.Equal(test.wantConsent, lane.Consent, name)
-				assert.Equal(test.wantState, lane.State, name)
-				if test.wantState == laneStatePending {
-					assert.NotEmpty(lane.Next, name)
-				}
-			}
-			assert.Equal(laneStateOn, findLane(t, report, laneTextSearch).State)
 		})
 	}
 }
@@ -946,50 +685,6 @@ func TestSetupProvidersPreservesExplicitSchedules(t *testing.T) {
 	}
 }
 
-func TestSetupProvidersVoyageWritesRecommendedDefaults(t *testing.T) {
-	assert := assert.New(t)
-	require := require.New(t)
-	fixture := newSetupProvidersFixture(t, setupProvidersMinimalConfig)
-	fixture.env[setupVoyageKeyEnv] = setupProvidersTestKey
-
-	output, err := fixture.run(t, "providers", "--yes")
-	require.NoError(err, output)
-
-	loaded := fixture.load(t)
-	assert.True(loaded.Vector.Enabled)
-	assert.Equal("sqlite-vec", loaded.Vector.Backend)
-	assert.Equal(vector.APIFormatVoyageContextual, loaded.Vector.Embeddings.EffectiveAPIFormat())
-	assert.Equal(setupVoyageTextModel, loaded.Vector.Embeddings.Model)
-	assert.Equal(setupVoyageTextDim, loaded.Vector.Embeddings.Dimension)
-	assert.Equal(setupVoyageEndpoint, loaded.Vector.Embeddings.Endpoint)
-	assert.Equal(setupVoyageKeyEnv, loaded.Vector.Embeddings.APIKeyEnv)
-	assert.True(loaded.Vector.Embed.Schedule.RunAfterSync)
-	assert.Equal(setupEmbedCron, loaded.Vector.Embed.Schedule.Cron)
-	assert.True(loaded.Vector.People.Enabled)
-	assert.Equal(setupPostureDeclared, loaded.Vector.People.RetentionPosture)
-	assert.Equal(setupPostureDeclared, loaded.Vector.People.TrainingPosture)
-	// The visual lane stays off until the probe manifest exists: enabling it
-	// without one makes the daemon refuse every vector lane.
-	assert.False(loaded.Vector.Multimodal.Enabled)
-	assert.True(loaded.Vector.Multimodal.Schedule.RunAfterSync)
-	assert.False(loaded.Attachments.Documents.Enabled)
-	assert.False(loaded.People.Sweep.Enabled)
-
-	assert.Contains(fixture.readConfig(t), "# operator comment survives setup")
-	assert.Contains(output, "Configuration written to")
-	assert.Contains(output, "multimodal probe --seeds <private-seed-dir> --out "+setupVoyageManifestPath(loaded))
-	assert.Contains(output, "msgvault embeddings build --full-rebuild --yes")
-	assert.Contains(output, "person provider consent --semantic-embeddings --yes")
-	assert.NotContains(output, setupProvidersTestKey)
-
-	// Re-running leaves a configured archive alone.
-	before := fixture.readConfig(t)
-	output, err = fixture.run(t, "providers", "--yes")
-	require.NoError(err, output)
-	assert.Equal(before, fixture.readConfig(t))
-	assert.Contains(output, "already configured")
-}
-
 func TestSetupProvidersCreatesMissingConfigFile(t *testing.T) {
 	require := require.New(t)
 	fixture := newSetupProvidersFixture(t, "")
@@ -1021,51 +716,6 @@ func TestSetupProvidersEnablesVisualLaneWhenManifestExists(t *testing.T) {
 	assert.Contains(output, "msgvault multimodal build --yes")
 }
 
-func TestSetupProvidersMistralEnablesDocumentsAndVectors(t *testing.T) {
-	assert := assert.New(t)
-	require := require.New(t)
-	fixture := newSetupProvidersFixture(t, setupProvidersMinimalConfig)
-	fixture.env[setupVoyageKeyEnv] = setupProvidersTestKey
-	fixture.env["MISTRAL_API_KEY"] = setupProvidersTestKey
-
-	output, err := fixture.run(t, "providers", "--yes",
-		"--document-retention", documentindex.RetentionZDR, "--document-training", documentindex.TrainingOptedOut)
-	require.NoError(err, output)
-
-	loaded := fixture.load(t)
-	documents := loaded.Attachments.Documents
-	assert.True(documents.Enabled)
-	assert.Equal(documentindex.RetentionZDR, documents.RetentionPosture)
-	assert.Equal(documentindex.TrainingOptedOut, documents.TrainingPosture)
-	assert.Equal(documentindex.ModelMistralOCR, documents.Model)
-	assert.True(documents.Index.Embeddings.Enabled)
-	manifest := setupMistralManifestPath(loaded)
-	assert.Contains(output, "documents probe-mistral --fixtures <private-fixture-dir> > "+manifest)
-	assert.Contains(output, "documents consent-mistral --capabilities "+manifest+" --yes")
-	assert.Contains(output, "msgvault documents vectors consent --yes")
-	assert.Contains(output, "retention=zdr, training=opted-out")
-	// The follow-ups must include actual indexing after both consent steps.
-	build := strings.LastIndex(output, "msgvault documents vectors build")
-	require.NotEqual(-1, build)
-	for _, consent := range []string{"msgvault documents vectors consent --yes", "msgvault documents vectors consent --purpose queries --yes"} {
-		position := strings.LastIndex(output, consent)
-		require.NotEqual(-1, position)
-		assert.Less(position, build)
-	}
-}
-
-func TestSetupProvidersRejectsUnknownDocumentPostures(t *testing.T) {
-	assert := assert.New(t)
-	require := require.New(t)
-
-	fixture := newSetupProvidersFixture(t, setupProvidersMinimalConfig)
-	fixture.env["MISTRAL_API_KEY"] = setupProvidersTestKey
-
-	_, err := fixture.run(t, "providers", "--yes", "--document-retention", "unknown")
-	require.ErrorContains(err, "--document-retention")
-	assert.Empty(strings.TrimSpace(strings.TrimPrefix(fixture.readConfig(t), strings.ReplaceAll(setupProvidersMinimalConfig, "{{DIR}}", filepath.ToSlash(fixture.dir)))))
-}
-
 func TestSetupProvidersExplicitOpenAIOnboardsInference(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
@@ -1081,7 +731,7 @@ func TestSetupProvidersExplicitOpenAIOnboardsInference(t *testing.T) {
 	assert.Equal(setupOpenAITextModel, loaded.Vector.Embeddings.Model)
 	assert.Equal(setupOpenAITextDim, loaded.Vector.Embeddings.Dimension)
 	assert.Equal(setupOpenAIKeyEnv, loaded.Vector.Embeddings.APIKeyEnv)
-	assert.False(loaded.Vector.Multimodal.Enabled)
+	assert.Equal("builtin", loaded.Vector.Multimodal.Provider)
 
 	sweep := loaded.People.Sweep
 	require.True(sweep.Enabled)
@@ -1256,25 +906,6 @@ func TestSetupProvidersNamedPresetRequiresModel(t *testing.T) {
 	assert.Contains(findLane(t, report, lanePeopleInference).Reason, "--provider")
 }
 
-func TestSetupProvidersRejectsKeySourceWithoutProviderChoice(t *testing.T) {
-	require := require.New(t)
-
-	base := setupProvidersOptions{
-		documentRetention: documentindex.RetentionStandard,
-		documentTraining:  documentindex.TrainingDefaultOptOut,
-		retentionPosture:  setupPostureDeclared, trainingPosture: setupPostureDeclared,
-	}
-	for _, change := range []func(*setupProvidersOptions){
-		func(o *setupProvidersOptions) { o.model = "explicit/model" },
-		func(o *setupProvidersOptions) { o.credentialEnv = "EXACT_KEY" },
-		func(o *setupProvidersOptions) { o.apiKeyStdin = true },
-	} {
-		options := base
-		change(&options)
-		require.ErrorContains(validateSetupProvidersOptions(options), "--provider")
-	}
-}
-
 func TestSetupProvidersExplicitFalseSensitiveDecision(t *testing.T) {
 	for _, preset := range []string{"openai", "venice"} {
 		t.Run(preset, func(t *testing.T) {
@@ -1311,7 +942,7 @@ server = "http://localhost:11435"
 [vector.embeddings]
 api_key_env = "STALE_PROVIDER_KEY"
 `)
-	fixture.ollama = ollamaProbeResult{Reachable: true, Models: []string{"nomic-embed-text:latest", "gpt-oss-128k:latest"}}
+	fixture.ollama = ollamaProbeResult{Reachable: true, Models: []string{"granite-embedding:30m", "gpt-oss-128k:latest"}}
 
 	output, err := fixture.run(t, "providers", "--allow-sensitive")
 	require.NoError(err, output)
@@ -1320,10 +951,10 @@ api_key_env = "STALE_PROVIDER_KEY"
 	assert.True(loaded.Vector.Enabled)
 	assert.Equal("http://localhost:11435/v1", loaded.Vector.Embeddings.Endpoint)
 	assert.Equal(setupOllamaTextModel, loaded.Vector.Embeddings.Model)
-	assert.Equal(setupOllamaTextDim, loaded.Vector.Embeddings.Dimension)
-	assert.Equal(setupOllamaDocPrefix, loaded.Vector.Embeddings.DocumentPrefix)
-	assert.Equal(setupOllamaQueryPrefix, loaded.Vector.Embeddings.QueryPrefix)
-	assert.Equal(setupOllamaMaxInput, loaded.Vector.Embeddings.MaxInputChars)
+	assert.Equal(384, loaded.Vector.Embeddings.Dimension)
+	assert.Empty(loaded.Vector.Embeddings.DocumentPrefix)
+	assert.Empty(loaded.Vector.Embeddings.QueryPrefix)
+	assert.Equal(510, loaded.Vector.Embeddings.MaxInputChars)
 	assert.Empty(loaded.Vector.Embeddings.APIKeyEnv)
 
 	sweep := loaded.People.Sweep
@@ -1342,11 +973,59 @@ api_key_env = "STALE_PROVIDER_KEY"
 	assert.Equal(laneStateOn, findLane(t, report, laneTextSearch).State)
 }
 
+func TestSetupProvidersOllamaOtherModelsUseBuiltin(t *testing.T) {
+	for _, model := range []string{"nomic-embed-text:latest", "granite-embedding:278m", "granite-embedding:latest"} {
+		t.Run(model, func(t *testing.T) {
+			fixture := newSetupProvidersFixture(t, setupProvidersMinimalConfig)
+			fixture.tty = true
+			fixture.confirm = true
+			fixture.input = strings.NewReader("yes\n")
+			fixture.ollama = ollamaProbeResult{Reachable: true, Models: []string{model}}
+			output, err := fixture.run(t, "providers")
+			require.NoError(t, err, output)
+			loaded := fixture.load(t)
+			assert.True(t, loaded.Vector.Embeddings.LocalOnly)
+			assert.Empty(t, loaded.Vector.Embeddings.Endpoint)
+			assert.Equal(t, embedlocal.Granite30MModel, loaded.Vector.Embeddings.Model)
+		})
+	}
+}
+
+func TestSetupProvidersOllamaGraniteTags(t *testing.T) {
+	fixture := newSetupProvidersFixture(t, setupProvidersMinimalConfig)
+	fixture.ollama = ollamaProbeResult{Reachable: true, Models: []string{"granite-embedding:latest", "granite-embedding:30m"}}
+	output, err := fixture.run(t, "providers", "--allow-sensitive")
+	require.NoError(t, err, output)
+	loaded := fixture.load(t)
+	assert.Equal(t, "granite-embedding:30m", loaded.Vector.Embeddings.Model)
+	assert.Equal(t, "http://localhost:11434/v1", loaded.Vector.Embeddings.Endpoint)
+	assert.False(t, loaded.Vector.Embeddings.LocalOnly)
+}
+
+func TestSetupProvidersKeepsSavedOllamaNomic(t *testing.T) {
+	fixture := newSetupProvidersFixture(t, setupProvidersMinimalConfig+`
+[vector]
+enabled = true
+[vector.embeddings]
+endpoint = "http://127.0.0.1:11434/v1"
+model = "nomic-embed-text"
+dimension = 768
+document_prefix = "search_document: "
+query_prefix = "search_query: "
+max_input_chars = 2000
+`)
+	before := fixture.load(t).Vector.Embeddings
+	fixture.ollama = ollamaProbeResult{Reachable: true, Models: []string{"granite-embedding:30m"}}
+	output, err := fixture.run(t, "providers")
+	require.NoError(t, err, output)
+	assert.Equal(t, before, fixture.load(t).Vector.Embeddings)
+}
+
 func TestSetupProvidersOllamaWithoutChatModelSkipsInference(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
 	fixture := newSetupProvidersFixture(t, setupProvidersMinimalConfig)
-	fixture.ollama = ollamaProbeResult{Reachable: true, Models: []string{"nomic-embed-text:latest"}}
+	fixture.ollama = ollamaProbeResult{Reachable: true, Models: []string{"granite-embedding:30m"}}
 
 	output, err := fixture.run(t, "providers")
 	require.NoError(err, output)
@@ -1369,44 +1048,8 @@ func TestSetupProvidersDisclosureListsInferenceSources(t *testing.T) {
 
 	output, err := fixture.run(t, append([]string{"providers", "--dry-run", "--allow-sensitive"}, explicitOpenAISetupFlags()...)...)
 	require.NoError(err, output)
-	assert.Contains(output, "bounded evidence packets of conversation_text, meeting_text, document_text for tracked people")
+	assert.Contains(output, "bounded evidence packets of conversation_text, meeting_text for tracked people")
 	assert.Contains(output, "--allow-sensitive authorizes sending sensitive archive excerpts to OpenAI")
-}
-
-func TestSetupProvidersDeclinedDocumentsUpdateDependentLanes(t *testing.T) {
-	for _, local := range []bool{false, true} {
-		t.Run(fmt.Sprint("local=", local), func(t *testing.T) {
-			require := require.New(t)
-
-			assert := assert.New(t)
-			fixture := newSetupProvidersFixture(t, setupProvidersMinimalConfig)
-			fixture.env["MISTRAL_API_KEY"] = setupProvidersTestKey
-			fixture.tty = true
-			profileName := "openai"
-			if local {
-				fixture.ollama = ollamaProbeResult{Reachable: true, Models: []string{"nomic-embed-text:latest", "gpt-oss-128k:latest"}}
-				fixture.input = strings.NewReader("n\n")
-				profileName = setupOllamaProfile
-			} else {
-				fixture.env[setupOpenAIKeyEnv] = setupProvidersTestKey
-				fixture.input = strings.NewReader("n\ny\n")
-			}
-
-			args := []string{"providers", "--allow-sensitive"}
-			if !local {
-				args = append(args, explicitOpenAISetupFlags()...)
-			}
-			output, err := fixture.run(t, args...)
-			require.NoError(err, output)
-			loaded := fixture.load(t)
-			assert.False(loaded.Attachments.Documents.Enabled)
-			assert.False(loaded.Attachments.Documents.Index.Embeddings.Enabled)
-			assert.ElementsMatch([]peoplesweep.SourceClass{peoplesweep.SourceConversationText, peoplesweep.SourceMeetingText},
-				loaded.People.Sweep.Providers[profileName].AllowedSources)
-			assert.NotContains(output, "bounded evidence packets of conversation_text, meeting_text, document_text")
-			assert.NotContains(output, "msgvault documents vectors consent --yes")
-		})
-	}
 }
 
 func TestSetupProvidersFailureRestoresConfig(t *testing.T) {
@@ -1530,30 +1173,6 @@ func TestSetupProvidersRequiresConsentWithoutTerminal(t *testing.T) {
 	assert.Equal(before, fixture.readConfig(t))
 }
 
-func TestSetupProvidersDeclinedProviderWritesNothingForIt(t *testing.T) {
-	assert := assert.New(t)
-	require := require.New(t)
-	fixture := newSetupProvidersFixture(t, setupProvidersMinimalConfig)
-	fixture.env[setupVoyageKeyEnv] = setupProvidersTestKey
-	fixture.env["MISTRAL_API_KEY"] = setupProvidersTestKey
-	fixture.tty = true
-	// Decline Voyage, accept Mistral.
-	fixture.input = strings.NewReader("n\ny\n")
-
-	output, err := fixture.run(t, "providers")
-	require.NoError(err, output)
-
-	loaded := fixture.load(t)
-	assert.False(loaded.Vector.Enabled)
-	assert.False(loaded.Vector.People.Enabled)
-	assert.True(loaded.Attachments.Documents.Enabled)
-	// Document vectors need the declined text lane, so they were not enabled
-	// even though the Mistral gate was accepted.
-	assert.False(loaded.Attachments.Documents.Index.Embeddings.Enabled)
-	assert.Contains(output, "Enable the voyage lanes? [y/N]:")
-	assert.Contains(output, "Enable the mistral lanes? [y/N]:")
-}
-
 func TestSetupProvidersKeepsConfiguredTextLane(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
@@ -1602,6 +1221,22 @@ func TestSetupProvidersRefusesConfiguredRemote(t *testing.T) {
 	assert.Equal(strings.ReplaceAll(setupProvidersMinimalConfig, "{{DIR}}", filepath.ToSlash(fixture.dir)), fixture.readConfig(t))
 }
 
+func TestSetupStatusWithoutProviderKeepsKeywordSearchAvailable(t *testing.T) {
+	assert, require := assert.New(t), require.New(t)
+	fixture := newSetupProvidersFixture(t, setupProvidersMinimalConfig)
+	output, err := fixture.run(t, "status", "--json")
+	require.NoError(err, output)
+	var report laneReport
+	require.NoError(json.Unmarshal([]byte(output), &report))
+
+	text := findLane(t, report, "text_search")
+	assert.Equal("Search by meaning (messages, chats, meetings)", text.Label)
+	assert.Equal(laneStateOff, text.State)
+	assert.Equal("keyword search works; set up search by meaning for semantic matches", text.Reason)
+	assert.Equal([]string{"msgvault setup providers --local-embeddings"}, text.Next)
+	assert.Equal("requires search by meaning", findLane(t, report, lanePersonSearch).Reason)
+}
+
 func TestSetupStatusReportsPendingLanesForPresentKeys(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
@@ -1618,21 +1253,19 @@ func TestSetupStatusReportsPendingLanesForPresentKeys(t *testing.T) {
 	assert.Equal([]string{"msgvault setup providers"}, text.Next)
 	visual := findLane(t, report, laneVisualSearch)
 	assert.Equal(laneStatePending, visual.State)
-	documents := findLane(t, report, laneDocuments)
-	assert.Equal(laneStateOff, documents.State)
-	assert.Contains(documents.Reason, "MISTRAL_API_KEY")
 	activity := findLane(t, report, laneActivity)
 	assert.Equal(laneStateOn, activity.State)
 	assert.Equal("cron 17 * * * *", activity.Schedule)
 	media := findLane(t, report, laneMediaPolicy)
 	assert.Contains(media.Reason, "beeper scope all")
 	assert.Contains(media.Reason, "imessage scope all")
+	assert.Contains(media.Reason, "matrix scope")
 	assert.Equal([]string{"search_people", "get_person_notes", "get_person_relationship", "search_person_files"}, report.MCPTools)
 
 	human, err := fixture.run(t, "status")
 	require.NoError(err, human)
 	assert.Contains(human, "LANE")
-	assert.Contains(human, "Text search (messages, chats, meetings)")
+	assert.Contains(human, "Search by meaning (messages, chats, meetings)")
 	assert.Contains(human, "MCP tools live with this configuration")
 }
 
@@ -1671,8 +1304,8 @@ func TestSetupProvidersLocalDownloadTransaction(t *testing.T) {
 		args         []string
 		tty, enabled bool
 	}{
-		{name: "accept", tty: true, input: "yes\nyes\n", enabled: true},
-		{name: "decline", tty: true, input: "yes\nno\n"},
+		{name: "accept", tty: true, input: "yes\n", enabled: true},
+		{name: "decline", tty: true, input: "no\n"},
 		{name: "implicit nonterminal", args: []string{"--yes", "--json"}},
 		{name: "yes alone", tty: true, args: []string{"--yes"}},
 		{name: "explicit yes", args: []string{"--local-embeddings", "--yes"}, enabled: true},
@@ -1681,7 +1314,6 @@ func TestSetupProvidersLocalDownloadTransaction(t *testing.T) {
 			assert, require := assert.New(t), require.New(t)
 			fixture := newSetupProvidersFixture(t, setupProvidersMinimalConfig)
 			fixture.tty, fixture.confirm = tc.tty, true
-			fixture.env["MISTRAL_API_KEY"] = setupProvidersTestKey
 			command := newSetupProvidersCommand(fixture.deps(t))
 			var output bytes.Buffer
 			command.SetOut(&output)
@@ -1693,8 +1325,6 @@ func TestSetupProvidersLocalDownloadTransaction(t *testing.T) {
 			assert.Equal(tc.enabled, loaded.Vector.Enabled)
 			assert.Equal(tc.enabled, loaded.Vector.Embeddings.LocalOnly)
 			assert.Equal(tc.enabled, loaded.Vector.People.Enabled)
-			assert.Equal(tc.enabled, loaded.Attachments.Documents.Index.Embeddings.Enabled)
-			assert.True(loaded.Attachments.Documents.Enabled)
 			if !tc.enabled {
 				assert.Contains(output.String(), "msgvault setup providers --local-embeddings")
 				if tc.name == "implicit nonterminal" {
@@ -1771,141 +1401,6 @@ dimension = 768
 	}
 }
 
-func TestSetupProvidersLocalSwitchDocumentRecovery(t *testing.T) {
-	for _, tc := range []struct {
-		name, endpoint, model string
-		local, fail           bool
-		daemonStopped         bool
-		vectorsDisabled       bool
-		building              bool
-		wantRecovery          bool
-	}{
-		{name: "Ollama switch", endpoint: "http://127.0.0.1:11434/v1", wantRecovery: true},
-		{name: "Ollama switch with stopped daemon", endpoint: "http://127.0.0.1:11434/v1", daemonStopped: true, wantRecovery: true},
-		{name: "Ollama switch with building document generation", endpoint: "http://127.0.0.1:11434/v1", building: true, wantRecovery: true},
-		{name: "different model", endpoint: "http://127.0.0.1:11434/v1", model: "other-model", wantRecovery: true},
-		{name: "custom provider with disabled document vectors", endpoint: "https://embeddings.example.com/v1", model: "other-model", vectorsDisabled: true, wantRecovery: true},
-		{name: "custom provider with disabled document vectors and stopped daemon", endpoint: "https://embeddings.example.com/v1", model: "other-model", vectorsDisabled: true, daemonStopped: true, wantRecovery: true},
-		{name: "custom provider with disabled document vectors and building generation", endpoint: "https://embeddings.example.com/v1", model: "other-model", vectorsDisabled: true, daemonStopped: true, building: true, wantRecovery: true},
-		{name: "same local identity", local: true},
-		{name: "configured local identity", endpoint: "http://local-embeddings.invalid/v1"},
-		{name: "failed switch", endpoint: "http://127.0.0.1:11434/v1", fail: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			assert, require := assert.New(t), require.New(t)
-			if tc.model == "" {
-				tc.model = "nomic-embed-text"
-			}
-			content := setupProvidersMinimalConfig + fmt.Sprintf(`
-[vector]
-enabled = true
-[vector.embeddings]
-endpoint = %q
-local_only = %t
-model = %q
-dimension = 768
-[vector.embed.schedule]
-cron = ""
-run_after_sync = false
-[vector.people]
-enabled = true
-retention_posture = "declared"
-training_posture = "declared"
-[attachments.documents]
-enabled = true
-retention_posture = "zdr"
-training_posture = "opted-out"
-[attachments.documents.index.embeddings]
-enabled = %t
-`, tc.endpoint, tc.local, tc.model, !tc.vectorsDisabled)
-			fixture := newSetupProvidersFixture(t, content)
-			if tc.building {
-				documents := documentindex.DefaultDocumentsConfig()
-				documents.RetentionPosture = documentindex.RetentionZDR
-				documents.TrainingPosture = documentindex.TrainingOptedOut
-				_, profile, err := documentProfileForConfig(&documents, commandCapabilityManifest(t, documents.MaxPagesPerDocument))
-				require.NoError(err)
-				loaded := fixture.load(t)
-				// The unfinished generation predates disabling document vectors.
-				loaded.Attachments.Documents.Index.Embeddings.Enabled = true
-				_, err = fixture.store.EnsureDocumentExtractionProfile(t.Context(), profile)
-				require.NoError(err)
-				_, err = fixture.store.DB().Exec(`UPDATE document_index_state SET target_profile_id = ? WHERE singleton = 1`, profile.ID)
-				require.NoError(err)
-				ctx := testInvocationContext(t.Context(), loaded, invocationOptions{})
-				spec, err := desiredDocumentVectorSpec(ctx, fixture.store)
-				require.NoError(err)
-				_, _, err = fixture.store.EnsureDocumentVectorGeneration(ctx, spec)
-				require.NoError(err)
-			}
-			deps := fixture.deps(t)
-			deps.daemonAlive = func(context.Context, *config.Config) bool { return !tc.daemonStopped }
-			if tc.fail {
-				deps.localInstall = func(context.Context, embedlocal.InstallOptions) (embedlocal.Installation, error) {
-					return embedlocal.Installation{}, errors.New("installation failed")
-				}
-			}
-			command := newSetupProvidersCommand(deps)
-			var output bytes.Buffer
-			command.SetOut(&output)
-			command.SetErr(io.Discard)
-			command.SetArgs([]string{"--local-embeddings", "--yes", "--json"})
-			require.NoError(command.ExecuteContext(t.Context()), output.String())
-			var result setupProvidersOutput
-			require.NoError(json.Unmarshal(output.Bytes(), &result))
-			if tc.vectorsDisabled {
-				assert.True(fixture.load(t).Attachments.Documents.Index.Embeddings.Enabled)
-			}
-			if tc.building {
-				loaded := fixture.load(t)
-				assert.Empty(loaded.Vector.Embed.Schedule.Cron)
-				assert.False(loaded.Vector.Embed.Schedule.RunAfterSync)
-				ctx := testInvocationContext(t.Context(), loaded, invocationOptions{})
-				spec, err := desiredDocumentVectorSpec(ctx, fixture.store)
-				require.NoError(err)
-				_, _, err = fixture.store.EnsureDocumentVectorGeneration(ctx, spec)
-				require.ErrorContains(err, "a document vector generation is already building")
-				previous := -1
-				for _, step := range []string{
-					"msgvault documents vectors status --json",
-					"If status.building exists and its fingerprint differs from status.configured_spec.fingerprint, run msgvault documents vectors retire --generation-id <status.building.id> --yes",
-					"Repeat msgvault documents vectors build until its JSON output reports converged=true",
-				} {
-					index := slices.Index(result.FollowUps, step)
-					require.Greater(index, previous, "recovery must inspect and retire an incompatible building generation before building: %v", result.FollowUps)
-					previous = index
-				}
-			}
-			for _, step := range []string{"msgvault documents vectors consent --yes", "msgvault documents vectors consent --purpose queries --yes", "Repeat msgvault documents vectors build until its JSON output reports converged=true"} {
-				if tc.wantRecovery {
-					assert.Contains(result.FollowUps, step)
-				} else {
-					assert.NotContains(result.FollowUps, step)
-				}
-			}
-			if tc.wantRecovery {
-				// Startup creates document search only when query consent exists.
-				// One restart must load that consent before either index builds.
-				previous := -1
-				for _, step := range []string{
-					"msgvault documents vectors consent --yes",
-					"msgvault documents vectors consent --purpose queries --yes",
-					"msgvault daemon restart",
-					"Repeat msgvault documents vectors build until its JSON output reports converged=true",
-				} {
-					index := slices.Index(result.FollowUps, step)
-					require.Greater(index, previous, "%s must follow consent and precede builds: %v", step, result.FollowUps)
-					previous = index
-				}
-				assert.Equal(1, strings.Count(output.String(), "msgvault daemon restart"))
-			}
-			if tc.fail {
-				assert.Equal(laneStateOn, findLane(t, result.Report, laneTextSearch).State)
-			}
-		})
-	}
-}
-
 func TestSetupProvidersDeclinedLocalSwitchKeepsSavedProvider(t *testing.T) {
 	for _, jsonOutput := range []bool{false, true} {
 		t.Run(fmt.Sprintf("json=%t", jsonOutput), func(t *testing.T) {
@@ -1921,10 +1416,6 @@ dimension = 768
 enabled = true
 retention_posture = "declared"
 training_posture = "declared"
-[attachments.documents]
-enabled = true
-[attachments.documents.index.embeddings]
-enabled = true
 `)
 			fixture.tty = true
 			before, err := os.ReadFile(fixture.path)
@@ -2011,6 +1502,716 @@ func TestSetupProvidersDefaultOllamaProbeSelection(t *testing.T) {
 			detectSetupProviders(t.Context(), fixture.load(t), deps, setupProvidersOptions{})
 			assert.Equal(t, 1, probes)
 			assert.Equal(t, 1, discoveries)
+		})
+	}
+}
+
+func TestSetupStatusAgents(t *testing.T) {
+	for _, name := range []string{"text", "json", "error", "interrupted", "no_agents"} {
+		t.Run(name, func(t *testing.T) {
+			fixture := newSetupProvidersFixture(t, setupProvidersMinimalConfig)
+			row := agentsetup.Row{Agent: "claude", AgentName: "Claude Code", Piece: "skills", State: agentsetup.StateOK}
+			if name == "text" {
+				row.Status = agentsetup.Status{State: agentsetup.StateMissing, NextStep: "msgvault agent setup"}
+			}
+			var output, errOutput bytes.Buffer
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			command := newSetupStatusCommand(setupStatusDeps{
+				config: func() *config.Config { return fixture.load(t) },
+				environment: func(*cobra.Command, *config.Config) setupEnvironment {
+					return setupEnvironment{lookupEnv: fixture.lookupEnv, fileExists: defaultFileExists}
+				},
+				agents: func(context.Context) (agentsetup.Report, error) {
+					switch name {
+					case "no_agents":
+						return agentsetup.Report{}, nil
+					case "error":
+						return agentsetup.Report{}, errors.New("agent check failed")
+					case "interrupted":
+						cancel()
+						return agentsetup.Report{}, context.Canceled
+					default:
+						return agentsetup.Report{Rows: []agentsetup.Row{row}}, nil
+					}
+				},
+			})
+			command.SilenceUsage = true
+			command.SetOut(&output)
+			command.SetErr(&errOutput)
+			if name == "json" || name == "error" || name == "interrupted" {
+				command.SetArgs([]string{"--json"})
+			} else {
+				command.SetArgs([]string{})
+			}
+			err := command.ExecuteContext(ctx)
+			if name == "interrupted" {
+				require.ErrorIs(t, err, context.Canceled)
+				assert.Empty(t, output.String())
+				return
+			}
+			require.NoError(t, err)
+			switch name {
+			case "text":
+				text := output.String()
+				assert.Contains(t, text, "Claude Code")
+				assert.Contains(t, text, "msgvault agent setup")
+				assert.NotContains(t, text, "afterwards")
+				assert.Less(t, strings.Index(text, "MCP tools live"), strings.Index(text, "Agents:"))
+				assert.Less(t, strings.Index(text, "Agents:"), strings.Index(text, "Config:"))
+			case "json":
+				var report laneReport
+				require.NoError(t, json.Unmarshal(output.Bytes(), &report))
+				assert.Equal(t, []agentsetup.Row{row}, report.Agents)
+			case "error":
+				assert.Contains(t, errOutput.String(), "check agents: agent check failed\n")
+				assert.NotContains(t, output.String(), `"agents"`)
+			case "no_agents":
+				assert.Empty(t, errOutput.String())
+				assert.NotContains(t, output.String(), "Agents:")
+			}
+		})
+	}
+}
+
+func TestSetupProvidersConfiguredVisualCredentials(t *testing.T) {
+	for _, tt := range []struct {
+		name, provider, keyEnv, keyValue string
+		googleErr                        error
+		enabled                          bool
+		alreadyEnabled                   bool
+	}{
+		{name: "anonymous kit", provider: "kit", enabled: true},
+		{name: "keyed kit", provider: "kit", keyEnv: "EMBED_KEY", keyValue: "key", enabled: true},
+		{name: "missing kit key", provider: "kit", keyEnv: "EMBED_KEY"},
+		{name: "vertex credentials", provider: "vertex", enabled: true},
+		{name: "missing vertex credentials", provider: "vertex", googleErr: errors.New("missing credentials")},
+		{name: "already enabled", provider: "kit", enabled: true, alreadyEnabled: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			endpoint, model := "https://embed.example.com/v1", "model"
+			if tt.provider == "vertex" {
+				endpoint = "https://us-central1-aiplatform.googleapis.com/v1/projects/project-a/locations/us-central1/publishers/google/models"
+				model = "gemini-embedding-2"
+			}
+			content := fmt.Sprintf("[vector.multimodal]\nprovider = %q\nendpoint = %q\nmodel = %q\ndimension = 1024\napi_key_env = %q\n", tt.provider, endpoint, model, tt.keyEnv)
+			if tt.alreadyEnabled {
+				content += "enabled = true\n"
+			}
+			fixture := newSetupProvidersFixture(t, content)
+			fixture.google = func() error { return tt.googleErr }
+			if tt.keyValue != "" {
+				fixture.env[tt.keyEnv] = tt.keyValue
+			}
+			output, err := fixture.run(t, "providers", "--yes")
+			require.NoError(t, err)
+			cfg := fixture.load(t)
+			assert.Equal(t, tt.enabled, cfg.Vector.Multimodal.Enabled)
+			assert.Equal(t, tt.provider, cfg.Vector.Multimodal.Provider)
+			if tt.enabled && !tt.alreadyEnabled {
+				assert.Contains(t, output, "msgvault multimodal build --yes")
+			}
+			if tt.alreadyEnabled {
+				assert.Contains(t, output, "already enabled")
+			}
+		})
+	}
+}
+
+const serverSetupOllamaText = `[vector]
+enabled = true
+[vector.embeddings]
+endpoint = "http://127.0.0.1:11434/v1"
+model = "nomic-embed-text"
+dimension = 768
+document_prefix = "search_document: "
+query_prefix = "search_query: "
+`
+
+const serverSetupVoyagePhotos = `[vector.multimodal]
+enabled = true
+capabilities_file = "{{DIR}}/capabilities.json"
+`
+
+func serverSetupArgs(model string, dimensions int, extra ...string) []string {
+	return append([]string{"providers", "--embedding-server", "https://server.example/v1",
+		"--embedding-model", model, "--embedding-dimensions", strconv.Itoa(dimensions)}, extra...)
+}
+
+func serverSetupOptions(model string, dimensions int) setupProvidersOptions {
+	return setupProvidersOptions{embeddingServer: "https://server.example/v1", embeddingModel: model, embeddingDimensions: dimensions}
+}
+
+// serverSetupSteps records the daemon steps a server switch runs, so tests
+// can check their order without a daemon or embedding server.
+type serverSetupSteps struct {
+	calls []string
+	fail  map[string]error
+}
+
+func (s *serverSetupSteps) record(name string) error {
+	s.calls = append(s.calls, name)
+	return s.fail[name]
+}
+
+func (s *serverSetupSteps) install(deps *setupProvidersDeps) {
+	deps.restart = func(*cobra.Command, *config.Config) error { return s.record("restart") }
+	deps.personConsent = func(*cobra.Command) error { return s.record("consent") }
+	deps.textBuild = func(*cobra.Command) error { return s.record("text") }
+	deps.visualBuild = func(*cobra.Command) error { return s.record("visual") }
+}
+
+func runServerSetup(t *testing.T, deps setupProvidersDeps, input io.Reader, args ...string) (string, error) {
+	t.Helper()
+	root := &cobra.Command{Use: "msgvault", SilenceErrors: true, SilenceUsage: true}
+	setup := &cobra.Command{Use: "setup"}
+	setup.AddCommand(newSetupProvidersCommand(deps))
+	root.AddCommand(setup)
+	root.SetArgs(append([]string{"setup"}, args...))
+	if input == nil {
+		input = strings.NewReader("")
+	}
+	root.SetIn(input)
+	var stdout, stderr bytes.Buffer
+	root.SetOut(&stdout)
+	root.SetErr(&stderr)
+	err := root.ExecuteContext(t.Context())
+	return stdout.String(), err
+}
+
+func TestEmbeddingServerPlansEachLane(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		config     string
+		manifest   []string
+		model      string
+		dimensions int
+		wantText   string
+		wantVisual string
+		reason     string
+		doc, query string
+	}{
+		{name: "gemini moves Ollama text and Voyage photos", config: serverSetupOllamaText + serverSetupVoyagePhotos,
+			manifest: []string{voyage.CapabilityQueryText, voyage.CapabilityImagePNG}, model: "gemini-embedding-2", dimensions: 1024,
+			wantText: planActionEnable, wantVisual: planActionEnable, doc: setupGeminiDocPrefix, query: setupGeminiQueryPrefix},
+		{name: "text-only model leaves photos", config: serverSetupOllamaText + serverSetupVoyagePhotos,
+			manifest: []string{voyage.CapabilityQueryText}, model: "nomic-embed-text", dimensions: 768,
+			wantText: planActionEnable, wantVisual: planActionKeep, reason: "does not embed images", doc: setupNomicDocPrefix, query: setupNomicQueryPrefix},
+		{name: "3072 dimensions leave photos", config: serverSetupOllamaText + serverSetupVoyagePhotos,
+			manifest: []string{voyage.CapabilityQueryText}, model: "gemini-embedding-2", dimensions: 3072,
+			wantText: planActionEnable, wantVisual: planActionKeep, reason: "1024", doc: setupGeminiDocPrefix, query: setupGeminiQueryPrefix},
+		{name: "still GIF manifest keeps photos", config: serverSetupOllamaText + serverSetupVoyagePhotos,
+			manifest: []string{voyage.CapabilityQueryText, voyage.CapabilityImageGIFStill}, model: "gemini-embedding-2", dimensions: 1024,
+			wantText: planActionEnable, wantVisual: planActionKeep, reason: "still GIFs", doc: setupGeminiDocPrefix, query: setupGeminiQueryPrefix},
+		{name: "unreadable manifest keeps photos", config: serverSetupOllamaText + serverSetupVoyagePhotos,
+			model: "gemini-embedding-2", dimensions: 1024,
+			wantText: planActionEnable, wantVisual: planActionKeep, reason: "capabilities.json", doc: setupGeminiDocPrefix, query: setupGeminiQueryPrefix},
+		{name: "Nemotron uses search prefixes", config: serverSetupOllamaText, model: embedlocal.Nemotron35Embed8BModel, dimensions: 4096,
+			wantText: planActionEnable, wantVisual: planActionKeep, reason: "photos stay on builtin", doc: "passage: ", query: "query: "},
+		{name: "other models get no prefixes", config: serverSetupOllamaText, model: "custom-text", dimensions: 512,
+			wantText: planActionEnable, wantVisual: planActionKeep, reason: "photos stay on builtin"},
+		{name: "Voyage contextual text stays", config: `[vector]
+enabled = true
+[vector.embeddings]
+api_format = "voyage-contextual"
+endpoint = "https://api.voyageai.com/v1"
+model = "voyage-context-4"
+dimension = 1024
+`, model: "gemini-embedding-2", dimensions: 1024, wantText: planActionKeep, wantVisual: planActionEnable, reason: "contextual"},
+		{name: "disabled vector search stays disabled", config: "[vector]\nenabled = false\n", model: "gemini-embedding-2", dimensions: 1024,
+			wantText: planActionSkip, wantVisual: planActionSkip},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSetupProvidersFixture(t, tc.config)
+			if tc.manifest != nil {
+				f.writeVisualManifest(t, filepath.Join(f.dir, "capabilities.json"), tc.manifest...)
+			}
+			plan := planSetupProviders(f.load(t), setupDetection{}, serverSetupOptions(tc.model, tc.dimensions), time.Now())
+			text, visualLane := plan.Lanes[0], plan.Lanes[2]
+			assert.Equal(t, tc.wantText, text.Action, text.Reason)
+			assert.Equal(t, tc.wantVisual, visualLane.Action, visualLane.Reason)
+			if tc.reason != "" {
+				assert.Contains(t, text.Reason+" | "+visualLane.Reason, tc.reason)
+			}
+			if tc.wantText == planActionEnable {
+				assert.NotContains(t, plan.Lanes[1].Reason, "custom hosted provider")
+				require.Len(t, text.edits, 1)
+				values := text.edits[0].Values
+				assert.Equal(t, "kit", values["api_format"])
+				assert.Equal(t, tc.model, values["model"])
+				assert.Equal(t, tc.dimensions, values["dimension"])
+				assert.Equal(t, tc.doc, values["document_prefix"])
+				assert.Equal(t, tc.query, values["query_prefix"])
+			}
+			if tc.wantVisual == planActionEnable {
+				require.Len(t, visualLane.edits, 1)
+				assert.Equal(t, "kit", visualLane.edits[0].Values["provider"])
+				assert.Equal(t, 1024, visualLane.edits[0].Values["dimension"])
+			}
+		})
+	}
+}
+
+func TestEmbeddingServerKeepsKeyEnvOnlyForSameOrigin(t *testing.T) {
+	f := newSetupProvidersFixture(t, `[vector]
+enabled = true
+[vector.embeddings]
+endpoint = "https://server.example/old/v1"
+model = "nomic-embed-text"
+dimension = 768
+api_key_env = "SERVER_KEY"
+`)
+	lane := planServerText(f.load(t), serverSetupOptions("nomic-embed-text", 768))
+	assert.Equal(t, "SERVER_KEY", lane.edits[0].Values["api_key_env"])
+	assert.NotContains(t, lane.Reason, "cleared")
+	options := serverSetupOptions("nomic-embed-text", 768)
+	options.embeddingServer = "https://other.example/v1"
+	lane = planServerText(f.load(t), options)
+	assert.Empty(t, lane.edits[0].Values["api_key_env"])
+	assert.Contains(t, lane.Reason, "api_key_env SERVER_KEY is cleared")
+}
+
+func TestEmbeddingServerModelPrefixes(t *testing.T) {
+	cases := []struct{ model, doc, query string }{
+		{embedlocal.Granite30MModel, "", ""},
+		{embedlocal.Nemotron35Embed8BModel, "passage: ", "query: "},
+		{"nomic-ai/nomic-embed-text-v1.5-GGUF:F16", "search_document: ", "search_query: "},
+		{"gemini-embedding-2", "title: none | text: ", "task: search result | query: "},
+		{"unknown", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.model, func(t *testing.T) {
+			doc, query := serverTextPrefixes(tc.model)
+			assert.Equal(t, tc.doc, doc)
+			assert.Equal(t, tc.query, query)
+		})
+	}
+}
+
+func TestEmbeddingServerRejectsIncompleteFlags(t *testing.T) {
+	for _, tc := range []struct {
+		args    []string
+		wantErr string
+	}{
+		{[]string{"providers", "--embedding-server", "https://server.example/v1"}, "required together"},
+		{[]string{"providers", "--embedding-server", "https://server.example/v1", "--embedding-model", "m"}, "required together"},
+		{serverSetupArgs(" ", 3), "required together"},
+		{serverSetupArgs("m", 0), "required together"},
+		{[]string{"providers", "--embedding-server", "", "--embedding-model", "", "--embedding-dimensions", "0"}, "required together"},
+		{[]string{"providers", "--embedding-server", "https://server.example/v1/embed", "--embedding-model", "m", "--embedding-dimensions", "3"}, "must be a base URL"},
+		{serverSetupArgs("m", 3, "--local-embeddings"), "none of the others can be"},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			content := serverSetupOllamaText
+			f := newSetupProvidersFixture(t, content)
+			_, err := f.run(t, append(tc.args, "--yes")...)
+			require.ErrorContains(t, err, tc.wantErr)
+			assert.Equal(t, content, f.readConfig(t))
+		})
+	}
+}
+
+func TestEmbeddingServerPeoplePosturesUseExplicitAssertions(t *testing.T) {
+	for _, tc := range []struct {
+		name, embeddings, endpoint string
+		wantFlags                  bool
+	}{
+		{"built-in to loopback", "local_only = true\n", "http://127.0.0.1:8080/v1", false},
+		{"built-in to remote", "local_only = true\n", "https://server.example/v1", true},
+		{"ollama to loopback", "endpoint = \"http://127.0.0.1:11434/v1\"\n", "http://127.0.0.1:8080/v1", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content := "[vector]\nenabled = true\n[vector.embeddings]\n" + tc.embeddings + "model = \"nomic-embed-text\"\ndimension = 768\n[vector.people]\nenabled = true\nretention_posture = \"no retention\"\ntraining_posture = \"no training\"\n"
+			f := newSetupProvidersFixture(t, content)
+			deps := f.deps(t)
+			(&serverSetupSteps{}).install(&deps)
+			args := func(extra ...string) []string {
+				return serverSetupArgs("nomic-embed-text", 768, append([]string{"--embedding-server", tc.endpoint}, extra...)...)
+			}
+			stdout, err := runServerSetup(t, deps, nil, args("--dry-run", "--json")...)
+			require.NoError(t, err)
+			var preview setupProvidersOutput
+			require.NoError(t, json.Unmarshal([]byte(stdout), &preview))
+			index := slices.IndexFunc(preview.Plan, func(lane setupLanePlan) bool { return lane.Lane == lanePersonSearch })
+			require.NotEqual(t, -1, index)
+			if tc.wantFlags {
+				assert.Equal(t, []string{"--retention-posture", "--training-posture"}, preview.Plan[index].RequiredFlags)
+				_, err = runServerSetup(t, deps, nil, args("--yes")...)
+				require.ErrorContains(t, err, "--retention-posture")
+				return
+			}
+			assert.Empty(t, preview.Plan[index].RequiredFlags)
+			_, err = runServerSetup(t, deps, nil, args("--yes")...)
+			require.NoError(t, err)
+			assert.Equal(t, "no retention", f.load(t).Vector.People.RetentionPosture)
+			assert.Equal(t, "no training", f.load(t).Vector.People.TrainingPosture)
+		})
+	}
+	sameEndpointConfig := `[vector]
+enabled = true
+[vector.embeddings]
+endpoint = "https://server.example/v1"
+model = "nomic-embed-text"
+dimension = 768
+[vector.people]
+enabled = true
+retention_posture = "no retention"
+training_posture = "no training"
+`
+	otherFormat := newSetupProvidersFixture(t, sameEndpointConfig)
+	otherDeps := otherFormat.deps(t)
+	(&serverSetupSteps{}).install(&otherDeps)
+	_, err := runServerSetup(t, otherDeps, nil, serverSetupArgs("nomic-embed-text", 768, "--yes")...)
+	require.ErrorContains(t, err, "--retention-posture")
+	sameEndpoint := newSetupProvidersFixture(t, strings.Replace(sameEndpointConfig, "[vector.embeddings]\n", "[vector.embeddings]\napi_format = \"kit\"\n", 1))
+	sameDeps := sameEndpoint.deps(t)
+	(&serverSetupSteps{}).install(&sameDeps)
+	_, err = runServerSetup(t, sameDeps, nil, serverSetupArgs("nomic-embed-text", 768, "--yes")...)
+	require.NoError(t, err)
+	content := serverSetupOllamaText + `[vector.people]
+enabled = true
+retention_posture = "no retention"
+training_posture = "no training"
+`
+	f := newSetupProvidersFixture(t, content)
+	beforeConsent := setupConsentFromStore(t.Context(), f.load(t), f.store)
+	deps := f.deps(t)
+	steps := &serverSetupSteps{}
+	steps.install(&deps)
+	stdout, err := runServerSetup(t, deps, nil, serverSetupArgs("nomic-embed-text", 768, "--dry-run", "--json")...)
+	require.NoError(t, err)
+	var preview setupProvidersOutput
+	require.NoError(t, json.Unmarshal([]byte(stdout), &preview))
+	index := slices.IndexFunc(preview.Plan, func(lane setupLanePlan) bool { return lane.Lane == lanePersonSearch })
+	require.NotEqual(t, -1, index)
+	people := preview.Plan[index]
+	assert.Equal(t, []string{"--retention-posture", "--training-posture"}, people.RequiredFlags)
+	assert.Equal(t, content, f.readConfig(t))
+	assert.Equal(t, beforeConsent, setupConsentFromStore(t.Context(), f.load(t), f.store))
+	assert.Empty(t, steps.calls)
+	for _, flags := range [][]string{{"--yes"}, {"--retention-posture", "30 days", "--yes"}, {"--training-posture", "allowed", "--yes"}} {
+		_, err = runServerSetup(t, deps, nil, serverSetupArgs("nomic-embed-text", 768, flags...)...)
+		require.ErrorContains(t, err, "--retention-posture")
+	}
+	stdout, err = runServerSetup(t, deps, nil, serverSetupArgs("nomic-embed-text", 768, "--retention-posture", "30 days", "--training-posture", "allowed", "--dry-run", "--json")...)
+	require.NoError(t, err)
+	assert.Contains(t, stdout, "retention=30 days, training=allowed")
+	_, err = runServerSetup(t, deps, nil, serverSetupArgs("nomic-embed-text", 768, "--retention-posture", "30 days", "--training-posture", "allowed", "--yes")...)
+	require.NoError(t, err)
+	assert.Equal(t, "30 days", f.load(t).Vector.People.RetentionPosture)
+	assert.Equal(t, "allowed", f.load(t).Vector.People.TrainingPosture)
+	_, err = runServerSetup(t, deps, nil, serverSetupArgs("nomic-embed-text", 768, "--yes")...)
+	require.NoError(t, err)
+	assert.Equal(t, "30 days", f.load(t).Vector.People.RetentionPosture)
+	assert.Equal(t, "allowed", f.load(t).Vector.People.TrainingPosture)
+}
+
+func TestEmbeddingServerDryRunJSONDisclosesEffects(t *testing.T) {
+	f := newSetupProvidersFixture(t, serverSetupOllamaText+serverSetupVoyagePhotos)
+	f.writeVisualManifest(t, filepath.Join(f.dir, "capabilities.json"), voyage.CapabilityQueryText, voyage.CapabilityImagePNG)
+	tokens := f.load(t).TokensDir()
+	snapshot, err := providercredentials.Read(tokens)
+	require.NoError(t, err)
+	_, err = providercredentials.Put(tokens, snapshot.ETag, providercredentials.VectorEmbeddingsID, "https://old.example/v1", "synthetic-key")
+	require.NoError(t, err)
+	stdout, err := runServerSetup(t, f.deps(t), nil, serverSetupArgs("gemini-embedding-2", 1024, "--dry-run", "--json")...)
+	require.NoError(t, err)
+	var result setupProvidersOutput
+	require.NoError(t, json.Unmarshal([]byte(stdout), &result))
+	reasons := map[string]string{}
+	for _, lane := range result.Plan {
+		reasons[lane.Lane] = lane.Reason
+	}
+	assert.Contains(t, reasons[laneTextSearch], "https://server.example/v1/embed")
+	assert.Contains(t, reasons[laneTextSearch], "rebuilds")
+	assert.Contains(t, reasons[laneTextSearch], "semantic search is unavailable until it finishes")
+	assert.Contains(t, reasons[laneTextSearch], "stored credential for vector.embeddings will be removed")
+	assert.Contains(t, reasons[laneTextSearch], "msgvault credentials set vector.embeddings --stdin")
+	assert.Contains(t, reasons[laneVisualSearch], "https://server.example/v1/embed")
+	assert.Contains(t, reasons[laneVisualSearch], "120 seconds")
+	assert.Contains(t, reasons[laneVisualSearch], "rebuilds")
+	snapshot, err = providercredentials.Read(tokens)
+	require.NoError(t, err)
+	assert.True(t, snapshot.Stored(providercredentials.VectorEmbeddingsID), "dry run deletes nothing")
+}
+
+func TestSetupReportsLaneIdentities(t *testing.T) {
+	cfg := config.NewDefaultConfig()
+	cfg.Vector.Enabled = true
+	cfg.Vector.Embeddings = vector.EmbeddingsConfig{Endpoint: "https://old.example/v1/path", Model: "text-model", Dimension: 768}
+	cfg.Vector.Multimodal = vector.MultimodalConfig{Enabled: true, Provider: "kit", Endpoint: "https://visual.example/v1", Model: "visual-model", Dimension: 1024}
+	cfg.MultimodalConfigured = true
+	localText := *cfg
+	localText.Vector.Embeddings = vector.EmbeddingsConfig{LocalOnly: true, Endpoint: "https://old.example/v1", Model: "nomic-embed-text", Dimension: 768}
+	localText.Vector.ApplyDefaults()
+	require.NoError(t, localText.Vector.Embeddings.Validate())
+	cfg.Vector.People.Enabled = true
+	disabledText := *cfg
+	disabledText.Vector.Enabled = false
+	disabledText.Vector.Embeddings.Endpoint = "https://user:pw@old.example/v1/path?k=v"
+	disabledVisual := *cfg
+	disabledVisual.Vector.Multimodal.Enabled = false
+	disabledVisual.Vector.Multimodal.Endpoint = "https://user:pw@visual.example/v1?key=secret"
+	omittedVisual := disabledVisual
+	omittedVisual.Vector.Multimodal = config.NewDefaultConfig().Vector.Multimodal
+	omittedVisual.MultimodalConfigured = false
+	invalidVisual := disabledVisual
+	invalidVisual.Vector.Multimodal.Provider = "voyage"
+	invalidVisual.Vector.Multimodal.Endpoint = `https://user:secret"password@visual.example/v1`
+	for _, tc := range []struct {
+		name                      string
+		cfg                       *config.Config
+		lane                      func(*config.Config, setupEnvironment) laneStatus
+		provider, model, endpoint string
+		dimension                 int
+		reason                    string
+		redact                    bool
+	}{
+		{"text", cfg, textSearchLane, "custom", "text-model", "https://old.example/v1/path", 768, "", false},
+		{"local text", &localText, textSearchLane, "local", "nomic-embed-text", "", 768, "", false},
+		{"people inherits text identity", cfg, personSearchLane, "custom", "text-model", "https://old.example/v1/path", 768, "", false},
+		{"disabled text", &disabledText, textSearchLane, "custom", "text-model", "https://old.example/v1/path", 768, "", false},
+		{"visual", cfg, visualSearchLane, "kit", "visual-model", "https://visual.example/v1", 1024, "Endpoint: https://visual.example/v1", false},
+		{"disabled visual", &disabledVisual, visualSearchLane, "kit", "visual-model", "https://visual.example/v1", 1024, "Endpoint: https://visual.example/v1", true},
+		{"omitted visual", &omittedVisual, visualSearchLane, "", "", "", 0, "", false},
+		{"invalid disabled visual", &invalidVisual, visualSearchLane, "voyage", "visual-model", "[configured endpoint omitted: invalid URL]", 1024, "got \"[configured endpoint omitted: invalid URL]\"", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lane := tc.lane(tc.cfg, setupEnvironment{})
+			assert.Equal(t, tc.provider, lane.Provider)
+			assert.Equal(t, tc.model, lane.Model)
+			assert.Equal(t, tc.endpoint, lane.Endpoint)
+			assert.Equal(t, tc.dimension, lane.Dimension)
+			if tc.reason != "" {
+				assert.Contains(t, lane.Reason, tc.reason)
+			}
+			if tc.redact {
+				assert.NotContains(t, lane.Reason, "user:pw")
+				assert.NotContains(t, lane.Reason, "secret")
+			}
+		})
+	}
+}
+
+func TestEmbeddingServerConsentDisclosesUnfinishedBuildLoss(t *testing.T) {
+	f := newSetupProvidersFixture(t, serverSetupOllamaText)
+	deps := f.deps(t)
+	deps.isTerminal = func(*cobra.Command) bool { return true }
+	stdout, err := runServerSetup(t, deps, strings.NewReader("n\n"), serverSetupArgs("nomic-embed-text", 768)...)
+	require.NoError(t, err)
+	assert.Contains(t, stdout, "An unfinished build with a different recipe or scope may be retired, discarding its progress")
+	assert.Less(t, strings.Index(stdout, "discarding its progress"), strings.Index(stdout, "Enable the server lanes?"))
+}
+
+func TestEmbeddingServerRemovesStaleKeyOnlyAfterSave(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		origin     string
+		decline    bool
+		saveFails  bool
+		change     bool
+		wantStored bool
+		wantErr    string
+	}{
+		{name: "other origin removed", origin: "https://old.example/v1"},
+		{name: "server origin kept", origin: "https://server.example/v1", wantStored: true},
+		{name: "decline keeps key", origin: "https://old.example/v1", decline: true, wantStored: true},
+		{name: "failed save keeps key", origin: "https://old.example/v1", saveFails: true, wantStored: true, wantErr: "save failed"},
+		{name: "changed record is kept", origin: "https://old.example/v1", change: true, wantStored: true, wantErr: "removing stored credentials failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSetupProvidersFixture(t, serverSetupOllamaText)
+			tokens := f.load(t).TokensDir()
+			snapshot, err := providercredentials.Read(tokens)
+			require.NoError(t, err)
+			_, err = providercredentials.Put(tokens, snapshot.ETag, providercredentials.VectorEmbeddingsID, tc.origin, "synthetic-key")
+			require.NoError(t, err)
+			deps := f.deps(t)
+			steps := &serverSetupSteps{}
+			steps.install(&deps)
+			edit := deps.editConfigTables
+			deps.editConfigTables = func(etag string, edits []config.TableEdit) (config.ConfigFile, error) {
+				if tc.saveFails {
+					return config.ConfigFile{}, errors.New("save failed")
+				}
+				result, err := edit(etag, edits)
+				if tc.change {
+					current, readErr := providercredentials.Read(tokens)
+					require.NoError(t, readErr)
+					_, putErr := providercredentials.Put(tokens, current.ETag, providercredentials.VectorEmbeddingsID, tc.origin, "replacement-key")
+					require.NoError(t, putErr)
+				}
+				return result, err
+			}
+			args := serverSetupArgs("nomic-embed-text", 768)
+			var input io.Reader
+			if tc.decline {
+				f.tty = true
+				input = strings.NewReader("n\n")
+			} else {
+				args = append(args, "--yes")
+			}
+			_, err = runServerSetup(t, deps, input, args...)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				assert.Empty(t, steps.calls)
+			} else {
+				require.NoError(t, err)
+			}
+			snapshot, err = providercredentials.Read(tokens)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantStored, snapshot.Stored(providercredentials.VectorEmbeddingsID))
+		})
+	}
+}
+
+func TestEmbeddingServerRunsStepsInOrder(t *testing.T) {
+	content := serverSetupOllamaText + `[vector.people]
+enabled = true
+retention_posture = "provider-declared"
+training_posture = "provider-declared"
+` + serverSetupVoyagePhotos
+	all := []string{"restart", "consent", "text", "visual"}
+	commands := map[string]string{
+		"restart": "msgvault daemon restart", "consent": "msgvault person provider consent --semantic-embeddings --yes",
+		"text": setupServerTextBuild, "visual": setupServerVisualBuild,
+	}
+	for failed := range len(all) + 1 {
+		name := "success"
+		if failed < len(all) {
+			name = all[failed] + " fails"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newSetupProvidersFixture(t, content)
+			f.writeVisualManifest(t, filepath.Join(f.dir, "capabilities.json"), voyage.CapabilityQueryText, voyage.CapabilityImagePNG)
+			deps := f.deps(t)
+			steps := &serverSetupSteps{fail: map[string]error{}}
+			if failed < len(all) {
+				steps.fail[all[failed]] = errors.New("step failed")
+			}
+			steps.install(&deps)
+			stdout, err := runServerSetup(t, deps, nil, serverSetupArgs("gemini-embedding-2", 1024, "--retention-posture", "provider-declared", "--training-posture", "provider-declared", "--yes", "--json")...)
+			var result setupProvidersOutput
+			require.NoError(t, json.Unmarshal([]byte(stdout), &result), "stdout holds one JSON document")
+			if failed == len(all) {
+				require.NoError(t, err)
+				assert.Equal(t, all, steps.calls)
+				assert.Empty(t, result.FollowUps)
+				return
+			}
+			require.ErrorContains(t, err, commands[all[failed]]+" failed")
+			assert.Contains(t, err.Error(), "run the same `msgvault setup providers` command again")
+			assert.Equal(t, all[:failed+1], steps.calls)
+			for _, step := range all[failed:] {
+				if step == "text" {
+					assert.Contains(t, result.FollowUps, setupServerTextRetry)
+				} else {
+					assert.Contains(t, result.FollowUps, commands[step])
+				}
+			}
+			if failed == 0 {
+				assert.Equal(t, commands["restart"], result.FollowUps[0])
+			}
+			for _, step := range all[:failed] {
+				assert.NotContains(t, result.FollowUps, commands[step])
+			}
+		})
+	}
+}
+
+func TestEmbeddingServerRerunRepeatsRestartAndTextStep(t *testing.T) {
+	f := newSetupProvidersFixture(t, serverSetupOllamaText)
+	deps := f.deps(t)
+	steps := &serverSetupSteps{}
+	steps.install(&deps)
+	args := serverSetupArgs("gemini-embedding-2", 1024, "--yes")
+	_, err := runServerSetup(t, deps, nil, args...)
+	require.NoError(t, err)
+	saved := f.readConfig(t)
+	steps.calls = nil
+	_, err = runServerSetup(t, deps, nil, args...)
+	require.NoError(t, err)
+	assert.Equal(t, saved, f.readConfig(t))
+	assert.Equal(t, []string{"restart", "text"}, steps.calls)
+}
+
+func embeddingsEdit(t *testing.T, lane setupLanePlan) map[string]any {
+	t.Helper()
+	for _, edit := range lane.edits {
+		if slices.Equal(edit.Path, []string{tomlTableVector, tomlTableEmbeddings}) {
+			return edit.Values
+		}
+	}
+	require.Fail(t, "no embeddings edit")
+	return nil
+}
+
+func nomicBuiltinConfig(mutate func(*vector.EmbeddingsConfig)) *config.Config {
+	cfg := config.NewDefaultConfig()
+	cfg.Vector.Enabled = true
+	cfg.Vector.Embeddings = vector.EmbeddingsConfig{
+		APIFormat: vector.APIFormatOpenAI, LocalOnly: true, Model: setupNomicTextModel, Dimension: setupNomicTextDim,
+		DocumentPrefix: setupNomicDocPrefix, QueryPrefix: setupNomicQueryPrefix, MaxInputChars: setupNomicMaxInput,
+	}
+	if mutate != nil {
+		mutate(&cfg.Vector.Embeddings)
+	}
+	return cfg
+}
+
+func TestPlanTextSearchKeepsChosenBuiltinRecipe(t *testing.T) {
+	info, ok := embedlocal.TextInfoFor(embedlocal.Granite30MModel)
+	require.True(t, ok)
+	for _, tc := range []struct {
+		name string
+		cfg  *config.Config
+		// stock configs migrate; plan marks the ones that take their own planner path.
+		stock, plan bool
+	}{
+		{"fresh setup", config.NewDefaultConfig(), false, true},
+		{"enabled stock Nomic", nomicBuiltinConfig(nil), true, false},
+		{"latest spelling", nomicBuiltinConfig(func(e *vector.EmbeddingsConfig) { e.Model = "nomic-embed-text:latest" }), false, false},
+		{"custom prefix", nomicBuiltinConfig(func(e *vector.EmbeddingsConfig) { e.QueryPrefix = "find: " }), false, true},
+		{"custom window", nomicBuiltinConfig(func(e *vector.EmbeddingsConfig) { e.MaxInputChars = 3000 }), false, false},
+		{"custom batch size", nomicBuiltinConfig(func(e *vector.EmbeddingsConfig) { e.BatchSize = embedlocal.BatchItems + 1 }), false, false},
+		{"custom timeout", nomicBuiltinConfig(func(e *vector.EmbeddingsConfig) { e.Timeout = time.Second }), false, false},
+		{"custom retries", nomicBuiltinConfig(func(e *vector.EmbeddingsConfig) { e.MaxRetries = 5 }), false, false},
+		{"custom ETA window", nomicBuiltinConfig(func(e *vector.EmbeddingsConfig) { e.ETAWindow = 20 }), false, false},
+		{"custom endpoint", nomicBuiltinConfig(func(e *vector.EmbeddingsConfig) { e.Endpoint = "http://localhost:1234/v1" }), false, false},
+		{"custom API key", nomicBuiltinConfig(func(e *vector.EmbeddingsConfig) { e.APIKeyEnv = "CUSTOM_KEY" }), false, false},
+		{"Granite 30M", nomicBuiltinConfig(func(e *vector.EmbeddingsConfig) {
+			e.Model, e.Dimension, e.DocumentPrefix, e.QueryPrefix, e.MaxInputChars = embedlocal.Granite30MModel, 384, "", "", 510
+		}), false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := tc.cfg.Vector.Embeddings
+			assert.Equal(t, tc.stock, stockBuiltinNomic(before))
+			if !tc.plan {
+				return
+			}
+			lane := planTextSearch(tc.cfg, setupDetection{backend: "sqlite-vec", localEmbeddings: true})
+			require.Equal(t, planActionEnable, lane.Action)
+			if tc.name == "fresh setup" {
+				assert.True(t, lane.local)
+				assert.Equal(t, info.Name, lane.Model)
+				values := embeddingsEdit(t, lane)
+				assert.Equal(t, true, values["local_only"])
+				assert.Equal(t, info.Name, values["model"])
+				assert.Equal(t, info.Dimensions, values["dimension"])
+				assert.Equal(t, info.DocumentPrefix, values["document_prefix"])
+				assert.Equal(t, info.QueryPrefix, values["query_prefix"])
+				assert.Equal(t, 510, values["max_input_chars"])
+				return
+			}
+			assert.Empty(t, lane.Gate)
+			assert.Equal(t, before.Model, builtinTextModel(before))
+			values := embeddingsEdit(t, lane)
+			assert.Equal(t, before.Model, values["model"])
+			assert.Equal(t, before.Dimension, values["dimension"])
+			assert.Equal(t, before.DocumentPrefix, values["document_prefix"])
+			assert.Equal(t, before.QueryPrefix, values["query_prefix"])
+			assert.Equal(t, before.MaxInputChars, values["max_input_chars"])
+			assert.Equal(t, "msgvault embeddings build --yes", lane.next[0], "no --full-rebuild")
 		})
 	}
 }

@@ -1,23 +1,23 @@
 <script lang="ts">
   import XIcon from '@lucide/svelte/icons/x';
-  import { Button, IconButton, copyToClipboard } from '@kenn-io/kit-ui';
+  import { Disclosure, Button, CopyValue, IconButton, copyToClipboard } from '@kenn-io/kit-ui';
 
   import type { DomainSummary, PersonSummary } from '../../explore/models';
   import type { LinkOutcome } from '../../relationships/controller.svelte';
   import { identityChipText } from '../../relationships/identity-chip';
   import DetailRow from './DetailRow.svelte';
+  import DetailSection from './DetailSection.svelte';
 
-  const STALE_CACHE_MESSAGE =
-    'Identity saved; the cache refresh failed — groupings may be stale until a rebuild. Retrying is safe.';
-
-  let { detail, onUnlinkParticipants, onAnnounce }:
-    { detail: PersonSummary | DomainSummary | null; onUnlinkParticipants: (a: number, b: number) => Promise<LinkOutcome>; onAnnounce?: (message: string) => void } = $props();
-  type LinkMutation = { kind: 'unlink'; a: number; b: number };
-
-  let staleBanner = $state<'identity_cache_stale' | null>(null);
-  let lastMutation = $state<LinkMutation | null>(null);
-  let retrying = $state(false);
+  let { detail, onUnlinkParticipants, onAnnounce, listedInDetails = [] }:
+    {
+      detail: PersonSummary | DomainSummary | null;
+      onUnlinkParticipants: (a: number, b: number) => Promise<LinkOutcome>;
+      onAnnounce?: (message: string) => void;
+      /** Details already lists this profile's own emails and phones, so they show once, there. */
+      listedInDetails?: Pick<import('../../api/generated/models').PersonContactPoint, 'address_kind' | 'normalized_value'>[];
+    } = $props();
   let confirmingParticipantID = $state<number | null>(null);
+  let expanded = $state<Record<string, boolean>>({});
   let unlinking = $state(false);
   let unlinkError = $state<string | null>(null);
 
@@ -42,9 +42,19 @@
    * loop below never renders anything for it. */
   const unrepresentedMembers = $derived.by((): number[] => {
     if (!detail || !isPersonDetail(detail) || !detail.cluster) return [];
-    const known = new Set((detail.identifiers ?? []).map((identifier) => identifier.participant_id));
+    const known = new Set(identifiers.map((identifier) => identifier.participant_id));
     return (detail.cluster.member_ids ?? []).filter((id) => id !== detail.id && !known.has(id));
   });
+  /** Each address shows once: with a saved profile, this person's own emails and phones are in Details,
+   * and this section keeps only what it alone offers, linked profiles' addresses with Unlink and other identifiers. */
+  const identifiers = $derived.by(() => {
+    if (!detail || !isPersonDetail(detail)) return [];
+    const all = detail.identifiers ?? [];
+    const listed = new Set(listedInDetails.map(point => `${point.address_kind}:${point.normalized_value}`));
+    return all.filter(identifier => identifier.participant_id !== detail.id || !listed.has(`${identifier.type}:${identifier.value}`));
+  });
+  const empty = $derived(identifiers.length === 0 && unrepresentedMembers.length === 0 && unlinkError === null);
+
   /** Evidence detail lives in the chip tooltip, in human words — internal
    * provenance identifiers never reach user-visible text. */
   function identifierTooltip(identifier: { type: string; is_primary: boolean; provenance: string }): string {
@@ -67,13 +77,10 @@
 
   async function copyIdentifier(value: string): Promise<void> {
     const copied = await copyToClipboard(value);
-    onAnnounce?.(copied ? 'Identity copied' : 'Could not copy identity');
+    onAnnounce?.(copied ? 'Copied' : "Couldn't copy.");
   }
 
-  // Navigating to a different person must not leave behind a stale banner
-  // (or its Retry) bound to the previous cluster's IDs, and must not leave
-  // a pending unlink confirm open on a chip that no longer belongs to the
-  // now-open detail.
+  // Reset a pending confirmation when the open person changes.
   let lastPersonID: number | null = null;
   $effect(() => {
     // Reloads briefly clear detail; keep the current person's UI state.
@@ -81,38 +88,10 @@
     const currentID = isPersonDetail(detail) ? detail.id : null;
     if (currentID === lastPersonID) return;
     lastPersonID = currentID;
-    staleBanner = null;
-    lastMutation = null;
     confirmingParticipantID = null;
     unlinkError = null;
+    expanded = {};
   });
-
-  // ok/ready clears any earlier stale banner; ok/stale (re)raises it and
-  // remembers the mutation so Retry can safely re-invoke the identical,
-  // idempotent link/unlink call.
-  function applyOutcome(outcome: LinkOutcome, kind: 'unlink', a: number, b: number): void {
-    if (!outcome.ok) return;
-    if (outcome.cacheState === 'stale') {
-      staleBanner = 'identity_cache_stale';
-      lastMutation = { kind, a, b };
-    } else {
-      staleBanner = null;
-      lastMutation = null;
-    }
-  }
-
-  async function retryRefresh(): Promise<void> {
-    if (!lastMutation || retrying) return;
-    const id = currentPersonID();
-    retrying = true;
-    try {
-      const { kind, a, b } = lastMutation;
-      const outcome = await onUnlinkParticipants(a, b);
-      if (currentPersonID() === id) applyOutcome(outcome, kind, a, b);
-    } finally {
-      retrying = false;
-    }
-  }
 
   function startUnlink(participantID: number): void {
     confirmingParticipantID = participantID;
@@ -156,7 +135,6 @@
       for (const edge of incident) {
         const outcome = await onUnlinkParticipants(edge.participant_a, edge.participant_b);
         const stale = currentPersonID() !== id;
-        if (!stale) applyOutcome(outcome, 'unlink', edge.participant_a, edge.participant_b);
         if (!outcome.ok) {
           // A genuine failure still ends the sequence — every call is
           // idempotent, so re-confirming retries the remaining edges safely.
@@ -171,19 +149,13 @@
   }
 </script>
 
-<section class="addresses" aria-label="Known addresses">
-  {#if detail && isPersonDetail(detail)}
-    <h3>Addresses</h3>
-    {#if staleBanner === 'identity_cache_stale'}
-      <section class="named-state" role="alert">
-        <span>{STALE_CACHE_MESSAGE}</span>
-        <Button label="Retry" surface="outline" size="sm" disabled={retrying} onclick={() => void retryRefresh()} />
-      </section>
-    {/if}
+{#if detail && isPersonDetail(detail) && !empty}
+<DetailSection title="Linked addresses">
+  <div class="addresses" role="group" aria-label="Known addresses">
       {#key detail.id}
       <div class="identities">
         <div class="identifiers" role="group" aria-label="Linked identities">
-        {#each detail.identifiers ?? [] as identifier (`${identifier.participant_id}:${identifier.type}:${identifier.value}`)}
+        {#each identifiers as identifier (`${identifier.participant_id}:${identifier.type}:${identifier.value}`)}
           {@const isOtherMember = !!detail.cluster && identifier.participant_id !== detail.id}
           {@const opaque = identifier.type !== 'email' && identifier.type !== 'phone'}
           {@const edges = isOtherMember ? edgesFor(identifier.participant_id) : []}
@@ -193,12 +165,22 @@
           {@const chipName = opaque
             ? `${text.title} identifier for ${memberName ? `${memberName} (profile ${identifier.participant_id})` : `profile ${identifier.participant_id}`}`
             : identifier.display_value?.trim() || identifier.value}
+          {@const identityKey = JSON.stringify([identifier.participant_id, identifier.type, identifier.value])}
+          {@const distinct = !opaque && text.title !== identifier.value}
+          {@const scopeDetail = distinct ? text.detail.slice(identifier.value.length).replace(/^ · /, '') : text.detail}
           {@const relation = isOtherMember ? (edges.some((edge) => edge.link_origin) ? '' : 'linked') : 'this profile'}
           {@const label = identifier.service_label || (identifier.type === 'email' ? 'Email' : identifier.type === 'phone' ? 'Phone' : 'Address')}
           <DetailRow label={label === text.title ? undefined : label}>
-            <details aria-label={`Identity ${chipName}`}><summary>{text.title}</summary><p>{[text.subtitle, relation, text.detail, identifierTooltip(identifier)].filter(Boolean).join(' · ')}</p></details>
+            <div class="identity" role="group" aria-label={`Identity ${chipName}`}>
+              {#if !opaque && !distinct}<div class="visible-address"><CopyValue value={identifier.value} label={label} ariaLabel={`Copy ${identifier.value}`} wrap /></div>{/if}
+              <Disclosure variant="plain" open={!!expanded[identityKey]} ontoggle={(open) => { expanded[identityKey] = open; }}>
+                {#snippet summary()}{!opaque && !distinct ? 'Details' : text.title}{/snippet}
+                {#if distinct && expanded[identityKey]}<div class="revealed"><CopyValue value={identifier.value} label={label} ariaLabel={`Copy ${identifier.value}`} wrap /></div>{/if}
+                <p>{[text.subtitle, relation, scopeDetail, identifierTooltip(identifier)].filter(Boolean).join(' · ')}</p>
+              </Disclosure>
+            </div>
             {#snippet actions()}
-              <Button label="Copy" ariaLabel={`Copy ${opaque ? chipName : identifier.value}`} size="sm" onclick={() => void copyIdentifier(identifier.value)} />
+              {#if opaque || (distinct && !expanded[identityKey])}<Button label="Copy" ariaLabel={`Copy ${opaque ? chipName : identifier.value}`} size="sm" onclick={() => void copyIdentifier(identifier.value)} />{/if}
               {#if isOtherMember && confirmingParticipantID !== identifier.participant_id}<Button label="Unlink" ariaLabel={`Unlink ${chipName}`} size="sm" onclick={() => startUnlink(identifier.participant_id)} />{/if}
             {/snippet}
             {#if isOtherMember && confirmingParticipantID === identifier.participant_id}
@@ -247,15 +229,28 @@
         {/if}
       </div>
       {/key}
-  {/if}
-</section>
+  </div>
+</DetailSection>
+{/if}
 
 <style>
   .addresses { display: grid; gap: var(--field-gap); }
-  h3, p { margin: 0; }
-  h3 { font-size: var(--font-size-md); }
+  p { margin: 0; }
+  .identities, .identifiers, .identity { min-width: 0; }
   .identifiers { display: grid; }
-  .named-state, .chip-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: var(--control-gap); }
+  .visible-address { max-width: calc(100% - 14px - var(--space-3) + var(--space-2) + 1px); margin-left: calc(14px + var(--space-3) - var(--space-2) - 1px); }
+  .revealed { max-width: calc(100% + var(--space-2) + 1px); margin-left: calc(-1 * (var(--space-2) + 1px)); }
+  /* The row's own bottom padding ends an open disclosure; its content adds none. */
+  .identity :global(.kit-disclosure--plain > .kit-disclosure__content) { padding-bottom: 0; }
+  /* A visible address's chip is the row's first line: 20 of text, 2 of padding and 1 of border on each side. Center the actions on it. */
+  .identifiers :global(.detail-row:has(> .value > .identity > .visible-address) > .actions) { margin-top: calc((var(--type-body-line) + 6px - var(--control-h)) / 2); }
+  .chip-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: var(--control-gap); }
   .unlink-error { color: var(--text-danger); }
-  details p, small { color: var(--text-muted); font-size: var(--font-size-sm); overflow-wrap: anywhere; }
+  /* On a phone the label goes above, so a long address gets the label column's width. */
+  @media (max-width: 640px) {
+    .identifiers :global(.detail-row:has(> .label)) { flex-wrap: wrap; }
+    /* The chevron icon draws its glyph 4 inside its box; start the label at the glyph. */
+    .identifiers :global(.detail-row > .label) { width: 100%; padding-left: var(--space-2); }
+  }
+  .addresses :global(.kit-disclosure p), small { color: var(--text-muted); font-size: var(--font-size-sm); overflow-wrap: anywhere; }
 </style>

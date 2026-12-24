@@ -101,6 +101,7 @@ type ChatMerge struct {
 
 // Chat is a conversation on one account.
 type Chat struct {
+	IsArchived       *bool            `json:"isArchived"`
 	Merge            *ChatMerge       `json:"merge"`
 	MergedIntoChatID string           `json:"mergedIntoChatID"`
 	ID               string           `json:"id"` // Matrix room ID, globally unique
@@ -113,6 +114,10 @@ type Chat struct {
 	// Draft is the composer draft as sent: absent, null, or an object.
 	Draft jsontext.Value `json:"draft"`
 }
+
+// IsDirect reports whether Beeper currently reports the chat as a direct
+// (single) chat rather than a group.
+func (c Chat) IsDirect() bool { return c.Type == chatTypeSingle }
 
 // Reaction is one participant's reaction to a message.
 type Reaction struct {
@@ -211,7 +216,12 @@ type SearchChatsOutput struct {
 type ImportOptions struct {
 	// Route proof is obtained from the exact account endpoint during this run.
 	// Neither a display label nor a user/account identifier can replace it.
-	routeAccount *Account
+	routeAccount              *Account
+	rosterState               *rosterWork
+	rosterDetailFetched       bool
+	skipRoster                bool
+	hasInvalidatedMessages    bool
+	hasAnyInvalidatedMessages bool
 	// AccountID is the Beeper account to sync (e.g. "whatsapp", "signal").
 	// It doubles as the msgvault source identifier.
 	AccountID string
@@ -237,9 +247,9 @@ type ImportOptions struct {
 	// Progress, if non-nil, is called after each chat with a human-readable
 	// status line. Safe to leave nil (silent mode).
 	Progress func(msg string) `json:"-"`
-	// ShouldStop, if non-nil, is polled during chat enumeration and at message
-	// page boundaries in backfill, incremental, reconciliation, and tail-probe
-	// walks. Once it reports true the run stops at that boundary, checkpoints
+	// ShouldStop, if non-nil, is polled during chat enumeration, between roster
+	// member updates, and at message page boundaries in backfill, incremental,
+	// reconciliation, and tail-probe walks. The run stops there, checkpoints
 	// its cursors, keeps unvisited chats discoverable, and completes normally so
 	// the next run resumes. Scheduled runs use it for their time budget and to
 	// yield to queued work.
@@ -261,14 +271,21 @@ type ImportSummary struct {
 	Duration time.Duration
 	// Stopped reports that ShouldStop ended the run before every chat was
 	// visited; the remaining work resumes on the next run.
-	Stopped           bool
+	Stopped bool
+	// ReanchorRequired reports that the source is paused awaiting explicit
+	// re-anchor recovery and no sync work was retried.
+	ReanchorRequired  bool
 	SourceID          int64
 	ChatsProcessed    int64
 	MessagesProcessed int64
-	// MessagesAdded counts messages persisted (upserted) this run, including
-	// re-persisted messages on --full and reconcile passes — not strictly
-	// new rows.
-	MessagesAdded      int64
+	// MessagesAdded counts messages archived for the first time this run.
+	MessagesAdded int64
+	// MessagesUpdated counts already-archived messages rewritten this run:
+	// changes the reconcile pass found, reaction refreshes, and --full re-walks.
+	MessagesUpdated int64
+	// MessagesUnchanged counts messages the reconcile pass skipped because they
+	// match their archived copy.
+	MessagesUnchanged  int64
 	ReactionsRefreshed int64
 	// ChatsReopened counts completed chats whose backfill was resumed because
 	// Beeper had since added older history behind them (see tailScanInterval).
@@ -317,9 +334,23 @@ type ImportSummary struct {
 	// FetchErrors counts Beeper API fetch failures (a subset of Errors). Any
 	// fetch failure keeps the discovery watermark from advancing so the
 	// affected chats are re-visited next run.
-	FetchErrors int64
-	Errors      int64
-	FailedChats map[string]*ChatFailure
+	FetchErrors            int64
+	Errors                 int64
+	mediaErrorsWithMarkers int64
+	FailedChats            map[string]*ChatFailure
+	// SkippedRetiredMatches lists live messages skipped during post-reanchor
+	// retired-row reconnection because they matched retired archived row(s)
+	// ambiguously or with changed/incomplete metadata.
+	SkippedRetiredMatches []SkippedRetiredMatch
+}
+
+// SkippedRetiredMatch records one live message skipped during post-reanchor
+// retired-row reconnection so CLI callers can warn the operator without
+// failing the sync run.
+type SkippedRetiredMatch struct {
+	ChatID             string
+	LiveMessageID      string
+	ArchivedMessageIDs []int64
 }
 
 // ChatFailure counts a chat's fetch and attachment errors during one run.

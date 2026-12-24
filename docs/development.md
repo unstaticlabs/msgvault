@@ -3,9 +3,28 @@ title: Development
 description: Build, test, lint, and code conventions.
 ---
 
+## Conversation policy runtime
+
+Daemon initialization runs schema recovery, whole-archive policy configuration,
+expiry and a cleanup attempt before consumers start. Keep the cancellation root
+for the daemon lifetime; each worker pass captures its own publication authority.
+Periodic refresh uses current sanitized settings. On reload failure, expiry uses
+persisted validated settings and cleanup continues without replacing them.
+
+Authorized ingest and worker commands use the policy writer initializer.
+Read-only commands and previews use `openInitializedStoreForInvocation`: it
+validates the existing schema without DDL, policy configuration, expiry, dirty-hint
+draining, cleanup or attachment packing. A preview must not acquire mutation
+behavior merely because its command also offers an apply mode. Child commands
+own confirmation flags; parent routing selects subcommands only.
+
+Runtime regressions use synthetic SQLite archives and isolated PostgreSQL test
+databases. Native cleanup tests require the matching `sqlite_vec` or `pgvector`
+profile.
+
 ## Build
 
-The macOS and Linux builds require Go 1.27.4+, Bun 1.4.4+, Node.js (22.23.4+ on
+The macOS and Linux builds require Go 1.27.5+, Bun 1.4.4+, Node.js (22.23.4+ on
 22.x, 24.22.1+ on 24.x, or 26.12.1+), and a C/C++ compiler. The Make targets install
 the pinned browser dependencies when `web/package.json` or `web/bun.lock`
 changes, then embed the production UI in the Go binary; Node runs the embed
@@ -132,6 +151,57 @@ distribution retains its own binary and image publishing workflows. See the
 [downstream build](https://github.com/unstaticlabs/msgvault/blob/main/docs/internal/downstream-build.md) for repository roles, version
 tags and deployment provenance. Local build commands do not publish artifacts.
 
+### Check a standalone executable
+
+Run the standalone contract against an already built or extracted executable
+on macOS or Linux:
+
+```bash
+make smoke-standalone BINARY=/absolute/path/to/msgvault
+```
+
+The check copies only the executable to a temporary directory with spaces,
+clears its environment, and uses a new temporary home. It imports one
+synthetic email into SQLite, builds the Parquet cache, and requires the exact
+result of a DuckDB-specific query. It stops its daemon and removes the home
+on exit. It never reads a personal archive or rebuilds/installs the binary.
+
+A developer host can still supply shared libraries even with a cleared
+environment. For a clean Linux check, run the same script in a stock runtime
+with networking disabled; use an executable built for the container's native
+architecture:
+
+```bash
+docker run --rm --network none --read-only --tmpfs /tmp:rw,exec \
+  --mount type=bind,src=/absolute/path/to/msgvault,dst=/artifact/msgvault,readonly \
+  --mount type=bind,src="$PWD/scripts/smoke-standalone.sh",dst=/smoke.sh,readonly \
+  debian:bookworm-slim sh /smoke.sh /artifact/msgvault
+```
+
+The Linux CI build uses Debian bookworm as its compiler baseline and transfers
+its AMD64 and ARM64 executables to separate stock bookworm runtime jobs. Those
+jobs install no build tools or DuckDB. They complement the Docker-image smoke
+above, which checks a different build and its packaged runtime. They do not
+publish release assets.
+
+See [runtime requirements](setup.md#runtime-requirements) for the inspected
+v0.23.0 requirements; a passing check on one host does not certify other OS
+versions or architectures.
+
+The default builds link prebuilt go.duckdb.org DuckDB libraries, which need
+x86-64-v3 instructions (AVX2, FMA, BMI1, BMI2, LZCNT, MOVBE) on Windows and
+Linux AMD64. `internal/cpucheck` stops msgvault with a message on CPUs without
+them. Two CI jobs check this under emulation:
+
+- The Windows job runs the built `msgvault.exe` under Intel SDE as a Core 2
+  and as a Sandy Bridge CPU, and checks the message and exit code.
+- A Linux job runs the AMD64 executable under QEMU as a Core 2 (Penryn) and
+  as a Sandy Bridge, and checks the same. It then runs the standalone check
+  above on an emulated Haswell, so a dependency that needs more than
+  x86-64-v3 fails CI. The daemon and its import and cache workers
+  re-execute msgvault, so the job uses binfmt_misc to start every copy of
+  that binary under QEMU, not only the CLI.
+
 ## Test
 
 ```bash
@@ -151,10 +221,57 @@ set `MSGVAULT_E2E_BINARY` to its absolute path.
 
 ### Build tags and assertions
 
-All Go test runs need `-tags "fts5 sqlite_vec"`; the Make targets supply these
-automatically. Use `assert` and `require` from testify, with expected values
-first. See [AGENTS.md](https://github.com/kenn-io/msgvault/blob/main/AGENTS.md)
-for repository testing rules.
+All `go test` invocations need `-tags "fts5 sqlite_vec"`; the Make targets
+supply these automatically (`make test-pg-nocgo` is the PostgreSQL-only
+exception without CGO or native-driver tags).
+
+- **Assertions**: All new or modified Go assertions must use testify directly:
+  `require.X` for setup or fatal preconditions, `assert.X` for independent
+  checks, with `(want, got)` argument order. Never add `t.Errorf`, `t.Fatalf`,
+  `t.Fatal`, or `t.Error`. Keep `internal/testutil` for non-assertion helpers
+  such as `MakeSet`, `NewTestStore`, and fixture builders.
+- **Test data isolation**: Tests that construct configuration directly must set
+  `Data.DataDir` to a temporary directory before writing or purging attachments.
+  Changing `HomeDir` after `config.NewDefaultConfig()` does not change
+  `Data.DataDir`.
+- **Real behavior over stubs**: Exercise production behavior, a real
+  parser/validator, or a built artifact. Do not copy scripts into synthetic
+  trees, stub their primary commands, and assert the stub arguments. A fake
+  command is justified only to prove a stable external contract or regression
+  the real path cannot cover; explain why in the commit message. Do not write
+  shell tests that grep scripts, workflows, config, or docs for expected
+  implementation text; use real execution or tool-native validation.
+- **Trimmed builds and time zones**: Never locate files from a path returned by
+  `runtime.Caller` or a stack trace; builds use `-trimpath`, so those paths are
+  module-relative (use package-relative paths instead). A test package that
+  loads a named time zone must import `time/tzdata` in a `_test.go` file
+  because trimmed builds cannot fall back to `GOROOT`'s zone database and
+  Windows has no system database.
+
+### Property tests (rapid)
+
+Use properties for contracts over synthetic inputs, such as parsers and rollups.
+Write them with [rapid](https://pkg.go.dev/pgregory.net/rapid), the only
+property library in the repository: exercise production entry points and use
+testify directly with `*rapid.T`.
+
+`*rapid.T` is not a `*testing.T`. Fixture helpers that need `TempDir` or
+`Cleanup` take the enclosing test's `t`, so their cleanup runs when the whole
+test ends. Helpers that only assert and read a context can accept a small
+interface that both types satisfy.
+
+Each run uses a fresh random seed and 100 cases per property. rapid has no
+per-test case count, so keep each case cheap enough to run 100 times. Add
+`-rapid.checks=N` for a larger budget. When a property fails, rapid shrinks the
+input, prints the seed, and writes a fail file under the package's
+`testdata/rapid/` directory (ignored by Git). To replay it, rerun the same test
+with the printed `-rapid.failfile=...` or `-rapid.seed=...` flag. Turn useful
+shrunk inputs into ordinary regression cases.
+
+A weekly or manually dispatched property-discovery workflow runs
+`TestPropertyAnnualTemperatureRollups` and `TestPropertyMessageIDContract`
+with 10,000 cases each and keeps the seed, commit, test log, and fail files for 14 days
+when it fails.
 
 ### Timing waits
 
@@ -163,7 +280,9 @@ goroutines, channels, timers, tickers, and fakes. Advance virtual time with
 `synctest.Sleep` and wait for durable state with `synctest.Wait`.
 
 Keep real waits for PostgreSQL and SQLite locks, database clocks, network
-requests, subprocesses, DuckDB, and operating-system events.
+requests, subprocesses, DuckDB, and operating-system events. A timeout may
+bound a wait for an observable transition; do not make runner throughput a
+correctness requirement (such as ten polls within one second).
 Call Kit's `stacktest.Dump(t)` before failing a timeout while waiting on goroutines.
 
 `make lint` and `make lint-ci` build a pinned golangci-lint with Kit's
@@ -178,6 +297,17 @@ helper parameters whose camelCase or snake_case names contain a `timeout`,
 `//nolint:kennlint // sleeptest: <what it waits for>` on the flagged line.
 Use `deadlinetest:` for a deadline, only when its expiry is the asserted result
 or a `select` shows an event does not happen.
+
+The same plugin runs `benchtest`, which keeps performance claims out of `Test*`
+functions. It rejects wall-clock duration comparisons, process-global memory
+and allocation probes such as `testing.AllocsPerRun` and
+`runtime.ReadMemStats`, seeding loops of 1,000 or more iterations, and
+`generate_series` or `WITH RECURSIVE` generators of 1,000 or more rows. Prove
+paging and caps with a small injected page, batch, or cap size; fake the clock
+or use `synctest` for timing; and move timing or memory measurements to
+`func Benchmark*`. Keep a large fixture only when an external engine's hard
+limit (such as PostgreSQL's `tsvector` limits or DuckDB's CSV sniffer)
+requires it, with `//nolint:kennlint // benchtest: <the limit>` on the loop.
 
 ### PostgreSQL tests
 
@@ -213,13 +343,17 @@ the first. Each test binary builds the schema once into a template — a
 SQLite file copied per test, or a PostgreSQL template database cloned per
 test with `CREATE DATABASE ... TEMPLATE` (`internal/testutil/sqlite_template.go`,
 `internal/testutil/pg_template.go`) — instead of replaying `InitSchema()` for
-every fixture. Nothing runs in the background, so no fixture ever issues a
-schema statement while a test body is running. Each database is still private
-to its test, still produced by the same `InitSchema()` path, and still dropped
-on cleanup. A PostgreSQL template is owned through a session advisory lock the
-server releases when the binary exits, so the next binary reclaims whatever an
-earlier one left behind; a role without `CREATEDB` falls back to a private
-schema in the configured database.
+every fixture. Template clones send no schema statements through a store
+connection, and a background worker drops PostgreSQL clones after cleanup.
+Each database is still private to its test and still produced by the same
+`InitSchema()` path. A PostgreSQL template is owned through a session advisory
+lock the server releases when the binary exits. After the owner exits, a later
+same-scope template build attempts to reclaim what it left behind, including
+clones whose drops were pending at exit, overflowed, or failed. A role without
+`CREATEDB` falls back to a private schema in the configured database. Any
+other template build failure, such as a server that is still starting up,
+fails only the fixture that met it, and the next fixture builds the template
+again.
 
 `dbtest.NewTestDB` copies an in-memory `schema.sql` template per test with
 SQLite's backup API.
@@ -259,12 +393,13 @@ CI's explicit `test-unsharded` and package-shard jobs keep their existing layout
 
 Go tests run through [gotestsum](https://github.com/gotestyourself/gotestsum),
 a tool dependency in `go.mod`. `make test`, the PostgreSQL targets, and CI's
-inline test steps rerun each failed test up to twice and list rerun tests in
-`gotestsum/<suite>-reruns.txt`. Every run records its `go test -json` events in
-`gotestsum/<suite>.json`. CI uploads those files as
-`gotestsum-<suite>-attempt-<n>` artifacts when a step fails, when gotestsum
-reruns a test, and on every rerun attempt of the workflow, so a test that failed
-in one attempt can be matched with its result in the next.
+shuffled test steps do not rerun failed tests, because a test that fails only in
+some orders would pass when rerun alone. CI's other inline test steps rerun each
+failed test up to twice and list rerun tests in `gotestsum/<suite>-reruns.txt`.
+Every run records its `go test -json` events in `gotestsum/<suite>.json`. CI
+uploads those files as `gotestsum-<suite>-attempt-<n>` artifacts when a step
+fails, when gotestsum reruns a test, and on every rerun attempt of the workflow,
+so a test that failed in one attempt can be matched with its result in the next.
 
 The shard scripts do not rerun tests. They write every shard's events to
 `gotestsum/<suite>.json`, where the suite defaults to the package's last path
@@ -281,14 +416,49 @@ reports its summed top-level test-seconds. Refresh
 main run's `test-postgres-sharded (store)` job with:
 
 ```bash
-gh run view -R kenn-io/msgvault --job <job-id> --log | cut -f3- | sed 's/^[^ ]* //' | grep -E '^--- (PASS|SKIP|FAIL): ' | sort
+gh run view -R kenn-io/msgvault --job <job-id> --log | cut -f3- | sed 's/^[^ ]* //' | grep -E '^--- (PASS|SKIP|FAIL): [^/ ]+ \(' | sort
 ```
+
+Make targets, shard scripts, and CI's whole-package test steps run Go tests in
+random order (`-shuffle=on`), so Go does not cache their results. To repeat a
+failing order, pass the seed from the `-test.shuffle <seed>` output to
+`go test -shuffle=<seed>`. A failed shard also prints its `-test.run=<pattern>`;
+replay it with
+`go test -tags "fts5 sqlite_vec" -run '<pattern>' -shuffle=<seed> <package>`.
+
+The Race detector workflow (`.github/workflows/race.yml`) runs the SQLite
+suite with `-race` every night and on manual dispatch. It does not block merges.
 
 In CI, Vitest and Playwright retry a failed test twice and write JSON reports
 under `web/test-results/vitest/` and `web/test-results/playwright/`. CI uploads
 each report as a `vitest-<suite>-attempt-<n>` or
 `playwright-<suite>-attempt-<n>` artifact. `MSGVAULT_PLAYWRIGHT_SUITE` names a
 Playwright run's report.
+
+### CI and the merge queue
+
+Pull requests and `main` run the full CI suite. A pull request must pass it
+before it can join the merge queue. The merge queue runs a smaller suite that
+looks for breakage between separately green pull requests:
+
+- `checks`: Linux lint, API contract, generated artifact, and vulnerability checks.
+- The Linux SQLite test suite: `test` and the three `test-sharded` jobs.
+- `frontend` and `web-e2e`.
+- `release-linux-smoke` and `standalone-linux-runtime` for amd64 only.
+- `test-postgres-sharded (store)`, which runs the PostgreSQL schema, migration,
+  and upgrade tests. The SQLite suite covers the same tests on SQLite, including
+  `TestSchemaVersionContract`.
+
+Windows, arm64, pgvector, and the other PostgreSQL jobs skip merge groups. The
+PostgreSQL CLI and API shards, the follow-up checks for the PostgreSQL library
+without CGO, and the store concurrency repetitions skip them too. The skipped
+jobs still run on every push to `main`. Only `CI gate` is a required check, so
+this split needs no branch protection change.
+
+CI jobs use GitHub-hosted runners. Upstream runs the short `CI gate`, `changes`
+and `Sibling pins on main` jobs on a Namespace profile; this fork has no such
+profile, so those jobs use `ubuntu-26.04` and a merge from upstream must keep
+that label or they wait forever for a runner that does not exist.
 
 ## Lint & Format
 
@@ -351,7 +521,9 @@ go test -tags 'fts5 sqlite_vec' ./internal/query -run '^$' \
 
 This fixture has 2,562,000 messages and 71,486 people. The query benchmark
 reports the first request and the median of later requests separately. It uses
-the default interactive memory limit; DuckDB can spill work to temporary disk.
+the default interactive memory limit, which follows available memory; DuckDB can
+spill work to temporary disk. Add `-relationship-bench-memory=512MB` for
+comparable runs.
 Add `-relationship-bench-memory=8GB` for diagnostic comparisons with older
 queries that exceed that limit. Add
 `-relationship-bench-profile` to write DuckDB operator profiles into the scratch
@@ -504,6 +676,23 @@ unknown extensions, and raw values. Keep new registry elements covered by an
 explicit handling declaration so an upstream addition cannot be silently
 ignored.
 
+## API schema version maintenance
+
+When the HTTP API contract changes, bump `APISchemaVersion` in `internal/api/openapi.go`.
+Handler changes absent from the generated documents also need a bump.
+Add the marker path the test prints under `internal/api/testdata/api-version-contracts/`, with a
+one-line summary. Replace `<summary-sha256>` with `printf '%s' 'Your summary' | sha256sum | cut -d ' ' -f 1`.
+The suffix identifies the marker; the test does not check it against the summary.
+Keep every base marker. Replace a branch-only marker after changing its contract; if the version
+is used on the base, take the next minor and move feature minimums introduced by your change.
+The contract test skips locally when the base is unavailable and fails in CI.
+If the main branch is on `upstream`, fetch it and set the base before testing:
+
+```bash
+git fetch upstream main
+export MSGVAULT_API_CONTRACT_BASE="$(git merge-base HEAD upstream/main)"
+```
+
 ## Archive schema version maintenance
 
 `internal/store/schema_version.go` owns `store.SchemaVersion`, the monotonic
@@ -513,11 +702,17 @@ Embedded readers require an exact version match. Once an archive is migrated to
 a higher version, applications using an older `pkg/archive` must upgrade too,
 even if the schema change only added an index.
 
-Filename suggestions require archive schema version 6 and API schema 3.15,
-newer than the latest release. Version 6 creates empty projection tables;
+Filename suggestions require archive schema version 6 and API schema 3.15.
+Version 6 creates empty projection tables;
 background maintenance establishes readiness separately. Schema migration does
 not scan attachments or populate the index, and suggestion requests never
 perform setup or backfill. Embedded readers require completed version-6 setup.
+
+Conversation-aware search requires version 56. Setup initializes policy for
+existing chats using saved settings, with automatic classification disabled
+when no settings exist. A failed bootstrap leaves the previous schema version
+in place so runtime readers require setup to finish. Later setup calls also
+refresh policy for activity that aged out while the archive was offline.
 
 `TestSchemaVersionContract` hashes the schema and migration ledger a fresh archive
 gets on each backend, plus the legacy column statements only older archives run,
@@ -534,6 +729,9 @@ alone, so bump the version by hand for one. SQLite and PostgreSQL use the
 versions before DDL and stamps this version only after its required steps succeed,
 using the caller's context. Keep optional and best-effort maintenance behavior separate from that
 completion guarantee.
+On an older archive, the daemon can serve reads after runtime prerequisites finish while secondary indexes and resumable projections finish in the background. Responses to requests that start before the schema upgrade finishes carry the header `X-Msgvault-Archive-Upgrade: pending`; it clears when the upgrade finishes, even if startup cache construction continues. Writes wait while an upgrade pass runs. If a pass fails before required uniqueness constraints and message attribution provenance are installed, writes stay paused until a retry installs them; after that, writes resume between retries, and the daemon retries every minute. Direct and embedded readers still require completed setup at the expected schema version.
+In three paired starts upgrading a synthetic v0.22.0 schema-11 archive with one million email and chat messages to schema 57, median time to health was 246.98s on main and 23.14s with this change (maximum 273.57s and 45.99s). The first Messages API request, using each version’s browser page size, returned in a median of 276.84s and 33.19s after startup (maximum 295.50s and 61.40s). Median upgrade completion was 246.98s and 156.54s (maximum 273.57s and 191.35s).
+Writer opens and daemon start on a current PostgreSQL archive skip the full initializer; `msgvault migrate` and setup run it in full.
 
 The contract began in 0.22.0. Existing archives start at
 `0`; successful initialization upgrades them to the binary's expected version.
@@ -552,10 +750,47 @@ upgrade procedure.
 - **Cancellation**: Context-based cancellation for long operations
 - **Encoding**: Charset detection via `gogs/chardet`, conversion via `golang.org/x/text/encoding`
 
+### API operation authorization
+
+List every new `/api/v1/` operation in `internal/api/operation_policy.go`.
+`TestEveryAPIV1OperationIsClassified` walks the registered client OpenAPI
+document, including hidden CLI routes, and rejects missing or stale entries.
+
+An empty entry (`{}`) means owner-only. Set a flag only when the handler
+already enforces that credential's limits:
+
+- `AgentReadPermission` admits agent grants through the grant-aware read path,
+  which filters results to the grant's sources.
+- `Delegated` admits agent grants to handlers that check the selected
+  resources themselves.
+- `RemoteRead` and `RemoteCollectionsWrite` admit remote clients under the
+  remote CLI contract. Collection writes also need `collections_write` on the
+  client.
+
+Unlisted operations are owner-only. Keep operations that mix actions, targets
+or senders owner-only until their handlers check each of those.
+
+### Cron schedule parsing
+
+Parse every cron schedule with `cronexpr.Parser` (`go-cron` with five fields
+and `DowOrDom`). Use `go-cron`'s grammar and run times as they are; do not add
+parser rules, pre-checks, or daylight-saving workarounds. The only exception is
+the comma-only field check in `ValidateCronExpr`; delete it if `go-cron` starts
+rejecting those fields.
+
+`web/src/lib/settings/cron.ts` mirrors `go-cron` and nothing else, and
+`web/src/lib/settings/cron-corpus.json` holds both parsers to the same answers.
+When `go-cron` changes, record its behaviour in the corpus first, then update
+the browser parser to match. Never change the corpus to fit the browser parser.
+
 ## SQL Guidelines
 
-- **Never use `SELECT DISTINCT` with JOINs**: use `EXISTS` subqueries instead (semi-joins)
-- `EXISTS` is faster (stops at first match) and avoids duplicates at the source
+- **Never use `SELECT DISTINCT` with JOINs**: use `EXISTS` subqueries instead (semi-joins).
+  `EXISTS` is faster (stops at first match) and avoids duplicates at the source.
+- **Never JOIN or scan `message_bodies`** in list, aggregate, or search queries:
+  access it by direct primary-key lookup (`WHERE message_id = ?`) for one
+  message's details. Use FTS5 (`messages_fts`) for text search; if unavailable,
+  search `subject` and `snippet` only.
 
 Instead of:
 
@@ -587,6 +822,7 @@ WHERE EXISTS (
 | `charmbracelet/lipgloss` | TUI styling |
 | `mattn/go-sqlite3` | SQLite with CGO (FTS5) |
 | `duckdb/duckdb-go/v2` | DuckDB driver for Parquet |
+| `pgregory.net/rapid` | Property generation and shrinking for Go tests |
 | `gogs/chardet` | Character set detection |
 | `golang.org/x/text` | Text encoding conversion |
 

@@ -185,6 +185,141 @@ func TestPullConflictCapturesLocalEditAgainstRemoteDelete(t *testing.T) {
 	require.ErrorIs(err, store.ErrCardDAVPublicationNotFound)
 }
 
+func TestResolveEditedContactReplacedByGroup(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+
+	fixture, service, st, personID := publishedImportFixture(t)
+	person, err := st.GetPersonContext(t.Context(), personID)
+	require.NoError(err)
+	_, err = st.UpdatePersonDisplayNameContext(t.Context(), personID, person.Revision, new("Alice Local"))
+	require.NoError(err)
+
+	group := []byte("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:family\r\nFN:Family\r\nKIND:group\r\nEND:VCARD\r\n")
+	puts := fixture.puts
+	fixture.setRemote(group, `"group"`)
+	_, err = service.Sync(t.Context(), SyncOptions{Full: true})
+	require.NoError(err)
+	conflicts, err := service.ListConflicts(t.Context())
+	require.NoError(err)
+	require.Len(conflicts, 1)
+	conflict := conflicts[0]
+	require.True(conflict.RemoteTombstone)
+
+	// Keeping the local version must not overwrite the group. The same
+	// reviewed conflict can still be resolved by accepting contact absence.
+	require.ErrorIs(service.ResolveConflict(t.Context(), conflict.ID, ResolutionKeepLocal), ErrGroupCard)
+	mapping, err := st.GetCardDAVResourceContext(t.Context(), conflict.AddressBookID, conflict.Href)
+	require.NoError(err)
+	assert.Equal(conflict.BaseRemoteETag, mapping.RemoteETag)
+	require.NoError(service.ResolveConflictAtRevision(t.Context(), conflict.ID, ResolutionKeepRemote, &conflict.ReviewRevision))
+
+	_, err = st.GetCardDAVResourceContext(t.Context(), conflict.AddressBookID, conflict.Href)
+	require.ErrorIs(err, store.ErrCardDAVResourceNotFound)
+	_, err = st.GetCardDAVPublicationContext(t.Context(), personID)
+	require.ErrorIs(err, store.ErrCardDAVPublicationNotFound)
+	person, err = st.GetPersonContext(t.Context(), personID)
+	require.NoError(err)
+	assert.Equal(new("Alice Local"), person.DisplayName)
+	require.NoError(service.ReconcilePublications(t.Context()))
+	assert.Equal(puts, fixture.puts)
+	assert.Zero(fixture.deletes)
+	assert.Equal(group, fixture.body)
+}
+
+func TestSyncRecoversConflictMutationReplacedByGroup(t *testing.T) {
+	for _, rollbackFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rollbackFails=%t", rollbackFails), func(t *testing.T) {
+			fixture := &mutationFixture{body: conflictCard("person", "Remote base"), etag: `"base"`}
+			handler := fixture.handler(t)
+			reports := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "REPORT" {
+					reports++
+					writeDAVXML(t, w, syncResponse(cardResponseRaw("/books/personal/bob.vcf", `"bob"`, string(conflictCard("bob", "Bob"))), ""))
+					return
+				}
+				handler(w, r)
+			}))
+			t.Cleanup(server.Close)
+			service, st, book := newPullService(t, server, false)
+			var personID int64
+			err := st.DB().QueryRowContext(t.Context(), st.Rebind(`INSERT INTO persons (vcard_uid, display_name) VALUES (?, ?) RETURNING id`), "person", "Alice").Scan(&personID)
+			require.NoError(t, err)
+			base := fixture.body
+			hash, err := SemanticHash(base)
+			require.NoError(t, err)
+			account, err := st.GetCardDAVAccountByIDContext(t.Context(), store.DefaultCardDAVAccountID)
+			require.NoError(t, err)
+			_, err = st.ApplyCardDAVSyncPlanContext(t.Context(), store.CardDAVSyncPlan{
+				AddressBookID: book.ID, ConnectionGeneration: account.ConnectionGeneration, SyncRevision: book.SyncRevision,
+				Upserts: []store.CardDAVRemoteResource{{Href: book.CanonicalURL + "person.vcf", RemoteUID: "person", RemoteETag: `"base"`, RemoteBody: base, SemanticHash: hash}},
+			})
+			require.NoError(t, err)
+			require.NoError(t, st.SetCardDAVBookRolesContext(t.Context(), book.ID, store.CardDAVBookRoles{IsSubscribed: true}, nil))
+			_, err = st.AddPersonContactPointContext(t.Context(), personID, store.PersonContactPointInput{
+				AddressKind: store.ContactAddressEmail, OriginalValue: "alice@example.test",
+				Envelope: store.ValueEnvelopeInput{Source: store.ProvenanceUser},
+			})
+			require.NoError(t, err)
+			mapping, err := st.GetCardDAVResourceForPersonContext(t.Context(), book.ID, personID)
+			require.NoError(t, err)
+			books, err := st.ListCardDAVAddressBooksContext(t.Context(), store.AllCardDAVAccounts)
+			require.NoError(t, err)
+			remoteBody := conflictCard("person", "Remote update")
+			remoteHash, err := SemanticHash(remoteBody)
+			require.NoError(t, err)
+			remote := store.CardDAVRemoteResource{Href: mapping.Href, RemoteUID: "person", RemoteETag: `"remote"`, RemoteBody: remoteBody, SemanticHash: remoteHash}
+			capture, needed, err := service.prepareMappingConflict(t.Context(), books[0], *mapping, &remote, false)
+			require.NoError(t, err)
+			require.True(t, needed)
+			conflict, err := st.RecordCardDAVConflictContext(t.Context(), capture)
+			require.NoError(t, err)
+			localHash, err := SemanticHash(conflict.LocalBody)
+			require.NoError(t, err)
+			pending, err := st.PrepareCardDAVConflictLocalContext(t.Context(), store.CardDAVConflictLocalPlan{
+				ConflictID: conflict.ID, ExpectedMappingRevision: conflict.MappingRevision,
+				RemoteETag: conflict.RemoteETag, OutgoingSemanticHash: localHash,
+			})
+			require.NoError(t, err)
+			require.True(t, pending.ConflictOwned)
+			fixture.setRemote([]byte("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:family\r\nFN:Family\r\nKIND:group\r\nEND:VCARD\r\n"), `"group"`)
+			if rollbackFails {
+				query := `CREATE TRIGGER reject_conflict_rollback BEFORE UPDATE OF local_mutation_intent ON carddav_conflicts BEGIN SELECT RAISE(FAIL, 'rollback rejected'); END`
+				if st.IsPostgreSQL() {
+					_, err = st.DB().ExecContext(t.Context(), `CREATE FUNCTION reject_conflict_rollback() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'rollback rejected'; END $$`)
+					require.NoError(t, err)
+					query = `CREATE TRIGGER reject_conflict_rollback BEFORE UPDATE OF local_mutation_intent ON carddav_conflicts FOR EACH ROW EXECUTE FUNCTION reject_conflict_rollback()`
+				}
+				_, err = st.DB().ExecContext(t.Context(), query)
+				require.NoError(t, err)
+			}
+			result, err := service.Sync(t.Context(), SyncOptions{Full: true})
+			if rollbackFails {
+				var syncErr *cardDAVSyncError
+				require.ErrorAs(t, err, &syncErr)
+				require.ErrorContains(t, syncErr.Unwrap(), "rollback rejected")
+				assert.Zero(t, reports)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, 1, result.Created)
+				bob, err := st.GetCardDAVResourceContext(t.Context(), book.ID, server.URL+"/books/personal/bob.vcf")
+				require.NoError(t, err)
+				assert.NotNil(t, bob.PersonID)
+			}
+			conflict, err = st.GetCardDAVConflictContext(t.Context(), conflict.ID)
+			require.NoError(t, err)
+			if rollbackFails {
+				assert.NotEmpty(t, conflict.LocalMutationIntent)
+			} else {
+				assert.Empty(t, conflict.LocalMutationIntent)
+			}
+			assert.Zero(t, fixture.puts)
+		})
+	}
+}
+
 func TestPullConflictCapturesLocalDeleteAgainstRemoteEdit(t *testing.T) {
 	t.Parallel()
 	assert := assert.New(t)
@@ -1505,7 +1640,8 @@ func TestConditionalDelete412KeepRemoteRevalidatesCanonicalCard(t *testing.T) {
 			service, st, personID, book := seededMutationServiceForServer(t, server)
 			require.NoError(service.PublishPerson(t.Context(), personID))
 			fixture.mu.Lock()
-			fixture.body = conflictCard("person", "Alice Remote")
+			// Change residue without displacing the locally owned name.
+			fixture.body = bytes.Replace(fixture.body, []byte("END:VCARD"), []byte("X-REMOTE:first\r\nEND:VCARD"), 1)
 			if invalid {
 				fixture.body = bytes.Replace(fixture.body, []byte("END:VCARD"), []byte("EMAIL;PREF=0:invalid@example.test\r\nEND:VCARD"), 1)
 			}
@@ -1523,7 +1659,7 @@ func TestConditionalDelete412KeepRemoteRevalidatesCanonicalCard(t *testing.T) {
 			assert.Equal(fixture.body, conflict.RemoteBody)
 			fixture.mu.Lock()
 			requestsBefore := fixture.puts + fixture.gets + fixture.deletes
-			fixture.body = conflictCard("person", "Alice Newer Remote")
+			fixture.body = bytes.Replace(conflict.RemoteBody, []byte("X-REMOTE:first"), []byte("X-REMOTE:second"), 1)
 			fixture.etag = `"remote-3"`
 			fixture.mu.Unlock()
 
@@ -1584,7 +1720,7 @@ func TestPullRefreshPreservesUnpublishTombstoneUntilKeepRemoteCancelsIt(t *testi
 	service, st, personID, _ := seededMutationServiceForServer(t, server)
 	require.NoError(service.PublishPerson(t.Context(), personID))
 	fixture.mu.Lock()
-	fixture.body = conflictCard("person", "Alice Remote")
+	fixture.body = bytes.Replace(fixture.body, []byte("END:VCARD"), []byte("X-REMOTE:first\r\nEND:VCARD"), 1)
 	fixture.etag = `"remote-2"`
 	fixture.delete412 = true
 	fixture.mu.Unlock()
@@ -1595,8 +1731,8 @@ func TestPullRefreshPreservesUnpublishTombstoneUntilKeepRemoteCancelsIt(t *testi
 	require.NoError(err)
 	_, err = st.UpdatePersonDisplayNameContext(t.Context(), personID, person.Revision, new("Alice Local After Unpublish"))
 	require.NoError(err)
-	latest := conflictCard("person", "Alice Remote Refreshed")
 	fixture.mu.Lock()
+	latest := bytes.Replace(fixture.body, []byte("X-REMOTE:first"), []byte("X-REMOTE:second"), 1)
 	fixture.body = latest
 	fixture.etag = `"remote-3"`
 	fixture.mu.Unlock()
@@ -1981,7 +2117,7 @@ func TestRemoteEditAcrossPublishedBooksCreatesConflict(t *testing.T) {
 			})
 			require.NoError(err)
 			require.Len(books, 2)
-			require.NoError(st.SetCardDAVBookRolesContext(t.Context(), books[1].ID, store.CardDAVBookRoles{IsSubscribed: true, IsWriteTarget: !merge}))
+			require.NoError(st.SetCardDAVBookRolesContext(t.Context(), books[1].ID, store.CardDAVBookRoles{IsSubscribed: true, IsWriteTarget: !merge}, nil))
 			_, err = service.Sync(t.Context(), SyncOptions{Full: true})
 			require.NoError(err)
 			first, err := st.GetCardDAVResourceContext(t.Context(), books[0].ID, books[0].CanonicalURL+"person.vcf")
@@ -2189,6 +2325,9 @@ func TestPublishedImportRemoteOwnership(t *testing.T) {
 					person, err = st.GetPersonContext(t.Context(), personID)
 					require.NoError(err)
 					assert.Equal(new("Alice"), person.DisplayName)
+					conflicts, err := service.ListConflicts(t.Context())
+					require.NoError(err)
+					assert.Empty(conflicts)
 				default:
 					assert.Equal(new("Alice Remote"), person.DisplayName)
 				}
@@ -2298,31 +2437,23 @@ func TestPublishedImportRetainsPreferenceHashBaseline(t *testing.T) {
 	assert.Contains(string(fixture.body), "PREF=01")
 }
 
-func TestPhoneURIIdentityReusesImportedPerson(t *testing.T) {
+func TestPhoneURIContactPointImportNormalization(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		phone, second string
-		distinct      bool
-	}{
-		{"+12025550102", "+12025550102", false},
-		{"tel:+12025550102;ext=42", "tel:+12025550102;ext=42", false},
-		{"tel:5550102;phone-context=+1202;ext=42", "tel:5550102;phone-context=+1202;ext=42", false},
-		{"tel:5550102;phone-context=+1202;ext=42", "tel:+12025550102;ext=42", false},
-		{"tel:5550102;phone-context=+1202;ext=42", "TEL:5550102;EXT=42;PHONE-CONTEXT=+1202", false},
-		{"tel:+12025550102;ext=42;isub=7", "tel:+12025550102;ISUB=7;EXT=42", false},
-		{"tel:+12025550102;ext=42", "tel:+12025550102;ext=43", true},
-		{"tel:+12025550102;ext=42", "+12025550102", true},
+	for _, phone := range []string{
+		"+12025550102",
+		"tel:+12025550102;ext=42",
+		"tel:5550102;phone-context=+1202;ext=42",
+		"tel:+12025550102;ext=42;isub=7",
 	} {
-		phone := tc.phone
-		t.Run(phone+"/"+tc.second, func(t *testing.T) {
+		t.Run(phone, func(t *testing.T) {
 			t.Parallel()
 			assert := assert.New(t)
 			require := require.New(t)
-			card := func(uid, phone string) []byte {
-				return []byte("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:" + uid + "\r\nFN:" + uid + "\r\nTEL:" + phone + "\r\nEND:VCARD\r\n")
+			card := func(phone string) []byte {
+				return []byte("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:first\r\nFN:first\r\nTEL:" + phone + "\r\nEND:VCARD\r\n")
 			}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				writeDAVXML(t, w, syncResponse(cardResponseRaw("/books/personal/first.vcf", `"one"`, escapedCardData(card("first", phone)))+cardResponseRaw("/books/personal/second.vcf", `"one"`, escapedCardData(card("second", tc.second))), ""))
+				writeDAVXML(t, w, syncResponse(cardResponseRaw("/books/personal/first.vcf", `"one"`, escapedCardData(card(phone))), ""))
 			}))
 			t.Cleanup(server.Close)
 			service, st, book := newPullService(t, server, false)
@@ -2331,20 +2462,55 @@ func TestPhoneURIIdentityReusesImportedPerson(t *testing.T) {
 			first, err := st.GetCardDAVResourceContext(t.Context(), book.ID, book.CanonicalURL+"first.vcf")
 			require.NoError(err)
 			require.NotNil(first.PersonID)
-			second, err := st.GetCardDAVResourceContext(t.Context(), book.ID, book.CanonicalURL+"second.vcf")
-			require.NoError(err)
-			if !tc.distinct {
-				assert.Equal(first.PersonID, second.PersonID)
-			} else {
-				require.NotNil(second.PersonID)
-				assert.NotEqual(*first.PersonID, *second.PersonID)
-			}
 			points, err := st.ListPersonContactPointsContext(t.Context(), *first.PersonID, true)
 			require.NoError(err)
 			require.Len(points, 1)
 			assert.Equal("+12025550102", points[0].NormalizedValue)
 			if strings.HasPrefix(phone, "tel:") {
 				assert.Equal(new(phone), points[0].URI)
+			}
+		})
+	}
+}
+
+func TestPhoneURIContactPointMatchingThroughSync(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		local, remote string
+		matches       bool
+	}{
+		{"tel:5550102;phone-context=+1202;ext=42", "tel:+12025550102;ext=42", true},
+		{"tel:5550102;phone-context=+1202;ext=42", "TEL:5550102;EXT=42;PHONE-CONTEXT=+1202", true},
+		{"tel:+12025550102;ext=42;isub=7", "tel:+12025550102;ISUB=7;EXT=42", true},
+		{"tel:+12025550102;ext=42", "tel:+12025550102;ext=43", false},
+		{"tel:+12025550102;ext=42", "+12025550102", false},
+	} {
+		t.Run(tc.local+"/"+tc.remote, func(t *testing.T) {
+			t.Parallel()
+			card := []byte("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:remote\r\nFN:remote\r\nTEL:" + tc.remote + "\r\nEND:VCARD\r\n")
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				writeDAVXML(t, w, syncResponse(cardResponseRaw("/books/personal/remote.vcf", `"one"`, escapedCardData(card)), ""))
+			}))
+			t.Cleanup(server.Close)
+			service, st, book := newPullService(t, server, false)
+			participant, err := st.EnsureParticipant("local@example.test", "Local", "example.test")
+			require.NoError(t, err)
+			person, _, err := st.CreatePersonFromParticipant(participant)
+			require.NoError(t, err)
+			_, err = st.AddPersonContactPointContext(t.Context(), person.ID, store.PersonContactPointInput{
+				AddressKind: store.ContactAddressPhone, OriginalValue: "+12025550102", URI: &tc.local,
+				Envelope: store.ValueEnvelopeInput{Source: store.ProvenanceUser},
+			})
+			require.NoError(t, err)
+			_, err = service.Sync(t.Context(), SyncOptions{Full: true})
+			require.NoError(t, err)
+			resource, err := st.GetCardDAVResourceContext(t.Context(), book.ID, book.CanonicalURL+"remote.vcf")
+			require.NoError(t, err)
+			require.NotNil(t, resource.PersonID)
+			if tc.matches {
+				assert.Equal(t, person.ID, *resource.PersonID)
+			} else {
+				assert.NotEqual(t, person.ID, *resource.PersonID)
 			}
 		})
 	}

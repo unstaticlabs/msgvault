@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -138,7 +139,7 @@ func (importer *Importer) ImportPath(ctx context.Context, path string) (summary 
 		}
 	}()
 
-	if err := importer.checkAndStoreTimezone(source.ID); err != nil {
+	if err := importer.checkAndStoreTimezone(ctx, source.ID); err != nil {
 		return Summary{}, err
 	}
 	rows, err := ParseFiles(ctx, layout, importer.opts.Timezone)
@@ -159,8 +160,11 @@ func (importer *Importer) ImportPath(ctx context.Context, path string) (summary 
 		ctx, syncStore, source.ID, plans, existingMessages,
 		retainedConversations,
 	)
+	// Committed messages need current conversation statistics even when a
+	// cancel stopped persistence or arrives before the recompute.
+	statsCtx := context.WithoutCancel(ctx)
 	if err != nil {
-		if statsErr := syncStore.RecomputeConversationStats(source.ID); statsErr != nil {
+		if statsErr := syncStore.RecomputeConversationStatsContext(statsCtx, source.ID); statsErr != nil {
 			return Summary{}, errors.Join(err,
 				fmt.Errorf("recompute iMazing CSV conversation statistics after partial persistence: %w", statsErr))
 		}
@@ -168,14 +172,17 @@ func (importer *Importer) ImportPath(ctx context.Context, path string) (summary 
 	}
 	// Denormalized conversation statistics must reflect the committed
 	// messages even when a later stage of the run fails, so recompute them
-	// immediately after persistence and before reply, attachment, and
-	// contact processing.
-	if err := syncStore.RecomputeConversationStats(source.ID); err != nil {
+	// immediately after persistence and before email evidence, reply,
+	// attachment, and contact processing.
+	if err := syncStore.RecomputeConversationStatsContext(statsCtx, source.ID); err != nil {
 		return Summary{}, fmt.Errorf("recompute iMazing CSV conversation statistics: %w", err)
+	}
+	if err := recordParticipantEmailObservations(ctx, syncStore, source.ID, owner.key(), chats); err != nil {
+		return Summary{}, fmt.Errorf("record iMazing CSV participant email evidence: %w", err)
 	}
 	repliesLinked, repliesUnresolved, err := resolveReplies(
 		ctx, syncStore, source.ID, source.Identifier, importer.opts.Timezone, owner,
-		plans, len(retainedConversations) > 0,
+		plans, retainedConversations,
 	)
 	if err != nil {
 		return Summary{}, err
@@ -188,7 +195,7 @@ func (importer *Importer) ImportPath(ctx context.Context, path string) (summary 
 	}
 	contactsMatched, contactsTotal := 0, 0
 	if importer.opts.ContactsPath != "" {
-		contactsMatched, contactsTotal, err = importContacts(importer.store, importer.opts.ContactsPath)
+		contactsMatched, contactsTotal, err = importContacts(ctx, importer.store, importer.opts.ContactsPath)
 		if err != nil {
 			return Summary{}, err
 		}
@@ -221,8 +228,8 @@ func (importer *Importer) ImportPath(ctx context.Context, path string) (summary 
 	}, nil
 }
 
-func (importer *Importer) checkAndStoreTimezone(sourceID int64) error {
-	source, err := importer.store.GetSourceByID(sourceID)
+func (importer *Importer) checkAndStoreTimezone(ctx context.Context, sourceID int64) error {
+	source, err := importer.store.GetSourceByIDContext(ctx, sourceID)
 	if err != nil {
 		return fmt.Errorf("reload iMazing CSV source: %w", err)
 	}
@@ -244,7 +251,7 @@ func (importer *Importer) checkAndStoreTimezone(sourceID int64) error {
 	if err != nil {
 		return fmt.Errorf("encode iMazing CSV source timezone: %w", err)
 	}
-	if err := importer.store.UpdateSourceSyncConfig(sourceID, string(encoded)); err != nil {
+	if err := importer.store.UpdateSourceSyncConfig(ctx, sourceID, string(encoded)); err != nil {
 		return fmt.Errorf("store iMazing CSV source timezone: %w", err)
 	}
 	return nil
@@ -308,7 +315,7 @@ func planMessages(ctx context.Context, st *store.Store, owner participantIdentit
 				return nil, nil, 0, err
 			}
 			identity := chat.participants[participantKey]
-			id, err := ensureIdentity(st, identity)
+			id, err := ensureIdentity(ctx, st, identity)
 			if err != nil {
 				return nil, nil, 0, fmt.Errorf("ensure iMazing CSV participant %q: %w", identity.Value, err)
 			}
@@ -368,7 +375,8 @@ func chatHasDisplayName(chat *chatPlan, name string) bool {
 	return false
 }
 
-// assignMessageIDs gives every planned row a durable source message ID. Rows
+// assignMessageIDs gives every planned row a durable source message ID and
+// reconciles its text against the matched archived body. Rows
 // whose identity-bearing fields match share one base ID and are told apart by
 // an occurrence suffix. Because a later export can insert, reorder, or drop
 // physical rows, the suffix cannot follow the current row order alone: the
@@ -407,14 +415,21 @@ func assignMessageIDs(
 	// for the same base. Probing for those IDs per duplicate group would cost
 	// one extra query per message on archives where almost every message is a
 	// group of one.
-	existing, err := st.SourceMessageMetadata(sourceID)
+	existing, err := st.SourceMessageMetadata(ctx, sourceID)
 	if err != nil {
 		return nil, fmt.Errorf("load existing iMazing CSV messages: %w", err)
 	}
+	matched := make(map[int64]*Row)
 	for _, base := range groupOrder {
-		reconcileDuplicateOccurrences(groups[base].base, groups[base].plans, existing)
+		group := groups[base]
+		reconcileDuplicateOccurrences(group.base, group.plans, existing)
+		for _, plan := range group.plans {
+			if record, ok := existing[plan.sourceMessageID]; ok && needsArchivedText(plan.row, record.Edited) {
+				matched[record.ID] = &plan.row
+			}
+		}
 	}
-	return existing, nil
+	return existing, reconcileMessageText(ctx, st, matched)
 }
 
 func duplicateOccurrenceID(base string, occurrence int) string {
@@ -438,7 +453,7 @@ type rowEvidenceFingerprint struct {
 func rowEvidenceFingerprintOf(row Row) rowEvidenceFingerprint {
 	return rowEvidenceFingerprint{
 		status: row.Status, delivered: row.DeliveredDate, read: row.ReadDate,
-		replyingTo: row.ReplyingTo, subject: row.Subject, text: row.Text,
+		replyingTo: row.ReplyingTo, subject: row.Subject, text: nonBlankText(row.Text),
 		attachment: row.Attachment,
 	}
 }
@@ -462,7 +477,7 @@ func storedEvidenceFingerprint(metadata sql.NullString) rowEvidenceFingerprint {
 	}
 	return rowEvidenceFingerprint{
 		status: decoded.Status, delivered: decoded.Delivered, read: decoded.Read,
-		replyingTo: decoded.ReplyingTo, subject: decoded.Subject, text: decoded.Text,
+		replyingTo: decoded.ReplyingTo, subject: decoded.Subject, text: nonBlankText(decoded.Text),
 		attachment: decoded.Attachment,
 	}
 }
@@ -507,70 +522,90 @@ func reconcileDuplicateOccurrences(
 ) {
 	occurrenceNumbers := archivedOccurrenceNumbers(base, existing)
 	fingerprints := make([]rowEvidenceFingerprint, len(occurrenceNumbers))
+	archivedEdited := make([]bool, len(occurrenceNumbers))
 	for index, number := range occurrenceNumbers {
-		fingerprints[index] = storedEvidenceFingerprint(existing[duplicateOccurrenceID(base, number)].Metadata)
+		record := existing[duplicateOccurrenceID(base, number)]
+		fingerprints[index] = storedEvidenceFingerprint(record.Metadata)
+		archivedEdited[index] = record.Edited
 	}
 
 	rowAssigned := make([]bool, len(plans))
 	occurrenceRow := make([]int, len(occurrenceNumbers))
-	currentFingerprints := make([]rowEvidenceFingerprint, len(plans))
-	for rowIndex, plan := range plans {
-		currentFingerprints[rowIndex] = rowEvidenceFingerprintOf(plan.row)
-	}
+	currentFingerprints, dated := duplicateEvidence(plans)
 	for index := range occurrenceRow {
 		occurrenceRow[index] = -1
 	}
 	// Phase 1 preserves exact evidence classes before considering wildcard
 	// compatibility. This prevents a row with omitted evidence from taking an
 	// archived occurrence for which an exact current row still exists.
-	for index := range occurrenceNumbers {
-		for rowIndex := range plans {
-			if rowAssigned[rowIndex] || currentFingerprints[rowIndex] != fingerprints[index] {
+	// Prefer matching edit evidence within an exact class so a reordered
+	// Edited Date cannot mark a second copy. Older exports may omit the date.
+	for _, matchEdit := range []bool{true, false} {
+		for index := range occurrenceNumbers {
+			if occurrenceRow[index] >= 0 || (matchEdit && !dated[fingerprints[index]]) {
 				continue
 			}
-			occurrenceRow[index], rowAssigned[rowIndex] = rowIndex, true
-			break
-		}
-	}
-	// Phase 2 claims rows with one possible archived occurrence. Identical rows
-	// share a candidate in CSV order; different evidence competing for the same
-	// occurrence stays unresolved. Each claim can leave a wildcard row with one
-	// match too.
-	for {
-		soleRows := make(map[int]int)
-		for rowIndex := range plans {
-			if rowAssigned[rowIndex] {
-				continue
-			}
-			match, matches := -1, 0
-			for index := range occurrenceNumbers {
-				if occurrenceRow[index] >= 0 || !currentEvidenceMatchesArchived(
-					currentFingerprints[rowIndex], fingerprints[index],
-				) {
+			for rowIndex, plan := range plans {
+				if rowAssigned[rowIndex] || currentFingerprints[rowIndex] != fingerprints[index] {
 					continue
 				}
-				match, matches = index, matches+1
-			}
-			if matches == 1 {
-				if previous, contested := soleRows[match]; contested {
-					if previous >= 0 && currentFingerprints[rowIndex] != currentFingerprints[previous] {
-						soleRows[match] = -1
-					}
-				} else {
-					soleRows[match] = rowIndex
+				if matchEdit && plan.row.Edited != archivedEdited[index] {
+					continue
 				}
-			}
-		}
-		assigned := false
-		for index := range occurrenceNumbers {
-			if row, ok := soleRows[index]; ok && row >= 0 {
-				occurrenceRow[index], rowAssigned[row] = row, true
-				assigned = true
+				occurrenceRow[index], rowAssigned[rowIndex] = rowIndex, true
 				break
 			}
 		}
-		if !assigned {
+	}
+	// Phase 2 claims rows with one possible archived occurrence. Identical rows
+	// prefer matching edit evidence, then CSV order. Different evidence
+	// competing for the same occurrence stays unresolved.
+	matchCounts := make([]int, len(plans))
+	// The XOR of matching indexes is the sole candidate only when the count is one.
+	matchIndexes := make([]int, len(plans))
+	for rowIndex := range plans {
+		if rowAssigned[rowIndex] {
+			continue
+		}
+		for index := range occurrenceNumbers {
+			if occurrenceRow[index] < 0 && currentEvidenceMatchesArchived(currentFingerprints[rowIndex], fingerprints[index]) {
+				matchCounts[rowIndex]++
+				matchIndexes[rowIndex] ^= index
+			}
+		}
+	}
+	soleRows := make(map[int]int)
+	for {
+		clear(soleRows)
+		for rowIndex := range plans {
+			if rowAssigned[rowIndex] || matchCounts[rowIndex] != 1 {
+				continue
+			}
+			match := matchIndexes[rowIndex]
+			previous, contested := soleRows[match]
+			if contested && (previous < 0 || currentFingerprints[rowIndex] != currentFingerprints[previous]) {
+				soleRows[match] = -1
+			} else if !contested || (plans[previous].row.Edited != archivedEdited[match] &&
+				plans[rowIndex].row.Edited == archivedEdited[match]) {
+				soleRows[match] = rowIndex
+			}
+		}
+		claimedIndex := -1
+		for index := range occurrenceNumbers {
+			if row, ok := soleRows[index]; ok && row >= 0 {
+				occurrenceRow[index], rowAssigned[row] = row, true
+				claimedIndex = index
+				break
+			}
+		}
+		if claimedIndex < 0 {
 			break
+		}
+		for rowIndex := range plans {
+			if !rowAssigned[rowIndex] && currentEvidenceMatchesArchived(currentFingerprints[rowIndex], fingerprints[claimedIndex]) {
+				matchCounts[rowIndex]--
+				matchIndexes[rowIndex] ^= claimedIndex
+			}
 		}
 	}
 	// A one-row group has no competing occurrence whose identity could be
@@ -613,6 +648,40 @@ func reconcileDuplicateOccurrences(
 	for rowIndex, plan := range plans {
 		plan.sourceMessageID = duplicateOccurrenceID(base, rowOccurrence[rowIndex])
 	}
+}
+
+// Without a date in an evidence class, a sticky edit flag on its own
+// cannot distinguish current copies. Keep CSV order for those rows.
+func duplicateEvidence(plans []*plannedMessage) ([]rowEvidenceFingerprint, map[rowEvidenceFingerprint]bool) {
+	fingerprints := make([]rowEvidenceFingerprint, len(plans))
+	var dated map[rowEvidenceFingerprint]bool
+	for i, plan := range plans {
+		fingerprints[i] = rowEvidenceFingerprintOf(plan.row)
+		if plan.row.Edited {
+			if dated == nil {
+				dated = make(map[rowEvidenceFingerprint]bool)
+			}
+			dated[fingerprints[i]] = true
+		}
+	}
+	return fingerprints, dated
+}
+
+func needsArchivedText(row Row, alreadyEdited bool) bool {
+	return (!alreadyEdited && !row.Edited) || nonBlankText(row.Text) == ""
+}
+
+// Metadata identifies occurrences but can be stale. Resolve text from the
+// archived body only after matching, leaving the original CSV in Raw.
+func reconcileMessageText(ctx context.Context, st *store.Store, rows map[int64]*Row) error {
+	return st.ScanMessageBodyTextBatch(ctx, slices.Collect(maps.Keys(rows)), func(id int64, previous string) {
+		row := rows[id]
+		if nonBlankText(row.Text) == "" {
+			row.Text = previous
+		} else if row.Text != previous && nonBlankText(previous) != "" {
+			row.Edited = true
+		}
+	})
 }
 
 func persistMessages(
@@ -674,6 +743,7 @@ func persistMessages(
 				PreserveExistingParticipants: preserveHistoricalConversation,
 			},
 			Delivery:   &delivery,
+			Edited:     plan.row.Edited,
 			Metadata:   &sql.NullString{String: metadata, Valid: true},
 			BodyText:   sql.NullString{String: plan.row.Text, Valid: plan.row.Text != ""},
 			RawMIME:    raw,
@@ -764,10 +834,68 @@ func conversationParticipantRefs(chat *chatPlan) []store.ConversationParticipant
 	return result
 }
 
+func recordParticipantEmailObservations(
+	ctx context.Context,
+	st *store.Store,
+	sourceID int64,
+	ownerKey string,
+	chats map[string]*chatPlan,
+) error {
+	chatKeys := make([]string, 0, len(chats))
+	for key := range chats {
+		chatKeys = append(chatKeys, key)
+	}
+	slices.Sort(chatKeys)
+	type observationKey struct {
+		participantID int64
+		email         string
+	}
+	seenObservations := make(map[observationKey]struct{})
+	for _, chatKey := range chatKeys {
+		chat := chats[chatKey]
+		participantKeys := make([]string, 0, len(chat.participants))
+		for key := range chat.participants {
+			participantKeys = append(participantKeys, key)
+		}
+		slices.Sort(participantKeys)
+		for _, key := range participantKeys {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			identity := chat.participants[key]
+			if identity.Kind != identityEmail || key == ownerKey {
+				continue
+			}
+			participantID := chat.participantIDs[key]
+			identityKey := observationKey{participantID: participantID, email: identity.Value}
+			if _, seen := seenObservations[identityKey]; seen {
+				continue
+			}
+			originalValue := identity.OriginalValue
+			if originalValue == "" {
+				originalValue = identity.Value
+			}
+			sourceRef := "imazing_csv:participant:" + stableHash(string(identity.Kind), identity.Value)
+			if _, err := st.RecordContactObservationContext(ctx, participantID, store.ParticipantContactObservationInput{
+				SourceID: &sourceID, AddressKind: store.ContactAddressEmail,
+				OriginalValue: originalValue,
+				Envelope: store.ValueEnvelopeInput{
+					Source: store.ProvenanceArchiveObservation, SourceRef: &sourceRef,
+				},
+			}); err != nil {
+				return fmt.Errorf("record participant email observation: %w", err)
+			}
+			seenObservations[identityKey] = struct{}{}
+		}
+	}
+	return nil
+}
+
 func messageRecipients(chat *chatPlan, sender participantIdentity) ([]store.RecipientSet, []string) {
 	fromID := chat.participantIDs[sender.key()]
 	from := store.RecipientSet{
 		Type: "from", ParticipantIDs: []int64{fromID}, DisplayNames: []string{sender.DisplayName},
+		EmailAddresses: []string{participantEmailEnvelope(sender)},
 	}
 	keys := make([]string, 0, len(chat.participantIDs))
 	for key := range chat.participantIDs {
@@ -782,9 +910,20 @@ func messageRecipients(chat *chatPlan, sender participantIdentity) ([]store.Reci
 		identity := chat.participants[key]
 		to.ParticipantIDs = append(to.ParticipantIDs, chat.participantIDs[key])
 		to.DisplayNames = append(to.DisplayNames, identity.DisplayName)
+		to.EmailAddresses = append(to.EmailAddresses, participantEmailEnvelope(identity))
 		toValues = append(toValues, identity.Value)
 	}
 	return []store.RecipientSet{from, to}, toValues
+}
+
+func participantEmailEnvelope(identity participantIdentity) string {
+	if identity.Kind != identityEmail {
+		return ""
+	}
+	if identity.OriginalValue != "" {
+		return identity.OriginalValue
+	}
+	return identity.Value
 }
 
 func boolInt(value bool) int {

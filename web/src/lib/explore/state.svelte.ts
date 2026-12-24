@@ -1,3 +1,4 @@
+import { RelationshipsHTTPRequestCadence as Cadence } from '../api/generated/models/relationshipsHTTPRequestCadence';
 import { normalizeCategory } from '../settings/layout';
 import { SvelteSet } from 'svelte/reactivity';
 
@@ -23,13 +24,13 @@ import type {
   OperationStatusAuthority,
   OperationState
 } from './models';
-import { DEFAULT_EXPLORE_COLUMNS, isFilterDimension, isValidFilterID, isValidSourceID, identityDirection, sameFilterID, singleSourceValue } from './models';
+import { validDueWithin, DEFAULT_EXPLORE_COLUMNS, isFilterDimension, isValidFilterID, isValidSourceID, identityDirection, requestSort, sameFilterID, singleSourceValue } from './models';
 import { trimAttributeText } from '../directory/attribute-text';
 import { isCalendarDate } from '../directory/dates';
 import { isGroupingDimension, validateGroupingChain } from '../grouping/catalog';
 import { canonicalFingerprint, hasValidSearchAuthority, predicateFingerprint } from './selection';
 import { parseAttachmentSelection } from './attachment-authority';
-import { parseRecordingSelection } from '../archive/recording-selection';
+import { parseRecordingSelection, recordingSelection } from '../archive/recording-selection';
 import { ARCHIVE_MEETING_HISTORY_KEY, parseArchiveMeetingHistory, type ArchiveMeetingHistory } from '../meetings/archive-selection';
 import { relationshipHistoryState } from '../relationships/reader-history';
 import {
@@ -38,11 +39,9 @@ import {
   type SettingsNavigationAuthority
 } from '../carddav/navigation';
 import {
-  availableSearchModeStorage,
   explicitSearchModeFromURL,
   rememberSearchMode,
-  resolveInitialSearchMode,
-  type SearchModeStorage
+  resolveInitialSearchMode
 } from '../search/modes';
 
 const STATE_PARAMETER = 'explore';
@@ -90,19 +89,22 @@ const RESTORATION_INVALIDATING_FIELDS = new Set<keyof ExploreURLState>([
   'operationStartedBefore',
   'operationStatus',
   'settingsAuthority',
-  'settingsCategory'
+  'settingsCategory',
+  'timelineTab',
+  'timelineDate',
+  'timelineWith',
+  'timelineAround'
 ]);
+const TIMELINE_REFERENCE_MAX = 512;
 const FILE_MIME_FAMILIES = new Set<FileMIMEFamily>([
   'image', 'pdf', 'audio', 'video', 'text', 'document', 'archive', 'other'
 ]);
 const PERSON_FILE_DIRECTIONS = new Set<PersonFileDirection>(['from_person', 'to_person', 'group']);
 const OPERATION_LANES = new Set<OperationLane>([
-  'messages', 'person_facts', 'contacts', 'documents', 'visual_attachments'
+  'messages', 'person_facts', 'contacts', 'visual_attachments'
 ]);
 const OPERATION_KINDS = new Set<OperationKind>([
   'carddav_sync',
-  'document_embedding',
-  'document_extraction',
   'message_embedding',
   'person_embedding',
   'person_enrichment',
@@ -114,13 +116,12 @@ const OPERATION_STATES = new Set<OperationState>([
   'cancelled', 'failed', 'partial', 'paused', 'queued', 'running', 'succeeded'
 ]);
 const OPERATION_STATUS_AUTHORITIES = new Set<OperationStatusAuthority>([
-  'getDocumentIndexStatus', 'getDocumentVectorStatus', 'getVisualAttachmentStatus'
+  'getVisualAttachmentStatus'
 ]);
 const OPERATION_KINDS_BY_LANE: Record<OperationLane, ReadonlySet<OperationKind>> = {
   messages: new Set(['source_sync', 'message_embedding']),
   person_facts: new Set(['person_sweep', 'person_embedding', 'person_enrichment']),
   contacts: new Set(['carddav_sync']),
-  documents: new Set(['document_extraction', 'document_embedding']),
   visual_attachments: new Set(['visual_embedding'])
 };
 const OPERATION_FILTER_FIELDS = [
@@ -173,6 +174,8 @@ export const defaultExploreURLState: ExploreURLState = {
   relationshipFacet: 'people',
   relationshipTarget: null,
   relationshipShowAll: false,
+  relationshipCadence: '',
+  relationshipDueWithinDays: null,
   relationshipFiles: false,
   relationshipSaved: false,
   relationshipSort: 'closest',
@@ -186,12 +189,17 @@ export const defaultExploreURLState: ExploreURLState = {
   operationStatus: '',
   settingsAuthority: '',
   settingsCategory: 'overview',
+  timelineTab: 'day',
+  timelineDate: '',
+  timelineWith: '',
+  timelineAround: '',
   columns: [...DEFAULT_EXPLORE_COLUMNS],
   columnWidths: {},
   activeRow: null,
   selectedRow: null,
   inspectorPinned: true,
   conversationAnchor: null,
+  conversationTitleAnchor: null,
   scrollAnchor: null
 };
 
@@ -259,12 +267,12 @@ function columns(value: unknown): ExploreColumn[] {
 }
 
 function sorts(value: unknown): ExploreSort[] {
-  return Array.isArray(value) &&
+  return Array.isArray(value) && value.length === 1 &&
     value.every(
       (item) =>
-        isRecord(item) && item.field === 'occurred_at' && item.direction === 'desc'
+        isRecord(item) && item.field === 'occurred_at' && (item.direction === 'desc' || item.direction === 'asc')
     )
-    ? (value.map((item) => ({ ...item })) as ExploreSort[])
+    ? (value.map((item) => ({ field: item.field, direction: item.direction })) as ExploreSort[])
     : defaultExploreURLState.sort.map((sort) => ({ ...sort }));
 }
 
@@ -330,6 +338,12 @@ function directoryPersonID(value: unknown): number | null {
 
 function directoryDay(value: unknown): string {
   return typeof value === 'string' && isCalendarDate(value) ? value : '';
+}
+
+function timelineReference(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  return trimmed.length <= TIMELINE_REFERENCE_MAX ? trimmed : '';
 }
 
 function operationDateBound(value: unknown): string {
@@ -404,12 +418,13 @@ function normalize(value: unknown): ExploreURLState {
   const presentation =
     value.presentation === 'table' ||
     value.presentation === 'timeline' ||
-    value.presentation === 'files'
+    value.presentation === 'files' ||
+    value.presentation === 'conversations'
       ? value.presentation
       : defaultExploreURLState.presentation;
   const legacyFacet: RelationshipFacet | undefined =
     value.workspace === 'people' || value.workspace === 'directory' ? 'people' : value.workspace === 'domains' ? 'domains' : undefined;
-  const workspace = value.workspace === 'everything' || value.workspace === 'settings' ||
+  const workspace = value.workspace === 'everything' || value.workspace === 'timeline' || value.workspace === 'settings' ||
     value.workspace === 'files' || value.workspace === 'relationships' ||
     value.workspace === 'sources' ||
     value.workspace === 'deletions' || value.workspace === 'saved_views'
@@ -506,6 +521,8 @@ function normalize(value: unknown): ExploreURLState {
     relationshipFacet,
     relationshipTarget,
     relationshipShowAll: value.relationshipShowAll === true,
+    relationshipCadence: Object.values(Cadence).some(cadence => cadence === value.relationshipCadence) ? value.relationshipCadence as ExploreURLState['relationshipCadence'] : '',
+    relationshipDueWithinDays: value.relationshipCadence === 'due' && typeof value.relationshipDueWithinDays === 'number' && validDueWithin(value.relationshipDueWithinDays) ? value.relationshipDueWithinDays : null,
     relationshipFiles: value.relationshipFiles === true,
     relationshipSaved: value.relationshipSaved === true || value.workspace === 'directory',
     relationshipSort: value.workspace === 'directory' ? value.directorySort === 'last_contact_asc' ? 'last_contact_asc' : value.directorySort === 'last_contact_desc' ? 'recent' : 'name' : value.relationshipSort === 'name' || value.relationshipSort === 'recent' || value.relationshipSort === 'last_contact_asc' ? value.relationshipSort : 'closest',
@@ -520,6 +537,10 @@ function normalize(value: unknown): ExploreURLState {
     operationStatus,
     settingsAuthority,
     settingsCategory: settingsCategory(value.workspace === 'operations' ? 'overview' : value.settingsCategory, settingsAuthority),
+    timelineTab: value.timelineTab === 'person' || value.timelineTab === 'around' ? value.timelineTab : 'day',
+    timelineDate: directoryDay(value.timelineDate),
+    timelineWith: timelineReference(value.timelineWith),
+    timelineAround: timelineReference(value.timelineAround),
     columns: columns(value.columns),
     columnWidths: widths(value.columnWidths),
     activeRow:
@@ -532,6 +553,7 @@ function normalize(value: unknown): ExploreURLState {
       typeof value.conversationAnchor === 'string' || value.conversationAnchor === null
         ? value.conversationAnchor
         : null,
+    conversationTitleAnchor: typeof value.conversationTitleAnchor === 'string' ? value.conversationTitleAnchor : null,
     scrollAnchor: scrollAnchor(value.scrollAnchor)
   } as ExploreURLState;
 }
@@ -562,11 +584,17 @@ const WORKSPACE_FIELDS: Partial<Record<keyof ExploreURLState, ReadonlyArray<Expl
   relationshipFacet: ['relationships'],
   relationshipTarget: ['relationships'],
   relationshipShowAll: ['relationships'],
+  relationshipCadence: ['relationships'],
+  relationshipDueWithinDays: ['relationships'],
   relationshipFiles: ['relationships'],
   relationshipSaved: ['relationships'],
   relationshipSort: ['relationships'],
   settingsAuthority: ['settings'],
-  settingsCategory: ['settings']
+  settingsCategory: ['settings'],
+  timelineTab: ['timeline'],
+  timelineDate: ['timeline'],
+  timelineWith: ['timeline'],
+  timelineAround: ['timeline']
 };
 // Keyboard focus and scroll position live only in browser history.
 const SESSION_ONLY_FIELDS = new Set<keyof ExploreURLState>(['activeRow', 'scrollAnchor']);
@@ -617,6 +645,19 @@ export function parseExploreURLState(search: string): ExploreURLState {
   });
 }
 
+// A /messages/N link opens message N, whether the page loads at it or a host
+// app that embeds the page calls pushState to it and then dispatches popstate.
+export function rewriteMessagePath(browser: Pick<ExploreWindow, 'location' | 'history'>): void {
+  const messageID = Number(/^\/messages\/([1-9]\d*)\/?$/.exec(browser.location.pathname)?.[1]);
+  if (!messageID) return;
+  const search = new URLSearchParams(serializeExploreURLState({
+    ...defaultExploreURLState,
+    selectedRow: recordingSelection(messageID),
+  }));
+  search.delete('mode');
+  browser.history.replaceState(browser.history.state, '', `/?${search}${browser.location.hash}`);
+}
+
 export class ExploreState {
   current = $state<ExploreURLState>(freshDefaults());
   restorationEpoch = $state(1);
@@ -625,7 +666,6 @@ export class ExploreState {
   cancelHeldLeave?: () => void;
   private readonly browser: ExploreWindow;
   private readonly detached: boolean;
-  private readonly preferenceStorage: SearchModeStorage | null;
   private configuredDefaultSearchMode: ExploreSearchMode | undefined;
   private committed: ExploreURLState;
   private historyIndex: number;
@@ -694,22 +734,15 @@ export class ExploreState {
     this.browser.history.pushState(historyEntry(search, this.committed, this.historyIndex), '', `${pathname}${search}${hash}`);
   }
 
-  constructor(
-    browser: ExploreWindow | null = window,
-    preferenceStorage: SearchModeStorage | null = browser === globalThis.window
-      ? availableSearchModeStorage()
-      : null
-  ) {
+  constructor(browser: ExploreWindow | null = window) {
     this.detached = browser === null;
     if (browser === null) {
       this.browser = window;
-      this.preferenceStorage = null;
       this.historyIndex = 0;
       this.committed = normalize(this.current);
       return;
     }
     this.browser = browser;
-    this.preferenceStorage = preferenceStorage;
     this.historyIndex = browser.history.state?.exploreIndex ?? 0;
     browser.history.replaceState({ ...browser.history.state, exploreIndex: this.historyIndex }, '', browser.location.href);
     this.current = this.readURLState();
@@ -751,7 +784,6 @@ export class ExploreState {
     this.configuredDefaultSearchMode = mode;
     const resolved = resolveInitialSearchMode(
       explicitSearchModeFromURL(this.browser.location.search),
-      this.preferenceStorage,
       mode
     );
     if (resolved === this.current.searchMode) return;
@@ -784,7 +816,7 @@ export class ExploreState {
   }
 
   replaceSearchDraft(query: string, searchMode: ExploreSearchMode): void {
-	rememberSearchMode(searchMode, this.preferenceStorage);
+    if (!this.detached) rememberSearchMode(searchMode);
     this.pendingSearchPriorFocus ??= {
       activeRow: this.current.activeRow,
       scrollAnchor: this.current.scrollAnchor
@@ -795,7 +827,7 @@ export class ExploreState {
   }
 
   commitSearch(query: string, searchMode: ExploreSearchMode): void {
-	rememberSearchMode(searchMode, this.preferenceStorage);
+    if (!this.detached) rememberSearchMode(searchMode);
     this.navigate({ query, searchMode, selectedRow: null, conversationAnchor: null, activeRow: null, scrollAnchor: null }, 'push');
   }
 
@@ -821,7 +853,7 @@ export class ExploreState {
   }
 
   commitSearchIn(workspace: ExploreWorkspace, query: string, searchMode: ExploreSearchMode): void {
-    rememberSearchMode(searchMode, this.preferenceStorage);
+    if (!this.detached) rememberSearchMode(searchMode);
     this.navigate({
       workspace,
       query,
@@ -919,7 +951,7 @@ export class ExploreState {
       filters: this.current.filters,
       grouping: this.current.groupingChain,
       presentation: this.current.presentation,
-      sort: this.current.sort,
+      sort: requestSort(this.current),
       limit: 500
     };
   }
@@ -929,6 +961,7 @@ export class ExploreState {
   }
 
   private readURLState(): ExploreURLState {
+    rewriteMessagePath(this.browser);
     const history = this.browser.history.state;
     const parsed = isRecord(history) && history.exploreSearch === this.browser.location.search &&
       isRecord(history.exploreState)
@@ -936,7 +969,6 @@ export class ExploreState {
       : parseExploreURLState(this.browser.location.search);
     parsed.searchMode = resolveInitialSearchMode(
       explicitSearchModeFromURL(this.browser.location.search),
-      this.preferenceStorage,
       this.configuredDefaultSearchMode
     );
     return parsed;
@@ -959,6 +991,9 @@ export class ExploreState {
     let effectivePatch = patch;
     if (!('savedViewID' in patch) && ['query', 'searchMode', 'filters', 'groupingChain', 'presentation', 'sort'].some((key) => key in patch && JSON.stringify(patch[key]) !== JSON.stringify(this.current[key]))) {
       effectivePatch = { ...patch, savedViewID: undefined, savedViewRevision: undefined };
+    }
+    if ('selectedRow' in patch && patch.selectedRow !== this.current.selectedRow && !('conversationTitleAnchor' in patch)) {
+      effectivePatch = { ...effectivePatch, conversationTitleAnchor: null };
     }
     // Files owns the 'files' presentation, so leaving it must not carry it into Everything.
     if (this.current.workspace === 'files' && patch.workspace !== undefined &&

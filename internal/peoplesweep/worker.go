@@ -54,8 +54,6 @@ type CursorAdvance struct {
 	NextSequence             int64
 	ExpectedReconcileKey     string
 	NextReconcileKey         string
-	ExpectedDocumentKey      string
-	NextDocumentKey          string
 	ExpectedBackstopUpperKey string
 	CapturedBackstopUpperKey string
 	ReconciliationDone       bool
@@ -121,15 +119,13 @@ type ApplyResult struct {
 }
 
 type sequenceCursorCoordinate struct {
-	Bound       string `json:"bound"`
-	Sequence    int64  `json:"sequence"`
-	DocumentKey string `json:"document_key,omitempty"`
+	Bound    string `json:"bound"`
+	Sequence int64  `json:"sequence"`
 }
 
 type sourceKeyCursorCoordinate struct {
-	Bound       string `json:"bound"`
-	SourceKey   string `json:"source_key"`
-	DocumentKey string `json:"document_key,omitempty"`
+	Bound     string `json:"bound"`
+	SourceKey string `json:"source_key"`
 }
 
 type encodedGenerationCursor struct {
@@ -183,51 +179,38 @@ func encodePersonFactSourceCursor(cursor GenerationCursor) (personfacts.SourceCu
 	var err error
 	switch cursor.Mode {
 	case GenerationCursorOptimistic:
-		if cursor.CursorFrom < 0 || !sweepSequenceCoordinateAdvanced(cursor.CursorFrom,
-			cursor.DocumentFromKey, cursor.CursorThrough, cursor.DocumentToKey) ||
+		if cursor.CursorFrom < 0 || cursor.CursorThrough <= cursor.CursorFrom ||
 			cursor.ReconcileFromKey != "" || cursor.ReconcileToKey != "" || cursor.BackstopUpperKey != "" {
 			return personfacts.SourceCursor{}, errors.New("person sweep optimistic cursor has an invalid range")
 		}
-		start, err = json.Marshal(sequenceCursorCoordinate{Bound: "exclusive", Sequence: cursor.CursorFrom,
-			DocumentKey: cursor.DocumentFromKey}, json.Deterministic(true))
+		start, err = json.Marshal(sequenceCursorCoordinate{Bound: "exclusive", Sequence: cursor.CursorFrom}, json.Deterministic(true))
 		if err == nil {
-			end, err = json.Marshal(sequenceCursorCoordinate{Bound: "inclusive", Sequence: cursor.CursorThrough,
-				DocumentKey: cursor.DocumentToKey}, json.Deterministic(true))
+			end, err = json.Marshal(sequenceCursorCoordinate{Bound: "inclusive", Sequence: cursor.CursorThrough}, json.Deterministic(true))
 		}
 	case GenerationCursorReconciliation:
 		if cursor.CursorFrom != 0 || cursor.CursorThrough != 0 ||
-			!sweepCursorCoordinateAdvanced(cursor.ReconcileFromKey, cursor.DocumentFromKey,
-				cursor.ReconcileToKey, cursor.DocumentToKey) || cursor.BackstopUpperKey != "" {
+			cursor.ReconcileToKey <= cursor.ReconcileFromKey || cursor.BackstopUpperKey != "" {
 			return personfacts.SourceCursor{}, errors.New("person sweep source-key cursor has an invalid range")
 		}
-		start, err = json.Marshal(sourceKeyCursorCoordinate{Bound: "exclusive", SourceKey: cursor.ReconcileFromKey,
-			DocumentKey: cursor.DocumentFromKey}, json.Deterministic(true))
+		start, err = json.Marshal(sourceKeyCursorCoordinate{Bound: "exclusive", SourceKey: cursor.ReconcileFromKey}, json.Deterministic(true))
 		if err == nil {
-			end, err = json.Marshal(sourceKeyCursorCoordinate{Bound: "inclusive", SourceKey: cursor.ReconcileToKey,
-				DocumentKey: cursor.DocumentToKey}, json.Deterministic(true))
+			end, err = json.Marshal(sourceKeyCursorCoordinate{Bound: "inclusive", SourceKey: cursor.ReconcileToKey}, json.Deterministic(true))
 		}
 	case GenerationCursorBackstop:
 		if cursor.CursorFrom != 0 || cursor.CursorThrough != 0 ||
-			!sweepCursorCoordinateAdvanced(cursor.ReconcileFromKey, cursor.DocumentFromKey,
-				cursor.ReconcileToKey, cursor.DocumentToKey) || cursor.BackstopUpperKey == "" ||
+			cursor.ReconcileToKey <= cursor.ReconcileFromKey || cursor.BackstopUpperKey == "" ||
 			cursor.ReconcileToKey > cursor.BackstopUpperKey {
 			return personfacts.SourceCursor{}, errors.New("person sweep backstop cursor has an invalid bounded range")
 		}
-		start, err = json.Marshal(sourceKeyCursorCoordinate{Bound: "exclusive", SourceKey: cursor.ReconcileFromKey,
-			DocumentKey: cursor.DocumentFromKey}, json.Deterministic(true))
+		start, err = json.Marshal(sourceKeyCursorCoordinate{Bound: "exclusive", SourceKey: cursor.ReconcileFromKey}, json.Deterministic(true))
 		if err == nil {
-			end, err = json.Marshal(sourceKeyCursorCoordinate{Bound: "inclusive", SourceKey: cursor.ReconcileToKey,
-				DocumentKey: cursor.DocumentToKey}, json.Deterministic(true))
+			end, err = json.Marshal(sourceKeyCursorCoordinate{Bound: "inclusive", SourceKey: cursor.ReconcileToKey}, json.Deterministic(true))
 		}
 	default:
 		return personfacts.SourceCursor{}, fmt.Errorf("person sweep cursor has unknown mode %q", cursor.Mode)
 	}
 	if err != nil {
 		return personfacts.SourceCursor{}, fmt.Errorf("encode person sweep cursor range: %w", err)
-	}
-	if cursor.Key.SourceLane != SourceDocumentText &&
-		(cursor.DocumentFromKey != "" || cursor.DocumentToKey != "") {
-		return personfacts.SourceCursor{}, errors.New("person sweep document continuation requires document text")
 	}
 	return personfacts.SourceCursor{Lane: lane, Start: string(start), End: string(end)}, nil
 }
@@ -238,7 +221,7 @@ func validateCursorKey(key CursorKey) error {
 	}
 	switch key.SourceLane {
 	case SourceConversationText, SourceMeetingText, SourceAttachmentCaption,
-		SourceAttachmentOCR, SourceDocumentText:
+		SourceAttachmentOCR:
 		return nil
 	default:
 		return fmt.Errorf("person sweep cursor key has unknown source lane %q", key.SourceLane)
@@ -262,35 +245,19 @@ func rejectOverlappingPersonFactCursors(cursors []encodedGenerationCursor) error
 				if ranges[i].CursorFrom != ranges[j].CursorFrom {
 					return ranges[i].CursorFrom < ranges[j].CursorFrom
 				}
-				if ranges[i].DocumentFromKey != ranges[j].DocumentFromKey {
-					return ranges[i].DocumentFromKey < ranges[j].DocumentFromKey
-				}
-				if ranges[i].CursorThrough != ranges[j].CursorThrough {
-					return ranges[i].CursorThrough < ranges[j].CursorThrough
-				}
-				return ranges[i].DocumentToKey < ranges[j].DocumentToKey
+				return ranges[i].CursorThrough < ranges[j].CursorThrough
 			}
 			if ranges[i].ReconcileFromKey != ranges[j].ReconcileFromKey {
 				return ranges[i].ReconcileFromKey < ranges[j].ReconcileFromKey
 			}
-			if ranges[i].DocumentFromKey != ranges[j].DocumentFromKey {
-				return ranges[i].DocumentFromKey < ranges[j].DocumentFromKey
-			}
-			if ranges[i].ReconcileToKey != ranges[j].ReconcileToKey {
-				return ranges[i].ReconcileToKey < ranges[j].ReconcileToKey
-			}
-			return ranges[i].DocumentToKey < ranges[j].DocumentToKey
+			return ranges[i].ReconcileToKey < ranges[j].ReconcileToKey
 		})
 		for i := 1; i < len(ranges); i++ {
 			if ranges[i].Mode == GenerationCursorOptimistic {
-				if ranges[i].CursorFrom < ranges[i-1].CursorThrough ||
-					(ranges[i].CursorFrom == ranges[i-1].CursorThrough &&
-						ranges[i].DocumentFromKey < ranges[i-1].DocumentToKey) {
+				if ranges[i].CursorFrom < ranges[i-1].CursorThrough {
 					return errors.New("person sweep cursor ranges overlap or duplicate")
 				}
-			} else if ranges[i].ReconcileFromKey < ranges[i-1].ReconcileToKey ||
-				(ranges[i].ReconcileFromKey == ranges[i-1].ReconcileToKey &&
-					ranges[i].DocumentFromKey < ranges[i-1].DocumentToKey) {
+			} else if ranges[i].ReconcileFromKey < ranges[i-1].ReconcileToKey {
 				return errors.New("person sweep cursor ranges overlap or duplicate")
 			}
 		}
@@ -343,26 +310,20 @@ func advanceMatchesCursor(advance CursorAdvance, cursor GenerationCursor) bool {
 	case GenerationCursorOptimistic:
 		return advance.ExpectedSequence == cursor.CursorFrom &&
 			advance.NextSequence == cursor.CursorThrough &&
-			advance.ExpectedDocumentKey == cursor.DocumentFromKey &&
-			advance.NextDocumentKey == cursor.DocumentToKey &&
 			advance.ExpectedReconcileKey == "" && advance.NextReconcileKey == "" &&
 			!advance.ReconciliationDone && !advance.BackstopComplete
 	case GenerationCursorReconciliation:
 		return advance.ExpectedSequence == advance.NextSequence &&
 			advance.ExpectedReconcileKey == cursor.ReconcileFromKey &&
 			advance.NextReconcileKey == cursor.ReconcileToKey &&
-			advance.ExpectedDocumentKey == cursor.DocumentFromKey &&
-			advance.NextDocumentKey == cursor.DocumentToKey && !advance.BackstopComplete
+			!advance.BackstopComplete
 	case GenerationCursorBackstop:
 		return advance.ExpectedSequence == advance.NextSequence &&
 			advance.ExpectedReconcileKey == cursor.ReconcileFromKey &&
 			advance.NextReconcileKey == cursor.ReconcileToKey &&
-			advance.ExpectedDocumentKey == cursor.DocumentFromKey &&
-			advance.NextDocumentKey == cursor.DocumentToKey &&
 			advance.CapturedBackstopUpperKey == cursor.BackstopUpperKey &&
 			!advance.ReconciliationDone &&
-			advance.BackstopComplete == (cursor.ReconcileToKey == cursor.BackstopUpperKey &&
-				cursor.DocumentToKey == "")
+			advance.BackstopComplete == (cursor.ReconcileToKey == cursor.BackstopUpperKey)
 	default:
 		return false
 	}
@@ -565,6 +526,13 @@ func (w *Worker) Run(ctx context.Context, request RunRequest) (RunResult, error)
 			if firstErr == nil {
 				firstErr = personErr
 			}
+			if errors.Is(personErr, ErrLeaseLost) {
+				// The claim that took the lease over finishes this run once it
+				// has no running attempt, so any later person would be claimed
+				// only to fail and be delayed. The person whose lease was lost
+				// is left for the next run.
+				break
+			}
 			continue
 		}
 		result.PeopleSucceeded++
@@ -623,9 +591,41 @@ func (w *Worker) runPerson(
 	catalog personfacts.Catalog,
 	resolvedAt time.Time,
 ) (PersonRunResult, error) {
+	ctx, releaseLease := w.holdLease(ctx, lease)
+	defer releaseLease()
 	plan, err := w.planPersonBrief(ctx, lease.PersonID, briefMode, profile, resolvedAt)
 	if err != nil {
 		return PersonRunResult{}, w.failClaim(ctx, lease, "", err)
+	}
+	if plan.retireVersion > 0 {
+		retire := plan.retireOnly
+		if !retire {
+			window, windowErr := BuildBriefWindow(ctx, w.Archive,
+				w.briefWindowRequest(lease.PersonID, catalog, profile, plan, 0))
+			if windowErr != nil && !errors.Is(windowErr, ErrNoBriefEvidence) {
+				if fatal := briefFatalError(ctx, windowErr); fatal != nil {
+					return PersonRunResult{}, w.failClaim(ctx, lease, "", fatal)
+				}
+				plan.preflightFailure, plan.run = windowErr, true
+			}
+			retire = errors.Is(windowErr, ErrNoBriefEvidence)
+			if windowErr == nil {
+				plan.preflightWindow = &window
+				if briefEventMemoryChanged(plan, window) {
+					plan.run = true
+				}
+			}
+		}
+		if retire {
+			if err := w.Brief.RetirePersonSweepBrief(ctx, lease, plan.retireVersion, resolvedAt); err != nil {
+				if fatal := briefFatalError(ctx, err); fatal != nil {
+					return PersonRunResult{}, w.failClaim(ctx, lease, "", fatal)
+				}
+				plan.preflightFailure, plan.run = err, true
+			} else {
+				plan.run = false
+			}
+		}
 	}
 	keys := make([]CursorKey, 0, len(profile.AllowedSources))
 	for _, lane := range profile.AllowedSources {
@@ -640,7 +640,7 @@ func (w *Worker) runPerson(
 	// cap can make an assembly unschedulable outright, and a brief that cannot
 	// be reserved defers to the next run instead of failing the attempt.
 	maxBatches := min(w.Config.Budgets.MaxRequestsPerPerson,
-		int(w.Config.Budgets.MaxOutputTokensPerPerson/extractionMaxOutputTokens))
+		int(w.Config.Budgets.MaxOutputTokensPerPerson/int64(w.Config.ExtractionMaxOutputTokens)))
 	assemblyRequest := AssemblyRequest{PersonID: lease.PersonID, Cursors: cursors, Catalog: catalog,
 		Profile: profile, Now: resolvedAt, BackstopInterval: w.Config.BackstopInterval,
 		ForceBackstop: mode == RunBackstop}
@@ -648,7 +648,8 @@ func (w *Worker) runPerson(
 		MaxBytes: w.Config.EvidenceMaxBytes,
 		MaxItems: w.Config.EvidenceMaxItems, WindowLimit: w.Config.ChangeBatchSize,
 		MaxBatches: maxBatches, ContextPerTarget: w.Config.ContextPerTarget,
-		HistoricalMessageCap: w.Config.HistoricalMessageCap}
+		HistoricalMessageCap: w.Config.HistoricalMessageCap,
+		MaxOutputTokens:      w.Config.ExtractionMaxOutputTokens}
 	discoverAssembly := func(selected []Cursor, maxProgressWindows int, forceBackstop bool) (AssemblyProgress, error) {
 		request := assemblyRequest
 		request.Cursors = selected
@@ -1133,12 +1134,24 @@ func (w *Worker) runPerson(
 		briefRetryAt = completedAt.Add(personSweepRetryDelay(attemptID, lease.AttemptCount, 0,
 			w.Config.RetryBase, w.Config.RetryMax))
 	}
-	apply, applyErr := w.Sink.ApplyPersonSweep(ctx, ApplyRequest{Lease: lease, RunID: runID,
+	applyRequest := ApplyRequest{Lease: lease, RunID: runID,
 		AttemptID: attemptID, Generation: generation, CursorEnvelope: assembly.CursorEnvelope,
 		Batches: accounting.completedBatches, Usage: accounting.totalUsage,
 		Budget: w.Config.Budgets, CursorAdvances: advances,
 		DeferredCursorWork: deferredCursorWork, Brief: brief, BriefFailureClass: briefFailure,
-		BriefRetryAt: briefRetryAt, CompletedAt: completedAt})
+		BriefRetryAt: briefRetryAt, CompletedAt: completedAt}
+	apply, applyErr := w.Sink.ApplyPersonSweep(ctx, applyRequest)
+	if brief != nil && (errors.Is(applyErr, ErrBriefEventEvidenceChanged) ||
+		errors.Is(applyErr, ErrBriefEventMemoryChanged)) {
+		// The first apply refused before writing. Preserve paid usage and
+		// extraction, and let the normal brief-only retry retain its work.
+		briefFailure = briefFailureClass(applyErr)
+		applyRequest.Brief = nil
+		applyRequest.BriefFailureClass = briefFailure
+		applyRequest.BriefRetryAt = completedAt.Add(personSweepRetryDelay(attemptID,
+			lease.AttemptCount, 0, w.Config.RetryBase, w.Config.RetryMax))
+		apply, applyErr = w.Sink.ApplyPersonSweep(ctx, applyRequest)
+	}
 	if applyErr != nil {
 		return PersonRunResult{}, w.finalizeFailure(ctx, lease, attemptID, reservations,
 			accounting.completedUsage, applyErr, resolvedAt)
@@ -1166,6 +1179,54 @@ type leaseHeartbeatResult struct {
 // errLeaseHeartbeat distinguishes renewal failures from provider call errors.
 // Even a transient store error leaves lease ownership uncertain for this attempt.
 var errLeaseHeartbeat = errors.New("person sweep lease heartbeat failed")
+
+// holdLease renews lease in the background until the returned release
+// function runs. Assembly alone can outlast a lease on a large archive, and an
+// expired lease lets another claim take the person while this one still works
+// on it. Renewal never outlives the person's work, so a worker that dies still
+// gives the person up when its lease ends.
+//
+// The returned context is canceled only when the store reports the lease
+// lost. Any other renewal error is retried on the next tick: a renewal can
+// wait behind this worker's own save, which locks the work row, until a
+// database timeout ends it, and canceling then would roll back the save. Every
+// write checks the lease, so a lease that expires between ticks is caught by
+// the next renewal or write.
+func (w *Worker) holdLease(ctx context.Context, lease Lease) (context.Context, func()) {
+	leaseCtx, cancel := context.WithCancelCause(ctx)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	interval := max(time.Millisecond, w.Config.LeaseDuration/3)
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-leaseCtx.Done():
+				return
+			case <-ticker.C:
+				renewed, err := w.Store.RenewPersonSweep(leaseCtx, lease, w.Config.LeaseDuration)
+				if err == nil && renewed != nil {
+					lease = *renewed
+					continue
+				}
+				if err == nil || errors.Is(err, ErrLeaseLost) {
+					cancel(fmt.Errorf("%w: %w", errLeaseHeartbeat, ErrLeaseLost))
+					return
+				}
+			}
+		}
+	}()
+	return leaseCtx, func() {
+		close(stop)
+		// Cancel first so a renewal waiting on the database returns now.
+		cancel(nil)
+		<-done
+	}
+}
 
 func (w *Worker) runPreparedWithLeaseHeartbeat(
 	ctx context.Context,
@@ -1243,7 +1304,7 @@ func (w *Worker) reconcile(ctx context.Context, profile ProviderProfile,
 	for {
 		page, err := w.Store.ReconcilePersonSweepWorkContext(ctx, GapRequest{
 			ProgramFingerprint: ProgramFingerprint(), CatalogFingerprint: catalog.Fingerprint,
-			SourceLanes: profile.AllowedSources, AfterPersonID: after,
+			SourceLanes: profile.AllowedSources, AfterPersonID: after, PersonID: request.PersonID,
 			Limit: w.Config.WorkBatchSize, Now: now, BackstopInterval: w.Config.BackstopInterval,
 			ForceBackstop: request.Mode == RunBackstop,
 		})
@@ -1266,13 +1327,20 @@ func (w *Worker) reconcile(ctx context.Context, profile ProviderProfile,
 				if err != nil {
 					return fmt.Errorf("plan person %d brief work: %w", personID, err)
 				}
-				if plan.run {
+				if plan.run || plan.retireVersion > 0 {
 					// An enrolled person with no admissible text never produces a
 					// version. Check the bounded window before publishing work so
 					// such a person does not repeat backstop extraction every tick.
-					_, err := BuildBriefWindow(ctx, w.Archive,
-						w.briefWindowRequest(personID, catalog, profile, plan, 0))
-					if errors.Is(err, ErrNoBriefEvidence) {
+					var window BriefWindow
+					err := plan.preflightFailure
+					if err == nil && !plan.retireOnly {
+						window, err = BuildBriefWindow(ctx, w.Archive,
+							w.briefWindowRequest(personID, catalog, profile, plan, 0))
+					}
+					if errors.Is(err, ErrNoBriefEvidence) && plan.retireVersion == 0 {
+						continue
+					}
+					if err == nil && !plan.run && !plan.retireOnly && !briefEventMemoryChanged(plan, window) {
 						continue
 					}
 					if ctx.Err() != nil {
@@ -1306,19 +1374,16 @@ func cursorAdvances(envelope []GenerationCursor, cursors []Cursor, hash string) 
 		switch item.Mode {
 		case GenerationCursorOptimistic:
 			advance.ExpectedSequence, advance.NextSequence = item.CursorFrom, item.CursorThrough
-			advance.ExpectedDocumentKey, advance.NextDocumentKey = item.DocumentFromKey, item.DocumentToKey
 		case GenerationCursorReconciliation:
 			advance.ExpectedSequence, advance.NextSequence = current.OptimisticSequence, current.OptimisticSequence
 			advance.ExpectedReconcileKey, advance.NextReconcileKey = item.ReconcileFromKey, item.ReconcileToKey
-			advance.ExpectedDocumentKey, advance.NextDocumentKey = item.DocumentFromKey, item.DocumentToKey
-			advance.ReconciliationDone = item.ReconcileToKey >= current.ReconcileUpperKey && item.DocumentToKey == ""
+			advance.ReconciliationDone = item.ReconcileToKey >= current.ReconcileUpperKey
 		case GenerationCursorBackstop:
 			advance.ExpectedSequence, advance.NextSequence = current.OptimisticSequence, current.OptimisticSequence
 			advance.ExpectedReconcileKey, advance.NextReconcileKey = item.ReconcileFromKey, item.ReconcileToKey
-			advance.ExpectedDocumentKey, advance.NextDocumentKey = item.DocumentFromKey, item.DocumentToKey
 			advance.ExpectedBackstopUpperKey = current.BackstopUpperKey
 			advance.CapturedBackstopUpperKey = item.BackstopUpperKey
-			advance.BackstopComplete = item.ReconcileToKey == item.BackstopUpperKey && item.DocumentToKey == ""
+			advance.BackstopComplete = item.ReconcileToKey == item.BackstopUpperKey
 		default:
 			return nil, errors.New("person sweep generation cursor has unknown mode")
 		}
@@ -1333,6 +1398,7 @@ func (w *Worker) finalizeFailure(ctx context.Context, lease Lease, attemptID str
 	reservations []BudgetReservation, completed []CompletedUsage, cause error,
 	startedAt time.Time,
 ) error {
+	cause = withLeaseHeartbeatCause(ctx, cause)
 	class, retryAfter := classifyPersonSweepFailure(cause)
 	now := w.now()
 	retryAt := now.Add(personSweepRetryDelay(attemptID, lease.AttemptCount, retryAfter,
@@ -1378,6 +1444,7 @@ func (w *Worker) deferAttempt(ctx context.Context, lease Lease, attemptID string
 }
 
 func (w *Worker) failClaim(ctx context.Context, lease Lease, attemptID string, cause error) error {
+	cause = withLeaseHeartbeatCause(ctx, cause)
 	if w.Store == nil || w.Clock == nil {
 		return cause
 	}
@@ -1392,6 +1459,17 @@ func (w *Worker) failClaim(ctx context.Context, lease Lease, attemptID string, c
 		return errors.Join(cause, err)
 	}
 	return cause
+}
+
+// withLeaseHeartbeatCause names a failed lease renewal as the reason work
+// stopped when that renewal is what canceled ctx. Otherwise the failure reads
+// as a plain cancellation and is classified as a timeout.
+func withLeaseHeartbeatCause(ctx context.Context, cause error) error {
+	heartbeat := context.Cause(ctx)
+	if !errors.Is(heartbeat, errLeaseHeartbeat) || errors.Is(cause, errLeaseHeartbeat) {
+		return cause
+	}
+	return fmt.Errorf("%w: %w", heartbeat, cause)
 }
 
 func personSweepCleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {

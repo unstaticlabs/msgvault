@@ -18,9 +18,67 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/kit/embedlocal"
+	"go.kenn.io/msgvault/internal/api"
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/store"
+	"go.kenn.io/msgvault/internal/testutil"
+	"go.kenn.io/msgvault/internal/vector/hybrid"
+	"go.kenn.io/msgvault/internal/vector/pgvector"
 )
+
+func TestGraniteMigrationPostgres(t *testing.T) {
+	_, dsn := openServePGSchema(t)
+	f := newLocalActivationFixture(t, setupNomicTextModel)
+	require.NoError(t, f.server.Shutdown(context.WithoutCancel(t.Context())))
+	require.NoError(t, f.store.Close())
+	snapshot, err := config.ReadConfigFile(f.cfg.ConfigFilePath())
+	require.NoError(t, err)
+	_, err = config.EditConfigTables(f.cfg.ConfigFilePath(), snapshot.ETag, []config.TableEdit{
+		{Path: []string{"data"}, Values: map[string]any{"database_url": dsn}},
+		{Path: []string{"vector", "embeddings"}, Values: map[string]any{
+			"local_only": true, "endpoint": "", "document_prefix": setupNomicDocPrefix,
+			"query_prefix": setupNomicQueryPrefix, "max_input_chars": setupNomicMaxInput,
+		}},
+	})
+	require.NoError(t, err)
+	snapshot, err = config.ReadConfigFile(f.cfg.ConfigFilePath())
+	require.NoError(t, err)
+	f.cfg, err = f.cfg.ReloadConfigFile(snapshot)
+	require.NoError(t, err)
+	f.state.cfg = f.cfg
+	f.store, err = store.Open(dsn)
+	require.NoError(t, err)
+	require.NoError(t, f.store.InitSchema())
+	_, _, err = testutil.CreateIndexedSourceMessage(t.Context(), f.store, "archive@example.test", "first", "Orchard", "The orchard has apples.")
+	require.NoError(t, err)
+	f.controller.store = f.store
+	f.controller.dbPath = dsn
+	f.server = api.NewServerWithOptions(api.ServerOptions{OperationGate: f.controller.gate, Config: f.cfg, Store: &storeAPIAdapter{store: f.store, config: f.cfg}, Logger: f.state.logger, VectorCfg: f.cfg.Vector})
+	f.controller.server = f.server
+	f.start(t)
+	f.controller.runner = &storeAPIAdapter{config: f.cfg, store: f.store, operationGate: f.controller.gate}
+	require.NoError(t, f.controller.Start(f.ctx, func(api.LocalEmbeddingsStatus) {}))
+	assert.Equal(t, embedlocal.Granite30MModel, f.handle.vf.Cfg.Embeddings.Model)
+	active, err := f.handle.vf.Backend.ActiveGeneration(f.ctx)
+	require.NoError(t, err)
+	assert.Equal(t, embedlocal.Granite30MModel, active.Model)
+	results, _, err := f.handle.vf.HybridEngine.Search(f.ctx, hybrid.SearchRequest{Mode: hybrid.ModeVector, FreeText: "orchard", Limit: 5})
+	require.NoError(t, err)
+	assert.NotEmpty(t, results)
+}
+
+func TestReviewSwitchRejectsNewerActiveGenerationPostgres(t *testing.T) {
+	_, dsn := openServePGSchema(t)
+	st, err := store.Open(dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+	require.NoError(t, st.InitSchemaContext(t.Context()))
+	backend, err := pgvector.Open(t.Context(), pgvector.Options{DB: st.DB(), Dimension: 4})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = backend.Close() })
+	testSwitchRejectsNewerActiveGeneration(t, backend)
+}
 
 func TestRunServePostgreSQLSkipsSQLiteMaintenance(t *testing.T) {
 	require := require.New(t)
@@ -75,7 +133,7 @@ func openServePGSchema(t *testing.T) (*sql.DB, string) {
 	setup, err := sql.Open("pgx", url)
 	require.NoError(t, err, "open setup")
 	defer func() { _ = setup.Close() }()
-	_, err = setup.Exec("CREATE SCHEMA " + schemaName)
+	_, err = setup.ExecContext(t.Context(), "CREATE SCHEMA "+schemaName)
 	require.NoError(t, err, "create schema")
 
 	sep := "?"
@@ -86,6 +144,7 @@ func openServePGSchema(t *testing.T) (*sql.DB, string) {
 
 	db, err := sql.Open("pgx", testURL)
 	require.NoError(t, err, "open")
+	// Cleanup runs after t.Context() is canceled.
 	t.Cleanup(func() {
 		_ = db.Close()
 		cleanup, err := sql.Open("pgx", url)
@@ -93,7 +152,7 @@ func openServePGSchema(t *testing.T) (*sql.DB, string) {
 			return
 		}
 		defer func() { _ = cleanup.Close() }()
-		_, _ = cleanup.Exec("DROP SCHEMA " + schemaName + " CASCADE")
+		_, _ = cleanup.ExecContext(context.WithoutCancel(t.Context()), "DROP SCHEMA "+schemaName+" CASCADE")
 	})
 	return db, testURL
 }
@@ -153,10 +212,10 @@ func TestSetupVectorFeatures_SucceedsOnPostgres(t *testing.T) {
 	// that the embedding tables exist.
 	var n int
 	require.NoError(
-		db.QueryRow(`SELECT COUNT(*) FROM index_generations`).Scan(&n),
+		db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM index_generations`).Scan(&n),
 		"index_generations must exist after setupVectorFeatures migrated the pgvector schema")
 
 	require.NoError(
-		db.QueryRow(`SELECT COUNT(*) FROM embed_watermark`).Scan(&n),
+		db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM embed_watermark`).Scan(&n),
 		"embed_watermark must exist after setupVectorFeatures migrated the pgvector schema")
 }

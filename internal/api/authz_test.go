@@ -29,7 +29,7 @@ func pathOperations(item *huma.PathItem) map[string]*huma.Operation {
 // TestEveryAPIV1OperationIsClassified pins the authorization policy to the
 // routes the daemon actually registers: a new /api/v1 operation must be given
 // a role, and a stale policy entry must be removed.
-func TestEveryAPIV1OperationIsClassified(t *testing.T) {
+func TestEveryAPIV1OperationHasARole(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
 	doc := OpenAPIDocument()
@@ -69,7 +69,7 @@ func newRoleTestServer(t *testing.T) *Server {
 	}
 	srv := NewServer(cfg, nil, nil, testLogger())
 	t.Cleanup(func() {
-		require.NoError(t, srv.Shutdown(context.Background()))
+		require.NoError(t, srv.Shutdown(context.WithoutCancel(t.Context())))
 	})
 	return srv
 }
@@ -146,7 +146,7 @@ func TestNamedKeyCollidingWithServerKeyIsIgnored(t *testing.T) {
 	}
 	srv := NewServer(cfg, nil, nil, testLogger())
 	t.Cleanup(func() {
-		require.NoError(srv.Shutdown(context.Background()))
+		require.NoError(srv.Shutdown(context.WithoutCancel(t.Context())))
 	})
 	principal, ok := srv.principalForAPIKey("shared-secret-value")
 	require.True(ok)

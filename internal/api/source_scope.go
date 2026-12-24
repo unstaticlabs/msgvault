@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"net/http"
 	"sync"
 
@@ -10,16 +11,50 @@ import (
 	"go.kenn.io/msgvault/internal/store"
 )
 
+type scopedSQLEngineStore interface {
+	DB() *sql.DB
+	IsPostgreSQL() bool
+}
+
+type ftsSearchReadinessChecker interface {
+	FTSSearchReady() bool
+}
+
+func captureFTSSearchReady(st scopedSQLEngineStore) func() bool {
+	checker, ok := st.(ftsSearchReadinessChecker)
+	if !ok {
+		return nil
+	}
+	ready := checker.FTSSearchReady()
+	return func() bool { return ready }
+}
+
+func newScopedSQLEngine(st scopedSQLEngineStore, ftsSearchReady func() bool) query.Engine {
+	if st.IsPostgreSQL() {
+		return query.NewEngine(st.DB(), true)
+	}
+	engine := query.NewSQLiteEngine(st.DB())
+	if ftsSearchReady != nil {
+		engine.SetFTSSearchReady(ftsSearchReady)
+	}
+	return engine
+}
+
 func sourceScopedOperation(r *http.Request, operation Operation) bool {
 	if operation.Method != http.MethodGet {
 		return false
 	}
-	switch operation.ID {
-	case "listMessages", "getMessage", "getConversation", "getAttachment", "listCLIAccounts":
+	if _, ok := hostScopedCLIReads[operation.ID]; ok {
 		return true
+	}
+	switch operation.ID {
+	case "listMessages", "getMessage", "getConversation", "getAttachment", "listCLIAccounts", "getMeetingRecord", "suggestMeetingLinks":
+		return true
+	case "getHealth":
+		return true // It reports the server, not archive content.
 	case "searchMessages":
 		mode := r.URL.Query().Get("mode")
-		return mode == "" || mode == "fts"
+		return mode == "" || mode == searchModeFTS || mode == searchModeVector || mode == exploreSearchModeHybrid || mode == searchModeAuto
 	default:
 		return false
 	}
@@ -38,6 +73,7 @@ func (s *Server) beginCallerRead(r *http.Request) (func(), *apiHTTPError) {
 	case <-r.Context().Done():
 		return nil, newAPIHTTPError(http.StatusServiceUnavailable, "source_scope_busy", "Scoped reads are at capacity; retry later")
 	}
+	ftsSearchReady := captureFTSSearchReady(reader)
 	ctx, releaseSnapshot, err := reader.BeginReadSnapshotContext(r.Context())
 	if err != nil {
 		<-s.readSnapshotSlots
@@ -54,7 +90,7 @@ func (s *Server) beginCallerRead(r *http.Request) (func(), *apiHTTPError) {
 		boundary.release = release
 	}
 	if s.queryEngineForContext(ctx) != nil {
-		engine := query.NewEngine(reader.DB(), reader.IsPostgreSQL())
+		engine := newScopedSQLEngine(reader, ftsSearchReady)
 		ctx = context.WithValue(ctx, analyticsEngineContextKey{}, &analyticsEngineState{engine: engine, mode: AnalyticsModeSQL})
 	}
 	*r = *r.WithContext(ctx)

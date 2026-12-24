@@ -5,8 +5,12 @@ import type { AttachmentInfo } from "./attachmentInfo";
 import type { CalendarEventState } from "./calendarEventState";
 import type { CalendarProjection } from "./calendarProjection";
 import type { ConversationParticipant } from "./conversationParticipant";
+import type { ImportedRecord } from "./importedRecord";
 import type { MessageDetailInboxState } from "./messageDetailInboxState";
 import type { MessageDetailReadState } from "./messageDetailReadState";
+import type { MessageDetailSenderClass } from "./messageDetailSenderClass";
+import type { MessageDetailSenderClassBasis } from "./messageDetailSenderClassBasis";
+import type { MessageDetailSenderRelationship } from "./messageDetailSenderRelationship";
 import type { SenderAuthVerdict } from "./senderAuthVerdict";
 
 export interface MessageDetail {
@@ -34,19 +38,31 @@ export interface MessageDetail {
   has_attachments: boolean;
   hidden_text_present: boolean;
   id: number;
+  /** Explicit transactional claims supplied with an imported message */
+  imported_records?: ImportedRecord[];
   inbox_state?: MessageDetailInboxState;
   is_from_me?: boolean;
   labels: string[];
+  /** Visible messages explicitly linked from either side of an import */
+  linked_message_ids?: number[];
   message_type?: string;
   read_state?: MessageDetailReadState;
   related_message_id?: number;
   sender_auth?: SenderAuthVerdict;
+  /** Authentication-gated sender identity class, derived at read time. */
+  sender_class?: MessageDetailSenderClass;
+  /** Why sender_class was returned. */
+  sender_class_basis?: MessageDetailSenderClassBasis;
+  /** Exact-mailbox relationship to the archive owner, independent of authentication. Omitted when evidence is unavailable. */
+  sender_relationship?: MessageDetailSenderRelationship;
   sent_at: string;
   size_bytes: number;
   snippet: string;
   source_id?: number;
   source_message_id?: string;
   subject: string;
+  /** Title suitable for a browser tab; empty when unavailable. */
+  tab_title: string;
   to: string[];
   /** Recipient participants, populated for conversation windows. */
   to_participants?: ConversationParticipant[];

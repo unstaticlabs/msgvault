@@ -14,6 +14,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"go.kenn.io/msgvault/internal/attachmentpolicy"
+	"go.kenn.io/msgvault/internal/bland"
 	"go.kenn.io/msgvault/internal/chatwoot"
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/store"
@@ -46,7 +47,7 @@ func defaultPurgeExcludedMediaDeps(contexts ...context.Context) purgeExcludedMed
 			if state := invocationFromContext(ctx); state != nil && state.cfg != nil {
 				deps.config = func() *config.Config { return state.cfg }
 				deps.openStore = func() (*store.Store, func(), error) {
-					return openWritableStoreAndInitForIngestInvocation(state)
+					return openInitializedStoreForInvocation(ctx, state)
 				}
 			}
 			return deps
@@ -178,9 +179,13 @@ func buildExcludedMediaPlan(candidates []store.AttachmentPolicyCandidate, cfg *c
 			// rather than fail closed; scope, account, and size rules still apply.
 			policy.MaxParticipants = 0
 		}
-		reason := policy.Evaluate(attachmentpolicy.Conversation{
+		conversation := attachmentpolicy.Conversation{
 			Type: candidate.ConversationType, ParticipantCount: candidate.ParticipantCount,
-		}, candidate.Size)
+		}
+		if candidate.SourceType == sourceTypeMatrix {
+			conversation = store.MediaConversation(conversation)
+		}
+		reason := policy.Evaluate(conversation, candidate.Size)
 		if reason == "" {
 			if unresolvedLimit {
 				plan.UnresolvedRosters++
@@ -218,6 +223,8 @@ func mediaPolicyForAttachment(cfg *config.Config, candidate store.AttachmentPoli
 		return cfg.Beeper.MediaPolicy(identifier), true
 	case sourceTypeInline:
 		return cfg.Inline.MediaPolicy(identifier), true
+	case sourceTypeMatrix:
+		return matrixMediaPolicy(cfg, candidate), true
 	case sourceTypeSlack, sourceTypeSlackdump:
 		teamID, _, ok := splitSlackIdentifier(identifier)
 		if !ok {
@@ -255,9 +262,36 @@ func mediaPolicyForAttachment(cfg *config.Config, candidate store.AttachmentPoli
 			return attachmentpolicy.Policy{}, false
 		}
 		return source.MediaPolicy(), true
+	case bland.SourceType:
+		source := cfg.GetBlandSource(identifier)
+		if source == nil {
+			return attachmentpolicy.Policy{}, false
+		}
+		return source.MediaPolicy(), true
 	default:
 		return attachmentpolicy.Policy{}, false
 	}
+}
+
+// matrixMediaPolicy returns the policy that decides a Matrix attachment. Bridged
+// WhatsApp media names no Matrix account, so any account that would keep the file
+// decides; with no registered account the base [matrix] settings apply.
+func matrixMediaPolicy(cfg *config.Config, candidate store.AttachmentPolicyCandidate) attachmentpolicy.Policy {
+	policy := cfg.Matrix.MediaPolicy(candidate.SourceIdentifier)
+	conversation := store.MediaConversation(attachmentpolicy.Conversation{
+		Type: candidate.ConversationType, ParticipantCount: candidate.ParticipantCount,
+	})
+	for _, account := range candidate.BridgeAccounts {
+		policy = cfg.Matrix.MediaPolicy(account)
+		check := policy
+		if candidate.RosterUnresolved {
+			check.MaxParticipants = 0
+		}
+		if check.Evaluate(conversation, candidate.Size) == "" {
+			break
+		}
+	}
+	return policy
 }
 
 func runPurgeExcludedMedia(cmd *cobra.Command, deps purgeExcludedMediaDeps, dryRun, confirmed bool) error {

@@ -99,14 +99,7 @@ func (a *storeAPIAdapter) runCLIForwardDraft(
 		ctx, &intent.MessageID, intent.Account, intent.SourceID, intent.SourceIDSet,
 		intent.From, nil, false,
 	)
-	if err == nil && target.source.SourceType != "imap" {
-		err = draftReplyError("draft_disabled", errors.New("draft-forward requires an IMAP destination"))
-	}
 	if err != nil {
-		// Target resolution can also reject a cross-account Gmail destination.
-		if failure, ok := errors.AsType[*api.CLIRunCodedError](err); ok && failure.Code == "draft_disabled" {
-			emitDraftHint(emit, intent.JSON, failure.Code, "Forwarding requires an IMAP destination with drafts enabled. Msgvault can create Gmail replies only in the original account.")
-		}
 		return err
 	}
 	parent, err := msgmime.Parse(target.raw)
@@ -148,8 +141,19 @@ func (a *storeAPIAdapter) runCLIForwardDraft(
 				Reason: "unrepresentable_attachment", Detail: err.Error(),
 			}})
 		}
+		if _, err := validateComposedDraftMetadata(draft); err != nil {
+			return err
+		}
+		lint, done, err := a.gateDraftLint(emailDraftLintInput("forward", intent.Body, draft), intent.draftLintOptions, intent.JSON, emit)
+		if done || err != nil {
+			return err
+		}
+		target.lint = lint
 		target.forward = true
 		target.attachmentWrites = &writes
+		if target.source.SourceType == sourceTypeGmail {
+			return a.runGmailNewDraft(ctx, target, draft, intent.JSON, emit)
+		}
 		return a.createDraft(ctx, target, draft, intent.JSON, emit)
 	})
 }

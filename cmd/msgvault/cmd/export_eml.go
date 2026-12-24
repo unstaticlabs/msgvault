@@ -47,7 +47,7 @@ skip and when the account last synced.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		id, err := resolveMessageIDArg(args[0])
 		if err != nil {
-			return err
+			return validationErr(cmd, err)
 		}
 		if exportEMLThread {
 			return runExportEMLThread(cmd, id, exportEMLAccount, exportEMLOutput)
@@ -79,21 +79,40 @@ func runExportEMLHTTP(cmd *cobra.Command, messageRef, outputPath string) error {
 	}
 	defer func() { _ = s.Close() }()
 
-	rawData, sourceMessageID, err := s.GetCLIMessageRaw(cmd.Context(), messageRef)
-	if errors.Is(err, store.ErrMessageNotFound) {
-		return fmt.Errorf("message not found: %s", messageRef)
+	engine := daemonclient.NewEngineAdapter(s)
+	ref := query.MessageRef{}
+	if id, parseErr := strconv.ParseInt(messageRef, 10, 64); parseErr == nil && id > 0 {
+		ref.ID = id
+	} else {
+		ref.SourceMessageID = messageRef
 	}
-	if errors.Is(err, daemonclient.ErrMessageRawNotFound) {
-		return fmt.Errorf("get raw message data: %w (message may not have raw data stored)", err)
+	original, err := engine.ReadOriginalMessage(cmd.Context(), ref, 0)
+	if ref.ID != 0 && errors.Is(err, store.ErrMessageNotFound) {
+		ref.ID, ref.SourceMessageID = 0, messageRef
+		original, err = engine.ReadOriginalMessage(cmd.Context(), ref, 0)
+	}
+	if errors.Is(err, store.ErrMessageNotFound) {
+		return notFoundMessageErr(messageRef)
+	}
+	if errors.Is(err, query.ErrOriginalMIMEUnavailable) {
+		return &cliError{
+			Kind:     cliNotFoundKind,
+			Code:     "raw_message_not_found",
+			Message:  "original MIME unavailable for message " + messageRef,
+			Hint:     hintForAPICode("raw_message_not_found"),
+			ExitCode: 4,
+			Err:      err,
+		}
 	}
 	if err != nil {
-		return fmt.Errorf("get raw message data: %w", err)
+		return fmt.Errorf("get original MIME: %w", err)
 	}
+	sourceMessageID := original.SourceMessageID
 	if sourceMessageID == "" {
 		sourceMessageID = messageRef
 	}
 
-	return writeExportedEML(cmd, sourceMessageID, outputPath, rawData)
+	return writeExportedEML(cmd, sourceMessageID, outputPath, original.MIME)
 }
 
 func writeExportedEML(cmd *cobra.Command, sourceMessageID, outputPath string, rawData []byte) error {
@@ -145,7 +164,7 @@ func runExportEMLThread(cmd *cobra.Command, messageRef, account, outputDir strin
 		header, err = engine.ListThread(cmd.Context(), query.ThreadQuery{MessageRef: ref, All: true})
 	}
 	if errors.Is(err, store.ErrMessageNotFound) {
-		return fmt.Errorf("message not found: %s", messageRef)
+		return notFoundMessageErr(messageRef)
 	}
 	if errors.Is(err, query.ErrAmbiguousReference) {
 		return fmt.Errorf("list thread: %w; pass --account", err)

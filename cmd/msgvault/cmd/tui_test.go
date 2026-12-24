@@ -1,13 +1,16 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -43,7 +46,7 @@ func TestOpenTUIEngineUsesConfiguredRemoteHTTP(t *testing.T) {
 
 	t.Cleanup(backend.cleanup)
 
-	accounts, err := backend.engine.ListAccounts(context.Background())
+	accounts, err := backend.engine.ListAccounts(t.Context())
 	require.NoError(
 		err, "ListAccounts")
 
@@ -107,7 +110,7 @@ func TestOpenTUIEngineLocalFlagUsesLocalDaemonHTTP(t *testing.T) {
 
 	t.Cleanup(backend.cleanup)
 
-	accounts, err := backend.engine.ListAccounts(context.Background())
+	accounts, err := backend.engine.ListAccounts(t.Context())
 	require.NoError(
 		err, "ListAccounts")
 
@@ -163,21 +166,16 @@ func tuiAccountsHandler(requests *atomic.Int32, email string) http.Handler {
 	return mux
 }
 
-func TestTUISemanticSearcherRequiresEnabledVectorBackend(t *testing.T) {
+func TestTUISemanticSearcherFollowsIndexScope(t *testing.T) {
 	tests := []struct {
 		name          string
 		stats         map[string]any
 		schemaVersion string
 		wantSearch    bool
 	}{
-		{name: "ready without message scope", stats: map[string]any{"vector_status": "ready"}, schemaVersion: api.APISchemaVersion, wantSearch: true},
 		{name: "ready with email message scope", stats: map[string]any{"vector_status": "ready", "vector_text_message_types": []string{"email"}}, schemaVersion: api.APISchemaVersion, wantSearch: true},
 		{name: "ready with text-only message scope", stats: map[string]any{"vector_status": "ready", "vector_text_message_types": []string{"sms", "mms"}}, schemaVersion: api.APISchemaVersion},
-		{name: "initializing remains callable", stats: map[string]any{"vector_status": "initializing"}, schemaVersion: api.APISchemaVersion, wantSearch: true},
-		{name: "disabled", stats: map[string]any{"vector_status": "disabled"}, schemaVersion: api.APISchemaVersion},
-		{name: "legacy disabled", stats: map[string]any{"vector_search": map[string]any{"enabled": false}}, schemaVersion: api.APISchemaVersion},
-		{name: "older daemon fails closed", stats: map[string]any{"vector_status": "ready"}, schemaVersion: "2.4.0"},
-		{name: "missing schema version fails closed", stats: map[string]any{"vector_status": "ready"}},
+		{name: "disabled", stats: map[string]any{}, schemaVersion: api.APISchemaVersion, wantSearch: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -202,101 +200,12 @@ func TestTUISemanticSearcherRequiresEnabledVectorBackend(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, client.Close()) })
 			engine := daemonclient.NewEngineAdapter(client)
 
-			searcher := tuiSemanticSearcher(context.Background(), client, engine)
+			searcher := tuiSemanticSearcher(t.Context(), client, engine)
 			if tt.wantSearch {
 				assert.NotNil(t, searcher)
 			} else {
 				assert.Nil(t, searcher)
 			}
-		})
-	}
-}
-
-func TestTUIPeopleBackendRequiresPeopleSchema(t *testing.T) {
-	tests := []struct {
-		name          string
-		schemaVersion string
-		wantBackend   bool
-	}{
-		{name: "people schema", schemaVersion: "2.10.0", wantBackend: true},
-		{name: "newer schema", schemaVersion: "2.11.0", wantBackend: true},
-		{name: "older same-major schema", schemaVersion: "2.9.9"},
-		{name: "missing schema version"},
-		{name: "malformed schema version", schemaVersion: "current"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			mux := http.NewServeMux()
-			mux.HandleFunc("/api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				body := map[string]any{"status": "ok"}
-				if tt.schemaVersion != "" {
-					body["api_schema_version"] = tt.schemaVersion
-				}
-				_ = json.NewEncoder(w).Encode(body)
-			})
-			srv := httptest.NewServer(mux)
-			t.Cleanup(srv.Close)
-
-			client, err := daemonclient.New(daemonclient.Config{URL: srv.URL, AllowInsecure: true})
-			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, client.Close()) })
-			engine := daemonclient.NewEngineAdapter(client)
-
-			backend := tuiPeopleBackend(context.Background(), client, engine)
-			if tt.wantBackend {
-				assert.NotNil(t, backend)
-			} else {
-				assert.Nil(t, backend)
-			}
-		})
-	}
-}
-
-// TestTUIPeopleBackendGatesBriefsOnTheBriefSchema checks the second gate: a
-// daemon new enough for People but older than the person brief routes must
-// yield a backend without the brief surfaces, so the People browser hides the
-// brief instead of reporting a failed read on every contact.
-func TestTUIPeopleBackendGatesBriefsOnTheBriefSchema(t *testing.T) {
-	tests := []struct {
-		name          string
-		schemaVersion string
-		wantBriefs    bool
-	}{
-		{name: "brief schema", schemaVersion: "2.20.0", wantBriefs: true},
-		{name: "newer schema", schemaVersion: "2.21.0", wantBriefs: true},
-		{name: "operations without briefs", schemaVersion: "2.19.0"},
-		{name: "people but not briefs", schemaVersion: "2.16.9"},
-		{name: "oldest people schema", schemaVersion: "2.10.0"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			require := require.New(t)
-			assert := assert.New(t)
-
-			mux := http.NewServeMux()
-			mux.HandleFunc("/api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"status": "ok", "api_schema_version": tt.schemaVersion,
-				})
-			})
-			srv := httptest.NewServer(mux)
-			t.Cleanup(srv.Close)
-
-			client, err := daemonclient.New(daemonclient.Config{URL: srv.URL, AllowInsecure: true})
-			require.NoError(err)
-			t.Cleanup(func() { require.NoError(client.Close()) })
-			engine := daemonclient.NewEngineAdapter(client)
-
-			backend := tuiPeopleBackend(context.Background(), client, engine)
-			require.NotNil(backend)
-			assert.Implements((*peoplebrowser.Backend)(nil), backend,
-				"every gated backend still serves the People browser")
-			_, reader := backend.(peoplebrowser.PersonBriefReader)
-			_, writer := backend.(peoplebrowser.PersonBriefWriter)
-			assert.Equal(tt.wantBriefs, reader)
-			assert.Equal(tt.wantBriefs, writer)
 		})
 	}
 }
@@ -341,7 +250,7 @@ func TestAnalyticsCacheNotice(t *testing.T) {
 			client, err := daemonclient.New(daemonclient.Config{URL: srv.URL, AllowInsecure: true})
 			require.NoError(t, err, "daemonclient.New")
 
-			notice := analyticsCacheNotice(context.Background(), client)
+			notice := analyticsCacheNotice(t.Context(), client)
 			if tt.wantNotice {
 				assert.Contains(t, notice, "msgvault build-cache")
 			} else {
@@ -372,10 +281,10 @@ func TestAnalyticsCacheNoticeClearsAfterBackgroundSwap(t *testing.T) {
 
 	client, err := daemonclient.New(daemonclient.Config{URL: srv.URL, AllowInsecure: true})
 	require.NoError(err, "daemonclient.New")
-	assert.NotEmpty(analyticsCacheNotice(context.Background(), client),
+	assert.NotEmpty(analyticsCacheNotice(t.Context(), client),
 		"launch during initialization must show the live-SQL notice")
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	messages := make(chan tea.Msg, 1)
 	go refreshAnalyticsCacheNotice(ctx, client, time.Millisecond, func(msg tea.Msg) {
@@ -390,4 +299,46 @@ func TestAnalyticsCacheNoticeClearsAfterBackgroundSwap(t *testing.T) {
 	case <-time.After(time.Second):
 		require.FailNow("analytics notice did not clear after DuckDB swap")
 	}
+}
+
+func TestTUITimelineBackendRequiresTimelineSchema(t *testing.T) {
+	assert.Nil(t, tuiTimelineBackend(t.Context(), nil))
+	for _, version := range []string{"5.97.0", "5.98.0"} {
+		t.Run(version, func(t *testing.T) {
+			assert, require := assert.New(t), require.New(t)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal("/api/v1/health", r.URL.Path)
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "api_schema_version": version})
+			}))
+			t.Cleanup(srv.Close)
+			client, err := daemonclient.New(daemonclient.Config{URL: srv.URL, AllowInsecure: true})
+			require.NoError(err)
+			t.Cleanup(func() { require.NoError(client.Close()) })
+			backend := tuiTimelineBackend(t.Context(), client)
+			if version != "5.98.0" {
+				assert.Nil(backend)
+			} else {
+				require.NotNil(backend)
+				assert.Same(client, backend)
+			}
+		})
+	}
+}
+
+func TestTUITimelineProbeFailureIsLogged(t *testing.T) {
+	assertions := assert.New(t)
+	var output bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&output, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "schema probe unavailable", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
+	client, err := daemonclient.New(daemonclient.Config{URL: srv.URL, AllowInsecure: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	assertions.Nil(tuiTimelineBackend(t.Context(), client))
+	assertions.Contains(strings.ToLower(output.String()), "timeline")
+	assertions.Contains(output.String(), "503")
 }

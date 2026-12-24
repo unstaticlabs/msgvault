@@ -1,3 +1,4 @@
+import { MEDIA } from '@kenn-io/kit-ui';
 import type { ComponentProps } from 'svelte';
 import { startTelemetryReporting, stopTelemetryReporting } from '../../telemetry/actions';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
@@ -7,6 +8,9 @@ import { createCaptureClient } from '../../telemetry/capture.test-support';
 import { visualReadinessKey } from '../../search/visual-ready.svelte';
 import { IntegrationReadiness } from '../../kata/kata-ready.svelte';
 import FilesWorkspace from './FilesWorkspace.svelte';
+import FileViewer from './FileViewer.svelte';
+
+vi.mock('./FileViewer.svelte', { spy: true });
 
 const telemetryEvents: Array<{ event: string; properties: { search_type: string } }> = [];
 beforeEach(() => { telemetryEvents.length = 0; });
@@ -42,7 +46,7 @@ function response() {
       source_identifier: 'archive@example.com', containing_title: 'Containing item',
       filename: 'fixture.pdf', mime_type: 'application/pdf', mime_family: 'pdf', size_bytes: 2048,
       participant_labels: ['Alice Example'], participant_domains: ['example.com'],
-      content_state: 'local_content', content_available: true
+      content_state: 'unverified', content_available: null as boolean | null
     }],
     total_count: 1, cache_revision: 'cache-files', search_provenance: {}
   };
@@ -77,6 +81,25 @@ function installResizeObservers() {
 }
 
 describe('FilesWorkspace', () => {
+  it.each([
+    { label: 'sender', sender: 'Zoe Sender', expected: 'Zoe Sender' },
+    { label: 'roster without a sender', sender: undefined, expected: 'Alice Recipient, Zoe Sender' }
+  ])('shows the $label on a phone', async ({ sender, expected }) => {
+    const originalMatchMedia = window.matchMedia;
+    const media = vi.spyOn(window, 'matchMedia').mockImplementation(query => ({ ...originalMatchMedia(query), matches: query === MEDIA.compact }));
+    try {
+      const result = response();
+      const client = createAPIClient(async () => Response.json({
+        ...result,
+        files: [{ ...result.files[0], participant_labels: ['Alice Recipient', 'Zoe Sender'], participant_domains: [], ...(sender ? { sender_label: sender } : {}) }]
+      }));
+      const rendered = renderReady({ client, predicate: { filters: [], presentation: 'table' }, sort: { field: 'occurred_at', direction: 'desc' } });
+      await waitFor(() => expect(rendered.container.querySelector('.phone-sender')?.textContent).toBe(expected));
+    } finally {
+      media.mockRestore();
+    }
+  });
+
   it('reports each rejected image selection once as a search failure', async () => {
     const events = telemetryEvents;
     const client = createAPIClient(async () => Response.json(response()));
@@ -194,7 +217,7 @@ describe('FilesWorkspace', () => {
         { error: 'internal_error', message: 'Synthetic file failure.' }, { status: 500 }
       )),
       expected: null,
-      rendered: 'Synthetic file failure.'
+      rendered: "Can't load files"
     },
     {
       state: 'degraded',
@@ -230,12 +253,32 @@ describe('FilesWorkspace', () => {
       sort: { field: 'occurred_at', direction: 'desc' }
     });
 
-    expect((await screen.findByRole('alert')).textContent).toContain('more memory or temporary disk space');
+    expect(await screen.findByText('This query needs more memory or temporary disk space.')).toBeDefined();
+    expect(screen.getByText('Error code: 503')).toBeDefined();
     await waitFor(() => expect(telemetryEvents).toEqual([{ event: 'error_shown', properties: { surface: 'web', kind: 'other' } }]));
     failed = false;
-    await fireEvent.click(screen.getByRole('button', { name: 'Retry request' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByText('fixture.pdf')).not.toBeNull();
-    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText('Error code: 503')).toBeNull();
+  });
+
+  it.each([
+    ['a server error', async () => Response.json({ error: 'internal_error', message: 'Synthetic file failure.' }, { status: 500 }), 'Error code: 500'],
+    ['a rejected fetch', async () => { throw new TypeError('network unreachable'); }, "Couldn't reach the server. Error code: network"]
+  ])('shows a failed list after %s and reloads it', async (_name, respond, description) => {
+    let failed = true;
+    const fetchFn: typeof fetch = async () => failed ? respond() : Response.json(response());
+    render(FilesWorkspace, {
+      client: createAPIClient(fetchFn), predicate: { filters: [], presentation: 'table' },
+      sort: { field: 'occurred_at', direction: 'desc' }
+    });
+
+    expect(await screen.findByText(description)).toBeDefined();
+    expect(screen.getByText("Can't load files")).toBeDefined();
+    expect(screen.getByRole('button', { name: /Copy details/ })).toBeDefined();
+    failed = false;
+    await fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('fixture.pdf')).not.toBeNull();
   });
 
   it('shows mailbox and source type labels in file rows', async () => {
@@ -254,6 +297,19 @@ describe('FilesWorkspace', () => {
     const grid = await screen.findByRole('grid', { name: 'Files results' });
     expect(await within(grid).findByRole('gridcell', { name: 'work@example.com' })).toBeDefined();
     expect(await within(grid).findByRole('gridcell', { name: 'Slack' })).toBeDefined();
+  });
+
+  it.each([
+    { scope: undefined, peopleColumn: '5', label: 'all files' },
+    { scope: { kind: 'person' as const, id: 1 }, peopleColumn: '6', label: 'person files' }
+  ])('keeps cell column positions for $label', async ({ scope, peopleColumn }) => {
+    render(FilesWorkspace, {
+      client: createAPIClient(async () => Response.json(response())), predicate: { filters: [], presentation: 'table' },
+      identityScope: scope, sort: { field: 'occurred_at', direction: 'desc' }
+    });
+    const row = await screen.findByRole('row', { name: /fixture.pdf/ });
+    expect(within(row).getByRole('gridcell', { name: '2 KB' }).getAttribute('aria-colindex')).toBe('4');
+    expect(row.querySelector('.cell--people')?.getAttribute('aria-colindex')).toBe(peopleColumn);
   });
 
   it('keeps headers and virtual rows in one focusable grid', async () => {
@@ -287,7 +343,7 @@ describe('FilesWorkspace', () => {
     });
 
     expect(await screen.findByText('Preparing analytical cache…')).toBeDefined();
-    expect(screen.queryByText('Analytical cache unavailable')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
     await vi.advanceTimersByTimeAsync(1_000);
     expect(await screen.findByText('fixture.pdf')).toBeDefined();
     expect(calls).toBe(2);
@@ -358,6 +414,70 @@ describe('FilesWorkspace', () => {
     rendered.unmount();
     await vi.advanceTimersByTimeAsync(1_000);
     expect(fetchFn).toHaveBeenCalledOnce();
+  });
+
+  it('replaces a list served by a provisional startup cache once the refresh ends', async () => {
+    vi.useFakeTimers();
+    const pending = { headers: { 'X-Msgvault-Analytics-Refresh': 'pending' } };
+    const archive = { settled: false, filename: 'old.pdf', health: 0 };
+    const fetchFn = vi.fn<typeof fetch>(async (input) => {
+      const request = input instanceof Request ? input : new Request(input);
+      const init = archive.settled ? undefined : pending;
+      if (new URL(request.url, document.baseURI).pathname === '/health') {
+        archive.health += 1;
+        return Response.json({ status: 'ok', analytics_engine: 'duckdb' }, init);
+      }
+      const page = response();
+      page.files[0] = { ...page.files[0]!, filename: archive.filename };
+      return Response.json(page, init);
+    });
+    const rendered = render(FilesWorkspace, {
+      client: createAPIClient(fetchFn), predicate: { filters: [], presentation: 'table' },
+      sort: { field: 'occurred_at', direction: 'desc' }
+    });
+    try {
+      await vi.waitFor(() => expect(screen.getByText('old.pdf')).toBeDefined());
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(screen.getByText('old.pdf')).toBeDefined();
+
+      archive.settled = true;
+      archive.filename = 'new.pdf';
+      await vi.advanceTimersByTimeAsync(3_000);
+      await vi.waitFor(() => expect(screen.getByText('new.pdf')).toBeDefined());
+      expect(screen.queryByText('old.pdf')).toBeNull();
+
+      const checks = archive.health;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(archive.health).toBe(checks);
+    } finally {
+      rendered.unmount();
+    }
+  });
+
+  it('replaces a list at once when the serving engine changed before the first status check', async () => {
+    vi.useFakeTimers();
+    let lists = 0;
+    const fetchFn = vi.fn<typeof fetch>(async (input) => {
+      const request = input instanceof Request ? input : new Request(input);
+      const pending = { 'X-Msgvault-Analytics-Refresh': 'pending' };
+      if (new URL(request.url, document.baseURI).pathname === '/health') {
+        return Response.json({ status: 'ok', analytics_engine: 'duckdb' }, { headers: pending });
+      }
+      lists += 1;
+      const page = response();
+      page.files[0] = { ...page.files[0]!, filename: lists === 1 ? 'old.pdf' : 'new.pdf' };
+      return Response.json(page, { headers: { ...pending, 'X-Msgvault-Analytics-Engine': lists === 1 ? 'sql-fallback' : 'duckdb' } });
+    });
+    const rendered = render(FilesWorkspace, {
+      client: createAPIClient(fetchFn), predicate: { filters: [], presentation: 'table' },
+      sort: { field: 'occurred_at', direction: 'desc' }
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(1_000);
+      await vi.waitFor(() => expect(screen.getByText('new.pdf')).toBeDefined());
+    } finally {
+      rendered.unmount();
+    }
   });
 
   afterEach(() => {
@@ -523,15 +643,16 @@ describe('FilesWorkspace', () => {
     });
 
     await screen.findByText('fixture.pdf');
-    expect(records).toHaveLength(0);
+    expect(records.some((record) => record.observed.some((el) => el.matches('[role="grid"], .table-header')))).toBe(false);
 
     await view.rerender({ personPresentation: 'files' });
 
     const grid = await screen.findByRole('grid', { name: 'Files results' });
     const header = grid.querySelector('.table-header');
     expect(header).not.toBeNull();
-    expect(records).toHaveLength(1);
-    expect(records[0]!.observed).toEqual([grid, header]);
+    const gridObservers = records.filter((record) => record.observed[0] === grid && record.observed[1] === header && record.observed.length === 2);
+    expect(gridObservers).toHaveLength(1);
+    expect(gridObservers[0]!.disconnected).toBe(false);
   });
 
   it('disconnects the old observer and observes replacement elements across a Files transition', async () => {
@@ -546,13 +667,13 @@ describe('FilesWorkspace', () => {
     const initialGrid = await screen.findByRole('grid', { name: 'Files results' });
     const initialHeader = initialGrid.querySelector('.table-header');
     expect(initialHeader).not.toBeNull();
-    expect(records).toHaveLength(1);
-    expect(records[0]!.observed).toEqual([initialGrid, initialHeader]);
+    const initialObservers = records.filter((record) => record.observed.includes(initialGrid));
+    expect(initialObservers.some((record) => record.observed.length === 2 && record.observed[0] === initialGrid && record.observed[1] === initialHeader)).toBe(true);
 
     await view.rerender({ personPresentation: 'media' });
     await screen.findByRole('radio', { name: 'Media' });
     expect(screen.queryByRole('grid', { name: 'Files results' })).toBeNull();
-    expect(records[0]!.disconnected).toBe(true);
+    for (const observer of initialObservers) expect(observer.disconnected).toBe(true);
 
     await view.rerender({ personPresentation: 'files' });
 
@@ -561,8 +682,8 @@ describe('FilesWorkspace', () => {
     expect(replacementHeader).not.toBeNull();
     expect(replacementGrid).not.toBe(initialGrid);
     expect(replacementHeader).not.toBe(initialHeader);
-    expect(records).toHaveLength(2);
-    expect(records[1]!.observed).toEqual([replacementGrid, replacementHeader]);
+    const replacementObservers = records.filter((record) => !record.disconnected && record.observed.length === 2 && record.observed[0] === replacementGrid && record.observed[1] === replacementHeader);
+    expect(replacementObservers).toHaveLength(1);
   });
 
   it('restarts a media gallery after a terminal cursor failure', async () => {
@@ -634,7 +755,7 @@ describe('FilesWorkspace', () => {
   });
 
   it('loads bounded cursor pages until a durable selected file is restored', async () => {
-    document.documentElement.style.removeProperty('--row-height');
+    document.documentElement.style.removeProperty('--table-short-row-height');
     const frames = new Map<number, FrameRequestCallback>();
     let nextFrame = 1;
     vi.stubGlobal('requestAnimationFrame', vi.fn((callback: FrameRequestCallback) => {
@@ -681,7 +802,7 @@ describe('FilesWorkspace', () => {
     expect(onRestorationComplete).not.toHaveBeenCalled();
     expect(grid.getAttribute('aria-activedescendant')).toBeNull();
 
-    document.documentElement.style.setProperty('--row-height', '36px');
+    document.documentElement.style.setProperty('--table-short-row-height', '36px');
     const [frame, callback] = [...frames.entries()][0]!;
     frames.delete(frame);
     callback(performance.now());
@@ -743,11 +864,12 @@ describe('FilesWorkspace', () => {
     await screen.findByRole('row', { name: /fixture.pdf/ });
     grid.focus();
     await fireEvent.keyDown(grid, { key: 'Enter' });
-    expect(onSelectedKey).toHaveBeenCalledWith('file:7');
+    expect(onSelectedKey).toHaveBeenCalledWith('file:7', undefined);
     expect(await screen.findByRole('dialog', { name: 'View fixture.pdf' })).toBeDefined();
     await fireEvent.click(screen.getByRole('button', { name: 'Open message' }));
     expect(onOpenItem).toHaveBeenCalledWith('message:11');
-    await fireEvent.click(screen.getByRole('button', { name: 'Open conversation' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'More file actions' }));
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Open conversation' }));
     expect(onOpenConversation).toHaveBeenCalledWith('message:11', 11, 21);
     await waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(2));
   });
@@ -931,7 +1053,7 @@ describe('FilesWorkspace', () => {
     });
   });
 
-  it('retries a cursor after a transient network failure', async () => {
+  it.each(['network', 'http'] as const)('retries a cursor after a %s failure', async failure => {
     const first = response();
     Object.assign(first, { total_count: 2, next_cursor: 'page-2' });
     const second = response();
@@ -943,7 +1065,10 @@ describe('FilesWorkspace', () => {
       const body = await request.clone().json() as { cursor?: string };
       if (!body.cursor) return Response.json(first);
       cursorCalls += 1;
-      if (cursorCalls === 1) throw new TypeError('temporary network failure');
+      if (cursorCalls === 1) {
+        if (failure === 'network') throw new TypeError('temporary network failure');
+        return Response.json({ error: 'analytical_cache_unavailable', message: 'Synthetic cursor cache outage.', readiness: 'absent', recovery_action: 'msgvault build-cache' }, { status: 503 });
+      }
       return Response.json(second);
     });
     render(FilesWorkspace, {
@@ -953,43 +1078,8 @@ describe('FilesWorkspace', () => {
     const grid = await screen.findByRole('grid', { name: 'Files results' });
     await screen.findByRole('row', { name: /fixture.pdf/ });
     await fireEvent.scroll(grid);
-    expect((await screen.findByRole('alert')).textContent).toContain('temporary network failure');
+    expect((await screen.findByRole('alert')).textContent).toContain(failure === 'network' ? 'temporary network failure' : 'Synthetic cursor cache outage.');
     expect(screen.getByRole('row', { name: /fixture.pdf/ })).toBeDefined();
-    await fireEvent.click(screen.getByRole('button', { name: 'Retry loading more files' }));
-    expect(await screen.findByText('recovered.pdf')).toBeDefined();
-    expect(cursorCalls).toBe(2);
-  });
-
-  it('keeps loaded rows and offers retry when a cursor page returns 503', async () => {
-    const first = response();
-    Object.assign(first, { total_count: 2, next_cursor: 'page-2' });
-    const second = response();
-    second.files[0] = { ...second.files[0]!, id: 8, key: 'file:8', filename: 'recovered.pdf' };
-    second.total_count = 2;
-    let cursorCalls = 0;
-    const fetchFn = vi.fn<typeof fetch>(async (input) => {
-      const request = input instanceof Request ? input : new Request(input);
-      const body = await request.clone().json() as { cursor?: string };
-      if (!body.cursor) return Response.json(first);
-      cursorCalls += 1;
-      if (cursorCalls === 1) return Response.json({
-        error: 'analytical_cache_unavailable', message: 'Synthetic cursor cache outage.',
-        readiness: 'absent', recovery_action: 'msgvault build-cache'
-      }, { status: 503 });
-      return Response.json(second);
-    });
-    render(FilesWorkspace, {
-      client: createAPIClient(fetchFn), predicate: { filters: [], presentation: 'table' },
-      sort: { field: 'occurred_at', direction: 'desc' }
-    });
-    const grid = await screen.findByRole('grid', { name: 'Files results' });
-    await screen.findByRole('row', { name: /fixture.pdf/ });
-    await fireEvent.scroll(grid);
-
-    expect((await screen.findByRole('alert')).textContent).toContain('Synthetic cursor cache outage.');
-    expect(screen.getByRole('row', { name: /fixture.pdf/ })).toBeDefined();
-    expect(screen.queryByText('Analytical cache unavailable')).toBeNull();
-
     await fireEvent.click(screen.getByRole('button', { name: 'Retry loading more files' }));
     expect(await screen.findByText('recovered.pdf')).toBeDefined();
     expect(screen.queryByRole('alert')).toBeNull();
@@ -1236,11 +1326,11 @@ describe('FilesWorkspace', () => {
       expect(typeCheckboxLabels()).toEqual(expected);
     });
 
-    it('keeps the fusion score out of the row text and names a missing file plainly', async () => {
+    it('keeps the fusion score out of the row text and labels unchecked content', async () => {
       const base = response();
       const fetchFn = vi.fn<typeof fetch>(async () => Response.json({
         ...base,
-        files: [{ ...base.files[0]!, content_state: 'missing_blob', search_explain: { rrf: 0.0123 } }]
+        files: [{ ...base.files[0]!, content_state: 'unverified', search_explain: { rrf: 0.0123 } }]
       }));
       render(FilesWorkspace, {
         client: createAPIClient(fetchFn), predicate: { filters: [], presentation: 'table' },
@@ -1250,8 +1340,7 @@ describe('FilesWorkspace', () => {
       expect(row.textContent).not.toContain('RRF');
       expect(within(row).getByText('fixture.pdf').closest('[role="gridcell"]')?.getAttribute('title'))
         .toBe('Match score 0.0123');
-      expect(within(row).getByText('File missing')).toBeDefined();
-      expect(row.textContent).not.toContain('Missing blob');
+      expect(within(row).getByText('Not checked')).toBeDefined();
     });
 
     it('shows a readable type and keeps the raw MIME type in the title', async () => {
@@ -1299,8 +1388,6 @@ describe('FilesWorkspace', () => {
     const onFilenameQueryChange = vi.fn(), onMIMEFamiliesChange = vi.fn();
     const view = render(FilesWorkspace, { client, embedded: true, identityScope: { kind: 'person', id: 42 }, personPresentation: 'files', predicate: { filters: [] }, sort: { field: 'occurred_at', direction: 'desc' }, filenameQuery: 'old', mimeFamilies: ['pdf', 'text'], onFilenameQueryChange, onMIMEFamiliesChange });
     await screen.findByText('fixture.pdf');
-    expect(screen.getByText('Filename', { selector: 'label > span' })).toBeDefined();
-    expect((screen.getByRole('searchbox', { name: 'Filter filename' }) as HTMLInputElement).placeholder).toBe('');
     await fireEvent.input(screen.getByRole('searchbox', { name: 'Filter filename' }), { target: { value: 'budget' } });
     expect(onFilenameQueryChange).toHaveBeenCalledWith('budget');
     await fireEvent.click(screen.getByRole('checkbox', { name: 'Audio' }));
@@ -1310,4 +1397,122 @@ describe('FilesWorkspace', () => {
     await view.rerender({ mimeFamilies: ['pdf'] });
     expect((screen.getByRole('checkbox', { name: 'PDFs' }) as HTMLInputElement).disabled).toBe(true);
   });
+});
+
+it.each([false, true])('handles a pending page when stepping back: %s', async (stepBack) => {
+  const first = response().files[0]!;
+  const rows = Array.from({ length: 8 }, (_, i) => ({ ...first, id: 7 + i, key: `file:${7 + i}`, filename: `file-${i}.txt` }));
+  let release: (value: Response) => void = () => {};
+  const nextPage = new Promise<Response>((resolve) => { release = resolve; });
+  let cursorCalls = 0;
+  const onSelectedKey = vi.fn();
+  const onActiveKey = vi.fn();
+  const fetchFn = vi.fn<typeof fetch>(async (input, init) => {
+    const request = input instanceof Request ? input : new Request(input, init);
+    if (new URL(request.url).pathname.endsWith('/files/search')) {
+      const body = await request.clone().json();
+      if (body.cursor) { cursorCalls++; return nextPage; }
+      return Response.json({ ...response(), files: rows, total_count: 9, next_cursor: 'page-2' });
+    }
+    return Response.json({ ...first, content_state: 'metadata_only' });
+  });
+  renderReady({ client: createAPIClient(fetchFn), predicate: { filters: [], presentation: 'table' }, sort: { field: 'occurred_at', direction: 'desc' }, onSelectedKey, onActiveKey });
+  const grid = await screen.findByRole('grid', { name: 'Files results' });
+  await screen.findByText('file-0.txt');
+  await fireEvent.keyDown(grid, { key: 'Enter' });
+  expect(screen.getByRole('button', { name: 'Previous file' }).hasAttribute('disabled')).toBe(true);
+  for (let i = 1; i < 8; i++) {
+    await fireEvent.click(screen.getByRole('button', { name: 'Next file' }));
+    await waitFor(() => expect(onSelectedKey).toHaveBeenLastCalledWith(`file:${7 + i}`, { replace: true }));
+  }
+  expect(cursorCalls).toBe(1);
+  await fireEvent.click(screen.getByRole('button', { name: 'Next file' }));
+  expect(onSelectedKey).toHaveBeenLastCalledWith('file:14', { replace: true });
+  if (stepBack) {
+    await fireEvent.click(screen.getByRole('button', { name: 'Previous file' }));
+    await screen.findByRole('dialog', { name: 'View file-6.txt' });
+  }
+  release(Response.json({ ...response(), files: [{ ...first, id: 15, key: 'file:15', filename: 'page-two.txt' }], total_count: 9 }));
+  if (stepBack) {
+    await waitFor(() => expect(screen.getByText('page-two.txt')).toBeDefined());
+    expect(onActiveKey).toHaveBeenLastCalledWith('file:13');
+    await fireEvent.click(screen.getByRole('button', { name: 'Close file viewer' }));
+    await fireEvent.keyDown(grid, { key: 'Enter' });
+    expect(await screen.findByRole('dialog', { name: 'View file-6.txt' })).toBeDefined();
+  } else {
+    await waitFor(() => expect(onSelectedKey).toHaveBeenLastCalledWith('file:15', { replace: true }));
+  }
+  expect(cursorCalls).toBe(1);
+});
+it('leaves recovery with the list and keeps the boundary notice after Previous', async () => {
+  const first = response().files[0]!;
+  const second = { ...first, id: 8, key: 'file:8', filename: 'second.txt' };
+  const fetchFn = vi.fn<typeof fetch>(async (input, init) => {
+    const request = input instanceof Request ? input : new Request(input, init);
+    if (new URL(request.url).pathname.endsWith('/files/search')) {
+      const body = await request.json();
+      if (body.cursor) return Response.json({ message: 'Page unavailable' }, { status: 503 });
+      return Response.json({ ...response(), files: [first, second], total_count: 3, next_cursor: 'page-2' });
+    }
+    return Response.json({ ...(new URL(request.url).pathname.endsWith('/8') ? second : first), content_state: 'metadata_only' });
+  });
+  renderReady({ client: createAPIClient(fetchFn), predicate: { filters: [], presentation: 'table' }, sort: { field: 'occurred_at', direction: 'desc' } });
+  const grid = await screen.findByRole('grid', { name: 'Files results' });
+  await screen.findByText('fixture.pdf');
+  await fireEvent.scroll(grid);
+  await screen.findByRole('alert');
+  await fireEvent.keyDown(grid, { key: 'Enter' });
+  let dialog = await screen.findByRole('dialog', { name: 'View fixture.pdf' });
+  expect(vi.mocked(FileViewer).mock.calls.at(-1)![1]).toMatchObject({ notice: '', canStepForward: true });
+  await fireEvent.click(within(dialog).getByRole('button', { name: 'Next file' }));
+  dialog = await screen.findByRole('dialog', { name: 'View second.txt' });
+  await waitFor(() => expect(vi.mocked(FileViewer).mock.calls.at(-1)![1]).toMatchObject({ notice: 'Page unavailable', canStepForward: false }));
+  await fireEvent.click(within(dialog).getByRole('button', { name: 'Previous file' }));
+  dialog = await screen.findByRole('dialog', { name: 'View fixture.pdf' });
+  await waitFor(() => expect(vi.mocked(FileViewer).mock.calls.at(-1)![1]).toMatchObject({ notice: '', canStepForward: true }));
+  await fireEvent.click(within(dialog).getByRole('button', { name: 'Next file' }));
+  await screen.findByRole('dialog', { name: 'View second.txt' });
+  await waitFor(() => expect(vi.mocked(FileViewer).mock.calls.at(-1)![1]).toMatchObject({ notice: 'Page unavailable', canStepForward: false }));
+
+});
+
+it('steps after a pending page when the URL controls the current file', async () => {
+  const first = response().files[0]!;
+  const second = { ...first, id: 8, key: 'file:8', filename: 'next.txt' };
+  let release: (response: Response) => void = () => {};
+  let cursorCalls = 0;
+  const pending = new Promise<Response>((resolve) => release = resolve);
+  const fetchFn = vi.fn<typeof fetch>(async (input, init) => {
+    const request = input instanceof Request ? input : new Request(input, init);
+    if (new URL(request.url).pathname.endsWith('/files/search')) {
+      const body = await request.json();
+      if (body.cursor) { cursorCalls++; return pending; }
+      return Response.json({ ...response(), total_count: 2, next_cursor: 'page-2' });
+    }
+    return Response.json({ ...(new URL(request.url).pathname.endsWith('/8') ? second : first), content_state: 'metadata_only' });
+  });
+  const onSelectedKey = vi.fn();
+  renderReady({ client: createAPIClient(fetchFn), predicate: { filters: [], presentation: 'table' }, sort: { field: 'occurred_at', direction: 'desc' }, selectedKey: 'file:7', activeKey: 'file:8', restorationEpoch: 1, onSelectedKey });
+  const dialog = await screen.findByRole('dialog', { name: 'View fixture.pdf' });
+  await fireEvent.click(within(dialog).getByRole('button', { name: 'Next file' }));
+  release(Response.json({ ...response(), files: [second], total_count: 2 }));
+  expect(await screen.findByRole('dialog', { name: 'View next.txt' })).toBeDefined();
+  expect(onSelectedKey).toHaveBeenCalledWith('file:8', { replace: true });
+  expect(cursorCalls).toBe(1);
+});
+
+it('returns focus to the last file viewed in the media gallery', async () => {
+  const first = { ...personResponse().files[0]!, filename: 'first.png', mime_type: 'image/png', mime_family: 'image', content_state: 'metadata_only', content_available: false };
+  const second = { ...first, id: 8, key: 'file:8', filename: 'second.png' };
+  const fetchFn = vi.fn<typeof fetch>(async (input) => {
+    const path = new URL(input instanceof Request ? input.url : String(input), document.baseURI).pathname;
+    if (path.endsWith('/files/search')) return Response.json({ ...personResponse(), files: [first, second], total_count: 2 });
+    return Response.json({ ...(path.endsWith('/8') ? second : first), content_state: 'metadata_only' });
+  });
+  render(FilesWorkspace, { client: createAPIClient(fetchFn), predicate: { filters: [], presentation: 'table' }, identityScope: { kind: 'person', id: 1 }, personPresentation: 'media', sort: { field: 'occurred_at', direction: 'desc' } });
+  await fireEvent.click(await screen.findByRole('button', { name: 'Open first.png' }));
+  await fireEvent.click(screen.getByRole('button', { name: 'Next file' }));
+  await screen.findByRole('dialog', { name: 'View second.png' });
+  await fireEvent.click(screen.getByRole('button', { name: 'Close file viewer' }));
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Open second.png' })));
 });

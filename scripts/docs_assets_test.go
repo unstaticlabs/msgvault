@@ -4,13 +4,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"go.kenn.io/msgvault/internal/store"
 )
 
 var msgvaultStaticAssets = []string{
@@ -21,16 +22,8 @@ var msgvaultStaticAssets = []string{
 	"oauth-multi-account.svg",
 	"og-image.png",
 	"og-image.svg",
-	"analytical-dark-comfortable-darwin.png",
-	"analytical-dark-comfortable-linux.png",
-	"analytical-dark-compact-darwin.png",
-	"analytical-dark-compact-linux.png",
-	"analytical-light-comfortable-darwin.png",
-	"analytical-light-comfortable-linux.png",
-	"analytical-light-compact-darwin.png",
-	"analytical-light-compact-linux.png",
-	"relationships-dark-comfortable-darwin.png",
-	"relationships-light-compact-darwin.png",
+	"og-image-square.png",
+	"og-image-square.svg",
 }
 
 var msgvaultGeneratedAssets = []string{
@@ -60,6 +53,12 @@ var msgvaultGeneratedAssets = []string{
 	"tui-time-monthly.svg",
 	"tui-time-yearly.svg",
 	"tui-time.svg",
+	"web/messages-dark-comfortable.png",
+	"web/messages-dark-compact.png",
+	"web/messages-light-comfortable.png",
+	"web/messages-light-compact.png",
+	"web/people-dark-comfortable.png",
+	"web/people-light-compact.png",
 }
 
 type publisherScriptCase struct {
@@ -120,7 +119,7 @@ func TestHydrateAssetsForceFetchesRemoteAssetBranches(t *testing.T) {
 	writeAssetFile(t, filepath.Join(docsAssetsDir, "generated"), "stale-generated.svg", "stale generated extra")
 
 	scriptPath := installScript(t, localRepo, filepath.Join("docs", "assets", "hydrate-assets.sh"))
-	cmd := exec.Command("bash", scriptPath)
+	cmd := exec.CommandContext(t.Context(), "bash", scriptPath)
 	cmd.Dir = localRepo
 	output, err := cmd.CombinedOutput()
 	require.NoError(err, string(output))
@@ -152,7 +151,7 @@ func TestAssetPublishersRejectUnexpectedFiles(t *testing.T) {
 			beforeRef, beforeExists := gitRef(t, repo, tc.branch)
 
 			scriptPath := installScript(t, repo, tc.scriptRel)
-			cmd := exec.Command("bash", scriptPath, "--source", sourceDir)
+			cmd := exec.CommandContext(t.Context(), "bash", scriptPath, "--source", sourceDir)
 			cmd.Dir = repo
 			output, err := cmd.CombinedOutput()
 
@@ -187,7 +186,7 @@ func TestAssetPublishersRejectSymlinks(t *testing.T) {
 			require.NoError(os.Symlink(target, link))
 
 			scriptPath := installScript(t, repo, tc.scriptRel)
-			cmd := exec.Command("bash", scriptPath, "--source", sourceDir)
+			cmd := exec.CommandContext(t.Context(), "bash", scriptPath, "--source", sourceDir)
 			cmd.Dir = repo
 			output, err := cmd.CombinedOutput()
 
@@ -222,7 +221,7 @@ func TestAssetPublishersRejectProtectedBranchNames(t *testing.T) {
 			git(t, repo, "checkout", "-b", "work")
 
 			scriptPath := installScript(t, repo, tc.scriptRel)
-			cmd := exec.Command("bash", scriptPath, "--source", sourceDir)
+			cmd := exec.CommandContext(t.Context(), "bash", scriptPath, "--source", sourceDir)
 			cmd.Dir = repo
 			cmd.Env = append(os.Environ(), tc.branchEnv+"=main")
 			output, err := cmd.CombinedOutput()
@@ -233,31 +232,6 @@ func TestAssetPublishersRejectProtectedBranchNames(t *testing.T) {
 			assertBranchRefUnchanged(t, repo, "main", mainRef, true)
 		})
 	}
-}
-
-func TestDocsScreenshotDockerfileSpecificIgnoreMatchesSourceIgnore(t *testing.T) {
-	sourceIgnore, err := os.ReadFile(filepath.Join("..", "docs", "screenshots", ".dockerignore"))
-	require.NoError(t, err)
-	dockerfileIgnore, err := os.ReadFile(filepath.Join("..", "docs", "screenshots", "Dockerfile.dockerignore"))
-	require.NoError(t, err)
-
-	assert.Equal(t, string(sourceIgnore), string(dockerfileIgnore))
-}
-
-func TestDocsScreenshotDockerfileGoVersionMatchesModule(t *testing.T) {
-	require := require.New(t)
-
-	goMod, err := os.ReadFile(filepath.Join("..", "go.mod"))
-	require.NoError(err)
-	dockerfile, err := os.ReadFile(filepath.Join("..", "docs", "screenshots", "Dockerfile"))
-	require.NoError(err)
-
-	moduleGoVersion := regexp.MustCompile(`(?m)^go\s+([0-9]+\.[0-9]+\.[0-9]+)`).FindStringSubmatch(string(goMod))
-	require.Len(moduleGoVersion, 2)
-	dockerGoVersion := regexp.MustCompile(`(?m)^FROM\s+golang:([0-9]+\.[0-9]+\.[0-9]+)-`).FindStringSubmatch(string(dockerfile))
-	require.Len(dockerGoVersion, 2)
-
-	assert.Equal(t, moduleGoVersion[1], dockerGoVersion[1])
 }
 
 func TestDocsScreenshotDemoDataPrefersMSGVAULTRepoSchema(t *testing.T) {
@@ -317,7 +291,7 @@ conn = Conn()
 module.load_schema(conn)
 print(conn.scripts[0])
 `
-	cmd := exec.Command("python3", "-c", probe)
+	cmd := exec.CommandContext(t.Context(), "python3", "-c", probe)
 	cmd.Env = append(
 		os.Environ(),
 		"MSGVAULT_REPO="+overrideRepo,
@@ -326,6 +300,169 @@ print(conn.scripts[0])
 	output, err := cmd.CombinedOutput()
 	require.NoError(err, string(output))
 	assert.Contains(t, string(output), "override schema marker")
+}
+
+func TestDocsScreenshotDemoDataFailsWithoutRepoSchema(t *testing.T) {
+	require := require.New(t)
+
+	tempDir := t.TempDir()
+	scriptCopy := filepath.Join(tempDir, "nested", "generate_demo_data.py")
+	require.NoError(os.MkdirAll(filepath.Dir(scriptCopy), 0o755))
+	content, err := os.ReadFile(filepath.Join("..", "docs", "screenshots", "generate_demo_data.py"))
+	require.NoError(err)
+	require.NoError(os.WriteFile(scriptCopy, content, 0o600))
+
+	emptyRepo := filepath.Join(tempDir, "empty-repo")
+	require.NoError(os.MkdirAll(emptyRepo, 0o755))
+
+	probe := `
+import importlib.util
+import os
+import pathlib
+import sqlite3
+import sys
+import types
+
+if sqlite3.sqlite_version_info < (3, 43, 0):
+    print(f"SKIP_OLD_SQLITE:{sqlite3.sqlite_version}")
+    sys.exit(0)
+
+class FakeFaker:
+    @staticmethod
+    def seed(value):
+        pass
+
+fake_module = types.ModuleType("faker")
+fake_module.Faker = FakeFaker
+sys.modules["faker"] = fake_module
+
+module_path = pathlib.Path(os.environ["GENERATE_DEMO_DATA_PATH"])
+spec = importlib.util.spec_from_file_location("generate_demo_data", module_path)
+module = importlib.util.module_from_spec(spec)
+assert spec.loader is not None
+spec.loader.exec_module(module)
+
+conn = sqlite3.connect(":memory:")
+try:
+    module.load_schema(conn)
+except FileNotFoundError as exc:
+    print(f"MISSING_SCHEMA:{exc}")
+    sys.exit(0)
+raise AssertionError("expected FileNotFoundError when schema.sql is absent")
+`
+	cmd := exec.CommandContext(t.Context(), "python3", "-B", "-c", probe)
+	cmd.Env = append(
+		os.Environ(),
+		"MSGVAULT_REPO="+emptyRepo,
+		"GENERATE_DEMO_DATA_PATH="+scriptCopy,
+	)
+	output, err := cmd.CombinedOutput()
+	require.NoError(err, string(output))
+	assert.Contains(t, string(output), "MISSING_SCHEMA:")
+	assert.Contains(t, string(output), "schema.sql")
+}
+
+func TestDocsScreenshotDemoDataPassesDaemonUpgrade(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+
+	repoRoot, err := filepath.Abs("..")
+	require.NoError(err)
+	dbPath := filepath.Join(t.TempDir(), "msgvault.db")
+
+	probe := `
+import importlib.util
+import os
+import pathlib
+import sqlite3
+import sys
+import types
+
+if sqlite3.sqlite_version_info < (3, 43, 0):
+    print(f"SKIP_OLD_SQLITE:{sqlite3.sqlite_version}")
+    sys.exit(0)
+
+class FakeFaker:
+    def __init__(self):
+        self._n = 0
+
+    @staticmethod
+    def seed(value):
+        pass
+
+    def name(self):
+        self._n += 1
+        return f"Test User {self._n}"
+
+    def user_name(self):
+        self._n += 1
+        return f"user{self._n}"
+
+    def sentence(self, *args, **kwargs):
+        return "Test subject."
+
+    def paragraphs(self, *args, **kwargs):
+        return ["Test body."]
+
+fake_module = types.ModuleType("faker")
+fake_module.Faker = FakeFaker
+sys.modules["faker"] = fake_module
+
+module_path = pathlib.Path(os.environ["GENERATE_DEMO_DATA_PATH"])
+spec = importlib.util.spec_from_file_location("generate_demo_data", module_path)
+module = importlib.util.module_from_spec(spec)
+assert spec.loader is not None
+spec.loader.exec_module(module)
+
+module.TARGET_MESSAGES = 5
+conn = sqlite3.connect(os.environ["DEMO_DB_PATH"])
+try:
+    conn.execute("PRAGMA journal_mode=WAL")
+    module.load_schema(conn)
+    module.populate(conn)
+    conn.commit()
+finally:
+    conn.close()
+`
+	cmd := exec.CommandContext(t.Context(), "python3", "-B", "-c", probe)
+	cmd.Env = append(
+		os.Environ(),
+		"MSGVAULT_REPO="+repoRoot,
+		"GENERATE_DEMO_DATA_PATH="+filepath.Join(repoRoot, "docs", "screenshots", "generate_demo_data.py"),
+		"DEMO_DB_PATH="+dbPath,
+	)
+	output, err := cmd.CombinedOutput()
+	require.NoError(err, string(output))
+	if rest, ok := strings.CutPrefix(string(output), "SKIP_OLD_SQLITE:"); ok {
+		version := strings.TrimSpace(rest)
+		if os.Getenv("CI") != "" {
+			require.FailNowf("CI host python3 sqlite3 is too old for schema.sql", "got SQLite %s, need >= 3.43.0", version)
+		}
+		t.Skipf("host python3 links SQLite %s (< 3.43.0 required for OCTET_LENGTH in schema.sql)", version)
+	}
+
+	st, err := store.OpenContext(t.Context(), dbPath)
+	require.NoError(err)
+	t.Cleanup(func() {
+		require.NoError(st.Close())
+	})
+
+	finishUpgrade, err := st.PrepareSchemaForDaemonContext(t.Context())
+	require.NoError(err)
+	if finishUpgrade != nil {
+		require.NoError(finishUpgrade(t.Context()))
+	}
+	require.NoError(st.ValidateSchemaContext(t.Context()))
+
+	indexed, err := st.BackfillFTSContext(t.Context(), nil)
+	require.NoError(err)
+	// 5 synthetic messages + 10 messages in DEMO_THREAD_MESSAGES.
+	assert.Equal(int64(15), indexed)
+
+	stats, err := st.GetStatsContext(t.Context())
+	require.NoError(err)
+	assert.Equal(int64(15), stats.MessageCount)
+	assert.Equal(int64(2), stats.SourceCount)
 }
 
 func installScript(t *testing.T, repo, scriptRel string) string {
@@ -527,7 +664,7 @@ func isolateGitFixture(t *testing.T) {
 
 func gitRef(t *testing.T, dir, ref string) (string, bool) {
 	t.Helper()
-	cmd := exec.Command("git", "rev-parse", "--verify", ref)
+	cmd := exec.CommandContext(t.Context(), "git", "rev-parse", "--verify", ref)
 	cmd.Dir = dir
 	output, err := cmd.Output()
 	if err != nil {
@@ -538,7 +675,7 @@ func gitRef(t *testing.T, dir, ref string) (string, bool) {
 
 func git(t *testing.T, dir string, args ...string) {
 	t.Helper()
-	cmd := exec.Command("git", args...)
+	cmd := exec.CommandContext(t.Context(), "git", args...)
 	cmd.Dir = dir
 	output, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(output))
@@ -546,7 +683,7 @@ func git(t *testing.T, dir string, args ...string) {
 
 func gitOutput(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	cmd := exec.Command("git", args...)
+	cmd := exec.CommandContext(t.Context(), "git", args...)
 	cmd.Dir = dir
 	output, err := cmd.Output()
 	require.NoError(t, err)

@@ -26,6 +26,7 @@ func newDraftReplyCommand() *cobra.Command {
 	command.Flags().String("account", "", "destination source account or display name")
 	command.Flags().Int64("source-id", 0, "exact destination source ID")
 	command.Flags().String(draftIdempotencyKeyFlag, "", "retry key; repeating it returns the draft its first request created")
+	addDraftLintFlags(command)
 	command.Flags().Bool("json", false, "emit one JSON result")
 	return command
 }

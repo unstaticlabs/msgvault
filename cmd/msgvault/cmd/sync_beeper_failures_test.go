@@ -25,7 +25,7 @@ func TestBeeperSyncAccountsListsPartialFailuresAndContinues(t *testing.T) {
 	require.NoError(err)
 	var out bytes.Buffer
 	var attempted []string
-	errs := runBeeperSyncAccounts(t.Context(), &out, st, []string{"signal", "fatal", "clean"},
+	errs := runBeeperSyncAccounts(t.Context(), &out, st, []string{"signal", "fatal", "clean"}, false,
 		func(_ context.Context, account string) (*beeper.ImportSummary, error) {
 			attempted = append(attempted, account)
 			switch account {
@@ -58,7 +58,7 @@ func TestWriteBeeperRunFailures(t *testing.T) {
 	st := testutil.NewTestStore(t)
 	src, err := st.GetOrCreateSource("beeper", "signal")
 	require.NoError(err)
-	_, err = st.EnsureConversation(src.ID, "!top\n:example.test", "Club\x1b[31m\nTitle")
+	_, err = st.EnsureConversation(t.Context(), src.ID, "!top\n:example.test", "Club\x1b[31m\nTitle")
 	require.NoError(err)
 	sum := &beeper.ImportSummary{SourceID: src.ID, Errors: 25, FailedChats: map[string]*beeper.ChatFailure{
 		"!top\n:example.test": {MediaErrors: 3, LastError: "bad\r\n" + strings.Repeat("界", 170)},

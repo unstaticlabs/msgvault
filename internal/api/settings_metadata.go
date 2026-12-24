@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"go.kenn.io/msgvault/internal/config"
+	"go.kenn.io/msgvault/internal/feeds"
 )
 
 // settingMetadata is the user-facing copy for one setting. The label names
@@ -66,12 +67,17 @@ var settingsGroups = []SettingGroup{
 	},
 	{
 		ID: settingsGroupSources, Label: "Sources",
-		Description: "Sync schedules and filters for chat and contact sources.",
+		Description: "Sync schedules and filters for mail, chat, feed and contact sources.",
 		Sections: []SettingSection{
 			{ID: "shared", Label: "All sources"},
+			{ID: "email", Label: "Email", Description: "Senders can see when images load and learn this computer's address."},
 			{ID: sourceTypeBeeper, Label: "Beeper"},
 			{ID: sourceTypeSlack, Label: "Slack"},
 			{ID: sourceTypeInline, Label: "Inline"},
+			{ID: "github", Label: "GitHub", Description: "Archive threads touched by your GitHub account."},
+			{ID: "parcel", Label: "Parcel", Description: "Set [parcel] account_email and an API key in config.toml (or MSGVAULT_PARCEL_API_KEY in the daemon environment) before you turn on sync. See docs/usage/parcel.md."},
+			{ID: sourceTypeTelegram, Label: "Telegram", Description: "Add an account with msgvault add-telegram before you turn on sync. Chosen broadcast channels always sync. In All chats except selected, the broadcast channels switch adds the other channels."},
+			{ID: feeds.SourceType, Label: "Feeds", Description: "Follow feeds with msgvault source feeds add."},
 			{ID: "carddav", Label: "CardDAV", Description: "Change these in the CardDAV account category."},
 		},
 	},
@@ -92,6 +98,10 @@ var settingsGroups = []SettingGroup{
 		Description: "Look up more about people through providers you have set up and consented to.",
 	},
 	{
+		ID: settingsGroupDeletion, Label: "Deletion",
+		Description: "Whether staged deletions may remove messages from the source server.",
+	},
+	{
 		ID: "integrations", Label: "Integrations",
 		Description: "Optional connections to outside services.",
 	},
@@ -109,7 +119,7 @@ var settingsMetadata = map[string]settingMetadata{
 	"server.api_key":             {"API key", "Key that remote clients and browser logins use.", "listener"},
 	"server.allow_insecure":      {"Allow insecure access", "Allow connections from other machines without an API key.", "listener"},
 	"server.trusted_proxies":     {"Trusted proxies", "IP addresses or ranges allowed to forward HTTPS details for a request.", "listener"},
-	"server.daemon_idle_timeout": {"Idle timeout", "How long a background daemon waits with nothing to do before it stops.", "lifecycle"},
+	"server.daemon_idle_timeout": {"Idle timeout", "How long an automatically started daemon waits with nothing to do before it stops.", "lifecycle"},
 	"server.daemon_auto_start":   {"Automatic start", "Allow local commands to start or replace the daemon. Disable when a supervisor manages the service.", "lifecycle"},
 	"server.daemon_auto_restart": {"Automatic restart", "When the CLI restarts a running daemon after its binary changes.", "lifecycle"},
 	"log.enabled":                {"Persistent logs", "Write structured logs to the daemon log directory.", "logging"},
@@ -158,17 +168,17 @@ var settingsMetadata = map[string]settingMetadata{
 	"vector.people.retention_posture": {"Provider retention statement", "Your statement of how long the provider keeps person data.", "people"},
 	"vector.people.training_posture":  {"Provider training statement", "Your statement of whether the provider trains on person data.", "people"},
 
-	"vector.multimodal.enabled":                 {"Visual attachment search", "Index images and videos with a hosted visual model. Semantic search must also be on.", sectionVisual},
-	"vector.multimodal.provider":                {"Visual embedding provider", "Hosted provider for visual embeddings.", sectionVisual},
+	"vector.multimodal.enabled":                 {"Visual attachment search", "Index photos locally with the built-in provider, or images and videos with a hosted provider. Semantic search must also be on.", sectionVisual},
+	"vector.multimodal.provider":                {"Visual embedding provider", "Vertex uses Google application default credentials.", sectionVisual},
 	"vector.multimodal.endpoint":                {"Visual embedding endpoint", "Base URL of the visual embedding API.", sectionVisual},
 	"vector.multimodal.api_key_env":             {"Visual embedding key variable", "Environment variable the daemon reads when no stored credential exists.", sectionVisual},
-	"vector.multimodal.api_key":                 {"Visual embedding API key", "Stored Voyage key. It overrides the environment variable.", sectionVisual},
-	"vector.multimodal.capabilities_file":       {"Capability manifest", "Path to the provider capability file probed on this host.", sectionVisual},
+	"vector.multimodal.api_key":                 {"Visual embedding API key", "Stored Voyage or Kit key. It overrides the environment variable.", sectionVisual},
+	"vector.multimodal.capabilities_file":       {"Capability manifest", "Path to the Voyage capability file probed on this host.", sectionVisual},
 	"vector.multimodal.model":                   {"Visual embedding model", "Visual model identifier. Changing it starts a new index generation.", sectionVisual},
 	"vector.multimodal.dimension":               {"Visual embedding dimension", "Vector size the visual model returns.", sectionVisual},
-	"vector.multimodal.max_context_chars":       {"Maximum context characters", "Longest excerpt of the owning message sent with each attachment.", sectionVisual},
+	"vector.multimodal.max_context_chars":       {"Maximum context characters", "Longest message excerpt sent with each attachment to Voyage.", sectionVisual},
 	"vector.multimodal.include_images":          {"Index still images", "Send still images to the provider.", sectionVisual},
-	"vector.multimodal.include_animated_gifs":   {"Index animated GIFs", "Send animated GIFs when the capability manifest allows them.", sectionVisual},
+	"vector.multimodal.include_animated_gifs":   {"Index animated GIFs", "Voyage only, when the capability manifest allows them.", sectionVisual},
 	"vector.multimodal.include_video":           {"Index videos", "Send videos within the size limit to the provider.", sectionVisual},
 	"vector.multimodal.allow_image_queries":     {"Allow image queries", "Let searches send a query image to the provider.", sectionVisual},
 	"vector.multimodal.scope.message_types":     {"Visual message types", "Only index attachments from these message types. Empty means all.", sectionVisual},
@@ -192,6 +202,7 @@ var settingsMetadata = map[string]settingMetadata{
 	"vector.preprocess.collapse_whitespace": {"Collapse whitespace", "Squeeze repeated spaces and blank lines before embedding.", "preprocess"},
 
 	"sync.rate_limit_qps":           {"Requests per second", "Request rate limit shared by all source syncs.", "shared"},
+	"sync.archive_remote_images":    {"Download remote images in email", "Download images in mail synced after a restart.", "email"},
 	"beeper.enabled":                {"Scheduled Beeper sync", "Sync Beeper accounts on the schedule below.", sourceTypeBeeper},
 	"beeper.schedule":               {"Beeper schedule", "When Beeper sync runs.", sourceTypeBeeper},
 	"beeper.accounts":               {"Included Beeper accounts", "Beeper account IDs to sync. Empty means all that are not excluded.", sourceTypeBeeper},
@@ -199,10 +210,21 @@ var settingsMetadata = map[string]settingMetadata{
 	"beeper.rate_limit_qps":         {"Beeper requests per second", "Request rate limit for Beeper.", sourceTypeBeeper},
 	"inline.enabled":                {"Scheduled Inline sync", "Sync configured Inline accounts on the schedule below.", sourceTypeInline},
 	"inline.schedule":               {"Inline schedule", "When Inline sync runs.", sourceTypeInline},
+	"github.enabled":                {"Scheduled GitHub sync", "Follow GitHub threads on the schedule below.", "github"},
+	"github.schedule":               {"GitHub schedule", "When GitHub activity is fetched.", "github"},
+	"parcel.enabled":                {"Scheduled Parcel sync", "Sync deliveries on the schedule below.", "parcel"},
+	"parcel.schedule":               {"Parcel schedule", "When deliveries are fetched.", "parcel"},
+	"feeds.enabled":                 {"Scheduled feed sync", "Fetch followed RSS, Atom and JSON feeds on the schedule below.", feeds.SourceType},
+	"feeds.schedule":                {"Feed schedule", "When followed feeds are fetched.", feeds.SourceType},
 	"inline.media":                  {"Download Inline attachments", "Download attachments from future Inline syncs.", sourceTypeInline},
 	"inline.media_scope":            {"Inline conversations", "Which Inline conversations to download attachments from.", sourceTypeInline},
 	"inline.media_max_participants": {"Inline participant limit", "Skip Inline conversations with more people than this or an unknown roster. Zero allows unknown rosters.", sourceTypeInline},
 	"inline.max_media_mb":           {"Inline maximum size", "Largest Inline attachment to download, in MiB.", sourceTypeInline},
+	"telegram.enabled":              {"Scheduled Telegram sync", "Sync Telegram accounts on the schedule below.", sourceTypeTelegram},
+	"telegram.schedule":             {"Telegram schedule", "When Telegram sync runs.", sourceTypeTelegram},
+	"telegram.chats":                {"Included Telegram chats", "Chat keys to sync, such as user123 or chat456. Empty means all chats that are not excluded.", sourceTypeTelegram},
+	"telegram.exclude_chats":        {"Excluded Telegram chats", "Chat keys to skip. Exclusions win over included chats.", sourceTypeTelegram},
+	"telegram.channels":             {"Telegram broadcast channels", "When all chats sync, sync broadcast channels too. A channel that you choose always syncs.", sourceTypeTelegram},
 	"slack.enabled":                 {"Scheduled Slack sync", "Sync Slack channels on the schedule below.", sourceTypeSlack},
 	"slack.schedule":                {"Slack schedule", "When Slack sync runs.", sourceTypeSlack},
 	"slack.channels":                {"Included Slack channels", "Channel names to sync. One-to-one and group DMs follow their own settings.", sourceTypeSlack},
@@ -239,14 +261,17 @@ var settingsMetadata = map[string]settingMetadata{
 	"people.enrichment.batch_size":     {"Enrichment batch size", "People handled per run.", ""},
 	"people.enrichment.lease_duration": {"Enrichment lease", "How long one run holds a batch before another run may take it.", ""},
 
-	"integrations.tasks.enabled":         {"Task integration", "Send tasks to the configured task service.", ""},
-	"integrations.tasks.endpoint":        {"Task endpoint", "Where the task service listens.", ""},
-	"integrations.tasks.api_key":         {"Task API key", "Bearer key the daemon sends to the task service.", ""},
-	"integrations.tasks.default_project": {"Default task project", "Project used when creating or looking up tasks.", ""},
-	"integrations.kata.enabled":          {"Kata person agendas", "Show live Kata tasks linked to people.", ""},
-	"integrations.kata.endpoint":         {"Kata endpoint", "Where the Kata service listens. Required when enabled.", ""},
-	"integrations.kata.api_key":          {"Kata API key", "Bearer key the daemon sends to Kata.", ""},
-	"integrations.kata.default_project":  {"Kata project", "Existing Kata project used for person agendas.", ""},
+	"deletion.remote_enabled": {"Allow deletion from the source server", "Let msgvault delete-staged on this host move or delete staged messages on the mail server. A CLI on another machine uses its own config.", ""},
+
+	"integrations.tasks.enabled":              {"Task integration", "Send tasks to the configured task service.", ""},
+	"integrations.tasks.endpoint":             {"Task endpoint", "Where the task service listens.", ""},
+	"integrations.tasks.api_key":              {"Task API key", "Bearer key the daemon sends to the task service.", ""},
+	"integrations.tasks.default_project":      {"Default task project", "Project used when creating or looking up tasks.", ""},
+	"integrations.kata.enabled":               {"Kata person agendas", "Show live Kata tasks linked to people.", ""},
+	"integrations.kata.trust_private_network": {"Trust private network", "Allow plaintext HTTP, including the API key, on a network you trust.", ""},
+	"integrations.kata.endpoint":              {"Kata endpoint", "Where Kata listens. Leave blank to use Kata on this computer (macOS and Linux).", ""},
+	"integrations.kata.api_key":               {"Kata API key", "Bearer key the daemon sends to Kata.", ""},
+	"integrations.kata.default_project":       {"Kata project", "Kata project used for person agendas.", ""},
 }
 
 // settingsValidation carries format and range rules. A hint says how to
@@ -279,10 +304,10 @@ var settingsValidation = map[string]SettingValidation{
 	"vector.embed.schedule.cron":        cronValidation(false),
 	"vector.embed.backstop_interval":    {Hint: "Duration. 0 uses the default. A negative value disables the backstop.", Required: true},
 	"vector.multimodal.endpoint": {
-		Hint: "Only https://api.voyageai.com/v1 is accepted.", Required: true,
+		Hint: "Voyage requires https://api.voyageai.com/v1; Kit and Vertex require their service endpoint.", Required: true,
 	},
 	"vector.multimodal.model":             {Required: true},
-	"vector.multimodal.dimension":         withHint(numberRange(1024, 1024), "Voyage visual models require 1024."),
+	"vector.multimodal.dimension":         withHint(numberRange(1024, 1024), "Visual models require 1024."),
 	"vector.multimodal.max_context_chars": atLeast(1),
 	"vector.multimodal.schedule.cron":     cronValidation(false),
 	"vector.search.rrf_k":                 atLeast(1),
@@ -293,9 +318,13 @@ var settingsValidation = map[string]SettingValidation{
 	"vector.search.ann_oversample":        numberRange(1, 128),
 	"vector.search.ann_threads":           numberRange(1, vector.MaxANNThreads),
 
-	"beeper.schedule": cronValidation(false),
-	"slack.schedule":  cronValidation(false),
-	"inline.schedule": cronValidation(false),
+	"beeper.schedule":   cronValidation(false),
+	"slack.schedule":    cronValidation(false),
+	"inline.schedule":   cronValidation(false),
+	"feeds.schedule":    cronValidation(false),
+	"github.schedule":   cronValidation(false),
+	"parcel.schedule":   cronValidation(false),
+	"telegram.schedule": cronValidation(false),
 	// A float has no "greater than zero" bound a number control can carry,
 	// so the on range starts at 0.1 requests per second. A smaller positive
 	// rate is raised to 0.1 on save rather than rejected; zero stays off.
@@ -322,7 +351,7 @@ var settingsValidation = map[string]SettingValidation{
 	"people.enrichment.batch_size":     atLeast(1),
 	"people.enrichment.lease_duration": {Hint: "Duration such as 5m or 1h.", Required: true},
 	"integrations.tasks.endpoint":      {Hint: "HTTPS URL, loopback HTTP URL, or a Unix socket you own."},
-	"integrations.kata.endpoint":       {Hint: "HTTPS URL, loopback HTTP URL, or a Unix socket you own."},
+	"integrations.kata.endpoint":       {Hint: "HTTPS, loopback HTTP, trusted private-network HTTP, or a Unix socket you own."},
 }
 
 func atLeast(minimum float64) SettingValidation {

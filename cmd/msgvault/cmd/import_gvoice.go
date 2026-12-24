@@ -13,6 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"go.kenn.io/msgvault/internal/gvoice"
+	"go.kenn.io/msgvault/internal/identityops"
 )
 
 var (
@@ -51,7 +52,7 @@ func runImportGvoice(cmd *cobra.Command, args []string) error {
 
 	takeoutDir := args[0]
 
-	s, cleanup, err := openWritableStoreAndInitForIngestInvocation(state)
+	s, cleanup, err := openWritableStoreAndInitForIngestInvocation(cmd.Context(), state)
 	if err != nil {
 		return err
 	}
@@ -104,23 +105,26 @@ func runImportGvoice(cmd *cobra.Command, args []string) error {
 		if ctx.Err() != nil {
 			fmt.Println("\nImport interrupted.")
 			printGvoiceSummary(summary, startTime)
-			return rebuildCacheAfterWrite(cfg.DatabaseDSN(), state)
+			return rebuildCacheAfterWrite(ctx, cfg.DatabaseDSN(), state)
 		}
 		return fmt.Errorf("import failed: %w", err)
 	}
 
 	phone := client.Identifier()
+	// The import committed. A stop request that lands now must not skip
+	// recording the owner or the migration that follows.
+	post := context.WithoutCancel(ctx)
 	// Auto-default-identity must run BEFORE the legacy migration
 	// retry — see comment in account_identity.go.
 	if !noDefaultIdentityImportGVoice && strings.HasPrefix(phone, "+") {
-		confirmDefaultIdentity(cmd.OutOrStdout(), s, src.ID, phone, phone, "phone-e164", state.logger)
+		identityops.ConfirmDefaultIdentity(post, cmd.OutOrStdout(), s, src.ID, phone, phone, "phone-e164", state.logger)
 	}
-	if err := runPostSourceCreateMigrationsForInvocation(s, state); err != nil {
+	if err := runPostSourceCreateMigrationsForInvocation(post, s, state); err != nil {
 		return fmt.Errorf("post-source-create migrations: %w", err)
 	}
 
 	printGvoiceSummary(summary, startTime)
-	return rebuildCacheAfterWrite(cfg.DatabaseDSN(), state)
+	return rebuildCacheAfterWrite(ctx, cfg.DatabaseDSN(), state)
 }
 
 func buildGvoiceOpts(logger *slog.Logger) ([]gvoice.ClientOption, error) {
@@ -128,12 +132,10 @@ func buildGvoiceOpts(logger *slog.Logger) ([]gvoice.ClientOption, error) {
 	opts = append(opts, gvoice.WithLogger(logger))
 
 	if importGvoiceAfter != "" {
-		t, err := time.ParseInLocation(
-			"2006-01-02", importGvoiceAfter, time.Local,
-		)
+		t, err := parseChatImportDate(importGvoiceAfter)
 		if err != nil {
 			return nil, fmt.Errorf(
-				"invalid --after date: %w (use YYYY-MM-DD format)",
+				"invalid --after date: %w",
 				err,
 			)
 		}
@@ -141,12 +143,10 @@ func buildGvoiceOpts(logger *slog.Logger) ([]gvoice.ClientOption, error) {
 	}
 
 	if importGvoiceBefore != "" {
-		t, err := time.ParseInLocation(
-			"2006-01-02", importGvoiceBefore, time.Local,
-		)
+		t, err := parseChatImportDate(importGvoiceBefore)
 		if err != nil {
 			return nil, fmt.Errorf(
-				"invalid --before date: %w (use YYYY-MM-DD format)",
+				"invalid --before date: %w",
 				err,
 			)
 		}

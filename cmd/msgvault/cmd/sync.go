@@ -29,6 +29,8 @@ func isIncrementalSyncSource(src *store.Source) bool {
 	return false
 }
 
+var syncRecoverExpiredHistory bool
+
 var syncIncrementalCmd = &cobra.Command{
 	Use:     "sync [email]",
 	Aliases: []string{"sync-incremental"},
@@ -48,8 +50,8 @@ changes, including moves and deletes.
 If no email is specified, syncs all accounts that have credentials configured.
 Accounts without tokens or history IDs are skipped.
 
-If history is too old (Gmail returns 404), automatically reconciles the complete
-mailbox, preserving archived content while repairing source-deletion metadata.`,
+If Gmail History is too old, reconciles the complete mailbox by default.
+Accounts configured to stop require --recover-expired-history to recover.`,
 	Example: `  msgvault sync                 # Sync all accounts
   msgvault sync you@example.com   # Sync specific account`,
 	Args: cobra.MaximumNArgs(1),
@@ -68,11 +70,11 @@ func runSyncIncrementalLocal(cmd *cobra.Command, args []string) error {
 	}
 	cfg := state.cfg
 	logger := state.logger
-	selector, selectorSet, err := syncSourceSelector(cmd, args)
+	selector, selectorSet, err := incrementalSyncSelector(cmd, args)
 	if err != nil {
 		return usageErr(cmd, err)
 	}
-	s, cleanup, err := openWritableStoreAndInitForInvocation(state)
+	s, cleanup, err := openConversationPolicyWriterForInvocation(cmd.Context(), state)
 	if err != nil {
 		return err
 	}
@@ -116,7 +118,7 @@ func runSyncIncrementalLocal(cmd *cobra.Command, args []string) error {
 		if lookupErr != nil {
 			return lookupErr
 		}
-		if err := rejectExplicitlyRetiredSyncSources(allMatches, selector, isIncrementalSyncableSource); err != nil {
+		if err := validateIncrementalSyncSources(allMatches, selector); err != nil {
 			return err
 		}
 		for _, src := range activeSyncSources(allMatches) {
@@ -190,7 +192,12 @@ func runSyncIncrementalLocal(cmd *cobra.Command, args []string) error {
 				}
 				imapTargets = append(imapTargets, src)
 			case sourceTypeMSMail:
-				if !newGraphMailManager(state).HasToken(src.Identifier) {
+				mgr, err := newGraphMailManager(state, src)
+				if err != nil {
+					syncErrors = append(syncErrors, fmt.Sprintf("%s: %v", src.Identifier, err))
+					continue
+				}
+				if !mgr.HasToken(src.Identifier) {
 					fmt.Printf("Skipping %s (no Microsoft Graph token - run 'add-o365 %s --graph' first)\n", src.Identifier, src.Identifier)
 					continue
 				}
@@ -214,7 +221,7 @@ func runSyncIncrementalLocal(cmd *cobra.Command, args []string) error {
 			break
 		}
 		fmt.Printf("Note: IMAP account %s uses folder-based sync. Unchanged folders are skipped when high water marks are available.\n\n", src.Identifier)
-		if err := runFullSync(ctx, s, getOAuthMgr, src, state); err != nil {
+		if err := runFullSync(ctx, s, getOAuthMgr, src, state, true); err != nil {
 			syncErrors = append(syncErrors, fmt.Sprintf("%s: %v", src.Identifier, err))
 		}
 	}
@@ -225,7 +232,7 @@ func runSyncIncrementalLocal(cmd *cobra.Command, args []string) error {
 			break
 		}
 		fmt.Printf("Syncing Microsoft Graph mail for %s\n", src.Identifier)
-		sum, err := runMSMailSync(ctx, s, src.Identifier, func(line string) { fmt.Println(line) }, state)
+		sum, err := runMSMailSync(ctx, s, src, func(line string) { fmt.Println(line) }, state)
 		if err != nil {
 			syncErrors = append(syncErrors, fmt.Sprintf("%s: %v", src.Identifier, err))
 			continue
@@ -242,7 +249,7 @@ func runSyncIncrementalLocal(cmd *cobra.Command, args []string) error {
 			syncErrors = append(syncErrors, target.email+": no source found - run 'sync-full' first")
 			continue
 		}
-		if err := runIncrementalSync(ctx, s, getOAuthMgr, target.source, state); err != nil {
+		if err := runIncrementalSync(ctx, s, getOAuthMgr, target.source, state, syncRecoverExpiredHistory); err != nil {
 			syncErrors = append(syncErrors, fmt.Sprintf("%s: %v", target.email, err))
 			continue
 		}
@@ -266,7 +273,7 @@ func runSyncIncrementalLocal(cmd *cobra.Command, args []string) error {
 	return cacheErr
 }
 
-func runIncrementalSync(ctx context.Context, s *store.Store, getOAuthMgr func(ctx context.Context, _ string) (*oauth.Manager, error), source *store.Source, state *invocation) error {
+func runIncrementalSync(ctx context.Context, s *store.Store, getOAuthMgr func(ctx context.Context, _ string) (*oauth.Manager, error), source *store.Source, state *invocation, recoverExpiredHistory bool) error {
 	if state == nil {
 		state = invocationFromContext(ctx)
 	}
@@ -316,6 +323,17 @@ func runIncrementalSync(ctx context.Context, s *store.Store, getOAuthMgr func(ct
 
 	// Set up sync options
 	opts := sync.DefaultOptions()
+	skipSpamTrash, err := gmailSkipsSpamTrash(ctx, cfg, s, source)
+	if err != nil {
+		return err
+	}
+	opts.GmailSkipSpamTrash = skipSpamTrash
+	if !recoverExpiredHistory {
+		opts.GmailStopOnExpiredHistory, err = gmailStopsOnExpiredHistory(ctx, cfg, s, source)
+		if err != nil {
+			return err
+		}
+	}
 	opts.AttachmentsDir = cfg.AttachmentsDir()
 
 	// Create syncer with progress reporter
@@ -367,6 +385,7 @@ func runIncrementalSync(ctx context.Context, s *store.Store, getOAuthMgr func(ct
 }
 
 func init() {
+	syncIncrementalCmd.Flags().BoolVar(&syncRecoverExpiredHistory, "recover-expired-history", false, "Allow recovery when Gmail History expires")
 	syncIncrementalCmd.Flags().Int64("source-id", 0, "Exact source ID to sync")
 	syncIncrementalCmd.Flags().StringArrayVar(&syncFolders, "folder", []string{}, "IMAP folder to scan; either folder flag replaces saved exclusions for this run (repeatable)")
 	syncIncrementalCmd.Flags().StringArrayVar(&syncSkipFolders, "skip-folder", []string{}, "IMAP folder to skip; either folder flag replaces saved exclusions for this run (repeatable)")

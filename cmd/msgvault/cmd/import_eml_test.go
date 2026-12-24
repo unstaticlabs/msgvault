@@ -1,25 +1,26 @@
 package cmd
 
 import (
-	"context"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/importer"
+	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/testutil"
 )
 
 func TestImportEMLCommandRequiresIdentifier(t *testing.T) {
 	t.Setenv(daemonCLISubprocessEnv, strconv.Itoa(os.Getppid()))
 	cmd := newImportEMLCommand()
-	cmd.SetContext(testInvocationContext(context.Background(), config.NewDefaultConfig(), invocationOptions{}))
+	cmd.SetContext(testInvocationContext(t.Context(), config.NewDefaultConfig(), invocationOptions{}))
 	cmd.SetArgs([]string{t.TempDir()})
 
 	err := cmd.Execute()
@@ -46,7 +47,7 @@ func TestImportEMLCommandRefreshesCacheAfterPostMigrationFailure(t *testing.T) {
 	t.Setenv(daemonCLISubprocessEnv, strconv.Itoa(os.Getppid()))
 
 	st := testutil.NewSQLiteTestStoreAt(t, testCfg.DatabaseDSN())
-	_, err := st.DB().Exec(`
+	_, err := st.DB().ExecContext(t.Context(), `
 		CREATE TRIGGER fail_legacy_identity
 		BEFORE INSERT ON account_identities
 		WHEN NEW.source_signal = 'config_migration'
@@ -94,7 +95,7 @@ func TestRunEMLPostImportMigrationsConfirmsIdentityAfterHardErrors(t *testing.T)
 	src, err := st.GetOrCreateSource("eml", "archive@example.com")
 	require.NoError(err, "create source")
 
-	err = runEMLPostImportMigrations(io.Discard, st, &importer.EMLImportSummary{
+	err = runEMLPostImportMigrations(t.Context(), io.Discard, st, &importer.EMLImportSummary{
 		SourceID:   src.ID,
 		HardErrors: true,
 	}, importEMLFlags{
@@ -121,7 +122,7 @@ func TestRunEMLPostImportMigrationsSkipsDefaultIdentityForNonEmailSource(t *test
 	src, err := st.GetOrCreateSource("whatsapp", "+15550001111")
 	require.NoError(err, "create source")
 
-	err = runEMLPostImportMigrations(io.Discard, st, &importer.EMLImportSummary{
+	err = runEMLPostImportMigrations(t.Context(), io.Discard, st, &importer.EMLImportSummary{
 		SourceID: src.ID,
 	}, importEMLFlags{
 		identifier: "+15550001111",
@@ -132,4 +133,31 @@ func TestRunEMLPostImportMigrationsSkipsDefaultIdentityForNonEmailSource(t *test
 	identities, err := st.ListAccountIdentities(src.ID)
 	require.NoError(err, "list account identities")
 	assert.Empty(t, identities, "non-email source must not gain an email identity")
+}
+
+func TestPrintNotImportedListsThreeFilesUnderRoot(t *testing.T) {
+	st := testutil.NewTestStore(t)
+	source, err := st.GetOrCreateSource("eml", "me@example.com")
+	require.NoError(t, err)
+	run, err := st.StartSync(source.ID, "import-eml")
+	require.NoError(t, err)
+	root := t.TempDir()
+	for _, item := range []struct{ path, kind string }{
+		{filepath.Join(root, "Inbox.mailbox", "a.eml"), "directory_read_error"},
+		{filepath.Join(root, "Inbox.mailbox", "b.eml"), "directory_too_large+remote_image"},
+		{filepath.Join(root, "Sent.mailbox", "c.eml"), "directory_attachment_remote_image"},
+		{filepath.Join(root, "Sent.mailbox", "d.eml"), "directory_read_error"},
+		{filepath.Join(t.TempDir(), "other.eml"), "directory_read_error"},
+	} {
+		require.NoError(t, st.RecordSyncRunItemContext(t.Context(), store.SyncRunItem{SyncRunID: run, SourceMessageID: item.path, Phase: "ingest", Status: store.SyncRunItemStatusError, ErrorKind: item.kind}))
+	}
+	var out strings.Builder
+
+	require.NoError(t, printNotImported(t.Context(), &out, st, source.ID, root))
+
+	assert.Equal(t, "Not imported:\n"+
+		"  "+filepath.Join("Inbox.mailbox", "a.eml")+": couldn't read the file\n"+
+		"  "+filepath.Join("Inbox.mailbox", "b.eml")+": over the size limit\n"+
+		"  "+filepath.Join("Sent.mailbox", "c.eml")+": missing attachments and images\n"+
+		"  and 1 more\n", out.String())
 }

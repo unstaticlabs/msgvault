@@ -21,7 +21,7 @@ var futureYearBoundaryZones = []struct {
 	{"Pacific/Kiritimati", 14 * 3600},
 }
 
-func TestForwardZoneBoundsPreservesNativeIntervalsAndAdvances(t *testing.T) {
+func TestZoneEndPreservesNativeBoundsAndAdvances(t *testing.T) {
 	for _, zone := range futureYearBoundaryZones {
 		t.Run(zone.name, func(t *testing.T) {
 			assertions, requirements := assert.New(t), require.New(t)
@@ -30,9 +30,8 @@ func TestForwardZoneBoundsPreservesNativeIntervalsAndAdvances(t *testing.T) {
 			for _, year := range []int{2040, 2044} {
 				for day := 29; day <= 34; day++ {
 					cursor := time.Date(year, time.December, day, 23, 59, 59, 123, time.UTC).In(loc)
-					nativeStart, nativeEnd := cursor.ZoneBounds()
-					start, end := forwardZoneBounds(cursor)
-					assertions.Equal(nativeStart, start)
+					_, nativeEnd := cursor.ZoneBounds()
+					end := zoneEnd(cursor)
 					if nativeEnd.IsZero() {
 						assertions.True(end.IsZero())
 					} else {
@@ -69,7 +68,7 @@ func TestFutureLeapYearWallTimesAndCivilBoundaries(t *testing.T) {
 						resolved, exists := firstLocalWallTime(anchor, loc)
 						assertions.True(exists, "wall time %s exists", anchor)
 						assertions.True(resolved.Equal(expected), "wall time %s: got %s, want %s", anchor, resolved, expected)
-						parsed, err := parseLocalDateTime("20060102T150405", anchor.Format("20060102T150405"), loc)
+						parsed, err := ParseLocalDateTime("20060102T150405", anchor.Format("20060102T150405"), loc)
 						requirements.NoError(err)
 						assertions.True(parsed.Equal(expected))
 					}

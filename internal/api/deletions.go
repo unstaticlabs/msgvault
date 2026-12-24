@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"go.kenn.io/msgvault/internal/authz"
 	"go.kenn.io/msgvault/internal/deletion"
 	"go.kenn.io/msgvault/internal/query"
 )
@@ -487,6 +488,13 @@ func (s *Server) resolveStageDeletionTargets(ctx context.Context, req *StageDele
 	return out, nil
 }
 
+// principalSeesManifest reports whether the caller may read a deletion batch.
+// A user with limited sources sees only batches bound to one of them: a batch
+// without a source reference may cover any account.
+func principalSeesManifest(principal authz.Principal, manifest *deletion.Manifest) bool {
+	return !principal.Scoped() || manifest.Source != nil && principal.Sees(manifest.Source.ID)
+}
+
 func (s *Server) handleListDeletions(w http.ResponseWriter, r *http.Request) {
 	lister, ok := s.store.(DeletionManifestLister)
 	if !ok {
@@ -509,7 +517,11 @@ func (s *Server) handleListDeletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	summaries := make([]DeletionManifestSummary, 0, len(manifests))
+	principal := s.requestPrincipal(r)
 	for _, m := range manifests {
+		if !principalSeesManifest(principal, m) {
+			continue
+		}
 		summaries = append(summaries, DeletionManifestSummary{
 			ID:           m.ID,
 			Status:       string(m.Status),
@@ -538,7 +550,8 @@ func (s *Server) handleGetDeletion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	manifest, status, err := canceller.GetDeletionManifest(r.Context(), id)
-	if errors.Is(err, deletion.ErrManifestNotFound) {
+	if errors.Is(err, deletion.ErrManifestNotFound) ||
+		(err == nil && !principalSeesManifest(s.requestPrincipal(r), manifest)) {
 		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("deletion manifest %q not found", id))
 		return
 	}

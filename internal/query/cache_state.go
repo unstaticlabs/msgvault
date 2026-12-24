@@ -5,8 +5,10 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -43,12 +45,28 @@ import (
 // only messages that can still be deleted from their source.
 // Version 33 flags unsent messages in the relationship activity dataset.
 // Version 34 carries hidden_text_present in message rows.
-// Version 35 combines these projections with provider mailbox state and
-// revision-pinned related-email facts and recovery journals.
-// Version 36 preserves timestamp offsets when publishing legacy calendar rows.
+// Version 35 excludes unlinked calendar rooms from derived people and domains.
 // Schema bumps force a full rebuild before readers use an older publication,
 // so committed caches never mix shards of different shapes.
-const CacheSchemaVersion = 36
+// Version 36 rebuilds sender projections for relayed authors.
+// Version 37 retains email invitation edges while marking them as non-activity.
+// Version 38 stores resolved meeting groups and each person's owning transcript for meeting counts.
+// Version 39 groups attendance after filtering and rebuilds relationship counts.
+// Version 40 retains conversation tiers, fences live policy publications, and
+// filters exported participant identity values by Full-room or independent
+// support, so older publications must be rebuilt to remove values that were
+// only available from Cold rooms.
+// Version 41 normalizes offset-bearing SQLite sent_at timestamps (such as
+// legacy Google Calendar events) to UTC during cache export, so older
+// publications must be rebuilt to correct offset-shifted event times and buckets.
+// Version 42 adds the mailbox_state dataset for provider Inbox and read filters.
+// Version 43 adds the message_records projection of schema.org mail records.
+// Version 44 exports participant values only with per-value room support, so
+// older publications must be rebuilt to drop values only a Cold room supported.
+// Version 46 adds cached domain membership.
+// Version 47 adds the downstream email-work datasets (delivery facts, seeds,
+// local assertions) and their revision-pinned recovery journals.
+const CacheSchemaVersion = 47
 
 // CacheSyncState is the commit marker written after a complete analytics
 // cache publication. SQLite remains authoritative; these watermarks only
@@ -60,15 +78,15 @@ type CacheSyncState struct {
 	LastCompletedSyncRunID int64     `json:"last_completed_sync_run_id,omitzero"`
 	LastCacheAdditionCount int64     `json:"last_cache_addition_count,omitzero"`
 	LastCacheUpdateCount   int64     `json:"last_cache_update_count,omitzero"`
+	// ArchivedMessageCount counts physical rows, including Cold, for export repair.
+	ArchivedMessageCount int64 `json:"archived_message_count"`
 	// LastRelatedChangeSeq is the highest child-row journal entry represented
 	// by this committed publication. The journal is written transactionally
 	// with SQLite mutations and advances only after marker-last publication.
 	LastRelatedChangeSeq int64 `json:"last_related_change_seq,omitzero"`
-	// These interruption watermarks include failed and cancelled attempts.
-	// The field names predate resumable scheduler cancellations.
-	LastFailedSyncRunCount int64 `json:"last_failed_sync_run_count,omitzero"`
-	LastFailedSyncRunIDSum int64 `json:"last_failed_sync_run_id_sum,omitzero"`
-	IdentityRevision       int64 `json:"identity_revision,omitzero"`
+	// ConversationPolicyRevision identifies the Full/Cold eligibility snapshot.
+	ConversationPolicyRevision int64 `json:"conversation_policy_revision,omitzero"`
+	IdentityRevision           int64 `json:"identity_revision,omitzero"`
 	// DerivedDataRevision tracks offline repairs that rewrite existing
 	// message, snippet, search, or attachment facts. Those rows are already
 	// inside the committed message ID boundary, so drift requires a full cache
@@ -147,7 +165,7 @@ func (e *CacheUnavailableError) Unwrap() error { return ErrCacheUnavailable }
 // Revision identifies one committed cache publication. It intentionally uses
 // only commit-marker fields, never ambient filesystem state.
 func (s CacheSyncState) Revision() string {
-	payload := fmt.Sprintf("v=%d|message=%d|watermark=%s|run=%d|add=%d|update=%d|related=%d|fail_count=%d|fail_sum=%d|identity=%d|derived_data=%d|account_identity=%d|participant_identifier=%d|participant_display_name=%d|person_display_name=%d|published=%s",
+	payload := fmt.Sprintf("v=%d|message=%d|watermark=%s|run=%d|add=%d|update=%d|related=%d|identity=%d|derived_data=%d|account_identity=%d|participant_identifier=%d|participant_display_name=%d|person_display_name=%d|conversation_policy=%d|published=%s",
 		s.SchemaVersion,
 		s.LastMessageID,
 		s.LastSyncAt.UTC().Format(time.RFC3339Nano),
@@ -155,14 +173,13 @@ func (s CacheSyncState) Revision() string {
 		s.LastCacheAdditionCount,
 		s.LastCacheUpdateCount,
 		s.LastRelatedChangeSeq,
-		s.LastFailedSyncRunCount,
-		s.LastFailedSyncRunIDSum,
 		s.IdentityRevision,
 		s.DerivedDataRevision,
 		s.AccountIdentityRevision,
 		s.ParticipantIdentifierRevision,
 		s.ParticipantDisplayNameRevision,
 		s.PersonDisplayNameRevision,
+		s.ConversationPolicyRevision,
 		s.PublishedAt.UTC().Format(time.RFC3339Nano),
 	)
 	return fmt.Sprintf("cache-%x", sha256.Sum256([]byte(payload)))
@@ -285,11 +302,17 @@ func InspectCacheReadiness(analyticsDir string) (CacheReadiness, error) {
 
 // CacheDatasetFingerprint records the committed dataset file set. It covers
 // names, sizes, and modification times for every Parquet file without reading
-// archive content into memory.
+// archive content into memory. An optional dataset may be absent, but files
+// that vanish after publication still change the fingerprint.
 func CacheDatasetFingerprint(analyticsDir string) (string, error) {
 	var records []string
-	for _, dataset := range RequiredParquetDirs {
+	for _, dataset := range slices.Concat(RequiredParquetDirs, OptionalParquetDirs) {
 		root := filepath.Join(analyticsDir, dataset)
+		if slices.Contains(OptionalParquetDirs, dataset) {
+			if _, err := os.Stat(root); errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+		}
 		err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr

@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -16,14 +17,35 @@ import (
 	"go.kenn.io/kit/daemon"
 	"go.kenn.io/msgvault/internal/identityindex"
 	"go.kenn.io/msgvault/internal/query"
+	"go.kenn.io/msgvault/internal/store"
 )
 
 var buildCacheBeforePublicationMovesHook func() error
 var cachePublicationAfterMoveHook func(string) error
 
+type cachePolicyRevisionMismatchError struct {
+	staged int64
+	live   int64
+}
+
+func (e *cachePolicyRevisionMismatchError) Error() string {
+	return fmt.Sprintf(
+		"%v: analytics cache publication expected conversation policy revision %d, live is %d",
+		store.ErrConversationPolicyStale,
+		e.staged,
+		e.live,
+	)
+}
+
+func (e *cachePolicyRevisionMismatchError) Unwrap() error {
+	return store.ErrConversationPolicyStale
+}
+
 type cacheStaging struct {
-	root    string
-	buildID string
+	// Empty only in archive-free publication fixtures.
+	policyDBPath string
+	root         string
+	buildID      string
 }
 
 func cacheStagingPrefix(analyticsDir string) string {
@@ -121,6 +143,7 @@ func cachePublishPlanForMode(replaceAll bool) cachePublishPlan {
 	}
 	for _, dataset := range []string{
 		tableMessages,
+		"mailbox_state",
 		"message_recipients",
 		"message_labels",
 		tableAttachments,
@@ -141,18 +164,27 @@ func cachePublishPlanForMode(replaceAll bool) cachePublishPlan {
 		tablePersonDisplayNames,
 		identityindex.DatasetPeople,
 		identityindex.DatasetDomains,
+		identityindex.DatasetExploreGroupTotals,
+		identityindex.DatasetDomainMembers,
 		identityindex.DatasetRelationshipDaily,
 		identityindex.DatasetLogicalContributions,
 		identityindex.DatasetTemperatureContributions,
+		identityindex.DatasetMeetingGroups,
 	} {
 		plan.Replace[dataset] = true
 	}
 	return plan
 }
 
+// cachePublishedDatasets adds the optional datasets, such as the
+// message_records projection, to the datasets every complete cache has.
+func cachePublishedDatasets() []string {
+	return slices.Concat(query.RequiredParquetDirs, query.OptionalParquetDirs)
+}
+
 func (p cachePublishPlan) datasets() []string {
 	datasets := make([]string, 0, len(p.Append)+len(p.Replace))
-	for _, dataset := range query.RequiredParquetDirs {
+	for _, dataset := range cachePublishedDatasets() {
 		if p.Append[dataset] || p.Replace[dataset] {
 			datasets = append(datasets, dataset)
 		}
@@ -292,15 +324,17 @@ func syncDestinationParents(destination, analyticsDir string) error {
 }
 
 func publishCache(
+	ctx context.Context,
 	staging *cacheStaging,
 	analyticsDir string,
 	plan cachePublishPlan,
 	stateData []byte,
 ) error {
-	return publishCacheWithBeforeMarker(staging, analyticsDir, plan, stateData, nil)
+	return publishCacheWithBeforeMarker(ctx, staging, analyticsDir, plan, stateData, nil)
 }
 
 func publishCacheWithBeforeMarker(
+	ctx context.Context,
 	staging *cacheStaging,
 	analyticsDir string,
 	plan cachePublishPlan,
@@ -327,6 +361,26 @@ func publishCacheWithBeforeMarker(
 			return fmt.Errorf("sync staged cache dataset %s: %w", move.dataset, err)
 		}
 	}
+	var state query.CacheSyncState
+	if err := json.Unmarshal(stateData, &state); err != nil {
+		return fmt.Errorf("decode cache policy marker: %w", err)
+	}
+	var authority *store.Store
+	if staging.policyDBPath != "" {
+		var err error
+		authority, err = store.OpenReadOnly(staging.policyDBPath)
+		if err != nil {
+			return fmt.Errorf("open publication policy authority: %w", err)
+		}
+		defer func() { _ = authority.Close() }()
+		// Waiting behind a policy change must honor the build's cancellation.
+		// Nothing committed has changed before the moves below.
+		release, err := authority.AcquireSQLiteConversationPolicyFence(ctx, store.ConversationPolicyShared)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	// Readers are excluded only from here on: everything above touched
 	// staged files, not the committed generation.
 	readerLock, err := cacheBuildFileLock(analyticsDir)
@@ -338,6 +392,18 @@ func publishCacheWithBeforeMarker(
 	}
 	defer func() { _ = readerLock.Unlock() }()
 
+	if authority != nil {
+		live, err := authority.ConversationPolicyRevision(ctx)
+		if err != nil {
+			return err
+		}
+		if live != state.ConversationPolicyRevision {
+			return &cachePolicyRevisionMismatchError{
+				staged: state.ConversationPolicyRevision,
+				live:   live,
+			}
+		}
+	}
 	for _, move := range moves {
 		if move.replace {
 			if err := os.RemoveAll(move.destination); err != nil {
@@ -366,10 +432,6 @@ func publishCacheWithBeforeMarker(
 	fingerprint, err := query.CacheDatasetFingerprint(analyticsDir)
 	if err != nil {
 		return fmt.Errorf("fingerprint published analytics cache: %w", err)
-	}
-	var state query.CacheSyncState
-	if err := json.Unmarshal(stateData, &state); err != nil {
-		return fmt.Errorf("decode cache sync state for publication: %w", err)
 	}
 	state.PublishedAt = time.Now().UTC()
 	state.DatasetFingerprint = fingerprint

@@ -160,12 +160,29 @@ func validatePeopleRelationshipYear(year int, timezone string, now time.Time) er
 func (b *PeopleBrowser) GetContact(
 	ctx context.Context, participantID int64,
 ) (*query.PersonSummary, error) {
+	return b.getContact(ctx, participantID, nil)
+}
+
+func (b *PeopleBrowser) GetContactSummary(
+	ctx context.Context, participantID int64,
+) (*query.PersonSummary, error) {
+	return b.getContact(ctx, participantID, new(false))
+}
+
+func (b *PeopleBrowser) getContact(
+	ctx context.Context, participantID int64, includeSenderCeiling *bool,
+) (*query.PersonSummary, error) {
+	options := &generated.GetParticipantRequestOptions{
+		PathParams: &generated.GetParticipantPath{ID: participantID},
+	}
+	if includeSenderCeiling != nil {
+		options.Query = &generated.GetParticipantQuery{
+			IncludeSenderCeiling: includeSenderCeiling,
+		}
+	}
 	resp, err := APIResponse(b.engine.store,
 		func(client *apiclient.Client) (*generated.GetParticipantResp, error) {
-			return client.GetParticipantWithResponse(ctx,
-				&generated.GetParticipantRequestOptions{
-					PathParams: &generated.GetParticipantPath{ID: participantID},
-				})
+			return client.GetParticipantWithResponse(ctx, options)
 		})
 	if err != nil {
 		var apiErr *APIError
@@ -582,6 +599,7 @@ func personSummaryFromGenerated(person generated.PersonSummary) query.PersonSumm
 		PeakRelationshipYear:           int(person.PeakRelationshipYear),
 		SourceCounts:                   counts,
 		CacheRevision:                  person.CacheRevision,
+		SenderCeilingReadout:           senderCeilingFromGenerated(person.SenderClassCeiling, person.SenderClassCeilingBasis),
 	}
 	if person.FirstAt != nil {
 		out.FirstAt = *person.FirstAt
@@ -696,7 +714,9 @@ func personFromGenerated(person *generated.Person) *store.Person {
 		DisplayName: copyString(person.DisplayName), Revision: person.Revision,
 		ParticipantIDs: append([]int64(nil), person.ParticipantIds...),
 		CreatedAt:      person.CreatedAt, UpdatedAt: person.UpdatedAt,
-		CardDAVBindings: cardDAVBindings,
+		CardDAVBindings:      cardDAVBindings,
+		Ensure:               personEnsureFromGenerated(person.Ensure),
+		SenderCeilingReadout: senderCeilingFromGenerated(person.SenderClassCeiling, person.SenderClassCeilingBasis),
 	}
 }
 
@@ -822,6 +842,7 @@ func fileRowFromGenerated(row generated.PersonFileSearchRow) query.FileRow {
 		MimeType: stringValue(row.MimeType), MIMEFamily: query.FileMIMEFamily(row.MimeFamily),
 		Size: row.SizeBytes, ParticipantIDs: append([]int64(nil), row.ParticipantIds...),
 		ParticipantLabels:  append([]string(nil), row.ParticipantLabels...),
+		SenderLabel:        stringValue(row.SenderLabel),
 		ParticipantDomains: append([]string(nil), row.ParticipantDomains...),
 		PersonProvenance:   provenance,
 	}
@@ -842,12 +863,14 @@ func entryRowFromGenerated(row generated.EntryRow) query.EntryRow {
 		ConversationType: row.ConversationType, Title: row.Title, Preview: row.Preview,
 		ParticipantIDs:             append([]int64(nil), row.ParticipantIds...),
 		ParticipantLabels:          append([]string(nil), row.ParticipantLabels...),
+		SenderLabel:                stringValue(row.SenderLabel),
 		MatchedSenderIdentities:    append([]string(nil), row.MatchedSenderIdentities...),
 		MatchedRecipientIdentities: append([]string(nil), row.MatchedRecipientIdentities...),
 		MessageCount:               row.MessageCount, HasAttachments: row.HasAttachments,
 		AttachmentCount: row.AttachmentCount, AttachmentSize: row.AttachmentSize,
 		DeletedFromSource:        row.DeletedFromSource,
 		CounterpartParticipantID: copyInt64(row.CounterpartParticipantID),
+		CounterpartLabel:         stringValue(row.CounterpartLabel),
 	}
 	if row.EmailWork != nil {
 		work := row.EmailWork
@@ -878,4 +901,25 @@ func copyBool(value *bool) *bool {
 	}
 	copied := *value
 	return &copied
+}
+
+func personEnsureFromGenerated(info *generated.PersonEnsureInfo) *store.PersonEnsureInfo {
+	if info == nil {
+		return nil
+	}
+	result := &store.PersonEnsureInfo{Status: store.PersonEnsureStatus(info.Status),
+		MatchBasis:        make([]store.PersonMatchBasis, len(info.MatchBasis)),
+		UnappliedContacts: make([]store.PersonUnappliedContact, len(info.UnappliedContacts))}
+	for i, match := range info.MatchBasis {
+		result.MatchBasis[i] = store.PersonMatchBasis{Kind: store.ContactAddressKind(match.Kind), Value: match.Value,
+			Matched: string(match.Matched), PersonID: match.PersonID, ParticipantID: match.ParticipantID}
+	}
+	for i, contact := range info.UnappliedContacts {
+		value := store.PersonUnappliedContact{Kind: store.ContactAddressKind(contact.Kind), Value: contact.Value}
+		if contact.Type != nil {
+			value.Type = *contact.Type
+		}
+		result.UnappliedContacts[i] = value
+	}
+	return result
 }

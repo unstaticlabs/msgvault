@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -111,7 +112,7 @@ func TestMCPTracePropagationDaemonClientInjectsW3CHeaders(t *testing.T) {
 	ctx := propagation.NewCompositeTextMapPropagator(
 		propagation.TraceContext{},
 		propagation.Baggage{},
-	).Extract(context.Background(), carrier)
+	).Extract(t.Context(), carrier)
 	response, err := client.DoGeneratedRequestWithContext(
 		ctx,
 		http.MethodGet,
@@ -333,7 +334,7 @@ func TestNewAgentTokenClientRejectsRedirects(t *testing.T) {
 	c, err := New(Config{URL: redirector.URL, AgentToken: "mva1_token", AllowInsecure: true})
 	require.NoError(t, err)
 
-	resp, err := c.DoGeneratedRequestWithContext(context.Background(), http.MethodGet, "/health", &generated.RunCLIRequestOptions{})
+	resp, err := c.DoGeneratedRequestWithContext(t.Context(), http.MethodGet, "/health", &generated.RunCLIRequestOptions{})
 	if resp != nil {
 		_ = resp.Body.Close()
 	}
@@ -405,7 +406,7 @@ func TestCLIModeGeneratedRequestCarriesClassAndAPIKey(t *testing.T) {
 		RequestMode: RequestModeCLI,
 	})
 	require.NoError(t, err, "New")
-	_, err = c.RunSQLQuery(context.Background(), "SELECT 1")
+	_, err = c.RunSQLQuery(t.Context(), "SELECT 1")
 	require.NoError(t, err, "RunSQLQuery")
 }
 
@@ -430,7 +431,7 @@ func TestGeneratedClientUsesTransportAndAuth(t *testing.T) {
 	apiClient, err := c.GeneratedClient()
 	require.NoError(err, "generated client")
 
-	got, err := apiClient.RunQuery(context.Background(), &generated.RunQueryRequestOptions{
+	got, err := apiClient.RunQuery(t.Context(), &generated.RunQueryRequestOptions{
 		Body: &generated.RunQueryBody{SQL: "SELECT 1"},
 	})
 
@@ -458,7 +459,7 @@ func TestRunSQLQueryPreservesIntegerPrecision(t *testing.T) {
 	c, err := New(Config{URL: srv.URL, APIKey: "key", AllowInsecure: true})
 	require.NoError(err, "New")
 
-	got, err := c.RunSQLQuery(context.Background(), "SELECT name, message_count, id FROM v_labels")
+	got, err := c.RunSQLQuery(t.Context(), "SELECT name, message_count, id FROM v_labels")
 	require.NoError(err, "RunSQLQuery")
 
 	assert.Equal([]string{"name", "message_count", "id"}, got.Columns, "columns")
@@ -527,7 +528,7 @@ func TestGeneratedClientUsesConfiguredHTTPClient(t *testing.T) {
 	apiClient, err := c.GeneratedClient()
 	require.NoError(t, err, "generated client")
 
-	_, err = apiClient.RunQuery(context.Background(), &generated.RunQueryRequestOptions{
+	_, err = apiClient.RunQuery(t.Context(), &generated.RunQueryRequestOptions{
 		Body: &generated.RunQueryBody{SQL: "SELECT 1"},
 	})
 
@@ -688,7 +689,7 @@ func TestRunCLICommandRetriesWhileOperationInProgress(t *testing.T) {
 	c.SetBusyNotifier(func(message string) { notified = append(notified, message) })
 
 	var stdout strings.Builder
-	err = c.RunCLICommand(context.Background(), CLIRunRequest{Args: []string{"embeddings", "list"}}, func(stream, data string) error {
+	err = c.RunCLICommand(t.Context(), CLIRunRequest{Args: []string{"embeddings", "list"}}, func(stream, data string) error {
 		if stream == "stdout" {
 			stdout.WriteString(data)
 		}
@@ -730,7 +731,7 @@ func TestRebuildCLIFTSRetriesWhileOperationInProgress(t *testing.T) {
 	require.NoError(err, "New")
 
 	var progressCalls int
-	indexed, err := c.RebuildCLIFTS(context.Background(), func(_, _ int64) { progressCalls++ })
+	indexed, err := c.RebuildCLIFTS(t.Context(), func(_, _ int64) { progressCalls++ })
 	require.NoError(err, "RebuildCLIFTS")
 
 	assert.Equal(int64(10), indexed, "indexed count after retries")
@@ -755,7 +756,7 @@ func TestGeneratedNonStreamingBusyRetryReturnsRootContextCancellation(t *testing
 	}))
 	t.Cleanup(srv.Close)
 
-	rootCtx, cancel := context.WithCancel(context.Background())
+	rootCtx, cancel := context.WithCancel(t.Context())
 	c, err := New(Config{
 		URL:           srv.URL,
 		APIKey:        "key",
@@ -796,7 +797,7 @@ func TestRawAndStreamingRequestsUseClientRootContext(t *testing.T) {
 			name: "raw",
 			request: func(c *Client) (*http.Response, error) {
 				return c.DoGeneratedRequestWithContext(
-					context.Background(),
+					t.Context(),
 					http.MethodGet,
 					"/api/v1/stats",
 					&generated.RunCLIRequestOptions{},
@@ -807,7 +808,7 @@ func TestRawAndStreamingRequestsUseClientRootContext(t *testing.T) {
 			name: "streaming",
 			request: func(c *Client) (*http.Response, error) {
 				return c.DoGeneratedStreamingRequestWithContext(
-					context.Background(),
+					t.Context(),
 					http.MethodPost,
 					"/api/v1/cli/run",
 					&generated.RunCLIRequestOptions{},
@@ -834,7 +835,7 @@ func TestRawAndStreamingRequestsUseClientRootContext(t *testing.T) {
 				}
 			})
 
-			rootCtx, cancelRoot := context.WithCancel(context.Background())
+			rootCtx, cancelRoot := context.WithCancel(t.Context())
 			t.Cleanup(cancelRoot)
 			c, err := New(Config{
 				URL:           srv.URL,
@@ -889,7 +890,7 @@ func TestRunCLICommandStopsRetryingWhenContextCancelled(t *testing.T) {
 	c, err := New(Config{URL: srv.URL, APIKey: "key", AllowInsecure: true})
 	require.NoError(err, "New")
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	waiting := make(chan struct{})
 	c.SetBusyNotifier(func(string) { close(waiting) })
 	done := make(chan error, 1)
@@ -944,7 +945,7 @@ func TestRequestEditorDelegatedMode(t *testing.T) {
 		require.NoError(t, err)
 
 		// Make a request via the generated client to trigger requestEditor.
-		resp, _ := c.DoGeneratedRequestWithContext(context.Background(), http.MethodGet, "/health", &generated.RunCLIRequestOptions{})
+		resp, _ := c.DoGeneratedRequestWithContext(t.Context(), http.MethodGet, "/health", &generated.RunCLIRequestOptions{})
 		if resp != nil {
 			_ = resp.Body.Close()
 		}
@@ -990,8 +991,99 @@ func TestErrorResponseBodiesAreBounded(t *testing.T) {
 	client, err := New(Config{URL: srv.URL, AllowInsecure: true})
 	require.NoError(t, err)
 
-	_, _, err = client.GetCLIAccounts(t.Context())
+	_, err = client.GetCLIAccounts(t.Context())
 	require.ErrorContains(t, err, "exceeds 64 KiB")
+}
+
+func TestAttributeWriteErrorResponseIsBounded(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = io.WriteString(w, strings.Repeat("x", (1<<20)+1))
+	}))
+	t.Cleanup(srv.Close)
+	client, err := New(Config{URL: srv.URL, AllowInsecure: true})
+	require.NoError(t, err)
+	options := &generated.ClearPersonAttributeRequestOptions{PathParams: &generated.ClearPersonAttributePath{ID: 1, Slug: "example"}}
+	resp, err := client.DoGeneratedAttributeWriteWithContext(t.Context(), http.MethodDelete, "/api/v1/people/{id}/attributes/{slug}", options)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	_, err = io.ReadAll(resp.Body)
+	require.ErrorContains(t, err, "error response exceeds 1024 KiB")
+}
+
+func TestGeneratedNonStreamingBusyRetryHonorsCeiling(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		require := require.New(t)
+		assert := assert.New(t)
+
+		var hits atomic.Int64
+		httpClient := &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				hits.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":"operation_in_progress","message":"msgvault activity has been running for 9m26s"}`)),
+				}, nil
+			}),
+		}
+
+		c, err := New(Config{
+			URL:           "http://127.0.0.1:8080",
+			APIKey:        "key",
+			AllowInsecure: true,
+			HTTPClient:    httpClient,
+			BusyWaitLimit: 5 * time.Second,
+		})
+		require.NoError(err)
+
+		var notified []string
+		c.SetBusyNotifier(func(message string) { notified = append(notified, message) })
+
+		_, err = c.GetStats()
+		require.Error(err)
+		busy, ok := errors.AsType[*OperationInProgressError](err)
+		require.True(ok, "expected OperationInProgressError, got %T: %v", err, err)
+		assert.Equal("operation_in_progress", busy.APIErrorCode())
+		assert.Equal("msgvault activity has been running for 9m26s", busy.Message)
+		assert.Contains(err.Error(), "msgvault activity has been running for 9m26s")
+		assert.GreaterOrEqual(hits.Load(), int64(2), "retried before hitting ceiling")
+		assert.NotEmpty(notified)
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestGeneratedNonStreamingBusyRetryDisabledWithNegativeLimit(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":"operation_in_progress","message":"msgvault activity has been running for 9m26s"}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	c, err := New(Config{
+		URL:           srv.URL,
+		APIKey:        "key",
+		AllowInsecure: true,
+		BusyWaitLimit: -1,
+	})
+	require.NoError(err)
+
+	_, err = c.GetStats()
+	require.Error(err)
+	busy, ok := errors.AsType[*OperationInProgressError](err)
+	require.True(ok, "expected OperationInProgressError, got %T: %v", err, err)
+	assert.Equal("msgvault activity has been running for 9m26s", busy.Message)
+	assert.Equal(int64(1), hits.Load(), "fails immediately without retrying")
+	assert.Equal("daemon request failed (503, operation_in_progress)", SafeMCPError(err).Error())
 }
 
 type boundaryErrorReader struct {

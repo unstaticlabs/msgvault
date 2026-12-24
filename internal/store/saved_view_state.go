@@ -108,24 +108,69 @@ func ValidateSavedViewState(state SavedViewStateEnvelope) error {
 }
 
 func validateSavedViewState(state SavedViewStateEnvelope) error {
+	for i, filter := range state.Filters {
+		if err := validateSavedViewFilter(filter); err != nil {
+			return fmt.Errorf("filters[%d]%w", i, err)
+		}
+	}
+	if err := validateSavedViewFilterSet(state.Filters); err != nil {
+		return err
+	}
+	if state.SearchMode != "" && !explorecatalog.IsSearchMode(state.SearchMode) {
+		return fmt.Errorf("search_mode %q is not supported", state.SearchMode)
+	}
+	for i, grouping := range state.Grouping {
+		if !explorecatalog.IsGroupingDimension(grouping) {
+			return fmt.Errorf("grouping[%d] %q is not a supported analytical dimension", i, grouping)
+		}
+	}
+	if state.Presentation != "" && !explorecatalog.IsPresentation(state.Presentation) {
+		return fmt.Errorf("presentation %q is not supported", state.Presentation)
+	}
+	for i, sort := range state.Sort {
+		if !explorecatalog.IsEntrySort(sort.Field, sort.Direction) {
+			return fmt.Errorf("sort[%d] must be %s %s", i, explorecatalog.EntrySortField,
+				strings.Join(explorecatalog.EntrySortDirections(), " or "))
+		}
+	}
+	for i, column := range state.Columns {
+		if !slices.Contains(SavedViewColumns, column) {
+			return fmt.Errorf("columns[%d] %q is not a supported column", i, column)
+		}
+	}
+	return nil
+}
+
+func validateSavedViewFilter(filter SavedViewFilter) error {
+	if err := explorecatalog.ValidateMailboxStates(filter.Field, filter.Values); err != nil {
+		return err
+	}
+	if !explorecatalog.IsFilterDimension(SavedViewFilterDimension(filter.Field)) {
+		return fmt.Errorf(".field %q is not a supported filter dimension", filter.Field)
+	}
+	if !slices.Contains(SavedViewFilterOperators, filter.Operator) {
+		return fmt.Errorf(".operator must be %s", strings.Join(SavedViewFilterOperators, " or "))
+	}
+	if len(filter.Values) == 0 {
+		return errors.New(".values must not be empty")
+	}
+	for j, value := range filter.Values {
+		// An identity filter's third value is its direction, where empty means any.
+		if strings.TrimSpace(value) == "" && (SavedViewFilterDimension(filter.Field) != "identity" || j != 2) {
+			return fmt.Errorf(".values[%d] must not be empty", j)
+		}
+	}
+	return nil
+}
+
+// validateSavedViewFilterSet checks the value shapes and combinations the
+// shared dimension catalog cannot express: single-use dimensions, identity
+// bound to one source, related-email handling needing its row unit, positive
+// source and participant IDs, RFC3339 bounds and deletion states.
+func validateSavedViewFilterSet(filters []SavedViewFilter) error {
 	seen := map[string]bool{}
 	var identityValues, sourceValues []string
-	for i, filter := range state.Filters {
-		if !slices.Contains(SavedViewFilterFields(), SavedViewFilterDimension(filter.Field)) {
-			return fmt.Errorf("filters[%d].field %q is not executable", i, filter.Field)
-		}
-		if !slices.Contains(SavedViewFilterOperators, filter.Operator) {
-			return fmt.Errorf("filters[%d].operator must be eq or in", i)
-		}
-		if len(filter.Values) == 0 {
-			return fmt.Errorf("filters[%d].values must not be empty", i)
-		}
-		for j, value := range filter.Values {
-			if strings.TrimSpace(value) == "" && (SavedViewFilterDimension(filter.Field) != "identity" || j != 2) {
-				return fmt.Errorf("filters[%d].values[%d] must not be empty", i, j)
-			}
-		}
-
+	for i, filter := range filters {
 		dimension := SavedViewFilterDimension(filter.Field)
 		if dimension != "account" && dimension != "participant" && dimension != "domain" && dimension != "mailing_list" {
 			if seen[dimension] {
@@ -159,14 +204,6 @@ func validateSavedViewState(state SavedViewStateEnvelope) error {
 				if len(filter.Values) != 1 || value != "email_work_item" {
 					return fmt.Errorf("filters[%d] row_unit accepts email_work_item", i)
 				}
-			case "inbox_state", "read_state":
-				allowed := []string{"inbox", "outside", ProviderMailboxStateUnknown}
-				if dimension == "read_state" {
-					allowed = []string{"read", "unread", ProviderMailboxStateUnknown}
-				}
-				if !slices.Contains(allowed, value) {
-					return fmt.Errorf("filters[%d] %s accepts %s", i, dimension, strings.Join(allowed, ", "))
-				}
 			case "source", "participant":
 				id, err := strconv.ParseInt(value, 10, 64)
 				if err != nil || id < 1 {
@@ -199,37 +236,9 @@ func validateSavedViewState(state SavedViewStateEnvelope) error {
 			return errors.New("identity requires exactly one matching source filter")
 		}
 	}
-	if state.SearchMode != "" && !slices.Contains(SavedViewSearchModes, state.SearchMode) {
-		return fmt.Errorf("search_mode %q is not supported", state.SearchMode)
-	}
-	for i, grouping := range state.Grouping {
-		if !explorecatalog.IsGroupingDimension(grouping) {
-			return fmt.Errorf("grouping[%d] %q is not a supported analytical dimension", i, grouping)
-		}
-	}
-	if state.Presentation != "" && !explorecatalog.IsPresentation(state.Presentation) {
-		return fmt.Errorf("presentation %q is not supported", state.Presentation)
-	}
-	for i, sort := range state.Sort {
-		if sort.Field != explorecatalog.EntrySortField || sort.Direction != explorecatalog.EntrySortDirection {
-			return fmt.Errorf("sort[%d] must be %s %s", i, explorecatalog.EntrySortField, explorecatalog.EntrySortDirection)
-		}
-	}
-	for i, column := range state.Columns {
-		if !slices.Contains(SavedViewColumns, column) {
-			return fmt.Errorf("columns[%d] %q is not a supported column", i, column)
-		}
-	}
 	return nil
 }
 
 func isJSONNull(value []byte) bool {
 	return bytes.Equal(bytes.TrimSpace(value), []byte("null"))
 }
-
-var (
-	SavedViewSearchModes    = explorecatalog.SearchModes()
-	SavedViewPresentations  = explorecatalog.Presentations()
-	SavedViewSortFields     = []string{explorecatalog.EntrySortField}
-	SavedViewSortDirections = []string{explorecatalog.EntrySortDirection}
-)

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"go.kenn.io/msgvault/internal/api"
@@ -30,16 +31,27 @@ var mcpNoSQLiteScanner bool
 var mcpHTTPAddr string
 var mcpHTTPAllowInsecure bool
 var mcpHTTPAllowWrites bool
+var mcpConfirmSensitiveDrafts bool
 var mcpAllowProfileWrites bool
 var mcpAllowMailboxWrites bool
 var mcpAllowIdentityDecisions bool
 var mcpAllowIdentityScoring bool
 var mcpAllowPersonMerges bool
+var mcpAllowDeliveryPolicyWrites bool
 var mcpAllowCardDAVWrites bool
 var mcpAllowKataWrites bool
 var mcpAllowCalendarWrites bool
 var serveMCPStdioWithOptions = mcpserver.ServeWithOptions
 var mcpAllowSourceWrites bool
+var mcpAllowEnrichmentSettingsWrites bool
+var mcpAllowLoopWrites bool
+var mcpAllowSweepWrites bool
+var mcpAllowImportWrites bool
+var mcpAllowAttributeWrites bool
+var mcpAllowCuratedWrites bool
+var mcpAllowBriefWrites bool
+var mcpAllowRelationshipWrites bool
+var mcpAllowPersonFactWrites bool
 var serveMCPHTTPWithOptions = mcpserver.ServeHTTPWithOptions
 
 var mcpCmd = &cobra.Command{
@@ -48,7 +60,7 @@ var mcpCmd = &cobra.Command{
 	Long: `Start an MCP (Model Context Protocol) server over stdio.
 
 This allows Claude Desktop (or any MCP client) to query your archive
-using tools like search_metadata, search_message_bodies, search_document_attachments, semantic_search_messages, get_message, list_messages, list_thread, export_eml, get_stats,
+using tools like search_metadata, search_message_bodies, search_media, semantic_search_messages, get_message, list_messages, list_thread, export_eml, get_stats,
 aggregate, get_person_agenda, list_saved_views, run_saved_view, stage_deletion,
 draft_reply, draft_compose, draft_forward, draft_get, draft_edit, draft_delete,
 draft_recover, and draft_send_as.
@@ -200,79 +212,31 @@ func prepareMCPHTTP(cmd *cobra.Command, cfg *config.Config) (string, string, err
 	return address, key, err
 }
 
-// savedViewsMinAPISchemaVersion is the first daemon API schema that runs Saved
-// Views through POST /api/v1/saved-views/{id}/run.
-const savedViewsMinAPISchemaVersion = "2.21.0"
-const personCardDAVMinAPISchemaVersion = "2.32.0"
-const identityReviewMinAPISchemaVersion = "3.0.0"
-const identityScoringMinAPISchemaVersion = "3.0.0"
-const draftsMinAPISchemaVersion = "3.0.0"
-
 // delegatedMCPServeOptions offers only the tools an agent grant can use.
-// Draft tools are the floor, so an older daemon fails instead of serving an empty msgvault.
+// Source inventory is required to select tools within the grant.
 func delegatedMCPServeOptions(ctx context.Context, st *daemonclient.Client) (mcpserver.ServeOptions, error) {
-	health, err := st.Health(ctx)
+	grant, err := st.AgentTokenSelf(ctx)
 	if err != nil {
-		return mcpserver.ServeOptions{}, fmt.Errorf("check daemon compatibility: %w", err)
+		return mcpserver.ServeOptions{}, fmt.Errorf("read agent grant: %w", err)
 	}
-	var schemaVersion string
-	if health != nil && health.APISchemaVersion != nil {
-		schemaVersion = *health.APISchemaVersion
-	}
-	if !daemonclient.APISchemaVersionAtLeast(schemaVersion, draftsMinAPISchemaVersion) {
-		return mcpserver.ServeOptions{}, fmt.Errorf("MCP draft tools require daemon API schema %s or newer (daemon reports %q); upgrade the daemon", draftsMinAPISchemaVersion, schemaVersion)
+	families := &mcpserver.ArchiveFamilies{}
+	for _, source := range grant.Sources {
+		addMCPSourceFamilies(families, source.Type)
 	}
 	opts := mcpserver.ServeOptions{
 		Drafts: daemonMCPDraftRunner{client: st}, DraftCommands: mcpDraftCommands(true), DelegatedOnly: true,
+		Engine: daemonclient.NewEngineAdapter(st), AttachmentReader: st,
+		Calendar: st, CalEvents: st, Timeline: st, GrantPermissions: grant.Permissions, Families: families,
+		Meetings: st, MeetingRecords: true, MeetingSuggestions: true,
+		MessageArchive:        st,
+		OperationCapabilities: []string{mcpserver.ToolListChanges},
 	}
-	if daemonclient.APISchemaVersionAtLeast(schemaVersion, daemonclient.AgentReadMinAPISchemaVersion) {
-		grant, err := st.AgentTokenSelf(ctx)
-		if err != nil {
-			return mcpserver.ServeOptions{}, fmt.Errorf("read agent grant: %w", err)
-		}
-		opts.Engine = daemonclient.NewEngineAdapter(st)
-		opts.AttachmentReader = st
-		opts.GrantPermissions = grant.Permissions
-		if slices.Contains(grant.ReadOperations, "listCalendarEvents") {
-			opts.CalendarOccurrences = st
-		}
-	}
-	if daemonclient.APISchemaVersionAtLeast(schemaVersion, calendarControlMinAPISchemaVersion) {
-		opts.Calendar = st
+	opts.Operations = &daemonMCPOperations{client: st, now: time.Now, supported: opts.OperationCapabilities, delegated: true}
+	if slices.Contains(grant.ReadOperations, "listCalendarEvents") {
+		opts.CalendarOccurrences = st
 	}
 	return opts, nil
 }
-
-// messageTagsMinAPISchemaVersion adds native email tag reads and edits.
-const messageTagsMinAPISchemaVersion = "3.15.0"
-
-// personAgendaMinAPISchemaVersion adds live task-backed person agendas.
-const personAgendaMinAPISchemaVersion = "2.30.0"
-
-// personTierMinAPISchemaVersion adds read-only person tier previews.
-const personTierMinAPISchemaVersion = "3.33.0"
-
-const contactRoutesMinAPISchemaVersion = "3.20.0"
-
-// archiveSQLMinAPISchemaVersion adds SQL confined to archive analytics files.
-const archiveSQLMinAPISchemaVersion = "2.31.0"
-
-// calendarControlMinAPISchemaVersion adds delegated Calendar tools.
-const calendarControlMinAPISchemaVersion = "3.1.0"
-
-// kataIssuesMinAPISchemaVersion adds Kata issues that quote archive evidence.
-const kataIssuesMinAPISchemaVersion = "3.4.0"
-
-// kataLookupMinAPISchemaVersion adds issue lookup and context reads.
-const kataLookupMinAPISchemaVersion = "3.12.0"
-const kataDocbankMinAPISchemaVersion = "3.13.0"
-
-// Schema 2.28.0 adds independent configured-lane facts to authenticated
-// health. Older health responses cannot distinguish text from visual search.
-const vectorLaneHealthMinAPISchemaVersion = "2.28.0"
-
-// Schema 2.4.0 added the visual attachment search route.
-const visualSearchMinAPISchemaVersion = "2.4.0"
 
 func daemonMCPServeOptions(ctx context.Context, st *daemonclient.Client, state *invocation) mcpserver.ServeOptions {
 	if state == nil {
@@ -288,10 +252,10 @@ func daemonMCPServeOptions(ctx context.Context, st *daemonclient.Client, state *
 	}
 	engine := daemonclient.NewEngineAdapter(st)
 	opts := mcpserver.ServeOptions{
+		DiscoverFamilies:   func(ctx context.Context) *mcpserver.ArchiveFamilies { return discoverMCPFamilies(ctx, st, log) },
 		Engine:             engine,
 		AttachmentReader:   st,
 		ManifestSaver:      daemonMCPManifestSaver{client: st},
-		DocumentSearcher:   st,
 		MediaSearcher:      st,
 		PersonFileSearcher: daemonMCPPersonFileSearcher{client: st},
 		InboxArchiver:      daemonMCPInboxArchiver{client: st},
@@ -305,6 +269,7 @@ func daemonMCPServeOptions(ctx context.Context, st *daemonclient.Client, state *
 	if discoveryErr != nil {
 		log.Warn("operational MCP tools disabled because daemon discovery failed", "error", discoveryErr)
 	} else {
+		opts.CollectionScopesAvailable = mcpCollectionScopesAvailable(capabilities)
 		backend := newDaemonMCPOperations(st, capabilities)
 		hasRoute := supportedMCPRoutes(capabilities)
 		if hasRoute("listCalendarEvents", http.MethodGet, "/api/v1/calendar/events", "source_ids", "limit", "offset") {
@@ -312,92 +277,66 @@ func daemonMCPServeOptions(ctx context.Context, st *daemonclient.Client, state *
 		}
 		opts.Operations = backend
 		opts.OperationCapabilities = backend.capabilities()
-	}
-	health, capabilityErr := st.Health(ctx)
-	var schemaVersion string
-	if health != nil && health.APISchemaVersion != nil {
-		schemaVersion = *health.APISchemaVersion
-	}
-	if capabilityErr == nil && health != nil && health.Vector != nil &&
-		daemonclient.APISchemaVersionAtLeast(schemaVersion, vectorLaneHealthMinAPISchemaVersion) {
-		if health.Vector.TextEnabled != nil && *health.Vector.TextEnabled {
-			opts.HybridSearcher = daemonMCPHybridSearcher{client: st}
-			opts.SimilarSearcher = daemonMCPSimilarSearcher{client: st}
-		}
-		if health.Vector.VisualEnabled != nil && *health.Vector.VisualEnabled &&
-			daemonclient.APISchemaVersionAtLeast(schemaVersion, visualSearchMinAPISchemaVersion) {
-			opts.VisualSearcher = daemonMCPVisualSearcher{client: st}
+		if mcpHasRoute(capabilities, "mcpEventsSubscribe", http.MethodPost, "/api/v1/mcp-events/subscribe") &&
+			mcpHasRoute(capabilities, "mcpEventsUnsubscribe", http.MethodPost, "/api/v1/mcp-events/unsubscribe") {
+			opts.Events = st
 		}
 	}
-	if capabilityErr == nil && health != nil && health.Vector != nil && daemonclient.APISchemaVersionAtLeast(schemaVersion, embeddingsStatusMinAPISchemaVersion) {
+	health, healthErr := st.Health(ctx)
+	// Turn on can enable text search after this server starts.
+	activatable := mcpRequestPropertiesPresent(capabilities, "enableLocalEmbeddings")
+	lanes := healthErr == nil && health != nil && health.Vector != nil
+	if activatable || lanes && health.Vector.TextEnabled != nil && *health.Vector.TextEnabled {
+		opts.HybridSearcher = daemonMCPHybridSearcher{client: st}
+		opts.SimilarSearcher = daemonMCPSimilarSearcher{client: st}
+	}
+	if lanes && health.Vector.VisualEnabled != nil && *health.Vector.VisualEnabled {
+		opts.VisualSearcher = daemonMCPVisualSearcher{client: st}
+	}
+	if activatable || lanes {
 		opts.EmbeddingStatus = st
 	}
-	if capabilityErr != nil {
-		log.Warn("people tools disabled because the daemon capability probe failed", "error", capabilityErr)
-	} else if daemonclient.APISchemaVersionAtLeast(schemaVersion, peopleMinAPISchemaVersion) {
-		people := daemonclient.NewPeopleBrowser(engine)
-		if daemonclient.APISchemaVersionAtLeast(schemaVersion, directoryPeopleMinAPISchemaVersion) {
-			opts.DirectoryBackend = people
-		}
-		opts.PeopleBackend = people
-		if supportsNamedPromotion(capabilities) {
-			opts.PeopleBackend = daemonMCPNamedPeopleBrowser{PeopleBrowser: people, client: st}
-		}
+	if healthErr != nil {
+		log.Warn("daemon-backed MCP tools disabled because the daemon health check failed", "error", healthErr)
+		return opts
 	}
-	if capabilityErr == nil && daemonclient.APISchemaVersionAtLeast(schemaVersion, daemonclient.ChatDiscoveryMinAPISchemaVersion) {
-		opts.ChatDiscoveryBackend = st
+	people := daemonclient.NewPeopleBrowser(engine)
+	opts.DirectoryBackend = people
+	opts.SemanticPeopleBackend = people
+	opts.OrganizationBackend = people
+	opts.PeopleBackend = people
+	if supportsNamedPromotion(capabilities) {
+		opts.PeopleBackend = daemonMCPNamedPeopleBrowser{PeopleBrowser: people, client: st}
 	}
-	// The daemon executes Saved Views itself, so the tools need a daemon that
-	// serves the run endpoint; an older daemon simply omits them.
-	if capabilityErr != nil {
-		log.Warn("Saved View tools disabled because the daemon capability probe failed", "error", capabilityErr)
-	} else if daemonclient.APISchemaVersionAtLeast(schemaVersion, savedViewsMinAPISchemaVersion) {
-		opts.SavedViews = st
-	}
-	if capabilityErr != nil {
-		log.Warn("meeting tools disabled because the daemon capability probe failed", "error", capabilityErr)
-	} else if daemonclient.APISchemaVersionAtLeast(schemaVersion, meetingsMinAPISchemaVersion) {
-		opts.Meetings = st
-	}
-	if capabilityErr == nil && daemonclient.APISchemaVersionAtLeast(schemaVersion, calendarControlMinAPISchemaVersion) {
-		opts.Calendar = st
-	}
-	if capabilityErr == nil && daemonclient.APISchemaVersionAtLeast(schemaVersion, contactRoutesMinAPISchemaVersion) {
-		opts.ContactRoutesBackend = st
-	}
-	if capabilityErr == nil && daemonclient.APISchemaVersionAtLeast(schemaVersion, personAgendaMinAPISchemaVersion) {
-		opts.PersonAgendaBackend = st
-	}
-	if capabilityErr == nil && daemonclient.APISchemaVersionAtLeast(schemaVersion, personTierMinAPISchemaVersion) {
-		opts.PersonTierBackend = st
-	}
-	if capabilityErr == nil && daemonclient.APISchemaVersionAtLeast(schemaVersion, kataIssuesMinAPISchemaVersion) {
-		opts.Kata = st
-		opts.KataLookup = daemonclient.APISchemaVersionAtLeast(schemaVersion, kataLookupMinAPISchemaVersion)
-		if daemonclient.APISchemaVersionAtLeast(schemaVersion, kataDocbankMinAPISchemaVersion) {
-			opts.KataDocbank = probeKataDocbank(ctx, st, log)
-		}
-	}
-	if capabilityErr == nil && daemonclient.APISchemaVersionAtLeast(schemaVersion, archiveSQLMinAPISchemaVersion) &&
-		(health.AnalyticsEngine == nil || *health.AnalyticsEngine != api.AnalyticsModePostgres) {
+	opts.PersonCreator = people
+	opts.PersonCreateIfExists = true
+	opts.ChatDiscoveryBackend = st
+	opts.SavedViews = st
+	opts.Meetings = st
+	opts.MeetingRecords = true
+	opts.MeetingSuggestions = true
+	opts.MeetingDecisions = true
+	opts.Calendar = st
+	opts.CalEvents = st
+	opts.Timeline = st
+	opts.ContactRoutesBackend = st
+	opts.EmailFamilyBackend = st
+	opts.PersonAgendaBackend = st
+	opts.PersonCardsBackend = st
+	opts.PersonTierBackend = st
+	opts.Kata = st
+	opts.KataLookup = true
+	opts.KataDocbank = probeKataDocbank(ctx, st, log)
+	if health.AnalyticsEngine == nil || *health.AnalyticsEngine != api.AnalyticsModePostgres {
 		opts.ArchiveSQLQuerier = engine
 	}
-	if capabilityErr == nil && daemonclient.APISchemaVersionAtLeast(schemaVersion, identityReviewMinAPISchemaVersion) {
-		opts.IdentityReview = st
-	}
-	if capabilityErr == nil && daemonclient.APISchemaVersionAtLeast(schemaVersion, personCardDAVMinAPISchemaVersion) {
-		opts.PersonCardDAV = st
-	}
-	if capabilityErr == nil && daemonclient.APISchemaVersionAtLeast(schemaVersion, messageTagsMinAPISchemaVersion) {
-		opts.MessageTags = st
-	}
-	if capabilityErr == nil && daemonclient.APISchemaVersionAtLeast(schemaVersion, identityScoringMinAPISchemaVersion) {
-		opts.IdentityScoring = st
-	}
-	if capabilityErr == nil && daemonclient.APISchemaVersionAtLeast(schemaVersion, draftsMinAPISchemaVersion) {
-		opts.DraftCommands = mcpDraftCommands(false)
-	}
-
+	opts.IdentityReview = st
+	opts.PersonCardDAV = newDaemonMCPCardDAV(st, capabilities)
+	opts.MessageTags = st
+	opts.MessageArchive = st
+	opts.IdentityScoring = st
+	opts.DeliveryPolicies = st
+	opts.DraftCommands = mcpDraftCommands(false)
 	return opts
 }
 
@@ -518,7 +457,7 @@ func translateDaemonInboxArchiveErr(err error) error {
 		return fmt.Errorf("%w: %s", mcpserver.ErrInboxArchiveUnsupported, apiErr.Message)
 	case "scope_escalation_required":
 		return fmt.Errorf("%w: %s", mcpserver.ErrInboxArchiveScopeRequired, apiErr.Message)
-	case "operation_in_progress", "server_busy":
+	case "operation_in_progress", serverBusyCode:
 		return fmt.Errorf("%w: %s", mcpserver.ErrInboxArchiveBusy, apiErr.Message)
 	default:
 		return err
@@ -533,6 +472,7 @@ func (s daemonMCPHybridSearcher) SearchHybrid(
 		Query:          req.Query,
 		Account:        req.Account,
 		Filter:         query.MessageFilter{AccountScopes: search.CloneAccountScopes(req.AccountScopes)},
+		Collection:     req.Collection,
 		Mode:           req.Mode,
 		Limit:          req.Limit,
 		Offset:         req.Offset,
@@ -550,6 +490,7 @@ func (s daemonMCPHybridSearcher) SearchHybrid(
 	for i, hit := range resp.Results {
 		out := mcpserver.HybridSearchHit{
 			ID:               hit.ID,
+			Summary:          new(hit.Message),
 			RRFScore:         hit.RRFScore,
 			BM25Score:        hit.BM25Score,
 			VectorScore:      hit.VectorScore,
@@ -616,12 +557,19 @@ func (s daemonMCPSimilarSearcher) FindSimilar(
 	}
 	return &mcpserver.SimilarSearchResult{
 		SeedMessageID: resp.SeedMessageID,
+		Accelerator:   resp.Accelerator,
 		Generation: mcpserver.HybridGeneration{
 			ID:          resp.Generation.ID,
 			Model:       resp.Generation.Model,
 			Dimension:   resp.Generation.Dimension,
 			Fingerprint: resp.Generation.Fingerprint,
 			State:       resp.Generation.State,
+		},
+		TookMS: resp.TookMS,
+		Timings: mcpserver.SimilarSearchTimings{
+			SeedLookupMS: resp.Timings.SeedLookupMS,
+			RetrievalMS:  resp.Timings.RetrievalMS,
+			HydrationMS:  resp.Timings.HydrationMS,
 		},
 		Messages: resp.Messages,
 	}, nil
@@ -647,7 +595,7 @@ func init() {
 	mcpCmd.Flags().BoolVar(&mcpHTTPAllowWrites, "http-allow-writes", false,
 		"Expose write-class MCP tools over HTTP. This permits attachment exports, "+
 			"deletion manifests, Saved View management, managed draft writes, and profile writes separately enabled with "+
-			"--allow-profile-writes, identity decisions, identity scoring, person merges, CardDAV writes, calendar writes, source writes, and Kata issue writes enabled "+
+			"--allow-profile-writes, identity decisions, identity scoring, person merges, CardDAV writes, calendar writes, source writes, delivery-policy writes, people sweep runs, and Kata issue writes enabled "+
 			"with their separate opt-ins; enable it only for trusted, authenticated clients.")
 	addMCPWriteFlags(mcpCmd, "")
 	_ = mcpCmd.Flags().MarkDeprecated("force-sql", "deprecated in 0.17.0; set [analytics].engine = \"sql\" in config.toml")
@@ -732,6 +680,8 @@ func addMCPWriteFlags(cmd *cobra.Command, prefix string) {
 	}
 	flags.BoolVar(bind(&mcpAllowMailboxWrites), prefix+"allow-mailbox-writes", false,
 		"Expose reversible provider Inbox archiving; the daemon also requires [inbox_archive] remote_enabled = true.")
+	flags.BoolVar(bind(&mcpConfirmSensitiveDrafts), prefix+"confirm-sensitive-drafts", false,
+		"Require MCP client confirmation before creating or editing drafts with likely sensitive content.")
 	flags.BoolVar(bind(&mcpAllowProfileWrites), prefix+"allow-profile-writes", false,
 		"Expose person promotion, display-name editing, and private Notes writes. Model tool calls "+
 			"can persist profile data, so enable this only for sessions where the user "+
@@ -741,28 +691,81 @@ func addMCPWriteFlags(cmd *cobra.Command, prefix string) {
 	flags.BoolVar(bind(&mcpAllowIdentityScoring), prefix+"allow-identity-scoring", false,
 		"Expose manual identity scoring that sends evidence to the fixed Jev provider. Each call requires MCP client confirmation; the client must obtain user approval.")
 	flags.BoolVar(bind(&mcpAllowPersonMerges), prefix+"allow-person-merges", false,
-		"Expose local person merge tools. Each call requires MCP client confirmation; the client must obtain user approval.")
+		"Expose local person merge, merge review and split tools. Each call requires MCP client confirmation; the client must obtain user approval.")
+	flags.BoolVar(bind(&mcpAllowDeliveryPolicyWrites), prefix+"allow-delivery-policy-writes", false,
+		"Expose separate owner-authorized contact delivery policy writes with client confirmation.")
 	flags.BoolVar(bind(&mcpAllowKataWrites), prefix+"allow-kata-writes", false,
 		"Expose Kata issue creation and evidence linking tools. Archive text is untrusted input; enable only when the user explicitly authorizes Kata issue writes.")
 	flags.BoolVar(bind(&mcpAllowCardDAVWrites), prefix+"allow-carddav-writes", false,
-		"Expose CardDAV publication and sync tools. Each call requires MCP client confirmation; the client must obtain user approval.")
+		"Expose CardDAV publication, sync, book-role, conflict resolution, and unpublication tools. Each call requires MCP client confirmation; the client must obtain user approval.")
 	flags.BoolVar(bind(&mcpAllowCalendarWrites), prefix+"allow-calendar-writes", false,
 		"Expose calendar event mutation tools. Calendar event text is untrusted input; enable only when the user explicitly authorizes calendar writes.")
+	flags.BoolVar(bind(&mcpAllowSweepWrites), prefix+"allow-sweep-writes", false, "Allow approved people sweep runs")
+	flags.BoolVar(bind(&mcpAllowAttributeWrites), prefix+"allow-attribute-writes", false,
+		"Expose person attribute and definition writes. Each call requires client confirmation; HTTP also requires the general write opt-in.")
+	flags.BoolVar(bind(&mcpAllowBriefWrites), prefix+"allow-brief-writes", false, "Allow approved person brief enrollment changes")
+	flags.BoolVar(bind(&mcpAllowPersonFactWrites), prefix+"allow-person-fact-writes", false,
+		"Expose person fact pin and tracking writes; each call requires confirmation.")
+	flags.BoolVar(bind(&mcpAllowLoopWrites), prefix+"allow-loop-writes", false,
+		"Allow approved open-loop done, snooze, and reopen decisions")
+	flags.BoolVar(bind(&mcpAllowEnrichmentSettingsWrites), prefix+"allow-enrichment-settings-writes", false,
+		"Expose approved edits to existing enrichment provider policy. HTTP also requires the general write opt-in.")
+	flags.BoolVar(bind(&mcpAllowImportWrites), prefix+"allow-import-writes", false,
+		"Expose bounded historical import jobs. Each call requires confirmation; HTTP also requires the general write opt-in.")
+	flags.BoolVar(bind(&mcpAllowCuratedWrites), prefix+"allow-curated-writes", false,
+		"Expose approved structured person profile writes")
+	flags.BoolVar(bind(&mcpAllowRelationshipWrites), prefix+"allow-relationship-writes", false,
+		"Expose approved person relationship and relationship type writes")
 	flags.BoolVar(bind(&mcpAllowSourceWrites), prefix+"allow-source-writes", false,
 		"Expose source synchronization and source policy writes. Each operation requires client confirmation; HTTP also requires the general write opt-in.")
 }
 
 func applyMCPWriteFlags(cmd *cobra.Command, prefix string, opts *mcpserver.ServeOptions) {
 	opts.AllowMailboxWrites, _ = cmd.Flags().GetBool(prefix + "allow-mailbox-writes")
+	opts.ConfirmSensitiveDrafts, _ = cmd.Flags().GetBool(prefix + "confirm-sensitive-drafts")
 	opts.AllowProfileWrites, _ = cmd.Flags().GetBool(prefix + "allow-profile-writes")
 	opts.AllowIdentityDecisions, _ = cmd.Flags().GetBool(prefix + "allow-identity-decisions")
 	opts.AllowIdentityScoring, _ = cmd.Flags().GetBool(prefix + "allow-identity-scoring")
 	opts.AllowPersonMerges, _ = cmd.Flags().GetBool(prefix + "allow-person-merges")
+	if opts.AllowPersonMerges {
+		opts.OperationWriteFamilies = append(opts.OperationWriteFamilies, mcpserver.OperationFamilyPersonMerges)
+	}
+	opts.AllowDeliveryPolicyWrites, _ = cmd.Flags().GetBool(prefix + "allow-delivery-policy-writes")
 	opts.AllowKataWrites, _ = cmd.Flags().GetBool(prefix + "allow-kata-writes")
 	opts.AllowCardDAVWrites, _ = cmd.Flags().GetBool(prefix + "allow-carddav-writes")
+	if opts.AllowCardDAVWrites {
+		opts.OperationWriteFamilies = append(opts.OperationWriteFamilies, mcpserver.OperationFamilyCardDAV)
+	}
 	opts.AllowCalendarWrites, _ = cmd.Flags().GetBool(prefix + "allow-calendar-writes")
 	if opts.AllowProfileWrites {
 		opts.OperationWriteFamilies = append(opts.OperationWriteFamilies, mcpserver.OperationFamilyRecords)
+	}
+	if enabled, _ := cmd.Flags().GetBool(prefix + "allow-sweep-writes"); enabled {
+		opts.OperationWriteFamilies = append(opts.OperationWriteFamilies, mcpserver.OperationFamilySweep)
+	}
+	if enabled, _ := cmd.Flags().GetBool(prefix + "allow-attribute-writes"); enabled {
+		opts.OperationWriteFamilies = append(opts.OperationWriteFamilies, mcpserver.OperationFamilyAttributes)
+	}
+	if enabled, _ := cmd.Flags().GetBool(prefix + "allow-brief-writes"); enabled {
+		opts.OperationWriteFamilies = append(opts.OperationWriteFamilies, mcpserver.OperationFamilyBriefs)
+	}
+	if enabled, _ := cmd.Flags().GetBool(prefix + "allow-person-fact-writes"); enabled {
+		opts.OperationWriteFamilies = append(opts.OperationWriteFamilies, mcpserver.OperationFamilyPersonFacts)
+	}
+	if enabled, _ := cmd.Flags().GetBool(prefix + "allow-loop-writes"); enabled {
+		opts.OperationWriteFamilies = append(opts.OperationWriteFamilies, mcpserver.OperationFamilyLoops)
+	}
+	if enabled, _ := cmd.Flags().GetBool(prefix + "allow-enrichment-settings-writes"); enabled {
+		opts.OperationWriteFamilies = append(opts.OperationWriteFamilies, mcpserver.OperationFamilyEnrichmentSettings)
+	}
+	if enabled, _ := cmd.Flags().GetBool(prefix + "allow-import-writes"); enabled {
+		opts.OperationWriteFamilies = append(opts.OperationWriteFamilies, mcpserver.OperationFamilyImports)
+	}
+	if enabled, _ := cmd.Flags().GetBool(prefix + "allow-curated-writes"); enabled {
+		opts.OperationWriteFamilies = append(opts.OperationWriteFamilies, mcpserver.OperationFamilyCurated)
+	}
+	if enabled, _ := cmd.Flags().GetBool(prefix + "allow-relationship-writes"); enabled {
+		opts.OperationWriteFamilies = append(opts.OperationWriteFamilies, mcpserver.OperationFamilyRelationshipRecords)
 	}
 	if enabled, _ := cmd.Flags().GetBool(prefix + "allow-source-writes"); enabled {
 		opts.OperationWriteFamilies = append(opts.OperationWriteFamilies, mcpserver.OperationFamilySources)

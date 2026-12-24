@@ -38,7 +38,7 @@ func TestLiveReplyDraftIDFollowsManagedGmailDrafts(t *testing.T) {
 	st := testutil.NewTestStore(t)
 	source, err := st.GetOrCreateSource("gmail", "alice@example.com")
 	require.NoError(err)
-	conversationID, err := st.EnsureConversation(source.ID, "thread-1", "Question")
+	conversationID, err := st.EnsureConversation(t.Context(), source.ID, "thread-1", "Question")
 	require.NoError(err)
 	parentID := replyDraftTestParent(t, st, source.ID, conversationID, "gmail-parent-1")
 	otherParentID := replyDraftTestParent(t, st, source.ID, conversationID, "gmail-parent-2")
@@ -131,7 +131,7 @@ func TestLiveReplyDraftIDDropsIMAPDraftsThatLeftTheMailbox(t *testing.T) {
 	st := testutil.NewTestStore(t)
 	source, err := st.GetOrCreateSource("imap", "imap://alice@example.com:143")
 	require.NoError(err)
-	conversationID, err := st.EnsureConversation(source.ID, "thread-1", "Question")
+	conversationID, err := st.EnsureConversation(t.Context(), source.ID, "thread-1", "Question")
 	require.NoError(err)
 	parentID := replyDraftTestParent(t, st, source.ID, conversationID, "INBOX|9")
 	receipt := store.IMAPDraftReceipt{SourceID: source.ID, Mailbox: "Drafts", UIDValidity: 7, UID: 42}

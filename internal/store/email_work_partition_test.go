@@ -12,7 +12,7 @@ import (
 )
 
 func workMember(id, source int64, rawHeaders string) store.EmailWorkMember {
-	return store.EmailWorkMember{MessageID: id, SourceID: source, Linkage: mime.ExtractEmailLinkage([]byte(rawHeaders + "\r\n\r\n[QA] body"))}
+	return store.EmailWorkMember{MessageID: id, SourceID: source, Linkage: mime.ExtractEmailWorkLinkage([]byte(rawHeaders + "\r\n\r\n[QA] body"))}
 }
 
 func TestEmailWorkPartitionPreservesCopiesAndExplicitForward(t *testing.T) {

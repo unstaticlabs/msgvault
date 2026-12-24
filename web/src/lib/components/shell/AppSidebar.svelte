@@ -1,8 +1,11 @@
 <script lang="ts">
-  import { Chip, KbdBadge, Tooltip } from '@kenn-io/kit-ui';
+  import type { Snippet } from 'svelte';
+  import { Chip, IconButton, KbdBadge, overlayScrollbars, Tooltip } from '@kenn-io/kit-ui';
   import CircleHelp from '@lucide/svelte/icons/circle-help';
+  import LogOut from '@lucide/svelte/icons/log-out';
   import PanelLeftClose from '@lucide/svelte/icons/panel-left-close';
   import PanelLeftOpen from '@lucide/svelte/icons/panel-left-open';
+  import X from '@lucide/svelte/icons/x';
 
   import type { SavedView } from '../../api/generated/models';
   import type { ExploreWorkspace } from '../../explore/models';
@@ -14,6 +17,8 @@
   import { DELETIONS_ITEM, NAVIGATION_ITEMS, SETTINGS_ITEM, type NavigationItem } from './navigation';
 
   interface Props {
+    /** Replaces the wordmark while the sidebar is expanded. */
+    corner?: Snippet;
     onPastRuns: () => void;
     active: ExploreWorkspace;
     collapsed: boolean;
@@ -28,6 +33,8 @@
     onNavigate: (id: ExploreWorkspace) => void;
     onToggleCollapsed: () => void;
     onOpenHelp: () => void;
+    onCloseNavigation?: () => void;
+    onLogout?: () => void;
     onOpenView?: (view: SavedView) => void;
     onRenameView?: (view: SavedView, name: string) => Promise<string | undefined>;
     onDescribeView?: (view: SavedView, description: string) => Promise<string | undefined>;
@@ -35,6 +42,7 @@
   }
 
   let {
+    corner = undefined,
     onPastRuns,
     active,
     collapsed,
@@ -49,6 +57,8 @@
     onNavigate,
     onToggleCollapsed,
     onOpenHelp,
+    onCloseNavigation = undefined,
+    onLogout = undefined,
     onOpenView = () => undefined,
     onRenameView = async () => undefined,
     onDescribeView = undefined,
@@ -75,8 +85,8 @@
   }
 </script>
 
-<aside class="sidebar" class:sidebar--rail={collapsed} aria-label="Sidebar">
-  <div class="sidebar__brand">msgvault</div>
+<aside class="sidebar" class:sidebar--rail={collapsed} aria-label="Sidebar" {@attach overlayScrollbars({ axis: 'y' })}>
+  <div class="sidebar__brand">{#if corner && !collapsed}<div class="sidebar__corner">{@render corner()}</div>{:else}msgvault{/if}{#if onCloseNavigation}<IconButton ariaLabel="Close navigation" onclick={onCloseNavigation}><X size={18} /></IconButton>{/if}</div>
   <nav aria-label="Primary">
     <ul>
       {#each items as item (item.id)}
@@ -132,6 +142,14 @@
         {#if !collapsed}<span class="sidebar__label">Help</span><KbdBadge keys={['?']} />{/if}
       </button>
     </Tooltip>
+    {#if onLogout}
+      <Tooltip text="Log out" side={collapsed ? 'right' : 'bottom'}>
+        <button type="button" class="sidebar__item sidebar__item--footer" aria-label="Log out" onclick={onLogout}>
+          <LogOut size={18} aria-hidden="true" />
+          {#if !collapsed}<span class="sidebar__label">Log out</span>{/if}
+        </button>
+      </Tooltip>
+    {/if}
     <SyncStatusMenu {onPastRuns} store={jobs} {collapsed} onOpen={onOpenJob} />
     {#if showCollapseToggle}
       <Tooltip text={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} side={collapsed ? 'right' : 'bottom'}>
@@ -161,7 +179,7 @@
     gap: var(--space-3);
     padding: var(--space-3) var(--space-3);
     overflow-y: auto;
-    background: var(--bg-surface);
+    background: var(--bg-sidebar, var(--bg-surface));
     border-right: 1px solid var(--border-default);
   }
 
@@ -186,10 +204,30 @@
   }
 
   .sidebar__brand {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
     padding: var(--space-2) var(--pane-pad-x);
     color: var(--text-primary);
     font-size: var(--font-size-md);
     font-weight: 650;
+  }
+
+  /* The corner keeps a control's height when it is empty, and a picker in it
+     fills the row and ellipsizes long names. */
+  .sidebar__corner {
+    flex: 1;
+    min-width: 0;
+    min-height: var(--control-h);
+    font-size: var(--font-size-sm);
+    font-weight: normal;
+  }
+  .sidebar__corner :global(.account-filter label),
+  .sidebar__corner :global(.account-filter .kit-select-dropdown) {
+    flex: 1;
+    min-width: 0;
+    max-width: none;
   }
 
   .sidebar--rail .sidebar__brand {
@@ -234,7 +272,7 @@
   .sidebar__item {
     display: flex;
     width: 100%;
-    min-height: var(--control-h-lg);
+    min-height: var(--nav-item-height);
     align-items: center;
     gap: var(--control-gap);
     padding: 0 var(--pane-pad-x);
@@ -248,15 +286,36 @@
   }
 
   .sidebar__item--footer {
-    min-height: var(--control-h);
     font-size: var(--font-size-sm);
   }
 
   .sidebar--rail .sidebar__item {
-    width: var(--control-h-lg);
-    min-height: var(--control-h-lg);
+    width: var(--nav-item-height);
+    min-height: var(--nav-item-height);
     justify-content: center;
     padding: 0;
+  }
+
+  @media (hover: none), (pointer: coarse) {
+    .sidebar nav > ul > li,
+    .sidebar .sidebar__views > li {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: minmax(44px, auto);
+    }
+
+    .sidebar--rail .sidebar__item {
+      width: 44px;
+      min-height: 44px;
+    }
+
+    .sidebar__footer .sidebar__item {
+      min-height: 44px;
+    }
+
+    .sidebar--rail {
+      padding-inline: 0;
+    }
   }
 
   .sidebar__label {
@@ -272,7 +331,7 @@
   }
 
   .sidebar__item[aria-current='page'] {
-    background: var(--nav-active-bg);
+    background: var(--selected-list-bg);
     color: var(--text-primary);
     font-weight: 600;
   }

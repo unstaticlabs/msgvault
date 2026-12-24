@@ -1,14 +1,54 @@
 package taskclient
 
 import (
+	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestPrivateNetworkKataConnection(t *testing.T) {
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assertions.Equal("kata:7777", r.Host)
+		assertions.Equal("Bearer synthetic-key", r.Header.Get("Authorization"))
+		assertions.Nil(r.URL.User)
+		switch r.URL.Path {
+		case "/api/v1/health":
+			writeTestJSON(t, w, map[string]any{"api_schema_version": "0.21.0"})
+		case "/api/v1/projects":
+			writeTestJSON(t, w, map[string]any{"projects": []any{map[string]any{"id": 1, "uid": "project-uid", "name": "msgvault", "active": true}}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", server.Listener.Addr().String())
+	}}
+	t.Cleanup(transport.CloseIdleConnections)
+	cfg := IntegrationConfig{Enabled: true, Endpoint: "http://kata:7777", APIKey: "synthetic-key", DefaultProject: "msgvault", HTTPClient: &http.Client{Transport: transport}}
+	_, err := ConnectKata(t.Context(), cfg)
+	requirements.ErrorIs(err, ErrInsecureEndpoint)
+	cfg.TrustPrivateNetwork = true
+	client, err := ConnectKata(t.Context(), cfg)
+	requirements.NoError(err)
+	assertions.Equal(EndpointPrivateHTTP, client.transport.EndpointKind())
+	assertions.Equal(StateReady, EvaluateKata(t.Context(), cfg).State)
+	// The shared configuration type must not opt generic tasks into this policy.
+	_, _, err = Connect(t.Context(), cfg)
+	requirements.ErrorIs(err, ErrInsecureEndpoint)
+	cfg.APIKey = ""
+	_, err = ConnectKata(t.Context(), cfg)
+	requirements.ErrorIs(err, ErrAuthenticationRequired)
+}
 
 // These responses exercise compatibility and error classification at the native
 // HTTP boundary. The personagenda package runs issue operations against real Kata.
@@ -72,6 +112,24 @@ func TestConnectKataChecksNativeSchemaAndProject(t *testing.T) {
 	}
 }
 
+func TestKataResolveProjectLargeList(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodGet, r.Method)
+		assert.Equal(t, "/api/v1/projects", r.URL.Path)
+		writeTestJSON(t, w, map[string]any{"projects": []any{
+			map[string]any{"id": 1, "name": "other", "active": true},
+			map[string]any{"id": 2, "name": "target", "active": true},
+		}})
+	}))
+	t.Cleanup(server.Close)
+	client := &KataClient{transport: newLoopbackClient(t, server.URL, "test-key", func(options *ClientOptions) {
+		options.MaxResponseBytes = 64
+	})}
+	id, err := client.resolveProject(t.Context(), "target")
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, id)
+}
+
 func TestKataRejectsIssueIdentifiersWithPathDelimiters(t *testing.T) {
 	require := require.New(t)
 	var requestCount atomic.Int64
@@ -92,9 +150,13 @@ func TestKataRejectsIssueIdentifiersWithPathDelimiters(t *testing.T) {
 	assert.Zero(t, requestCount.Load())
 }
 
-func TestKataRequiresExplicitEndpoint(t *testing.T) {
-	t.Parallel()
-	_, err := ConnectKata(t.Context(), IntegrationConfig{Enabled: true, DefaultProject: "msgvault", DescriptorPath: "unused.json"})
-	require.ErrorIs(t, err, ErrInsecureEndpoint)
+func TestKataWithoutLocalDaemon(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Setenv("KATA_HOME", t.TempDir())
+		t.Setenv("KATA_DSN", "")
+		t.Setenv("KATA_DB", "")
+		_, err := ConnectKata(t.Context(), IntegrationConfig{Enabled: true, DefaultProject: "msgvault", DescriptorPath: "unused.json"})
+		require.ErrorIs(t, err, ErrUnreachable)
+	}
 	assert.Equal(t, StateDisabled, EvaluateKata(t.Context(), IntegrationConfig{}).State)
 }

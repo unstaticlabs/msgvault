@@ -816,13 +816,18 @@ describe('CardDAVController', () => {
   });
 });
 
-it('uses an explicit selected connection for manual sync while keeping books and history global', async () => {
+it('scopes manual sync to the selected connection and resets binding conflicts', async () => {
   const requests: Request[] = [];
+  const nextSync = deferredResponse();
+  let posts = 0;
   const client = createAPIClient(async (input) => {
     const request = requestOf(input);
     requests.push(request);
     const url = new URL(request.url);
-    if (request.method === 'POST') return Response.json({ books: 0, created: 0, updated: 0, removed: 0 });
+    if (request.method === 'POST') {
+      if (++posts === 1) return Response.json({ books: 0, created: 0, updated: 0, removed: 0, binding_conflicts: 1 });
+      return nextSync.promise;
+    }
     if (url.pathname.endsWith('/status')) return Response.json(idleStatus);
     if (url.pathname.endsWith('/books')) return Response.json({ books: [] });
     return Response.json({ runs: [] });
@@ -839,6 +844,11 @@ it('uses an explicit selected connection for manual sync while keeping books and
   expect(
     requests.filter((r) => r.method === 'GET').every((r) => !new URL(r.url).searchParams.has('connection'))
   ).toBe(true);
+  expect(controller.bindingConflicts).toBe(1);
+  const pending = controller.sync('work');
+  expect(controller.bindingConflicts).toBeUndefined();
+  nextSync.resolve(Response.json({ books: 0, created: 0, updated: 0, removed: 0 }));
+  await pending;
   controller.destroy();
 });
 
@@ -907,5 +917,63 @@ it.each(['partial', 'failed'] as const)('names a connection whose sync is %s', a
   expect(controller.syncError).not.toContain('private upstream');
   expect(controller.syncStatus).toBeNull();
   expect(bookReads).toBe(status === 'partial' ? 2 : 1);
+  controller.destroy();
+});
+
+it('reports carddav_paused_for_upgrade without reconciling on book role update and manual sync', async () => {
+  let bookReads = 0;
+  let statusReads = 0;
+  const client = createAPIClient(async (input) => {
+    const request = requestOf(input);
+    const path = new URL(request.url).pathname;
+    if (request.method === 'PATCH' || request.method === 'POST') {
+      return Response.json(
+        { error: 'carddav_paused_for_upgrade', message: 'CardDAV changes are paused until the archive upgrade finishes.' },
+        { status: 503 }
+      );
+    }
+    if (path.endsWith('/status')) {
+      statusReads += 1;
+      return Response.json(idleStatus);
+    }
+    if (path.endsWith('/books')) {
+      bookReads += 1;
+      return Response.json({
+        books: [
+          {
+            id: 2,
+            connection: 'work',
+            name: 'Personal',
+            url: 'https://contacts.example.com/personal/',
+            is_write_target: false,
+            is_subscribed: true,
+            is_lookup_source: true
+          }
+        ]
+      });
+    }
+    return Response.json({ runs: [] });
+  });
+  const controller = new CardDAVController(client);
+  await controller.load();
+  expect(bookReads).toBe(1);
+  expect(statusReads).toBe(1);
+
+  await controller.setBookRoles(2, { write_target: true, subscribed: true, lookup_source: true });
+  expect(bookReads).toBe(1);
+  expect(controller.bookStatus).toBeNull();
+  expect(controller.booksUnknown).toBe(false);
+  expect(controller.bookError).toBe(
+    'CardDAV changes are paused until the archive upgrade finishes. Try again after it finishes; if this continues, check the daemon log.'
+  );
+
+  await controller.sync();
+  expect(statusReads).toBe(1);
+  expect(bookReads).toBe(1);
+  expect(controller.syncStatus).toBeNull();
+  expect(controller.syncUnknown).toBe(false);
+  expect(controller.syncError).toBe(
+    'CardDAV changes are paused until the archive upgrade finishes. Try again after it finishes; if this continues, check the daemon log.'
+  );
   controller.destroy();
 });

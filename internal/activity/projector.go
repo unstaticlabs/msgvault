@@ -340,6 +340,12 @@ func (p *Projector) ProjectMessages(
 
 func (p *Projector) RecomputeStale(ctx context.Context) (RunResult, error) {
 	var result RunResult
+	// A single person's history can span many message batches. Scheduled
+	// runs commit each person before checking for a yield or deadline.
+	limit := p.batchSize
+	if p.maxBatches > 0 {
+		limit = 1
+	}
 	for {
 		current, err := p.store.ContactRevisionsContext(ctx)
 		if err != nil {
@@ -352,7 +358,7 @@ func (p *Projector) RecomputeStale(ctx context.Context) (RunResult, error) {
 		if !ok || current != reconciled {
 			return result, errProjectionEpochChanged
 		}
-		personIDs, err := p.store.StaleContactStatePersonsContext(ctx, p.batchSize)
+		personIDs, err := p.store.StaleContactStatePersonsContext(ctx, limit)
 		if err != nil {
 			return result, err
 		}
@@ -520,7 +526,7 @@ func (p *Projector) reconcileRevisions(
 	directTransition store.ActivityDirectLimitTransition,
 	result *RunResult,
 ) error {
-	for range projectorPassRetries {
+	for attempt := 0; attempt < projectorPassRetries; attempt++ {
 		current, err := p.store.ContactRevisionsContext(ctx)
 		if err != nil {
 			return err
@@ -554,11 +560,13 @@ func (p *Projector) reconcileRevisions(
 			}
 			return err
 		}
-		token := fmt.Sprintf("%d/%d", target.IdentityRevision, target.AccountIdentityRevision)
-		afterID, err := p.store.ActivityProjectionCursorContext(ctx, "revisions", token)
+		// Keep committed progress across identity changes. Row revision stamps,
+		// the final scan from zero, and the revision CAS establish freshness.
+		afterID, err := p.store.ActivityProjectionCursorContext(ctx, "revisions", "")
 		if err != nil {
 			return err
 		}
+		resumed := afterID > 0
 		restart := false
 		for {
 			candidates, loadErr := p.store.ScanForActivityProjectionContext(
@@ -579,7 +587,7 @@ func (p *Projector) reconcileRevisions(
 				return err
 			}
 			afterID = candidates[len(candidates)-1].MessageID
-			if err := p.store.SetActivityProjectionCursorContext(ctx, "revisions", token, afterID); err != nil {
+			if err := p.store.SetActivityProjectionCursorContext(ctx, "revisions", "", afterID); err != nil {
 				return err
 			}
 		}
@@ -600,8 +608,13 @@ func (p *Projector) reconcileRevisions(
 			return err
 		}
 		if len(remaining) != 0 {
-			if err := p.store.SetActivityProjectionCursorContext(ctx, "revisions", token, 0); err != nil {
+			if err := p.store.SetActivityProjectionCursorContext(ctx, "revisions", "", 0); err != nil {
 				return err
+			}
+			// A resumed walk gets one wrap without spending an epoch retry.
+			// A walk starting at zero still consumes a retry if it stays stale.
+			if resumed {
+				attempt--
 			}
 			continue
 		}

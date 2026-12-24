@@ -172,7 +172,7 @@ func TestWindowsExistingCredentialLockIsHardenedUnderLock(t *testing.T) {
 func TestWindowsExistingCredentialLockRecoversAfterInheritedAccessIsRemoved(t *testing.T) {
 	assertions, requirements := assert.New(t), require.New(t)
 	dir := t.TempDir()
-	entry := providerCredentialTestAccess(currentWindowsProviderCredentialSID(t), windows.GENERIC_ALL, windows.TRUSTEE_IS_USER)
+	entry := providerCredentialTestAccess(t, currentWindowsProviderCredentialSID(t), windows.GENERIC_ALL, windows.TRUSTEE_IS_USER)
 	entry.Inheritance = windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT
 	parent := setProviderCredentialTestACL(t, dir, []windows.EXPLICIT_ACCESS{entry}, true)
 	path := filepath.Join(dir, ".provider-credentials.lock")
@@ -193,7 +193,7 @@ func TestWindowsExistingCredentialLockRecoversAfterInheritedAccessIsRemoved(t *t
 
 	// Reproduce the already-damaged state left by the former ordering:
 	// the parent publishes a non-inheriting ACL before the legacy lock opens.
-	oldEntry := providerCredentialTestAccess(currentWindowsProviderCredentialSID(t), windows.GENERIC_ALL, windows.TRUSTEE_IS_USER)
+	oldEntry := providerCredentialTestAccess(t, currentWindowsProviderCredentialSID(t), windows.GENERIC_ALL, windows.TRUSTEE_IS_USER)
 	oldACL, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{oldEntry}, nil)
 	requirements.NoError(err)
 	requirements.NoError(windows.SetSecurityInfo(parent, windows.SE_FILE_OBJECT,
@@ -226,7 +226,7 @@ func TestWindowsExistingCredentialLockRecoversAfterInheritedAccessIsRemoved(t *t
 func TestWindowsSecureDirectoryUpgradesProtectedNonInheritingACL(t *testing.T) {
 	assertions, requirements := assert.New(t), require.New(t)
 	dir := t.TempDir()
-	legacy := providerCredentialTestAccess(currentWindowsProviderCredentialSID(t), windows.GENERIC_ALL, windows.TRUSTEE_IS_USER)
+	legacy := providerCredentialTestAccess(t, currentWindowsProviderCredentialSID(t), windows.GENERIC_ALL, windows.TRUSTEE_IS_USER)
 	handle := setProviderCredentialTestACL(t, dir, []windows.EXPLICIT_ACCESS{legacy}, true)
 	// The old ACL passes the owner-only verifier, but it must still upgrade:
 	// publishing it would remove inherited access from sibling store locks.

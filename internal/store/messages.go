@@ -17,12 +17,14 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.kenn.io/msgvault/internal/attachmentpolicy"
+	"go.kenn.io/msgvault/internal/conversationpolicy"
 	"go.kenn.io/msgvault/internal/emailattribution"
 	"go.kenn.io/msgvault/internal/mime"
-	"go.kenn.io/msgvault/internal/peoplesweep"
+	"go.kenn.io/msgvault/internal/textutil"
 )
 
 const messageRawFormatMIME = "mime"
@@ -56,6 +58,8 @@ type contextQuerier interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
 
+const recipientTypeFrom = "from"
+
 // RecipientSet groups participant IDs, display names, and envelope
 // addresses for one recipient type (from, to, cc, bcc). EmailAddresses
 // carries the address as it appeared in the message envelope; unlike the
@@ -66,12 +70,15 @@ type RecipientSet struct {
 	ParticipantIDs []int64
 	DisplayNames   []string
 	EmailAddresses []string
+	IsRelayed      bool
 }
 
 // ParticipantPersistData describes one email participant to resolve inside a
 // message persistence transaction.
 type ParticipantPersistData struct {
-	EmailAddress string
+	IdentifierType  string
+	IdentifierValue string
+	EmailAddress    string
 	// PhoneNumber is an E.164 phone that identifies the participant when
 	// EmailAddress is empty. It is backed by a participant_identifiers row of
 	// type PhoneIdentifierType so owner attribution can match it.
@@ -96,11 +103,18 @@ type MessageDeliveryEvidence struct {
 // persist a message and its related rows in a single transaction.
 type MessagePersistData struct {
 	// Edited records a source edit atomically with the message.
-	Edited                    bool
+	Edited bool
+	// Reactions replaces the provider reaction snapshot when non-nil.
+	Reactions *[]ReactionRef
+	// ReactionsAdded reports new reaction identities after a successful persist.
+	ReactionsAdded int64
+	// Attachments adds or updates source parts without replacing archived rows.
+	Attachments               []AttachmentWrite
 	Message                   *Message
 	Conversation              *ConversationPersistData
 	Delivery                  *MessageDeliveryEvidence
 	Metadata                  *sql.NullString
+	References                *[]MessageImportReference
 	BodyText                  sql.NullString
 	BodyHTML                  sql.NullString
 	RawMIME                   []byte
@@ -111,7 +125,15 @@ type MessagePersistData struct {
 	PreserveLabels            bool
 	MIMEAttachmentReplacement *[]AttachmentWrite
 	FTS                       *FTSDoc
-	SyncRunItem               *SyncRunItem
+	// IndexStoredFTS indexes the persisted message body and stored recipients
+	// inside the same transaction using upsertFTSOrUnsearchable when FTS is nil.
+	IndexStoredFTS bool
+	// OnFTSError handles a non-overflow FTS write error on backends where a
+	// failed derived-index write does not abort the enclosing transaction
+	// (SQLite). Returning nil keeps the message write; returning an error
+	// aborts the transaction.
+	OnFTSError  func(error) error
+	SyncRunItem *SyncRunItem
 }
 
 // MessageIdentityGuard binds repair persistence to the exact archive row that
@@ -271,6 +293,7 @@ func (s *Store) gmailAuditPageIDsTx(
 		FROM messages m
 		JOIN sources src ON src.id = m.source_id AND src.source_type = 'gmail'
 		WHERE m.id > ? AND (? = 0 OR m.source_id = ?)
+		AND COALESCE(m.message_type, '') <> 'calendar_event'
 		ORDER BY m.id
 		LIMIT ?
 	`, afterID, sourceID, sourceID, limit)
@@ -448,11 +471,13 @@ type Message struct {
 }
 
 // MessageMetadataRecord is the archive identity and optional provider metadata
-// for one message returned by MessageMetadataBatch.
+// for one message returned by MessageMetadataBatch or SourceMessageMetadata.
 type MessageMetadataRecord struct {
-	ID                   int64
-	Metadata             sql.NullString
+	ID       int64
+	Metadata sql.NullString
+	// SourceMessageMetadata also returns the conversation and edit state.
 	SourceConversationID sql.NullString
+	Edited               bool
 }
 
 // MessageWithRawMetadata identifies an archived message and the RFC822
@@ -470,9 +495,9 @@ type MessageRelationTarget struct {
 }
 
 // GetMessageRelationTarget reads relation authorization fields by primary key.
-func (s *Store) GetMessageRelationTarget(messageID int64) (MessageRelationTarget, error) {
+func (s *Store) GetMessageRelationTarget(ctx context.Context, messageID int64) (MessageRelationTarget, error) {
 	var target MessageRelationTarget
-	err := s.db.QueryRow(`
+	err := s.db.QueryRowContext(ctx, `
 		SELECT conversation_id, sender_id
 		FROM messages
 		WHERE id = ?
@@ -491,6 +516,35 @@ type UnresolvedMessageReply struct {
 	MessageID       int64
 	SourceMessageID string
 	Metadata        string
+}
+
+// MboxKeyByHash finds the earliest key for a message's raw MIME hash.
+func (s *Store) MboxKeyByHash(ctx context.Context, sourceID int64, hash string) (string, error) {
+	if len(hash) != 64 || strings.Trim(hash, "0123456789abcdef") != "" {
+		return "", fmt.Errorf("invalid mbox hash: %q", hash)
+	}
+	lower := mboxKeyPrefix(hash)
+	last := hash[len(hash)-1] + 1
+	upper := lower[:len(lower)-1] + string(last)
+	// Hex bounds require byte ordering, regardless of the database collation.
+	column := `source_message_id` + s.bytewiseTextCollation()
+	var key string
+	err := s.db.QueryRowContext(ctx, s.Rebind(`SELECT source_message_id FROM messages
+		WHERE source_id = ? AND source_message_id LIKE 'mbox-%' AND `+column+` >= ? AND `+column+` < ? ORDER BY id LIMIT 1`), sourceID, lower, upper).Scan(&key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("find mbox key: %w", err)
+	}
+	return key, nil
+}
+
+func mboxKeyPrefix(hash string) string { return "mbox-" + hash }
+
+// MboxMessageKey returns the source key for a message in an MBOX file.
+func MboxMessageKey(hash string, seq int64) string {
+	return fmt.Sprintf("%s-%d", mboxKeyPrefix(hash), seq)
 }
 
 // MessageExistsBatch checks which message IDs already exist in the database.
@@ -530,15 +584,42 @@ type StoredMessage struct {
 	ConversationID int64
 	SenderID       sql.NullInt64
 	SourceIsFromMe sql.NullBool
+	IsSent         sql.NullBool
 	Subject        sql.NullString
 	MessageType    string
 	SentAt         sql.NullTime
 	InternalDate   sql.NullTime
 	Snippet        sql.NullString
 	SizeEstimate   int64
+	HasAttachments bool
+	// ReplyToMessageID is the linked parent, NULL when none is linked.
+	ReplyToMessageID sql.NullInt64
+	// DeletedFromSourceAt is set when the message was tombstoned at the source.
+	DeletedFromSourceAt sql.NullTime
 	// Raw is nil when the message has no readable raw payload in the requested
 	// format.
 	Raw []byte
+}
+
+// Matches reports whether the stored columns and raw payload equal the derived message.
+func (stored StoredMessage) Matches(message *Message, raw []byte) bool {
+	return stored.ConversationID == message.ConversationID &&
+		stored.SenderID == message.SenderID &&
+		stored.SourceIsFromMe.Valid && stored.SourceIsFromMe.Bool == message.IsFromMe &&
+		stored.MessageType == message.MessageType &&
+		sameStoredInstant(stored.SentAt, message.SentAt) &&
+		sameStoredInstant(stored.InternalDate, message.InternalDate) &&
+		stored.Snippet == message.Snippet &&
+		stored.SizeEstimate == message.SizeEstimate &&
+		bytes.Equal(stored.Raw, raw)
+}
+
+// sameStoredInstant ignores differences below the microsecond PostgreSQL keeps.
+func sameStoredInstant(stored, derived sql.NullTime) bool {
+	if stored.Valid != derived.Valid {
+		return false
+	}
+	return !stored.Valid || stored.Time.Sub(derived.Time).Abs() < time.Microsecond
 }
 
 // StoredMessagesContext returns the stored output of the given source
@@ -550,9 +631,10 @@ func (s *Store) StoredMessagesContext(
 	result := make(map[string]StoredMessage, len(sourceMessageIDs))
 	err := queryInChunksContext(ctx, s.db, sourceMessageIDs, []any{rawFormat, sourceID}, `
 		SELECT m.source_message_id, m.id, m.conversation_id, m.sender_id,
-		       m.source_is_from_me, m.subject, COALESCE(m.message_type, ''), m.sent_at,
+		       m.source_is_from_me, m.is_sent, m.subject, COALESCE(m.message_type, ''), m.sent_at,
 		       m.internal_date, m.snippet, COALESCE(m.size_estimate, 0),
-		       r.raw_data, r.compression
+		       COALESCE(m.has_attachments, FALSE), m.reply_to_message_id,
+		       m.deleted_from_source_at, r.raw_data, r.compression
 		FROM messages m
 		LEFT JOIN message_raw r ON r.message_id = m.id AND r.raw_format = ?
 		WHERE m.source_id = ? AND m.source_message_id IN (%s)`,
@@ -563,9 +645,10 @@ func (s *Store) StoredMessagesContext(
 			var compression sql.NullString
 			if err := rows.Scan(
 				&sourceMessageID, &stored.ID, &stored.ConversationID, &stored.SenderID,
-				&stored.SourceIsFromMe, &stored.Subject, &stored.MessageType, &stored.SentAt,
+				&stored.SourceIsFromMe, &stored.IsSent, &stored.Subject, &stored.MessageType, &stored.SentAt,
 				&stored.InternalDate, &stored.Snippet, &stored.SizeEstimate,
-				&raw, &compression,
+				&stored.HasAttachments, &stored.ReplyToMessageID,
+				&stored.DeletedFromSourceAt, &raw, &compression,
 			); err != nil {
 				return err
 			}
@@ -589,6 +672,65 @@ func (s *Store) StoredMessagesContext(
 	return result, nil
 }
 
+// ArchivedMessageRaw identifies one archived message and its decoded raw payload.
+type ArchivedMessageRaw struct {
+	MessageID       int64
+	SourceMessageID string
+	Raw             []byte
+}
+
+// ListArchivedMessagesRawPageContext returns up to limit archived messages for
+// sourceID with m.id > afterMessageID that carry rawFormat data, ordered by
+// m.id ASC, excluding archive-only copies moved from merged sources.
+func (s *Store) ListArchivedMessagesRawPageContext(
+	ctx context.Context, sourceID int64, rawFormat string, afterMessageID int64, limit int,
+) ([]ArchivedMessageRaw, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT m.id, m.source_message_id, r.raw_data, r.compression
+		FROM messages m
+		JOIN message_raw r ON r.message_id = m.id AND r.raw_format = ?
+		WHERE m.source_id = ?
+		  AND m.id > ?
+		  AND NOT EXISTS (SELECT 1 FROM source_merge_archive_only_messages am WHERE am.message_id = m.id)
+		ORDER BY m.id ASC
+		LIMIT ?`,
+		rawFormat, sourceID, afterMessageID, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list archived messages raw page: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	result := make([]ArchivedMessageRaw, 0, limit)
+	for rows.Next() {
+		var item ArchivedMessageRaw
+		var raw []byte
+		var compression sql.NullString
+		if err := rows.Scan(&item.MessageID, &item.SourceMessageID, &raw, &compression); err != nil {
+			return nil, fmt.Errorf("scan archived message raw: %w", err)
+		}
+		if raw != nil {
+			decoded, err := decodeMessageRaw(raw, compression)
+			switch {
+			case errors.Is(err, ErrInvalidMessageRaw):
+				// Leave Raw nil so callers skip unreadable payloads.
+			case err != nil:
+				return nil, fmt.Errorf("decode raw for message %d: %w", item.MessageID, err)
+			default:
+				item.Raw = decoded
+			}
+		}
+		result = append(result, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate archived messages raw page: %w", err)
+	}
+	return result, nil
+}
+
 // MessageContentMatchesContext reports whether one message's stored body and
 // search document are what PersistMessage would write for bodyText, a NULL
 // HTML body and doc. The search check is skipped when FTS is unavailable,
@@ -596,29 +738,60 @@ func (s *Store) StoredMessagesContext(
 func (s *Store) MessageContentMatchesContext(
 	ctx context.Context, messageID int64, bodyText sql.NullString, doc FTSDoc,
 ) (bool, error) {
+	return s.messageContentMatches(ctx, messageID, bodyText, doc, false)
+}
+
+// TolerantMessageContentMatchesContext accepts omitted empty bodies and rebuilt search documents.
+func (s *Store) TolerantMessageContentMatchesContext(
+	ctx context.Context, messageID int64, bodyText sql.NullString, doc FTSDoc,
+) (bool, error) {
+	return s.messageContentMatches(ctx, messageID, bodyText, doc, true)
+}
+
+func (s *Store) messageContentMatches(
+	ctx context.Context, messageID int64, bodyText sql.NullString, doc FTSDoc, tolerant bool,
+) (bool, error) {
 	var storedText, storedHTML sql.NullString
 	err := s.db.QueryRowContext(ctx,
 		`SELECT body_text, body_html FROM message_bodies WHERE message_id = ?`,
 		messageID,
 	).Scan(&storedText, &storedHTML)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
+		if !tolerant || bodyText.String != "" {
+			return false, nil
+		}
+		storedText = bodyText
+	} else if err != nil {
 		return false, fmt.Errorf("read message body: %w", err)
 	}
 	if storedText != bodyText || storedHTML.Valid {
 		return false, nil
 	}
-	if !s.fts5Available {
+	if !s.FTS5Available() {
 		return true, nil
 	}
+	q := boundQuerier{ctx: ctx, q: s.db}
 	doc.MessageID = messageID
-	matches, err := s.dialect.FTSMatches(boundQuerier{ctx: ctx, q: s.db}, doc)
+	matches, err := s.dialect.FTSMatches(q, doc)
+	if s.dialect.IsFTSValueTooLargeError(err) {
+		return ftsMessageUnsearchable(q, messageID)
+	}
 	if err != nil {
 		return false, fmt.Errorf("compare search document: %w", err)
 	}
-	return matches, nil
+	if matches || !tolerant {
+		return matches, nil
+	}
+	derived, err := s.loadDerivedEmailText(q, messageID)
+	if err != nil {
+		return false, err
+	}
+	derived.fts.Body = bodyText.String
+	matches, err = s.dialect.FTSMatches(q, derived.fts)
+	if s.dialect.IsFTSValueTooLargeError(err) {
+		return ftsMessageUnsearchable(q, messageID)
+	}
+	return matches, err
 }
 
 // MessageSourceIDsInSnowflakeInterval returns canonical decimal source IDs in
@@ -639,27 +812,14 @@ func (s *Store) MessageSourceIDsInSnowflakeInterval(
 	if compareCanonicalDecimals(canonicalLower, canonicalUpper) > 0 {
 		return nil, errors.New("invalid snowflake interval: lower exceeds upper")
 	}
+	if canonicalLower == canonicalUpper {
+		return nil, nil
+	}
 
-	lowerLength := len(canonicalLower)
-	upperLength := len(canonicalUpper)
-	rows, err := s.db.Query(`
-		SELECT source_message_id
-		FROM messages
-		WHERE source_id = ?
-		  AND conversation_id = ?
-		  AND (
-		    LENGTH(source_message_id) > ?
-		    OR (LENGTH(source_message_id) = ? AND source_message_id > ?)
-		  )
-		  AND (
-		    LENGTH(source_message_id) < ?
-		    OR (LENGTH(source_message_id) = ? AND source_message_id <= ?)
-		  )
-		ORDER BY LENGTH(source_message_id), source_message_id
-	`, sourceID, conversationID,
-		lowerLength, lowerLength, canonicalLower,
-		upperLength, upperLength, canonicalUpper,
+	query, args := buildSnowflakeIntervalQuery(
+		sourceID, conversationID, canonicalLower, canonicalUpper, true, false, 0,
 	)
+	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -729,38 +889,28 @@ func (s *Store) MessageSourceIDsInSnowflakeIntervalPageContext(ctx context.Conte
 		return nil, errors.New("invalid snowflake page limit")
 	}
 
-	query := `
-		SELECT source_message_id
-		FROM messages
-		WHERE source_id = ?
-		  AND conversation_id = ?
-		  AND (
-		    LENGTH(source_message_id) > ?
-		    OR (LENGTH(source_message_id) = ? AND source_message_id > ?)
-		  )
-		  AND (
-		    LENGTH(source_message_id) < ?
-		    OR (LENGTH(source_message_id) = ? AND source_message_id <= ?)
-		  )`
-	args := []any{
-		sourceID, conversationID,
-		len(canonicalLower), len(canonicalLower), canonicalLower,
-		len(canonicalUpper), len(canonicalUpper), canonicalUpper,
-	}
+	upperBound := canonicalUpper
+	upperInclusive := true
 	if before != "" {
 		canonicalBefore, beforeErr := canonicalDecimal(before)
 		if beforeErr != nil {
 			return nil, fmt.Errorf("invalid before snowflake: %w", beforeErr)
 		}
-		query += ` AND (
-			LENGTH(source_message_id) < ?
-			OR (LENGTH(source_message_id) = ? AND source_message_id < ?)
-		)`
-		args = append(args, len(canonicalBefore), len(canonicalBefore), canonicalBefore)
+		if compareCanonicalDecimals(canonicalBefore, canonicalLower) <= 0 {
+			return []string{}, nil
+		}
+		if compareCanonicalDecimals(canonicalBefore, canonicalUpper) <= 0 {
+			upperBound = canonicalBefore
+			upperInclusive = false
+		}
 	}
-	query += ` ORDER BY LENGTH(source_message_id) DESC, source_message_id DESC LIMIT ?`
-	args = append(args, limit)
+	if canonicalLower == upperBound {
+		return []string{}, nil
+	}
 
+	query, args := buildSnowflakeIntervalQuery(
+		sourceID, conversationID, canonicalLower, upperBound, upperInclusive, true, limit,
+	)
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -779,6 +929,71 @@ func (s *Store) MessageSourceIDsInSnowflakeIntervalPageContext(ctx context.Conte
 		}
 	}
 	return result, rows.Err()
+}
+
+// buildSnowflakeIntervalQuery emits an index-friendly range query backed by
+// idx_messages_source_conversation_snowflake. Fixed-length intervals use an
+// equality predicate on LENGTH so both SQLite and PostgreSQL seek directly on
+// all four index columns; cross-length intervals combine length bounds with
+// row-value comparisons so PostgreSQL pushes the full tuple bound into the
+// B-tree Index Cond and SQLite uses a covering range scan without sorting.
+func buildSnowflakeIntervalQuery(
+	sourceID, conversationID int64,
+	canonicalLower, canonicalUpper string,
+	upperInclusive, descending bool,
+	limit int,
+) (string, []any) {
+	upperOp := "<"
+	if upperInclusive {
+		upperOp = "<="
+	}
+	lowerLen := len(canonicalLower)
+	upperLen := len(canonicalUpper)
+
+	var query string
+	var args []any
+	if lowerLen == upperLen {
+		orderBy := "ORDER BY source_message_id"
+		if descending {
+			orderBy = "ORDER BY source_message_id DESC"
+		}
+		query = `
+		SELECT source_message_id
+		FROM messages
+		WHERE source_id = ?
+		  AND conversation_id = ?
+		  AND LENGTH(source_message_id) = ?
+		  AND source_message_id > ?
+		  AND source_message_id ` + upperOp + ` ?
+		` + orderBy
+		args = []any{sourceID, conversationID, lowerLen, canonicalLower, canonicalUpper}
+	} else {
+		orderBy := "ORDER BY LENGTH(source_message_id), source_message_id"
+		if descending {
+			orderBy = "ORDER BY LENGTH(source_message_id) DESC, source_message_id DESC"
+		}
+		query = `
+		SELECT source_message_id
+		FROM messages
+		WHERE source_id = ?
+		  AND conversation_id = ?
+		  AND LENGTH(source_message_id) >= ?
+		  AND LENGTH(source_message_id) <= ?
+		  AND (LENGTH(source_message_id), source_message_id) > (?, ?)
+		  AND (LENGTH(source_message_id), source_message_id) ` + upperOp + ` (?, ?)
+		` + orderBy
+		args = []any{
+			sourceID, conversationID,
+			lowerLen, upperLen,
+			lowerLen, canonicalLower,
+			upperLen, canonicalUpper,
+		}
+	}
+	if limit > 0 {
+		query += " LIMIT ?"
+		args = append(args, limit)
+	}
+	return query, args
 }
 
 func canonicalDecimal(value string) (string, error) {
@@ -811,14 +1026,14 @@ func compareCanonicalDecimals(left, right string) int {
 // from one source. Importers use this instead of issuing one metadata query per
 // known item while filtering provider search pages.
 func (s *Store) MessageMetadataBatch(
-	sourceID int64, sourceMessageIDs []string,
+	ctx context.Context, sourceID int64, sourceMessageIDs []string,
 ) (map[string]MessageMetadataRecord, error) {
 	if len(sourceMessageIDs) == 0 {
 		return make(map[string]MessageMetadataRecord), nil
 	}
 
 	result := make(map[string]MessageMetadataRecord)
-	err := queryInChunks(s.db, sourceMessageIDs, []any{sourceID},
+	err := queryInChunksContext(ctx, s.db, sourceMessageIDs, []any{sourceID},
 		`SELECT source_message_id, id, metadata
 		 FROM messages
 		 WHERE source_id = ? AND source_message_id IN (%s)`,
@@ -844,9 +1059,9 @@ func (s *Store) MessageMetadataBatch(
 // of probing unbounded higher IDs with one query per candidate group. The
 // result is keyed by source_message_id, holds no message bodies, and stays
 // linear in the archived messages of the source.
-func (s *Store) SourceMessageMetadata(sourceID int64) (map[string]MessageMetadataRecord, error) {
-	rows, err := s.db.Query(`
-		SELECT m.source_message_id, m.id, m.metadata, c.source_conversation_id
+func (s *Store) SourceMessageMetadata(ctx context.Context, sourceID int64) (map[string]MessageMetadataRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT m.source_message_id, m.id, m.metadata, c.source_conversation_id, COALESCE(m.is_edited, FALSE)
 		FROM messages m
 		JOIN conversations c ON c.id = m.conversation_id
 		WHERE m.source_id = ?`, sourceID)
@@ -860,7 +1075,7 @@ func (s *Store) SourceMessageMetadata(sourceID int64) (map[string]MessageMetadat
 		var sourceMessageID string
 		var record MessageMetadataRecord
 		if err := rows.Scan(
-			&sourceMessageID, &record.ID, &record.Metadata, &record.SourceConversationID,
+			&sourceMessageID, &record.ID, &record.Metadata, &record.SourceConversationID, &record.Edited,
 		); err != nil {
 			return nil, fmt.Errorf("scan source message metadata: %w", err)
 		}
@@ -964,6 +1179,15 @@ func (s *Store) SetMessageMetadata(messageID int64, metadata sql.NullString) err
 
 // SetMessageMetadataContext honors cancellation during SetMessageMetadata.
 func (s *Store) SetMessageMetadataContext(ctx context.Context, messageID int64, metadata sql.NullString) error {
+	return s.setMessageMetadataContext(ctx, messageID, metadata, nil)
+}
+
+// ReplaceReactionsAndMetadataContext commits a reaction snapshot and its provider evidence together.
+func (s *Store) ReplaceReactionsAndMetadataContext(ctx context.Context, messageID int64, reactions []ReactionRef, metadata sql.NullString) error {
+	return s.setMessageMetadataContext(ctx, messageID, metadata, &reactions)
+}
+
+func (s *Store) setMessageMetadataContext(ctx context.Context, messageID int64, metadata sql.NullString, reactions *[]ReactionRef) error {
 	return s.withTxContext(ctx, func(tx *loggedTx) error {
 		if err := s.lockMeetingEvidenceWith(ctx, tx, messageID); err != nil {
 			return err
@@ -973,6 +1197,11 @@ func (s *Store) SetMessageMetadataContext(ctx context.Context, messageID int64, 
 		}
 		if err := setMessageMetadataWith(boundQuerier{ctx: ctx, q: tx}, s.dialect, messageID, metadata); err != nil {
 			return err
+		}
+		if reactions != nil {
+			if _, err := s.replaceReactionsWith(ctx, tx, messageID, *reactions); err != nil {
+				return err
+			}
 		}
 		if err := s.refreshMeetingProjectionWith(ctx, tx, messageID); err != nil {
 			return err
@@ -1016,10 +1245,11 @@ func (s *Store) GetMessageMetadataContext(ctx context.Context, messageID int64) 
 // with the given RFC822 Message-ID for this source, or 0 if
 // no match exists.
 func (s *Store) GetMessageIDByRFC822ID(
+	ctx context.Context,
 	sourceID int64, rfc822ID string,
 ) (int64, error) {
 	var id int64
-	err := s.db.QueryRow(
+	err := s.db.QueryRowContext(ctx,
 		`SELECT id FROM messages
 		 WHERE source_id = ? AND rfc822_message_id = ?
 		   AND NOT EXISTS (
@@ -1032,6 +1262,25 @@ func (s *Store) GetMessageIDByRFC822ID(
 		return 0, nil
 	}
 	return id, err
+}
+
+// RFC822MessageIDsContext returns the Message-IDs of current email copies.
+func (s *Store) RFC822MessageIDsContext(ctx context.Context, ids []int64) (map[int64]string, error) {
+	result := make(map[int64]string)
+	err := queryInChunksContext(ctx, s.db, ids, nil, `SELECT m.id, m.rfc822_message_id FROM messages m
+		WHERE m.id IN (%s) AND COALESCE(m.message_type, '') IN ('', 'email') AND m.rfc822_message_id IS NOT NULL
+		AND m.rfc822_message_id <> '' AND NOT EXISTS (
+			SELECT 1 FROM source_merge_archive_only_messages am WHERE am.message_id = m.id
+		)`, func(rows *loggedRows) error {
+		var id int64
+		var messageID string
+		if err := rows.Scan(&id, &messageID); err != nil {
+			return err
+		}
+		result[id] = messageID
+		return nil
+	})
+	return result, err
 }
 
 // RejectArchiveOnlyDeletionTargetsContext prevents a staged provider deletion
@@ -1069,9 +1318,9 @@ func (s *Store) RejectArchiveOnlyDeletionTargetsContext(
 }
 
 // GetMessageSourceID returns the provider-specific identifier for a message.
-func (s *Store) GetMessageSourceID(messageID int64) (string, error) {
+func (s *Store) GetMessageSourceID(ctx context.Context, messageID int64) (string, error) {
 	var sourceMessageID string
-	err := s.db.QueryRow(
+	err := s.db.QueryRowContext(ctx,
 		`SELECT source_message_id FROM messages WHERE id = ?`,
 		messageID,
 	).Scan(&sourceMessageID)
@@ -1081,6 +1330,7 @@ func (s *Store) GetMessageSourceID(messageID int64) (string, error) {
 // RekeyMessageSourceID changes a provider-specific identifier only while it
 // still has the value observed by the caller.
 func (s *Store) RekeyMessageSourceID(
+	ctx context.Context,
 	messageID int64,
 	expectedSourceMessageID, newSourceMessageID string,
 ) (bool, error) {
@@ -1104,10 +1354,10 @@ func (s *Store) RekeyMessageSourceID(
 		return nil
 	}
 	if s.syncGeneration == nil {
-		err := write(s.db)
+		err := write(boundQuerier{ctx: ctx, q: s.db})
 		return rekeyed, err
 	}
-	err := s.withTx(func(tx *loggedTx) error { return write(tx) })
+	err := s.withTxContext(ctx, func(tx *loggedTx) error { return write(boundQuerier{ctx: ctx, q: tx}) })
 	return rekeyed, err
 }
 
@@ -1116,10 +1366,12 @@ func (s *Store) RekeyMessageSourceID(
 // This ensures future syncs recognize the message under its new
 // mailbox|uid key and don't re-download it.
 func (s *Store) UpdateMessageOnDedup(
+	ctx context.Context,
 	messageID int64, newSourceMessageID string,
 	labelIDs []int64,
 ) (bool, error) {
 	return s.updateMessageOnDedup(
+		ctx,
 		messageID, newSourceMessageID, labelIDs, true)
 }
 
@@ -1127,24 +1379,28 @@ func (s *Store) UpdateMessageOnDedup(
 // merges newly observed labels. It is used when the new ID is authoritative
 // but the scan did not observe every mailbox membership.
 func (s *Store) UpdateMessageOnPartialDedup(
+	ctx context.Context,
 	messageID int64, newSourceMessageID string,
 	labelIDs []int64,
 ) (bool, error) {
 	return s.updateMessageOnDedup(
+		ctx,
 		messageID, newSourceMessageID, labelIDs, false)
 }
 
 func (s *Store) updateMessageOnDedup(
+	ctx context.Context,
 	messageID int64, newSourceMessageID string,
 	labelIDs []int64, replaceLabels bool,
 ) (bool, error) {
 	var changed bool
-	err := s.withMessageAttributionTxContext(context.Background(), messageID, func(tx *loggedTx) error {
-		if err := s.requireSyncMessageSourceTx(tx, messageID); err != nil {
+	err := s.withMessageAttributionTxContext(ctx, messageID, func(tx *loggedTx) error {
+		if err := s.requireSyncMessageSourceTx(boundQuerier{ctx: ctx, q: tx}, messageID); err != nil {
 			return err
 		}
 		var currentSourceMessageID string
-		if err := tx.QueryRow(
+		if err := tx.QueryRowContext(
+			ctx,
 			`SELECT source_message_id FROM messages WHERE id = ?`,
 			messageID,
 		).Scan(&currentSourceMessageID); err != nil {
@@ -1153,7 +1409,8 @@ func (s *Store) updateMessageOnDedup(
 
 		sourceIDChanged := currentSourceMessageID != newSourceMessageID
 		if sourceIDChanged {
-			if _, err := tx.Exec(
+			if _, err := tx.ExecContext(
+				ctx,
 				`UPDATE messages SET source_message_id = ?
 				 WHERE id = ?`,
 				newSourceMessageID, messageID,
@@ -1162,7 +1419,8 @@ func (s *Store) updateMessageOnDedup(
 			}
 		}
 
-		labelsChanged, err := s.reconcileMessageLabelsTx(
+		labelsChanged, err := s.reconcileMessageLabelsTxContext(
+			ctx,
 			tx, messageID, labelIDs, replaceLabels)
 		if err != nil {
 			return err
@@ -1179,16 +1437,21 @@ func (s *Store) updateMessageOnDedup(
 // MigrateSourceMessageID rewrites a legacy source_message_id to a new value
 // for one conversation. If the new ID already exists, dependents are repointed
 // and the legacy row is removed so future imports converge on the new key.
-func (s *Store) MigrateSourceMessageID(sourceID, conversationID int64, legacySourceMessageID, newSourceMessageID string) error {
+// It reports whether either message ID already existed.
+func (s *Store) MigrateSourceMessageID(ctx context.Context, sourceID, conversationID int64, legacySourceMessageID, newSourceMessageID string) (bool, error) {
 	if legacySourceMessageID == "" || legacySourceMessageID == newSourceMessageID {
-		return nil
+		return false, nil
 	}
 	if err := s.requireSyncSource(sourceID); err != nil {
-		return err
+		return false, err
 	}
-	return s.withTx(func(tx *loggedTx) error {
+	var existed bool
+	// Deleting a legacy copy and repointing its replies can lower activity in
+	// several rooms, so this marks them under the shared policy fence.
+	err := s.withConversationPolicySharedTx(ctx, nil, func(tx *loggedTx) error {
 		var newID int64
-		err := tx.QueryRow(
+		err := tx.QueryRowContext(
+			ctx,
 			`SELECT id FROM messages WHERE source_id = ? AND source_message_id = ?`,
 			sourceID, newSourceMessageID,
 		).Scan(&newID)
@@ -1196,7 +1459,9 @@ func (s *Store) MigrateSourceMessageID(sourceID, conversationID int64, legacySou
 			return fmt.Errorf("find migrated message id: %w", err)
 		}
 		if err == nil {
-			if _, err = tx.Exec(
+			existed = true
+			if _, err = tx.ExecContext(
+				ctx,
 				`UPDATE messages SET deleted_from_source_at = NULL WHERE id = ?`,
 				newID,
 			); err != nil {
@@ -1204,7 +1469,8 @@ func (s *Store) MigrateSourceMessageID(sourceID, conversationID int64, legacySou
 			}
 
 			var legacyID int64
-			legacyErr := tx.QueryRow(
+			legacyErr := tx.QueryRowContext(
+				ctx,
 				`SELECT id FROM messages
 				 WHERE source_id = ? AND conversation_id = ? AND source_message_id = ?`,
 				sourceID, conversationID, legacySourceMessageID,
@@ -1212,20 +1478,38 @@ func (s *Store) MigrateSourceMessageID(sourceID, conversationID int64, legacySou
 			if legacyErr != nil && !errors.Is(legacyErr, sql.ErrNoRows) {
 				return fmt.Errorf("find legacy message id: %w", legacyErr)
 			}
+			var rooms []int64
 			if legacyErr == nil {
-				if _, err = tx.Exec(
+				replyRows, err := tx.QueryContext(ctx, `SELECT conversation_id FROM messages WHERE reply_to_message_id = ? AND conversation_id IS NOT NULL`, legacyID)
+				if err != nil {
+					return fmt.Errorf("find legacy reply rooms: %w", err)
+				}
+				rooms, err = scanInt64Rows(replyRows)
+				if closeErr := replyRows.Close(); err == nil {
+					err = closeErr
+				}
+				if err != nil {
+					return fmt.Errorf("find legacy reply rooms: %w", err)
+				}
+				rooms = append(rooms, conversationID)
+				if _, err = tx.ExecContext(
+					ctx,
 					`UPDATE messages SET reply_to_message_id = ?
 					 WHERE reply_to_message_id = ?`,
 					newID, legacyID,
 				); err != nil {
 					return fmt.Errorf("repoint legacy replies: %w", err)
 				}
-				if err := s.copyLoopDecisionTx(context.Background(), tx, legacyID, newID); err != nil {
+				if err := s.copyLoopDecisionTx(ctx, tx, legacyID, newID); err != nil {
 					return fmt.Errorf("transfer legacy loop decision: %w", err)
 				}
 			}
 
-			_, err = tx.Exec(
+			if err := s.preservePurgedMeetingDecisions(ctx, tx, `source_id = ? AND conversation_id = ? AND source_message_id = ?`, sourceID, conversationID, legacySourceMessageID); err != nil {
+				return fmt.Errorf("preserve meeting decisions: %w", err)
+			}
+			deleted, err := tx.ExecContext(
+				ctx,
 				`DELETE FROM messages
 				 WHERE source_id = ? AND conversation_id = ? AND source_message_id = ?`,
 				sourceID, conversationID, legacySourceMessageID,
@@ -1233,10 +1517,27 @@ func (s *Store) MigrateSourceMessageID(sourceID, conversationID int64, legacySou
 			if err != nil {
 				return fmt.Errorf("delete legacy source_message_id: %w", err)
 			}
-			return nil
+			deletedRows, err := deleted.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("count deleted legacy messages: %w", err)
+			}
+			// Teams rereads land here for every message already on its new key,
+			// so only scan evidence when a legacy row was actually removed.
+			if deletedRows > 0 {
+				if err := s.eraseDeletedMessageEvidence(ctx, tx.callerTransaction()); err != nil {
+					return err
+				}
+			}
+			if legacyErr == nil && !s.IsPostgreSQL() {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO cache_related_change_journal (dataset, message_id) VALUES ('message_facts', ?)`, legacyID); err != nil {
+					return fmt.Errorf("record deleted legacy message: %w", err)
+				}
+			}
+			return markConversationPolicyActivitiesDirtyWith(boundQuerier{ctx: ctx, q: tx}, rooms)
 		}
 
-		_, err = tx.Exec(
+		result, err := tx.ExecContext(
+			ctx,
 			`UPDATE messages
 			 SET source_message_id = ?, deleted_from_source_at = NULL
 			 WHERE source_id = ? AND conversation_id = ? AND source_message_id = ?`,
@@ -1245,8 +1546,14 @@ func (s *Store) MigrateSourceMessageID(sourceID, conversationID int64, legacySou
 		if err != nil {
 			return fmt.Errorf("migrate source_message_id: %w", err)
 		}
+		rows, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("count migrated messages: %w", err)
+		}
+		existed = rows > 0
 		return nil
 	})
+	return existed, err
 }
 
 // MessageExistsWithRawBatch checks which message IDs already exist in the database
@@ -1286,7 +1593,7 @@ func (s *Store) MessageExistsWithRawBatchContext(ctx context.Context, sourceID i
 // MessageMetadataWithRawBatch returns identity metadata for messages that
 // already have raw MIME stored.
 func (s *Store) MessageMetadataWithRawBatch(
-	sourceID int64,
+	ctx context.Context, sourceID int64,
 	sourceMessageIDs []string,
 ) (map[string]MessageWithRawMetadata, error) {
 	result := make(map[string]MessageWithRawMetadata)
@@ -1294,7 +1601,8 @@ func (s *Store) MessageMetadataWithRawBatch(
 		return result, nil
 	}
 
-	err := queryInChunks(
+	err := queryInChunksContext(
+		ctx,
 		s.db,
 		sourceMessageIDs,
 		[]any{sourceID},
@@ -1322,6 +1630,35 @@ func (s *Store) MessageMetadataWithRawBatch(
 	return result, nil
 }
 
+// MarkedSourceMessageIDsBatchContext returns marked source message IDs from a
+// provider listing page, including rows whose raw MIME is missing.
+func (s *Store) MarkedSourceMessageIDsBatchContext(
+	ctx context.Context, sourceID int64, sourceMessageIDs []string,
+) (map[string]struct{}, error) {
+	result := make(map[string]struct{})
+	if len(sourceMessageIDs) == 0 {
+		return result, nil
+	}
+
+	err := queryInChunksContext(ctx, s.db, sourceMessageIDs, []any{sourceID}, `
+		SELECT source_message_id
+		FROM messages
+		WHERE source_id = ? AND deleted_from_source_at IS NOT NULL
+		  AND source_message_id IN (%s)`,
+		func(rows *loggedRows) error {
+			var sourceMessageID string
+			if err := rows.Scan(&sourceMessageID); err != nil {
+				return err
+			}
+			result[sourceMessageID] = struct{}{}
+			return nil
+		})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
 // EnsureConversation gets or creates a conversation (thread) for a message.
 // Concurrent first-inserts converge via INSERT ... ON CONFLICT DO NOTHING
 // RETURNING id followed by a lookup. The conflict path deliberately issues no
@@ -1329,20 +1666,8 @@ func (s *Store) MessageMetadataWithRawBatch(
 // on every conversations UPDATE, so a per-message no-op upsert would requeue
 // the whole thread once per synced message — quadratic queue churn on a large
 // thread.
-func (s *Store) EnsureConversation(sourceID int64, sourceConversationID, title string) (int64, error) {
-	if err := s.requireSyncSource(sourceID); err != nil {
-		return 0, err
-	}
-	if s.syncGeneration != nil {
-		var id int64
-		err := s.withTx(func(tx *loggedTx) error {
-			var err error
-			id, err = ensureConversation(tx, s.dialect, sourceID, sourceConversationID, title)
-			return err
-		})
-		return id, err
-	}
-	return ensureConversation(s.db, s.dialect, sourceID, sourceConversationID, title)
+func (s *Store) EnsureConversation(ctx context.Context, sourceID int64, sourceConversationID, title string) (int64, error) {
+	return s.ensureConversationPolicyContext(ctx, sourceID, sourceConversationID, "email_thread", title, true)
 }
 
 func ensureConversation(
@@ -1371,6 +1696,36 @@ func ensureConversation(
 	}
 	return id, nil
 }
+
+const messageUpsertConflictCoreSQL = `
+	ON CONFLICT(source_id, source_message_id) DO UPDATE SET
+		last_modified = excluded.last_modified,
+		embed_gen = CASE
+			WHEN COALESCE(messages.subject, '') <> COALESCE(excluded.subject, '')
+				OR COALESCE(messages.message_type, '') <> COALESCE(excluded.message_type, '')
+				OR messages.conversation_id <> excluded.conversation_id THEN NULL
+			ELSE messages.embed_gen
+		END,
+		embedding_revision = messages.embedding_revision + CASE
+			WHEN COALESCE(messages.subject, '') <> COALESCE(excluded.subject, '')
+				OR COALESCE(messages.message_type, '') <> COALESCE(excluded.message_type, '')
+				OR messages.conversation_id <> excluded.conversation_id THEN 1
+			ELSE 0
+		END,
+		message_type = excluded.message_type,
+		conversation_id = excluded.conversation_id,
+		rfc822_message_id = COALESCE(NULLIF(messages.rfc822_message_id, ''), excluded.rfc822_message_id),
+		list_id = excluded.list_id,
+		sent_at = excluded.sent_at,
+		received_at = excluded.received_at,
+		internal_date = excluded.internal_date,
+		sender_id = excluded.sender_id,
+		is_from_me = excluded.is_from_me,
+		source_is_from_me = excluded.source_is_from_me,
+		identity_is_from_me = excluded.identity_is_from_me,
+		subject = excluded.subject,
+		snippet = excluded.snippet,
+		size_estimate = excluded.size_estimate,`
 
 // upsertMessageSQL returns the message upsert SQL with dialect-specific timestamp.
 // The attribution CTE runs before this transaction writes any 'from' envelope
@@ -1401,28 +1756,7 @@ func upsertMessageSQL(now string) string {
 	       source_is_from_me, identity_is_from_me,
 	       ?, ?, ?, ?, ?, %[1]s, %[1]s, COALESCE(CAST(? AS BOOLEAN), TRUE)
 	FROM attribution
-	WHERE TRUE
-	ON CONFLICT(source_id, source_message_id) DO UPDATE SET
-		last_modified = excluded.last_modified,
-		embed_gen = CASE
-			WHEN COALESCE(messages.subject, '') <> COALESCE(excluded.subject, '')
-				OR COALESCE(messages.message_type, '') <> COALESCE(excluded.message_type, '') THEN NULL
-			ELSE messages.embed_gen
-		END,
-		message_type = excluded.message_type,
-		conversation_id = excluded.conversation_id,
-		rfc822_message_id = COALESCE(NULLIF(messages.rfc822_message_id, ''), excluded.rfc822_message_id),
-		list_id = excluded.list_id,
-		sent_at = excluded.sent_at,
-		received_at = excluded.received_at,
-		internal_date = excluded.internal_date,
-		sender_id = excluded.sender_id,
-		is_from_me = excluded.is_from_me,
-		source_is_from_me = excluded.source_is_from_me,
-		identity_is_from_me = excluded.identity_is_from_me,
-		subject = excluded.subject,
-		snippet = excluded.snippet,
-		size_estimate = excluded.size_estimate,
+	WHERE TRUE`+messageUpsertConflictCoreSQL+`
 		has_attachments = CASE WHEN ? THEN messages.has_attachments ELSE excluded.has_attachments END,
 		attachment_count = CASE WHEN ? THEN messages.attachment_count ELSE excluded.attachment_count END,
 		is_sent = COALESCE(CAST(? AS BOOLEAN), messages.is_sent)`, now)
@@ -1452,17 +1786,27 @@ func (s *Store) UpsertMessageContext(ctx context.Context, msg *Message) (int64, 
 			}
 		}
 		var err error
-		id, err = upsertMessageWith(q, s.dialect, msg)
+		var inserted bool
+		var priorType string
+		id, inserted, priorType, err = upsertMessageWith(q, s.dialect, msg)
 		if err != nil {
 			return err
 		}
-		if err := s.refreshMeetingProjectionWith(ctx, tx, id); err != nil {
-			return err
+		if (!inserted && IsMeetingMessageType(priorType)) || IsMeetingMessageType(msg.MessageType) {
+			if err := s.refreshMeetingProjectionWith(ctx, tx, id); err != nil {
+				return err
+			}
 		}
-		if err := s.refreshCalendarEventProjectionWith(ctx, tx, id); err != nil {
-			return err
+		if (!inserted && priorType == messageTypeCalendarEvent) || msg.MessageType == messageTypeCalendarEvent {
+			if err := s.refreshCalendarEventProjectionWith(ctx, tx, id); err != nil {
+				return err
+			}
 		}
-		return s.refreshAccountAttributionAfterWriteTx(ctx, tx, id, deliveryInput{})
+		if (!inserted && (IsEmailMessageType(priorType) || priorType == messageTypeCalendarEvent)) ||
+			IsEmailMessageType(msg.MessageType) || msg.MessageType == messageTypeCalendarEvent {
+			return s.refreshAccountAttributionAfterWriteTx(ctx, tx, id, deliveryInput{})
+		}
+		return nil
 	})
 	return id, err
 }
@@ -1480,32 +1824,53 @@ type bodylessMessageJournalState struct {
 	receivedAt     sql.NullTime
 	internalDate   sql.NullTime
 	senderID       sql.NullInt64
+	sourceIsFromMe bool
 	subject        sql.NullString
 	journaled      bool
 	hasBody        bool
 	deleted        bool
 }
 
-func upsertMessageWith(q querier, d Dialect, msg *Message) (int64, error) {
+// upsertMessageWith reports whether the row was newly inserted and, for updates,
+// the prior message_type stored in messages.
+func upsertMessageWith(q querier, d Dialect, msg *Message) (int64, bool, string, error) {
 	journalCandidate := isBodylessMessageJournalCandidate(msg)
 	var prior bodylessMessageJournalState
 	if journalCandidate {
 		err := q.QueryRow(`
 			SELECT m.id, m.message_type, m.conversation_id, m.sent_at, m.received_at, m.internal_date,
-			       m.sender_id, m.subject,
+			       m.sender_id, COALESCE(m.source_is_from_me, FALSE), m.subject,
 			       EXISTS (SELECT 1 FROM embedding_changes ec WHERE ec.message_id = m.id),
 			       EXISTS (SELECT 1 FROM message_bodies mb WHERE mb.message_id = m.id),
 			       (m.deleted_at IS NOT NULL OR m.deleted_from_source_at IS NOT NULL)
 			FROM messages m WHERE m.source_id = ? AND m.source_message_id = ?`,
 			msg.SourceID, msg.SourceMessageID).Scan(
 			&prior.id, &prior.messageType, &prior.conversationID, &prior.sentAt, &prior.receivedAt,
-			&prior.internalDate, &prior.senderID, &prior.subject, &prior.journaled, &prior.hasBody, &prior.deleted)
+			&prior.internalDate, &prior.senderID, &prior.sourceIsFromMe, &prior.subject, &prior.journaled, &prior.hasBody, &prior.deleted)
 		switch {
 		case err == nil:
 			prior.found = true
 		case errors.Is(err, sql.ErrNoRows):
 		default:
-			return 0, fmt.Errorf("read bodyless message journal state: %w", err)
+			return 0, false, "", fmt.Errorf("read bodyless message journal state: %w", err)
+		}
+	}
+	if !journalCandidate {
+		err := q.QueryRow(`
+			SELECT m.id, m.message_type, m.conversation_id, m.sent_at, m.received_at, m.internal_date,
+			       m.sender_id, COALESCE(m.source_is_from_me, FALSE),
+			       EXISTS (SELECT 1 FROM message_bodies mb WHERE mb.message_id = m.id),
+			       (m.deleted_at IS NOT NULL OR m.deleted_from_source_at IS NOT NULL)
+			FROM messages m WHERE m.source_id=? AND m.source_message_id=?`,
+			msg.SourceID, msg.SourceMessageID).Scan(
+			&prior.id, &prior.messageType, &prior.conversationID, &prior.sentAt, &prior.receivedAt,
+			&prior.internalDate, &prior.senderID, &prior.sourceIsFromMe, &prior.hasBody, &prior.deleted)
+		switch {
+		case err == nil:
+			prior.found = true
+		case errors.Is(err, sql.ErrNoRows):
+		default:
+			return 0, false, "", err
 		}
 	}
 	sql := upsertMessageSQL(d.Now())
@@ -1531,26 +1896,28 @@ func upsertMessageWith(q querier, d Dialect, msg *Message) (int64, error) {
 	if err != nil {
 		// SQLite < 3.35 does not support RETURNING. Fall back to an Exec + SELECT.
 		if !d.IsReturningError(err) {
-			return 0, err
+			return 0, false, "", err
 		}
 
 		if _, execErr := q.Exec(sql, args...); execErr != nil {
-			return 0, execErr
+			return 0, false, "", execErr
 		}
 
 		if err := q.QueryRow(
 			`SELECT id FROM messages WHERE source_id = ? AND source_message_id = ?`,
 			msg.SourceID, msg.SourceMessageID,
 		).Scan(&id); err != nil {
-			return 0, err
+			return 0, false, "", err
 		}
 	}
 	if journalCandidate && needsBodylessMessageJournal(prior, msg) {
 		if err := appendBodylessMessageChange(q, d, id, prior, msg); err != nil {
-			return 0, err
+			return 0, false, "", err
 		}
-		if err := coalesceLatestMessageChanges(q, d, id); err != nil {
-			return 0, err
+		if prior.found {
+			if err := coalesceLatestMessageChanges(q, d, id); err != nil {
+				return 0, false, "", err
+			}
 		}
 	}
 	// Fresh SQLite message inserts intentionally have no activity INSERT
@@ -1560,22 +1927,87 @@ func upsertMessageWith(q querier, d Dialect, msg *Message) (int64, error) {
 	// (which has already advanced an existing row) and with archives that still
 	// carry the old INSERT trigger during migration.
 	if err := enqueueActivityProjectionMessage(q, d, id); err != nil {
-		return 0, err
+		return 0, false, "", err
 	}
 	if err := enqueueChatMembers(q, msg.ConversationID); err != nil {
-		return 0, err
+		return 0, false, "", err
 	}
 	if journalCandidate && !prior.found && d.DriverName() != postgresDriverName {
 		if err := appendPersonSweepMessageInsert(q, d, id); err != nil {
-			return 0, err
+			return 0, false, "", err
+		}
+	}
+	if !prior.found {
+		if err := markConversationPolicyActivitySinceWith(q, msg.ConversationID, id); err != nil {
+			return 0, false, "", err
+		}
+		if err := scheduleConversationPolicyMoveCleanupWith(q, d, id, prior, msg); err != nil {
+			return 0, false, "", err
+		}
+	} else {
+		dirtyConvs, err := applyExistingMessagePostEffects(q, d, id, prior, msg, false, false)
+		if err != nil {
+			return 0, false, "", err
+		}
+		if len(dirtyConvs) > 0 {
+			if err := markConversationPolicyActivitiesDirtyWith(q, dirtyConvs); err != nil {
+				return 0, false, "", err
+			}
 		}
 	}
 	if msg.MessageType == MessageTypeEmail || msg.MessageType == "" {
 		if _, err := ensureEmailWorkSeed(q, id); err != nil {
-			return 0, err
+			return 0, false, "", err
 		}
 	}
-	return id, nil
+	return id, !prior.found, prior.messageType.String, nil
+}
+
+// applyExistingMessagePostEffects runs conversation-policy move cleanup,
+// bodyless embedding-change journaling, and activity-dirty detection for an
+// existing message row. Callers accumulate returned conversation IDs and flush
+// them through markConversationPolicyActivitiesDirtyWith.
+func applyExistingMessagePostEffects(
+	q querier,
+	d Dialect,
+	id int64,
+	prior bodylessMessageJournalState,
+	msg *Message,
+	runJournal bool,
+	bodyEmbeddingChanged bool,
+) ([]int64, error) {
+	srcFrom := msg.IsFromMe && !msg.IdentityDerivedIsFromMe
+	var dirtyConvs []int64
+	if upsertMessageActivityChanged(prior, msg, srcFrom) {
+		dirtyConvs = []int64{prior.conversationID.Int64, msg.ConversationID}
+	}
+	if err := scheduleConversationPolicyMoveCleanupWith(q, d, id, prior, msg); err != nil {
+		return nil, err
+	}
+	if runJournal {
+		if needsBodylessMessageJournal(prior, msg) {
+			if err := appendBodylessMessageChange(q, d, id, prior, msg); err != nil {
+				return nil, err
+			}
+			if err := coalesceLatestMessageChanges(q, d, id); err != nil {
+				return nil, err
+			}
+		} else if bodyEmbeddingChanged {
+			if err := coalesceLatestMessageChanges(q, d, id); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return dirtyConvs, nil
+}
+
+func upsertMessageActivityChanged(prior bodylessMessageJournalState, msg *Message, sourceIsFromMe bool) bool {
+	return prior.conversationID != nullInt64(msg.ConversationID) ||
+		!sameStoredInstant(prior.sentAt, msg.SentAt) ||
+		!sameStoredInstant(prior.receivedAt, msg.ReceivedAt) ||
+		!sameStoredInstant(prior.internalDate, msg.InternalDate) ||
+		prior.senderID != msg.SenderID ||
+		prior.sourceIsFromMe != sourceIsFromMe
 }
 
 func needsBodylessMessageJournal(prior bodylessMessageJournalState, msg *Message) bool {
@@ -1681,6 +2113,20 @@ func enqueueActivityProjectionMessage(q querier, d Dialect, messageID int64) err
 	return nil
 }
 
+// enqueueConversationActivityProjectionTx marks one conversation for the
+// activity projection. The marker commits with the caller's change, and the
+// projection worker expands it into message rows in bounded chunks, so the
+// caller's transaction never reads the room's history.
+func (s *Store) enqueueConversationActivityProjectionTx(ctx context.Context, tx *loggedTx, conversationID int64) error {
+	if conversationID <= 0 {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, s.dialect.Rebind(`
+		INSERT INTO activity_projection_conversation_queue (conversation_id) VALUES (?)
+		ON CONFLICT (conversation_id) DO UPDATE SET after_message_id = 0`), conversationID)
+	return err
+}
+
 // UpsertMessageBody stores the body text and HTML for a message in the separate message_bodies table.
 func (s *Store) UpsertMessageBody(messageID int64, bodyText, bodyHTML sql.NullString) error {
 	return s.UpsertMessageBodyContext(context.Background(), messageID, bodyText, bodyHTML)
@@ -1704,7 +2150,7 @@ func (s *Store) UpsertMessageBodyContext(ctx context.Context, messageID int64, b
 				return err
 			}
 		}
-		return upsertMessageBody(q, s.dialect, s.fts5Available, messageID, bodyText, bodyHTML)
+		return upsertMessageBody(q, s.dialect, s.FTS5Available(), messageID, bodyText, bodyHTML, false)
 	})
 }
 
@@ -1714,12 +2160,38 @@ func upsertMessageBody(
 	ftsAvailable bool,
 	messageID int64,
 	bodyText, bodyHTML sql.NullString,
+	inserted bool,
 ) error {
-	embeddingChanged, textChanged, err := messageBodyChanges(q, messageID, bodyText, bodyHTML)
-	if err != nil {
-		return err
+	var embeddingChanged, textChanged bool
+	var err error
+	if inserted {
+		embeddingChanged = embeddingRevisionBodyValue(bodyText, bodyHTML) != embeddingRevisionBodyValue(sql.NullString{}, sql.NullString{})
+		textChanged = nullStringValue(bodyText) != ""
+	} else {
+		embeddingChanged, textChanged, err = messageBodyChanges(q, messageID, bodyText, bodyHTML)
+		if err != nil {
+			return err
+		}
 	}
-	if textChanged && ftsAvailable {
+	if dialect.DriverName() != postgresDriverName {
+		// The analytics cache projects schema.org records from bodies that
+		// carry JSON-LD. Journal a body edit that adds, changes or removes one
+		// so the next cache refresh re-reads that message.
+		if _, err := q.Exec(`INSERT INTO cache_related_change_journal (dataset, message_id)
+			SELECT 'message_records', ? WHERE EXISTS (
+				SELECT 1 FROM message_bodies WHERE message_id = ?
+				AND (body_text IS NOT ? OR body_html IS NOT ?)
+				AND instr(lower(COALESCE(body_html, '')), 'application/ld+json') > 0
+			) OR (instr(lower(?), 'application/ld+json') > 0 AND NOT EXISTS (
+				SELECT 1 FROM message_bodies WHERE message_id = ? AND body_html IS ?
+			))`, messageID, messageID, bodyText, bodyHTML, nullStringValue(bodyHTML), messageID, bodyHTML); err != nil {
+			return fmt.Errorf("journal message records change: %w", err)
+		}
+	}
+	// On PostgreSQL, search_fts lives on the messages row itself and starts NULL
+	// for newly inserted rows. On SQLite without AUTOINCREMENT, a deleted
+	// highest rowid could leave an orphan messages_fts entry, so still clear it.
+	if (!inserted || dialect.DriverName() != postgresDriverName) && textChanged && ftsAvailable {
 		// Invalidate before the body write: a missing index entry is
 		// recoverable by backfill, while a stale entry could produce a false hit.
 		if err := dialect.InvalidateFTSForMessage(q, messageID); err != nil {
@@ -1737,17 +2209,37 @@ func upsertMessageBody(
 		return err
 	}
 	hiddenTextPresent := bodyHTML.Valid && mime.HTMLHasHiddenText(bodyHTML.String)
-	if _, err := q.Exec(`UPDATE messages SET hidden_text_present = ? WHERE id = ? AND hidden_text_present <> ?`,
-		hiddenTextPresent, messageID, hiddenTextPresent); err != nil {
-		return fmt.Errorf("update message hidden text flag: %w", err)
+	if !inserted || hiddenTextPresent {
+		if _, err := q.Exec(`UPDATE messages SET hidden_text_present = ? WHERE id = ? AND hidden_text_present <> ?`,
+			hiddenTextPresent, messageID, hiddenTextPresent); err != nil {
+			return fmt.Errorf("update message hidden text flag: %w", err)
+		}
 	}
 	if !embeddingChanged {
 		return nil
 	}
-	if _, err = q.Exec(`UPDATE messages SET embed_gen = NULL WHERE id = ? AND embed_gen IS NOT NULL`, messageID); err != nil {
+	if _, err = q.Exec(`UPDATE messages SET embed_gen = NULL, embedding_revision = embedding_revision + 1 WHERE id = ?`, messageID); err != nil {
 		return err
 	}
 	return coalesceLatestMessageChanges(q, dialect, messageID)
+}
+
+// diffMessageBody reports whether a message_bodies row must be written and
+// whether its embedding representation or plain text changed relative to prior.
+func diffMessageBody(
+	hasOld bool,
+	oldText, oldHTML, newText, newHTML sql.NullString,
+) (writeBody, embeddingChanged, textChanged bool) {
+	if !hasOld {
+		// A missing row embeds like an empty body, so compare against the
+		// empty body's encoding rather than an empty string.
+		return true,
+			embeddingRevisionBodyValue(newText, newHTML) != embeddingRevisionBodyValue(sql.NullString{}, sql.NullString{}),
+			nullStringValue(newText) != ""
+	}
+	return newText != oldText || newHTML != oldHTML,
+		embeddingRevisionBodyValue(oldText, oldHTML) != embeddingRevisionBodyValue(newText, newHTML),
+		nullStringValue(oldText) != nullStringValue(newText)
 }
 
 func messageBodyChanges(
@@ -1760,14 +2252,27 @@ func messageBodyChanges(
 		SELECT body_text, body_html FROM message_bodies WHERE message_id = ?
 	`, messageID).Scan(&oldText, &oldHTML)
 	if errors.Is(err, sql.ErrNoRows) {
-		return embeddingBodyValue(bodyText, bodyHTML) != "",
-			nullStringValue(bodyText) != "", nil
+		_, embChanged, txtChanged := diffMessageBody(false, sql.NullString{}, sql.NullString{}, bodyText, bodyHTML)
+		return embChanged, txtChanged, nil
 	}
 	if err != nil {
 		return false, false, err
 	}
-	return embeddingBodyValue(oldText, oldHTML) != embeddingBodyValue(bodyText, bodyHTML),
-		nullStringValue(oldText) != nullStringValue(bodyText), nil
+	_, embChanged, txtChanged := diffMessageBody(true, oldText, oldHTML, bodyText, bodyHTML)
+	return embChanged, txtChanged, nil
+}
+
+// embeddingRevisionBodyValue includes both the ordinary body selection and
+// the contextual chat fallback used when body_text contains only ASCII
+// whitespace. A change to either representation must invalidate old vectors.
+func embeddingRevisionBodyValue(bodyText, bodyHTML sql.NullString) string {
+	text := nullStringValue(bodyText)
+	ordinary := embeddingBodyValue(bodyText, bodyHTML)
+	contextual := ordinary
+	if strings.Trim(text, " \t\n\r") == "" {
+		contextual = mime.StripHTML(nullStringValue(bodyHTML))
+	}
+	return fmt.Sprintf("%d:%s%d:%s", len(ordinary), ordinary, len(contextual), contextual)
 }
 
 func embeddingBodyValue(bodyText, bodyHTML sql.NullString) string {
@@ -1789,15 +2294,42 @@ func (s *Store) UpsertMessageRaw(messageID int64, rawData []byte) error {
 	return s.UpsertMessageRawWithFormat(messageID, rawData, messageRawFormatMIME)
 }
 
-func upsertMessageRawWithFormat(q querier, messageID int64, rawData []byte, format string) error {
-	// Compress with zlib
-	var compressed bytes.Buffer
-	w := zlib.NewWriter(&compressed)
+var rawZlibWriterPool = sync.Pool{
+	New: func() any { return zlib.NewWriter(io.Discard) },
+}
+
+func compressRawPayload(dst *bytes.Buffer, wp **zlib.Writer, rawData []byte) error {
+	w := *wp
+	if w == nil {
+		if pooled, ok := rawZlibWriterPool.Get().(*zlib.Writer); ok {
+			w = pooled
+		} else {
+			w = zlib.NewWriter(dst)
+		}
+		*wp = w
+	}
+	dst.Reset()
+	w.Reset(dst)
 	if _, err := w.Write(rawData); err != nil {
 		return fmt.Errorf("compress: %w", err)
 	}
 	if err := w.Close(); err != nil {
 		return fmt.Errorf("close compressor: %w", err)
+	}
+	return nil
+}
+
+func upsertMessageRawWithFormat(q querier, messageID int64, rawData []byte, format string) error {
+	var compressed bytes.Buffer
+	var w *zlib.Writer
+	defer func() {
+		if w != nil {
+			w.Reset(io.Discard)
+			rawZlibWriterPool.Put(w)
+		}
+	}()
+	if err := compressRawPayload(&compressed, &w, rawData); err != nil {
+		return err
 	}
 
 	result, err := q.Exec(`
@@ -1862,30 +2394,35 @@ func (s *Store) GetMessageRawsContext(ctx context.Context, ids []int64) (map[int
 // GetMessageBodyAndRawContext reads one message's display text and MIME in the same
 // snapshot, so callers can authorize the sender of the content they return.
 func (s *Store) GetMessageBodyAndRawContext(ctx context.Context, messageID int64) (string, []byte, error) {
-	var body, html, compression sql.NullString
+	var body, bodyHTML, compression sql.NullString
 	var compressed []byte
 	err := s.db.QueryRowContext(ctx, s.Rebind(`
 		SELECT b.body_text, b.body_html, r.raw_data, r.compression
 		FROM message_raw r
 		LEFT JOIN message_bodies b ON b.message_id = r.message_id
 		WHERE r.message_id = ?
-	`), messageID).Scan(&body, &html, &compressed, &compression)
+	`), messageID).Scan(&body, &bodyHTML, &compressed, &compression)
 	if err != nil {
 		return "", nil, err
 	}
 	raw, err := decodeMessageRaw(compressed, compression)
-	message := mime.Message{BodyText: body.String, BodyHTML: html.String}
-	return message.GetBodyText(), raw, err
+	text := (&mime.Message{BodyText: body.String, BodyHTML: bodyHTML.String}).GetBodyText()
+	return text, raw, err
+}
+
+// GetMessageSubjectContext reads the subject of one message.
+func (s *Store) GetMessageSubjectContext(ctx context.Context, messageID int64) (string, error) {
+	var subject sql.NullString
+	err := s.db.QueryRowContext(ctx, `SELECT subject FROM messages WHERE id = ?`, messageID).Scan(&subject)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrMessageNotFound
+	}
+	return nullStringValue(subject), err
 }
 
 // GetMessageBodyText returns the archived plain-text body for one message.
 // A message without a body returns an empty string.
-func (s *Store) GetMessageBodyText(messageID int64) (string, error) {
-	return s.GetMessageBodyTextContext(context.Background(), messageID)
-}
-
-// GetMessageBodyTextContext is GetMessageBodyText with a context.
-func (s *Store) GetMessageBodyTextContext(ctx context.Context, messageID int64) (string, error) {
+func (s *Store) GetMessageBodyText(ctx context.Context, messageID int64) (string, error) {
 	var body sql.NullString
 	err := s.db.QueryRowContext(ctx, `
 		SELECT body_text FROM message_bodies WHERE message_id = ?
@@ -1897,6 +2434,26 @@ func (s *Store) GetMessageBodyTextContext(ctx context.Context, messageID int64) 
 		return "", err
 	}
 	return nullStringValue(body), nil
+}
+
+// ScanMessageBodyTextBatch visits non-NULL plain text by message ID without
+// holding a second copy of every matched body during import reconciliation.
+func (s *Store) ScanMessageBodyTextBatch(ctx context.Context, ids []int64, visit func(int64, string)) error {
+	err := queryInChunksContext(ctx, s.db, ids, nil,
+		`SELECT message_id, body_text FROM message_bodies WHERE message_id IN (%s) AND body_text IS NOT NULL`,
+		func(rows *loggedRows) error {
+			var id int64
+			var text string
+			if err := rows.Scan(&id, &text); err != nil {
+				return err
+			}
+			visit(id, text)
+			return nil
+		})
+	if err != nil {
+		return fmt.Errorf("load message body text: %w", err)
+	}
+	return nil
 }
 
 func decodeMessageRaw(compressed []byte, compression sql.NullString) ([]byte, error) {
@@ -1919,9 +2476,9 @@ func decodeMessageRaw(compressed []byte, compression sql.NullString) ([]byte, er
 }
 
 // GetMessageIsFromMe returns the baked account-attribution flag for a message.
-func (s *Store) GetMessageIsFromMe(messageID int64) (bool, error) {
+func (s *Store) GetMessageIsFromMe(ctx context.Context, messageID int64) (bool, error) {
 	var isFromMe bool
-	err := s.db.QueryRow(`
+	err := s.db.QueryRowContext(ctx, `
 		SELECT COALESCE(is_from_me, FALSE)
 		FROM messages
 		WHERE id = ?
@@ -1948,16 +2505,26 @@ const identifierWithoutPrimaryEmail = ` AND NOT EXISTS (
 	      SELECT 1 FROM participants p
 	      WHERE p.id = pi.participant_id AND p.email_address IS NOT NULL AND TRIM(p.email_address) <> '')`
 
+// OwnerParticipantIDsSQL selects participants matching identities from any account.
+func OwnerParticipantIDsSQL() string {
+	return `SELECT p.id FROM account_identities ai JOIN participants p ON ` + ownerEmailMatch("p.email_address", "ai.address") + `
+	UNION
+	SELECT pi.participant_id FROM account_identities ai JOIN participant_identifiers pi ON ` +
+		ownerIdentifierMatch("pi.identifier_type", "pi.identifier_value", "ai.address", identifierWithoutPrimaryEmail)
+}
+
 // senderOwnerFallback matches a sender through its primary email, or through
 // email identifiers only when it has no primary email. Placeholder
 // expressions bind sender, source, sender, source.
 func senderOwnerFallback(senderExpr, sourceExpr string) string {
+	// Concatenation keeps SQLite from scanning the email index for every
+	// participant with an address instead of looking this one up by ID.
 	return `EXISTS (
 	  SELECT 1
 	  FROM account_identities ai
 	  JOIN participants p ON p.id = ` + senderExpr + `
 	  WHERE ai.source_id = ` + sourceExpr + `
-	    AND ` + ownerEmailMatch("p.email_address", "ai.address") + `
+	    AND ` + ownerEmailMatch("(p.email_address || '')", "ai.address") + `
 	)
 	OR EXISTS (
 	  SELECT 1
@@ -2143,19 +2710,108 @@ func (s *Store) PersistMessageContext(ctx context.Context, data *MessagePersistD
 	return s.persistMessageWithParticipantsTransaction(
 		ctx, attributionLockForMessage(data.Message.SourceID, data.Message.MessageType),
 		nil, nil, func([]int64) *MessagePersistData { return data }, nil,
-		func(ctx context.Context, tx *loggedTx, data *MessagePersistData, id int64) error {
-			q := boundQuerier{ctx: ctx, q: tx}
-			if data.MIMEAttachmentReplacement != nil {
-				if err := s.persistAttachmentSnapshotWith(q, id, data.MIMEAttachmentReplacement); err != nil {
-					return err
-				}
-			}
-			if data.Edited {
-				return setMessageEditedStateWith(q, id, true)
-			}
-			return nil
-		},
+		s.persistMessageSnapshotAfter,
 	)
+}
+
+func (s *Store) persistMessageSnapshotAfter(ctx context.Context, tx *loggedTx, data *MessagePersistData, id int64) error {
+	q := boundQuerier{ctx: ctx, q: tx}
+	if data.MIMEAttachmentReplacement != nil {
+		if err := s.persistAttachmentSnapshotWith(q, id, data.MIMEAttachmentReplacement); err != nil {
+			return err
+		}
+	}
+	if len(data.Attachments) > 0 {
+		for _, attachment := range data.Attachments {
+			attachment = attachment.normalized()
+			if err := attachment.validate(); err != nil {
+				return err
+			}
+			if err := s.upsertAttachmentRecord(q, id, attachment); err != nil {
+				return err
+			}
+		}
+		if err := recomputeMessageAttachmentStatsWith(q, id); err != nil {
+			return err
+		}
+	}
+	if data.Reactions != nil {
+		added, err := s.replaceReactionsWith(ctx, tx, id, *data.Reactions)
+		if err != nil {
+			return err
+		}
+		data.ReactionsAdded = added
+	}
+	if data.Edited {
+		return setMessageEditedStateWith(q, id, true)
+	}
+	return nil
+}
+
+// PersistMessagesContext stores each snapshot as PersistMessageContext does,
+// all in one transaction: cancellation or any failure rolls the whole batch
+// back.
+func (s *Store) PersistMessagesContext(ctx context.Context, batch []*MessagePersistData) ([]int64, error) {
+	var lock attributionLock
+	for _, data := range batch {
+		if data == nil || data.Message == nil {
+			return nil, errors.New("persist message requires a message")
+		}
+		lock.Sources = append(lock.Sources,
+			attributionLockForMessage(data.Message.SourceID, data.Message.MessageType).Sources...)
+	}
+	ids := make([]int64, len(batch))
+	calendarRaws := make([][]byte, len(batch))
+	txCtx := ctx
+	if s.IsPostgreSQL() && canBatchPersistMessagesPG(batch) {
+		txCtx = withPGManualTxContext(ctx)
+	}
+	err := s.withAttributionTxContext(txCtx, lock, func(tx *loggedTx) error {
+		if s.IsPostgreSQL() && canBatchPersistMessagesPG(batch) {
+			batchIDs, handled, err := s.persistMessagesBatchPG(ctx, tx, batch)
+			if err != nil {
+				return err
+			}
+			if handled {
+				copy(ids, batchIDs)
+				return nil
+			}
+		}
+		for i, data := range batch {
+			id, err := s.persistMessageWithParticipantsTx(
+				ctx, tx, nil, nil, func([]int64) *MessagePersistData { return data }, nil, s.persistMessageSnapshotAfter,
+			)
+			if err != nil {
+				return fmt.Errorf("persist message %s: %w", data.Message.SourceMessageID, err)
+			}
+			ids[i], calendarRaws[i] = id, emailCalendarRaw(data)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	for i, raw := range calendarRaws {
+		if raw != nil {
+			s.deriveEmailCalendarAfterCommit(ctx, ids[i], raw)
+		}
+	}
+	return ids, nil
+}
+
+// emailCalendarRaw returns the raw MIME whose calendar invites a committed
+// email write derives, or nil when the write has none.
+func emailCalendarRaw(data *MessagePersistData) []byte {
+	if IsEmailMessageType(data.Message.MessageType) &&
+		(data.RawFormat == "" || data.RawFormat == emailLinkageRawFormat) && hasCalendarToken(data.RawMIME) {
+		return data.RawMIME
+	}
+	return nil
+}
+
+// RelayedFromRecipient preserves the transport sender for an attributed author.
+func RelayedFromRecipient(from mime.Address, id int64) RecipientSet {
+	return RecipientSet{Type: recipientTypeFrom, ParticipantIDs: []int64{id}, DisplayNames: []string{textutil.EnsureUTF8(from.Name)}, EmailAddresses: []string{from.Email}, IsRelayed: true}
 }
 
 func (s *Store) persistAttachmentSnapshotWith(q querier, messageID int64, replacement *[]AttachmentWrite) error {
@@ -2256,7 +2912,10 @@ func (s *Store) PersistRepairMessageWithParticipantsContext(
 			data.Message.RFC822MessageID, messageID); err != nil {
 			return fmt.Errorf("replace repair message RFC Message-ID: %w", err)
 		}
-		return s.persistAttachmentSnapshotWith(q, messageID, data.MIMEAttachmentReplacement)
+		if err := s.persistAttachmentSnapshotWith(q, messageID, data.MIMEAttachmentReplacement); err != nil {
+			return err
+		}
+		return clearAttachmentRepairDeferrals(q, messageID)
 	}
 	messageID, err := s.persistMessageWithParticipantsTransaction(
 		ctx, attributionLock{Sources: []int64{expected.SourceID}},
@@ -2285,19 +2944,32 @@ func (s *Store) persistMessageWithParticipantsTransaction(
 	afterPersist messagePersistAfter,
 ) (int64, error) {
 	for _, participant := range participants {
-		if participant.EmailAddress == "" && participant.PhoneNumber != "" {
+		if participant.IdentifierType != "" || (participant.EmailAddress == "" && participant.PhoneNumber != "") {
 			lock = attributionLock{Exclusive: true}
 			break
 		}
 	}
 	var messageID int64
+	var calendarRaw []byte
+	wrappedAfterPersist := func(ctx context.Context, tx *loggedTx, data *MessagePersistData, id int64) error {
+		if afterPersist != nil {
+			if err := afterPersist(ctx, tx, data, id); err != nil {
+				return err
+			}
+		}
+		calendarRaw = emailCalendarRaw(data)
+		return nil
+	}
 	err := s.withAttributionTxContext(ctx, lock, func(tx *loggedTx) error {
 		var err error
 		messageID, err = s.persistMessageWithParticipantsTx(
-			ctx, tx, beforeParticipants, participants, build, prepare, afterPersist,
+			ctx, tx, beforeParticipants, participants, build, prepare, wrappedAfterPersist,
 		)
 		return err
 	})
+	if err == nil && calendarRaw != nil {
+		s.deriveEmailCalendarAfterCommit(ctx, messageID, calendarRaw)
+	}
 	return messageID, err
 }
 
@@ -2324,8 +2996,8 @@ func (s *Store) persistMessageWithParticipantsTx(
 	}
 	hasPhoneParticipant := false
 	for idx, participant := range participants {
-		if participant.EmailAddress == "" && participant.PhoneNumber == "" {
-			return 0, fmt.Errorf("ensure participant %d: an email address or phone number is required", idx)
+		if participant.EmailAddress == "" && participant.PhoneNumber == "" && (participant.IdentifierType == "" || strings.TrimSpace(participant.IdentifierValue) == "") {
+			return 0, fmt.Errorf("ensure participant %d: an identity is required", idx)
 		}
 		if participant.EmailAddress == "" {
 			hasPhoneParticipant = true
@@ -2361,7 +3033,9 @@ func (s *Store) persistMessageWithParticipantsTx(
 		}
 		var participantID int64
 		var err error
-		if participant.EmailAddress == "" {
+		if participant.IdentifierType != "" {
+			participantID, err = s.ensureParticipantByIdentifierTx(ctx, tx, participant.IdentifierType, participant.IdentifierValue, participant.DisplayName)
+		} else if participant.EmailAddress == "" {
 			participantID, err = s.ensureParticipantByPhoneTx(
 				ctx, tx, participant.PhoneNumber, participant.DisplayName, PhoneIdentifierType,
 			)
@@ -2467,7 +3141,7 @@ func (s *Store) persistMessageWith(
 			return 0, fmt.Errorf("inspect message before linkage extraction: %w", err)
 		}
 	}
-	messageID, err := upsertMessageWith(q, s.dialect, message)
+	messageID, inserted, priorType, err := upsertMessageWith(q, s.dialect, message)
 	if err != nil {
 		return 0, fmt.Errorf("upsert message: %w", err)
 	}
@@ -2481,9 +3155,19 @@ func (s *Store) persistMessageWith(
 			return 0, fmt.Errorf("set metadata: %w", err)
 		}
 	}
+	if data.References != nil {
+		if s.dialect.DriverName() != postgresDriverName {
+			if _, err := q.Exec(`INSERT INTO cache_related_change_journal (dataset, message_id) VALUES ('message_records', ?)`, messageID); err != nil {
+				return 0, fmt.Errorf("journal imported records: %w", err)
+			}
+		}
+		if err := replaceMessageReferences(q, messageID, *data.References); err != nil {
+			return 0, fmt.Errorf("replace message references: %w", err)
+		}
+	}
 
 	if err := upsertMessageBody(
-		q, s.dialect, s.fts5Available, messageID, data.BodyText, data.BodyHTML,
+		q, s.dialect, s.FTS5Available(), messageID, data.BodyText, data.BodyHTML, inserted,
 	); err != nil {
 		return 0, fmt.Errorf("upsert body: %w", err)
 	}
@@ -2496,33 +3180,52 @@ func (s *Store) persistMessageWith(
 		if rawFormat == "" {
 			rawFormat = messageRawFormatMIME
 		}
-		if err := upsertMessageRawWithFormat(q, messageID, data.RawMIME, rawFormat); err != nil {
+		if err := upsertEmailRaw(q, messageID, data.RawMIME, rawFormat); err != nil {
 			return 0, fmt.Errorf("upsert raw: %w", err)
 		}
 		if err := s.extractEmailLinkageTx(ctx, tx, messageID, data.RawMIME, rawFormat, existed); err != nil {
 			return 0, fmt.Errorf("store email linkage: %w", err)
 		}
-	}
-
-	for _, rs := range data.Recipients {
-		if err := replaceMessageRecipientsTx(q, messageID, rs); err != nil {
-			return 0, fmt.Errorf("store %s recipients: %w", rs.Type, err)
+		// Only email has linkage, so other message types skip the refresh's lookups.
+		if IsEmailMessageType(message.MessageType) {
+			input := emailLinkageForRaw(rawFormat, data.RawMIME)
+			input.emailChecked = true
+			if _, err := s.refreshEmailLinkageTx(ctx, tx, messageID, input); err != nil {
+				return 0, fmt.Errorf("refresh email linkage: %w", err)
+			}
 		}
 	}
 
-	// Unconditional, not gated on data.Recipients carrying a 'from' set: even
-	// a persist that touches no recipients re-ran the upsert's attribution
-	// CTE, which cannot see the envelope rows already in the table, so the
-	// recompute must settle attribution against them either way.
-	if err := refreshMessageAttributionWith(q, messageID); err != nil {
-		return 0, err
+	// A new message already has its room's incremental hint from the upsert.
+	for _, rs := range data.Recipients {
+		change, err := s.replaceMessageRecipientsTx(ctx, tx, messageID, rs, inserted)
+		if err != nil {
+			return 0, fmt.Errorf("store %s recipients: %w", rs.Type, err)
+		}
+		if !inserted {
+			if err := markRecipientActivityChangeWith(q, message.ConversationID, messageID, change); err != nil {
+				return 0, fmt.Errorf("mark conversation policy dirty after %s recipients: %w", rs.Type, err)
+			}
+		}
 	}
 
-	if err := s.refreshMeetingProjectionWith(ctx, tx, messageID); err != nil {
-		return 0, err
+	// A newly inserted message without a caller-forced identity flag or usable
+	// 'from' envelope already received its final attribution from upsertMessageWith.
+	if !inserted || message.IdentityDerivedIsFromMe || hasUsableFromEnvelope(data.Recipients) {
+		if err := refreshMessageAttributionWith(q, messageID); err != nil {
+			return 0, err
+		}
 	}
-	if err := s.refreshCalendarEventProjectionWith(ctx, tx, messageID); err != nil {
-		return 0, err
+
+	if (!inserted && IsMeetingMessageType(priorType)) || IsMeetingMessageType(message.MessageType) {
+		if err := s.refreshMeetingProjectionWith(ctx, tx, messageID); err != nil {
+			return 0, err
+		}
+	}
+	if (!inserted && priorType == messageTypeCalendarEvent) || message.MessageType == messageTypeCalendarEvent {
+		if err := s.refreshCalendarEventProjectionWith(ctx, tx, messageID); err != nil {
+			return 0, err
+		}
 	}
 
 	if !data.PreserveLabels {
@@ -2530,23 +3233,54 @@ func (s *Store) persistMessageWith(
 			return 0, fmt.Errorf("store labels: %w", err)
 		}
 	}
-	delivery := deliveryInput{}
-	switch {
-	case len(data.RawMIME) > 0 && (data.RawFormat == "" || data.RawFormat == messageRawFormatMIME):
-		delivery = deliveryFromMIME(data.RawMIME)
-	case len(data.RawMIME) > 0:
-		// A non-MIME payload replaced any stored MIME, so its delivery
-		// evidence is gone.
-		delivery = deliveryInput{parsed: &emailattribution.Headers{}}
+	if (!inserted && (IsEmailMessageType(priorType) || priorType == messageTypeCalendarEvent)) ||
+		IsEmailMessageType(message.MessageType) || message.MessageType == messageTypeCalendarEvent {
+		delivery := deliveryInput{}
+		switch {
+		case len(data.RawMIME) > 0 && (data.RawFormat == "" || data.RawFormat == "mime"):
+			delivery = deliveryFromMIME(data.RawMIME)
+		case len(data.RawMIME) > 0:
+			// A non-MIME payload replaced any stored MIME, so its delivery
+			// evidence is gone.
+			delivery = deliveryInput{parsed: &emailattribution.Headers{}}
+		}
+		if err := s.refreshAccountAttributionAfterWriteTx(ctx, tx, messageID, delivery); err != nil {
+			return 0, err
+		}
 	}
-	if err := s.refreshAccountAttributionAfterWriteTx(ctx, tx, messageID, delivery); err != nil {
-		return 0, err
-	}
-	if data.FTS != nil && s.fts5Available {
-		fts := *data.FTS
-		fts.MessageID = messageID
-		if err := s.dialect.FTSUpsert(q, fts); err != nil {
-			return 0, fmt.Errorf("upsert fts: %w", err)
+	if s.FTS5Available() {
+		var fts *FTSDoc
+		if data.FTS != nil {
+			doc := *data.FTS
+			doc.MessageID = messageID
+			if inserted {
+				doc.voiceLoaded = true
+			}
+			fts = &doc
+		} else if data.IndexStoredFTS {
+			row, err := s.loadDerivedEmailText(q, messageID)
+			if err != nil {
+				return 0, fmt.Errorf("load stored message for search: %w", err)
+			}
+			row.fts.Body = row.body
+			fts = &row.fts
+		}
+		if fts != nil {
+			var ftsErr error
+			if s.IsPostgreSQL() && data.FTS != nil && inserted && !ftsDocMayOverflowPG(*fts) {
+				ftsErr = s.dialect.FTSUpsert(q, *fts)
+			} else {
+				_, ftsErr = s.upsertFTSOrUnsearchable(q, *fts)
+			}
+			if ftsErr != nil {
+				if !s.IsPostgreSQL() && data.OnFTSError != nil {
+					if ftsErr = data.OnFTSError(ftsErr); ftsErr != nil {
+						return 0, fmt.Errorf("upsert fts: %w", ftsErr)
+					}
+				} else {
+					return 0, fmt.Errorf("upsert fts: %w", ftsErr)
+				}
+			}
 		}
 	}
 	return messageID, nil
@@ -2675,7 +3409,7 @@ func ensureParticipantWith(
 
 // EnsureParticipantsBatch gets or creates participants in batch.
 // Returns a map of email -> participant ID.
-func (s *Store) EnsureParticipantsBatch(addresses []mime.Address) (map[string]int64, error) {
+func (s *Store) EnsureParticipantsBatch(ctx context.Context, addresses []mime.Address) (map[string]int64, error) {
 	if len(addresses) == 0 {
 		return make(map[string]int64), nil
 	}
@@ -2699,9 +3433,9 @@ func (s *Store) EnsureParticipantsBatch(addresses []mime.Address) (map[string]in
 	}
 	sort.Strings(emails)
 
-	err := s.withTx(func(tx *loggedTx) error {
+	err := s.withTxContext(ctx, func(tx *loggedTx) error {
 		if err := s.lockParticipantDirectoryMutationTxContext(
-			context.Background(), tx,
+			ctx, tx,
 		); err != nil {
 			return err
 		}
@@ -2709,7 +3443,7 @@ func (s *Store) EnsureParticipantsBatch(addresses []mime.Address) (map[string]in
 		for _, email := range emails {
 			addr := unique[email]
 			id, err := ensureParticipantWith(
-				tx, s.dialect, addr.Email, addr.Name, addr.Domain,
+				boundQuerier{ctx: ctx, q: tx}, s.dialect, addr.Email, addr.Name, addr.Domain,
 				func() error {
 					inserted = true
 					return nil
@@ -2721,7 +3455,7 @@ func (s *Store) EnsureParticipantsBatch(addresses []mime.Address) (map[string]in
 			result[email] = id
 		}
 		if inserted {
-			return s.bumpParticipantDisplayNameRevision(tx)
+			return s.bumpParticipantDisplayNameRevisionContext(ctx, tx)
 		}
 		return nil
 	})
@@ -2738,6 +3472,14 @@ func (s *Store) ReplaceMessageRecipients(messageID int64, recipientType string, 
 
 // ReplaceMessageRecipientsContext honors cancellation during ReplaceMessageRecipients.
 func (s *Store) ReplaceMessageRecipientsContext(ctx context.Context, messageID int64, recipientType string, participantIDs []int64, displayNames []string) error {
+	return s.ReplaceMessageRecipientSetContext(ctx, messageID, RecipientSet{
+		Type: recipientType, ParticipantIDs: participantIDs, DisplayNames: displayNames,
+	})
+}
+
+// ReplaceMessageRecipientSetContext replaces one recipient type while
+// retaining the envelope addresses supplied by the source.
+func (s *Store) ReplaceMessageRecipientSetContext(ctx context.Context, messageID int64, recipients RecipientSet) error {
 	return s.withMessageAttributionTxContext(ctx, messageID, func(tx *loggedTx) error {
 		if err := s.lockMessageForRecipientWrite(boundQuerier{ctx: ctx, q: tx}, messageID); err != nil {
 			return err
@@ -2745,14 +3487,11 @@ func (s *Store) ReplaceMessageRecipientsContext(ctx context.Context, messageID i
 		if err := s.requireSyncMessageSourceTx(boundQuerier{ctx: ctx, q: tx}, messageID); err != nil {
 			return err
 		}
-		if err := replaceMessageRecipientsTx(boundQuerier{ctx: ctx, q: tx}, messageID, RecipientSet{
-			Type:           recipientType,
-			ParticipantIDs: participantIDs,
-			DisplayNames:   displayNames,
-		}); err != nil {
+		change, err := s.replaceMessageRecipientsTx(ctx, tx, messageID, recipients, false)
+		if err != nil {
 			return err
 		}
-		if recipientType == "from" {
+		if recipients.Type == recipientTypeFrom {
 			// 'from' rows are attribution input: the message upsert's CTE could not
 			// see the envelope rows this call just replaced, and importers on this
 			// granular path never reach persistMessageWith's final recompute.
@@ -2760,8 +3499,18 @@ func (s *Store) ReplaceMessageRecipientsContext(ctx context.Context, messageID i
 				return err
 			}
 		}
-		_, err := s.refreshAccountAttributionTx(ctx, tx, messageID, deliveryInput{})
-		return err
+		if _, err := s.refreshAccountAttributionTx(ctx, tx, messageID, deliveryInput{}); err != nil {
+			return err
+		}
+		if change == recipientActivityUnchanged {
+			return nil
+		}
+		q := boundQuerier{ctx: ctx, q: tx}
+		var room sql.NullInt64
+		if err := q.QueryRow(`SELECT conversation_id FROM messages WHERE id=?`, messageID).Scan(&room); err != nil {
+			return err
+		}
+		return markRecipientActivityChangeWith(q, room.Int64, messageID, change)
 	})
 }
 
@@ -2780,43 +3529,249 @@ func (s *Store) lockMessageForRecipientWrite(q querier, messageID int64) error {
 	return nil
 }
 
-func replaceMessageRecipientsTx(tx querier, messageID int64, rs RecipientSet) error {
-	_, err := tx.Exec(`
-		DELETE FROM message_recipients WHERE message_id = ? AND recipient_type = ?
-	`, messageID, rs.Type)
-	if err != nil {
-		return err
-	}
+// recipientActivityChange says how a message's sender or mention set changed.
+// Only a withdrawal can lower a room's activity.
+type recipientActivityChange int
 
-	if len(rs.ParticipantIDs) == 0 {
+const (
+	recipientActivityUnchanged recipientActivityChange = iota
+	recipientActivityAdded
+	recipientActivityWithdrawn
+)
+
+// markRecipientActivityChangeWith requests the rescan a recipient change
+// needs. An addition can only raise activity, so a new-message scan that
+// already covers messageID is enough; a withdrawal needs a full rescan.
+func markRecipientActivityChangeWith(q querier, conversationID, messageID int64, change recipientActivityChange) error {
+	switch change {
+	case recipientActivityAdded:
+		return markConversationPolicyMessageMutationDirtyWith(q, conversationID, messageID)
+	case recipientActivityWithdrawn:
+		return markConversationPolicyActivityDirtyWith(q, conversationID)
+	default:
 		return nil
 	}
-	if err := enqueueChatMembersForMessage(tx, messageID); err != nil {
-		return err
+}
+
+// replaceMessageRecipientsTx reports how the sender or mention set changed.
+// A newly inserted message has no rows to compare or delete. Other rooms'
+// contexts name participants from these rows, so a changed set invalidates them.
+func (s *Store) replaceMessageRecipientsTx(ctx context.Context, tx *loggedTx, messageID int64, rs RecipientSet, inserted bool) (recipientActivityChange, error) {
+	q := boundQuerier{ctx: ctx, q: tx}
+	recipients := normalizedMessageRecipients(rs)
+	var existing []messageRecipientRow
+	if !inserted {
+		var err error
+		existing, err = loadMessageRecipientRowsTx(ctx, tx, messageID, rs.Type)
+		if err != nil {
+			return recipientActivityUnchanged, err
+		}
+		if sameMessageRecipientRows(existing, recipients) {
+			return recipientActivityUnchanged, nil
+		}
+		if _, err := q.Exec(`
+		DELETE FROM message_recipients WHERE message_id = ? AND recipient_type = ?
+	`, messageID, rs.Type); err != nil {
+			return recipientActivityUnchanged, err
+		}
 	}
 
-	recipients := normalizedMessageRecipients(rs)
+	change := recipientActivityUnchanged
+	if rs.Type == recipientTypeFrom || rs.Type == "mention" {
+		change = recipientActivityChangeOf(existing, recipients)
+	}
+	if err := s.invalidateMessageRecipientEvidenceTx(ctx, tx, messageID, existing, recipients); err != nil {
+		return recipientActivityUnchanged, err
+	}
 
-	return insertInChunks(tx, chunkInsert{
+	if len(recipients) == 0 {
+		return change, nil
+	}
+	if !inserted {
+		if err := enqueueChatMembersForMessage(q, messageID); err != nil {
+			return recipientActivityUnchanged, err
+		}
+	}
+	return change, insertMessageRecipientRowsTx(q, messageID, rs.Type, recipients)
+}
+
+// invalidateMessageRecipientEvidenceTx skips the check for a message that is
+// not live and Full, since no context can show its recipient rows.
+func (s *Store) invalidateMessageRecipientEvidenceTx(ctx context.Context, tx *loggedTx, messageID int64, before, after []messageRecipientRow) error {
+	visible, err := s.liveFullMessageIDs(ctx, tx, []int64{messageID})
+	if err != nil || len(visible) == 0 {
+		return err
+	}
+	return s.invalidateRecipientEvidenceTx(ctx, tx, before, after)
+}
+
+// liveFullMessageIDs returns the given messages that are live and Full.
+func (s *Store) liveFullMessageIDs(ctx context.Context, tx *loggedTx, ids []int64) (map[int64]struct{}, error) {
+	where := `FROM messages m WHERE ` + FullMessageWhere("m") + ` AND ` + LiveMessagesWhere("m", true) + ` AND m.id `
+	query, args := where+`= ANY(?::bigint[])`, []any{ids}
+	if !s.IsPostgreSQL() {
+		query, args = where+`IN (`+sqlPlaceholders(len(ids))+`)`, make([]any, len(ids))
+		for i, id := range ids {
+			args[i] = id
+		}
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT m.id `+query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	visible := make(map[int64]struct{}, len(ids))
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		visible[id] = struct{}{}
+	}
+	return visible, rows.Err()
+}
+
+// invalidateRecipientEvidenceTx rebuilds the contexts a recipient change can
+// alter. A room's context shows a participant's name or address only while a
+// live Full message's recipient row carries it, so a row matters only when it
+// adds or removes the last such support. Call it with the old rows deleted
+// and the new rows not yet inserted.
+func (s *Store) invalidateRecipientEvidenceTx(ctx context.Context, tx *loggedTx, before, after []messageRecipientRow) error {
+	var changed []int64
+	for _, row := range symmetricRecipientRows(before, after) {
+		for _, support := range []struct{ column, value string }{
+			{"r.display_name", row.displayName},
+			{"LOWER(r.email_address)", strings.ToLower(row.email)},
+		} {
+			if support.value == "" {
+				continue
+			}
+			var unsupported bool
+			if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS (
+				SELECT 1 FROM message_recipients r JOIN messages m ON m.id = r.message_id
+				WHERE r.participant_id = ? AND `+support.column+` = ?
+				  AND `+FullMessageWhere("m")+` AND `+LiveMessagesWhere("m", true)+`)`,
+				row.participantID, support.value).Scan(&unsupported); err != nil {
+				return err
+			}
+			if unsupported {
+				changed = append(changed, row.participantID)
+			}
+		}
+	}
+	return s.invalidateContextualParticipantMessagesTx(ctx, tx, changed)
+}
+
+// symmetricRecipientRows lists the rows in one set but not the other,
+// ignoring relay flags, which no context reads.
+func symmetricRecipientRows(before, after []messageRecipientRow) []messageRecipientRow {
+	type key struct {
+		participantID int64
+		name, email   string
+	}
+	counts := make(map[key]int)
+	for _, row := range before {
+		counts[key{row.participantID, row.displayName, row.email}]++
+	}
+	for _, row := range after {
+		counts[key{row.participantID, row.displayName, row.email}]--
+	}
+	var out []messageRecipientRow
+	for _, row := range slices.Concat(before, after) {
+		if counts[key{row.participantID, row.displayName, row.email}] != 0 {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+func insertMessageRecipientRowsTx(q boundQuerier, messageID int64, recipientType string, recipients []messageRecipientRow) error {
+	return insertInChunks(q, chunkInsert{
 		totalRows:    len(recipients),
-		valuesPerRow: 5,
-		prefix:       "INSERT INTO message_recipients (message_id, participant_id, recipient_type, display_name, email_address) VALUES ",
+		valuesPerRow: 6,
+		prefix:       "INSERT INTO message_recipients (message_id, participant_id, recipient_type, display_name, email_address, is_relayed) VALUES ",
 	}, func(start, end int) ([]string, []any) {
 		values := make([]string, end-start)
-		args := make([]any, 0, (end-start)*5)
+		args := make([]any, 0, (end-start)*6)
 		for i := start; i < end; i++ {
-			values[i-start] = "(?, ?, ?, ?, ?)"
+			values[i-start] = "(?, ?, ?, ?, ?, ?)"
 			row := recipients[i]
-			args = append(args, messageID, row.participantID, rs.Type, row.displayName, nullIfEmpty(row.email))
+			args = append(args, messageID, row.participantID, recipientType, row.displayName, nullIfEmpty(row.email), row.isRelayed)
 		}
 		return values, args
 	})
+}
+
+func loadMessageRecipientRowsTx(ctx context.Context, tx *loggedTx, messageID int64, recipientType string) ([]messageRecipientRow, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT participant_id, COALESCE(display_name, ''), COALESCE(email_address, ''), COALESCE(is_relayed, FALSE)
+		FROM message_recipients
+		WHERE message_id = ? AND recipient_type = ?
+	`, messageID, recipientType)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []messageRecipientRow
+	for rows.Next() {
+		var row messageRecipientRow
+		if err := rows.Scan(&row.participantID, &row.displayName, &row.email, &row.isRelayed); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+func sameMessageRecipientRows(a, b []messageRecipientRow) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	counts := make(map[messageRecipientRow]int, len(a))
+	for _, r := range a {
+		counts[r]++
+	}
+	for _, r := range b {
+		if counts[r] == 0 {
+			return false
+		}
+		counts[r]--
+	}
+	return true
+}
+
+func recipientActivityChangeOf(before, after []messageRecipientRow) recipientActivityChange {
+	type activityKey struct {
+		participantID int64
+		email         string
+	}
+	keys := func(rows []messageRecipientRow) map[activityKey]struct{} {
+		set := make(map[activityKey]struct{}, len(rows))
+		for _, r := range rows {
+			set[activityKey{r.participantID, strings.ToLower(strings.TrimSpace(r.email))}] = struct{}{}
+		}
+		return set
+	}
+	old, next := keys(before), keys(after)
+	for k := range old {
+		if _, ok := next[k]; !ok {
+			return recipientActivityWithdrawn
+		}
+	}
+	if len(next) > len(old) {
+		return recipientActivityAdded
+	}
+	return recipientActivityUnchanged
 }
 
 type messageRecipientRow struct {
 	participantID int64
 	displayName   string
 	email         string
+	isRelayed     bool
 }
 
 func normalizedMessageRecipients(rs RecipientSet) []messageRecipientRow {
@@ -2847,7 +3802,7 @@ func normalizedMessageRecipients(rs RecipientSet) []messageRecipientRow {
 		if i < len(rs.DisplayNames) {
 			name = rs.DisplayNames[i]
 		}
-		rows = append(rows, messageRecipientRow{pid, name, email})
+		rows = append(rows, messageRecipientRow{pid, name, email, rs.IsRelayed})
 	}
 
 	return rows
@@ -2859,7 +3814,7 @@ func (s *Store) MessageRecipientsMatchContext(ctx context.Context, messageID int
 	for _, set := range sets {
 		want[set.Type] = normalizedMessageRecipients(set)
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT recipient_type, participant_id, COALESCE(display_name, ''), COALESCE(email_address, '') FROM message_recipients WHERE message_id = ? ORDER BY id`, messageID)
+	rows, err := s.db.QueryContext(ctx, `SELECT recipient_type, participant_id, COALESCE(display_name, ''), COALESCE(email_address, ''), is_relayed FROM message_recipients WHERE message_id = ? ORDER BY id`, messageID)
 	if err != nil {
 		return false, err
 	}
@@ -2868,7 +3823,7 @@ func (s *Store) MessageRecipientsMatchContext(ctx context.Context, messageID int
 	for rows.Next() {
 		var role string
 		var row messageRecipientRow
-		if err := rows.Scan(&role, &row.participantID, &row.displayName, &row.email); err != nil {
+		if err := rows.Scan(&role, &row.participantID, &row.displayName, &row.email, &row.isRelayed); err != nil {
 			return false, err
 		}
 		if _, supplied := want[role]; supplied {
@@ -2911,18 +3866,29 @@ const LabelSystemRoleDrafts = "drafts"
 // For batch operations prefer EnsureLabelsBatch which runs in a single
 // transaction.
 func (s *Store) EnsureLabel(
+	ctx context.Context,
 	sourceID int64,
 	sourceLabelID, name, labelType string,
 ) (int64, error) {
 	var id int64
-	ctx := context.Background()
-	err := s.withAttributionTxContext(ctx, attributionLock{Sources: []int64{sourceID}}, func(tx *loggedTx) error {
+	err := s.db.QueryRowContext(ctx, `
+		SELECT l.id FROM labels l
+		WHERE l.source_id = ? AND l.source_label_id = ? AND l.name = ? AND l.label_type = ?
+		  AND NOT EXISTS (SELECT 1 FROM source_merge_preserved_labels p WHERE p.label_id = l.id)
+	`, sourceID, sourceLabelID, name, labelType).Scan(&id)
+	if err == nil {
+		return id, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	err = s.withAttributionTxContext(ctx, attributionLock{Sources: []int64{sourceID}}, func(tx *loggedTx) error {
 		if err := labelFlipsTx(ctx, tx, sourceID).captureLabels([]string{sourceLabelID}, []string{name}); err != nil {
 			return err
 		}
 		var txErr error
 		id, txErr = ensureLabelWith(
-			tx, sourceID, sourceLabelID, name, labelType, nil,
+			boundQuerier{ctx: ctx, q: tx}, sourceID, sourceLabelID, name, labelType, nil,
 		)
 		return txErr
 	})
@@ -3168,13 +4134,13 @@ func IsSystemLabel(sourceLabelID string) bool {
 // a two-phase rename to handle cross-renames safely (e.g. L1:Foo→Bar
 // and L2:Bar→Foo in the same batch).
 func (s *Store) EnsureLabelsBatch(
+	ctx context.Context,
 	sourceID int64, labels map[string]LabelInfo,
 ) (map[string]int64, error) {
 	var result map[string]int64
-	ctx := context.Background()
 	err := s.withAttributionTxContext(ctx, attributionLock{Sources: []int64{sourceID}}, func(tx *loggedTx) error {
 		var err error
-		result, err = ensureLabelsBatchWith(tx, sourceID, labels, labelFlipsTx(ctx, tx, sourceID))
+		result, err = ensureLabelsBatchWith(boundQuerier{ctx: ctx, q: tx}, sourceID, labels, labelFlipsTx(ctx, tx, sourceID))
 		return err
 	})
 	if err != nil {
@@ -3279,6 +4245,41 @@ func (s *Store) MessageLabelIDsContext(ctx context.Context, messageID int64) ([]
 	return ids, rows.Err()
 }
 
+// MessageLabelIDsBatchContext returns the label IDs assigned to each requested message.
+func (s *Store) MessageLabelIDsBatchContext(ctx context.Context, messageIDs []int64) (map[int64][]int64, error) {
+	labels := make(map[int64][]int64, len(messageIDs))
+	err := queryInChunksContext(ctx, s.db, messageIDs, nil,
+		`SELECT message_id, label_id FROM message_labels WHERE message_id IN (%s)`,
+		func(rows *loggedRows) error {
+			var messageID, labelID int64
+			if err := rows.Scan(&messageID, &labelID); err != nil {
+				return err
+			}
+			labels[messageID] = append(labels[messageID], labelID)
+			return nil
+		})
+	if err != nil {
+		return nil, fmt.Errorf("load message labels: %w", err)
+	}
+	return labels, nil
+}
+
+// MissingLabelIDs returns desired labels absent from the existing set.
+func MissingLabelIDs(existing, desired []int64) []int64 {
+	seen := make(map[int64]struct{}, len(existing)+len(desired))
+	for _, id := range existing {
+		seen[id] = struct{}{}
+	}
+	var missing []int64
+	for _, id := range desired {
+		if _, ok := seen[id]; !ok {
+			missing = append(missing, id)
+			seen[id] = struct{}{}
+		}
+	}
+	return missing
+}
+
 // ReplaceMessageLabels replaces all labels for a message atomically.
 func (s *Store) ReplaceMessageLabels(messageID int64, labelIDs []int64) error {
 	ctx := context.Background()
@@ -3292,12 +4293,14 @@ func (s *Store) ReplaceMessageLabels(messageID int64, labelIDs []int64) error {
 // ReconcileMessageLabels replaces or merges labels and reports whether the
 // persisted label set changed.
 func (s *Store) ReconcileMessageLabels(
+	ctx context.Context,
 	messageID int64, labelIDs []int64, replace bool,
 ) (bool, error) {
 	var changed bool
-	err := s.withMessageAttributionTxContext(context.Background(), messageID, func(tx *loggedTx) error {
+	err := s.withMessageAttributionTxContext(ctx, messageID, func(tx *loggedTx) error {
 		var err error
-		changed, err = s.reconcileMessageLabelsTx(
+		changed, err = s.reconcileMessageLabelsTxContext(
+			ctx,
 			tx, messageID, labelIDs, replace)
 		return err
 	})
@@ -3307,19 +4310,9 @@ func (s *Store) ReconcileMessageLabels(
 	return changed, nil
 }
 
-func (s *Store) reconcileMessageLabelsTx(
-	tx *loggedTx, messageID int64, labelIDs []int64, replace bool,
-) (bool, error) {
-	return s.reconcileMessageLabelsTxContext(
-		context.Background(), tx, messageID, labelIDs, replace,
-	)
-}
-
-// reconcileMessageLabelsTxContext is the context-aware form of
-// reconcileMessageLabelsTx: every statement carries ctx, so a cancelled caller
-// interrupts the read and the write in flight rather than only between calls.
-// ReconcileMessageLabels and AddMessageLabels have no ctx to give, so they keep
-// reaching it through the background-context wrapper above.
+// reconcileMessageLabelsTxContext reconciles a message's labels inside tx.
+// Every statement carries ctx, so a cancelled caller interrupts the read and
+// the write in flight rather than only between calls.
 func (s *Store) reconcileMessageLabelsTxContext(
 	ctx context.Context, tx *loggedTx, messageID int64, labelIDs []int64, replace bool,
 ) (bool, error) {
@@ -3331,6 +4324,7 @@ func (s *Store) reconcileMessageLabelsTxContext(
 	}
 
 	existing := make(map[int64]struct{})
+	var existingIDs []int64
 	for rows.Next() {
 		var labelID int64
 		if err := rows.Scan(&labelID); err != nil {
@@ -3338,6 +4332,7 @@ func (s *Store) reconcileMessageLabelsTxContext(
 			return false, err
 		}
 		existing[labelID] = struct{}{}
+		existingIDs = append(existingIDs, labelID)
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -3373,12 +4368,7 @@ func (s *Store) reconcileMessageLabelsTxContext(
 		return true, nil
 	}
 
-	missing := make([]int64, 0, len(desired))
-	for labelID := range desired {
-		if _, ok := existing[labelID]; !ok {
-			missing = append(missing, labelID)
-		}
-	}
+	missing := MissingLabelIDs(existingIDs, labelIDs)
 	if len(missing) == 0 {
 		return false, nil
 	}
@@ -3419,12 +4409,13 @@ func replaceMessageLabelsTx(tx querier, messageID int64, labelIDs []int64) error
 
 // AddMessageLabels adds labels to a message without removing existing ones.
 // Uses INSERT OR IGNORE to skip labels that already exist.
-func (s *Store) AddMessageLabels(messageID int64, labelIDs []int64) error {
+func (s *Store) AddMessageLabels(ctx context.Context, messageID int64, labelIDs []int64) error {
 	if len(labelIDs) == 0 {
 		return nil
 	}
-	return s.withMessageAttributionTxContext(context.Background(), messageID, func(tx *loggedTx) error {
-		changed, err := s.reconcileMessageLabelsTx(
+	return s.withMessageAttributionTxContext(ctx, messageID, func(tx *loggedTx) error {
+		changed, err := s.reconcileMessageLabelsTxContext(
+			ctx,
 			tx, messageID, labelIDs, false,
 		)
 		if err != nil {
@@ -3433,7 +4424,7 @@ func (s *Store) AddMessageLabels(messageID int64, labelIDs []int64) error {
 		if !changed {
 			return nil
 		}
-		return s.bumpDerivedDataRevision(tx, true)
+		return s.bumpDerivedDataRevisionContext(ctx, tx, true)
 	})
 }
 
@@ -3458,25 +4449,76 @@ func (s *Store) addMessageLabelsTx(
 
 // LinkMessageLabel links a single label to a message.
 // Uses INSERT OR IGNORE — safe to call multiple times.
-func (s *Store) LinkMessageLabel(messageID, labelID int64) error {
-	return s.AddMessageLabels(messageID, []int64{labelID})
+func (s *Store) LinkMessageLabel(ctx context.Context, messageID, labelID int64) error {
+	return s.AddMessageLabels(ctx, messageID, []int64{labelID})
 }
 
 // RemoveMessageLabels removes specific labels from a message.
-func (s *Store) RemoveMessageLabels(messageID int64, labelIDs []int64) error {
+func (s *Store) RemoveMessageLabels(ctx context.Context, messageID int64, labelIDs []int64) error {
 	if len(labelIDs) == 0 {
 		return nil
 	}
-	ctx := context.Background()
 	return s.withMessageAttributionTxContext(ctx, messageID, func(tx *loggedTx) error {
-		if err := s.requireSyncMessageSourceTx(tx, messageID); err != nil {
+		if err := s.requireSyncMessageSourceTx(boundQuerier{ctx: ctx, q: tx}, messageID); err != nil {
 			return err
 		}
 		return s.refreshAccountAttributionIfOutboundChangedTx(ctx, tx, messageID, func() error {
-			return execInChunks(tx, labelIDs, []any{messageID},
+			return execInChunksContext(ctx, tx, labelIDs, []any{messageID},
 				`DELETE FROM message_labels WHERE message_id = ? AND label_id IN (%s)`)
 		})
 	})
+}
+
+// Reply repair takes the policy fence before source/sync and message locks.
+// A policy refresh holds the exclusive fence while reading those messages and
+// draining their activity hints, so the opposite order can deadlock.
+// The writes read the prior link first, so a SQLite transaction can lose its
+// snapshot to a concurrent commit; retry it then.
+func (s *Store) withConversationPolicyReplyTx(ctx context.Context, sourceID int64, write func(*loggedTx) error) error {
+	if sourceID > 0 {
+		if err := s.requireSyncSource(sourceID); err != nil {
+			return err
+		}
+	}
+	return retryBusyWriteErr(ctx, s, "update message reply", func() error {
+		return s.withConversationPolicySharedTx(ctx, func(tx *loggedTx) error {
+			if s.syncGeneration != nil && sourceID > 0 {
+				return s.lockSyncSourceTx(ctx, tx, sourceID)
+			}
+			return nil
+		}, write)
+	})
+}
+
+// withConversationPolicySharedTx runs write after taking the shared policy
+// fence, then afterFence's locks. Writers that mark activity hints for many
+// rooms must use it: a refresh drains those hints under the exclusive fence,
+// and taking hint row locks first lets the two lock keys in opposite orders.
+func (s *Store) withConversationPolicySharedTx(
+	ctx context.Context, afterFence func(*loggedTx) error, write func(*loggedTx) error,
+) error {
+	if tx := writableSnapshot(ctx, s.db.DB); tx != nil && tx.conversationPolicyShared {
+		// The enclosing transaction took the fence before its other locks.
+		return s.withTxLockedContext(ctx, nil, afterFence, write)
+	}
+	if !s.IsPostgreSQL() {
+		release, err := s.AcquireSQLiteConversationPolicyFence(ctx, ConversationPolicyShared)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
+	return s.withTxLockedContext(ctx, nil, func(tx *loggedTx) error {
+		if s.IsPostgreSQL() {
+			if err := s.LockPostgresConversationPolicyTx(ctx, tx.callerTransaction(), ConversationPolicyShared); err != nil {
+				return err
+			}
+		}
+		if afterFence != nil {
+			return afterFence(tx)
+		}
+		return nil
+	}, write)
 }
 
 // SetReplyTo links a channel reply to its parent by resolving the parent's
@@ -3487,13 +4529,33 @@ func (s *Store) SetReplyTo(sourceID int64, childSourceMessageID, parentSourceMes
 
 // SetReplyToContext honors cancellation during SetReplyTo.
 func (s *Store) SetReplyToContext(ctx context.Context, sourceID int64, childSourceMessageID, parentSourceMessageID string) error {
-	return s.withSyncSourceWriteContext(ctx, sourceID, func(q querier) error {
-		_, err := q.Exec(`
-			UPDATE messages SET reply_to_message_id =
-			  (SELECT id FROM messages WHERE source_id = ? AND source_message_id = ?)
-			WHERE source_id = ? AND source_message_id = ?`,
-			sourceID, parentSourceMessageID, sourceID, childSourceMessageID)
-		return err
+	return s.withConversationPolicyReplyTx(ctx, sourceID, func(tx *loggedTx) error {
+		q := boundQuerier{ctx: ctx, q: tx}
+		var child int64
+		var convID, priorReply sql.NullInt64
+		err := q.QueryRow(`SELECT id, conversation_id, reply_to_message_id FROM messages WHERE source_id=? AND source_message_id=?`, sourceID, childSourceMessageID).Scan(&child, &convID, &priorReply)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var parent sql.NullInt64
+		err = q.QueryRow(`SELECT id FROM messages WHERE source_id=? AND source_message_id=?`, sourceID, parentSourceMessageID).Scan(&parent)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if priorReply == parent {
+			return nil
+		}
+		_, err = q.Exec(`UPDATE messages SET reply_to_message_id=? WHERE id=?`, parent, child)
+		if err != nil {
+			return err
+		}
+		if !priorReply.Valid && parent.Valid {
+			return markConversationPolicyMessageMutationDirtyWith(q, convID.Int64, child)
+		}
+		return markConversationPolicyActivityDirtyWith(q, convID.Int64)
 	})
 }
 
@@ -3511,8 +4573,8 @@ func (s *Store) SetMessageEditedContext(ctx context.Context, messageID int64) er
 
 // SetMessageSizeEstimate replaces a message's size estimate after an importer
 // changes its displayed text, such as when applying a provider edit.
-func (s *Store) SetMessageSizeEstimate(messageID, sizeEstimate int64) error {
-	return s.withSyncMessageWriteContext(context.Background(), messageID, func(q querier) error {
+func (s *Store) SetMessageSizeEstimate(ctx context.Context, messageID, sizeEstimate int64) error {
+	return s.withSyncMessageWriteContext(ctx, messageID, func(q querier) error {
 		_, err := q.Exec(`UPDATE messages SET size_estimate = ? WHERE id = ?`, sizeEstimate, messageID)
 		return err
 	})
@@ -3534,7 +4596,11 @@ func (s *Store) ReplaceMessageTextContext(ctx context.Context, messageID int64, 
 			sql.NullString{String: snippet, Valid: snippet != ""}, FTSDoc{MessageID: messageID, Body: body}, s.dialect.FTSUpsert); err != nil {
 			return err
 		}
-		if _, err := q.Exec(`UPDATE messages SET size_estimate = ?, is_edited = ? WHERE id = ?`, int64(len(body)), edited, messageID); err != nil {
+		if err := setMessageEditedStateWith(q, messageID, edited); err != nil {
+			return err
+		}
+		// Matrix estimates include stored media, which an edit keeps.
+		if err := recomputeMessageSizeEstimateWith(q, messageID); err != nil {
 			return err
 		}
 		if err := setMessageMetadataWith(q, s.dialect, messageID, metadata); err != nil {
@@ -3565,10 +4631,30 @@ func setMessageEditedStateWith(q querier, messageID int64, edited bool) error {
 // SetMessageReplyContext links a message to the message it replies to while
 // preserving the scoped sync-generation fence of the writer.
 func (s *Store) SetMessageReplyContext(ctx context.Context, messageID, replyToMessageID int64) error {
-	return s.withSyncMessageWriteContext(ctx, messageID, func(q querier) error {
-		_, err := q.Exec(`UPDATE messages SET reply_to_message_id = ? WHERE id = ?`,
-			replyToMessageID, messageID)
-		return err
+	return s.withConversationPolicyReplyTx(ctx, 0, func(tx *loggedTx) error {
+		q := boundQuerier{ctx: ctx, q: tx}
+		if err := s.requireSyncMessageSourceTx(q, messageID); err != nil {
+			return err
+		}
+		var convID, priorReply sql.NullInt64
+		err := q.QueryRow(`SELECT conversation_id, reply_to_message_id FROM messages WHERE id=?`, messageID).Scan(&convID, &priorReply)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if priorReply.Valid && priorReply.Int64 == replyToMessageID {
+			return nil
+		}
+		_, err = q.Exec(`UPDATE messages SET reply_to_message_id=? WHERE id=?`, replyToMessageID, messageID)
+		if err != nil {
+			return err
+		}
+		if !priorReply.Valid {
+			return markConversationPolicyMessageMutationDirtyWith(q, convID.Int64, messageID)
+		}
+		return markConversationPolicyActivityDirtyWith(q, convID.Int64)
 	})
 }
 
@@ -3579,12 +4665,26 @@ func (s *Store) ClearMessageRepliesContext(ctx context.Context, sourceID int64, 
 	if len(messageIDs) == 0 {
 		return nil
 	}
-	if err := s.requireSyncSource(sourceID); err != nil {
-		return err
-	}
-	return s.withTxContext(ctx, func(tx *loggedTx) error {
-		return execInChunksContext(ctx, tx, messageIDs, []any{sourceID},
-			`UPDATE messages SET reply_to_message_id = NULL WHERE source_id = ? AND id IN (%s)`)
+	return s.withConversationPolicyReplyTx(ctx, sourceID, func(tx *loggedTx) error {
+		var rooms []int64
+		if err := queryInChunksContext(ctx, tx, messageIDs, []any{sourceID}, `SELECT conversation_id FROM messages WHERE source_id=? AND reply_to_message_id IS NOT NULL AND id IN (%s) GROUP BY conversation_id`, func(rows *loggedRows) error {
+			var room sql.NullInt64
+			if err := rows.Scan(&room); err != nil {
+				return err
+			}
+			rooms = append(rooms, room.Int64)
+			return nil
+		}); err != nil {
+			return err
+		}
+		if len(rooms) == 0 {
+			return nil
+		}
+		if err := execInChunksContext(ctx, tx, messageIDs, []any{sourceID},
+			`UPDATE messages SET reply_to_message_id = NULL WHERE source_id = ? AND reply_to_message_id IS NOT NULL AND id IN (%s)`); err != nil {
+			return err
+		}
+		return markConversationPolicyActivitiesDirtyWith(boundQuerier{ctx: ctx, q: tx}, rooms)
 	})
 }
 
@@ -3612,6 +4712,46 @@ func (s *Store) MarkMessageDeletedContext(ctx context.Context, sourceID int64, s
 	return s.withTxContext(ctx, func(tx *loggedTx) error { return write(boundQuerier{ctx: ctx, q: tx}) })
 }
 
+// MarkMessageThreadDeletedContext marks a source message and every archived
+// reply below it in the same source as deleted from source.
+func (s *Store) MarkMessageThreadDeletedContext(ctx context.Context, sourceID int64, sourceMessageID string) error {
+	if err := s.requireSyncSource(sourceID); err != nil {
+		return err
+	}
+	write := func(q querier) error {
+		_, err := q.Exec(fmt.Sprintf(`
+			WITH RECURSIVE thread(id) AS (
+				SELECT id FROM messages WHERE source_id = ? AND source_message_id = ?
+				UNION
+				SELECT m.id FROM messages m JOIN thread ON m.reply_to_message_id = thread.id
+				WHERE m.source_id = ?
+			)
+			UPDATE messages
+			SET deleted_from_source_at = %s
+			WHERE id IN (SELECT id FROM thread) AND deleted_from_source_at IS NULL
+		`, s.dialect.Now()), sourceID, sourceMessageID, sourceID)
+		return err
+	}
+	if s.syncGeneration == nil {
+		return write(boundQuerier{ctx: ctx, q: s.db})
+	}
+	return s.withTxContext(ctx, func(tx *loggedTx) error { return write(boundQuerier{ctx: ctx, q: tx}) })
+}
+
+// MessageDeletedFromSourceContext reports whether a source message is archived
+// and marked deleted from its source.
+func (s *Store) MessageDeletedFromSourceContext(ctx context.Context, sourceID int64, sourceMessageID string) (bool, error) {
+	var deleted bool
+	err := s.db.QueryRowContext(ctx, `
+		SELECT EXISTS(SELECT 1 FROM messages
+			WHERE source_id = ? AND source_message_id = ? AND deleted_from_source_at IS NOT NULL)`,
+		sourceID, sourceMessageID).Scan(&deleted)
+	if err != nil {
+		return false, fmt.Errorf("read source deletion: %w", err)
+	}
+	return deleted, nil
+}
+
 // ClearMessageDeletedFromSource clears the upstream tombstone when a message
 // reappears during a provider repair scan.
 func (s *Store) ClearMessageDeletedFromSource(sourceID int64, sourceMessageID string) error {
@@ -3623,22 +4763,54 @@ func (s *Store) ClearMessageDeletedFromSourceContext(ctx context.Context, source
 	if err := s.requireSyncSource(sourceID); err != nil {
 		return err
 	}
-	write := func(q querier) error {
-		_, err := q.Exec(`
-			UPDATE messages
-			SET deleted_from_source_at = NULL
-			WHERE source_id = ? AND source_message_id = ?
-		`, sourceID, sourceMessageID)
+	return s.withTxContext(ctx, func(tx *loggedTx) error {
+		return s.clearMessageDeletedFromSourceTx(ctx, tx, `source_id = ? AND source_message_id = ?`, sourceID, sourceMessageID)
+	})
+}
+
+// ClearMessagesDeletedFromSourceBatchContext clears stale source-deletion marks
+// for multiple messages in one transaction.
+func (s *Store) ClearMessagesDeletedFromSourceBatchContext(ctx context.Context, sourceID int64, sourceMessageIDs []string) error {
+	if len(sourceMessageIDs) == 0 {
+		return nil
+	}
+	if err := s.requireSyncSource(sourceID); err != nil {
 		return err
 	}
-	if s.syncGeneration == nil {
-		return write(boundQuerier{ctx: ctx, q: s.db})
+	return s.withTxContext(ctx, func(tx *loggedTx) error {
+		if s.IsPostgreSQL() {
+			_, err := tx.ExecContext(ctx,
+				`UPDATE messages SET deleted_from_source_at = NULL
+				 WHERE deleted_from_source_at IS NOT NULL AND source_id = ? AND source_message_id = ANY(?::text[])`,
+				sourceID, sourceMessageIDs,
+			)
+			return err
+		}
+		for _, smid := range sourceMessageIDs {
+			if err := s.clearMessageDeletedFromSourceTx(ctx, tx, `source_id = ? AND source_message_id = ?`, sourceID, smid); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// clearMessageDeletedFromSourceTx clears one matching mark and invalidates cached facts.
+func (s *Store) clearMessageDeletedFromSourceTx(ctx context.Context, tx *loggedTx, condition string, args ...any) error {
+	var messageID int64
+	err := tx.QueryRowContext(ctx, `UPDATE messages SET deleted_from_source_at = NULL WHERE deleted_from_source_at IS NOT NULL AND `+condition+` RETURNING id`, args...).Scan(&messageID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
 	}
-	return s.withTxContext(ctx, func(tx *loggedTx) error { return write(boundQuerier{ctx: ctx, q: tx}) })
+	if err != nil || s.IsPostgreSQL() {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO cache_related_change_journal (dataset, message_id) VALUES ('message_facts', ?)`, messageID)
+	return err
 }
 
 // MarkMessagesDeletedBatch marks multiple messages as deleted from the source in a single transaction.
-func (s *Store) MarkMessagesDeletedBatch(sourceID int64, sourceMessageIDs []string) error {
+func (s *Store) MarkMessagesDeletedBatch(ctx context.Context, sourceID int64, sourceMessageIDs []string) error {
 	if len(sourceMessageIDs) == 0 {
 		return nil
 	}
@@ -3646,13 +4818,13 @@ func (s *Store) MarkMessagesDeletedBatch(sourceID int64, sourceMessageIDs []stri
 		return err
 	}
 	write := func(q chunkQuerier) error {
-		return execInChunks(q, sourceMessageIDs, []any{sourceID},
+		return execInChunksContext(ctx, q, sourceMessageIDs, []any{sourceID},
 			fmt.Sprintf(`UPDATE messages SET deleted_from_source_at = %s WHERE source_id = ? AND source_message_id IN (%%s) AND deleted_from_source_at IS NULL`, s.dialect.Now()))
 	}
 	if s.syncGeneration == nil {
 		return write(s.db)
 	}
-	return s.withTx(func(tx *loggedTx) error { return write(tx) })
+	return s.withTxContext(ctx, func(tx *loggedTx) error { return write(tx) })
 }
 
 // ReconcileSourceMessageSnapshot tombstones locally live messages that are
@@ -3661,6 +4833,19 @@ func (s *Store) MarkMessagesDeletedBatch(sourceID int64, sourceMessageIDs []stri
 // incomplete reconciliation cannot publish partial tombstones.
 func (s *Store) ReconcileSourceMessageSnapshot(
 	ctx context.Context, sourceID int64, present map[string]struct{},
+) (int64, error) {
+	return s.reconcileMessageSnapshot(ctx, sourceID, nil, present)
+}
+
+// ReconcileConversationMessageSnapshot marks missing messages in one conversation.
+func (s *Store) ReconcileConversationMessageSnapshot(
+	ctx context.Context, sourceID, conversationID int64, present map[string]struct{},
+) (int64, error) {
+	return s.reconcileMessageSnapshot(ctx, sourceID, &conversationID, present)
+}
+
+func (s *Store) reconcileMessageSnapshot(
+	ctx context.Context, sourceID int64, conversationID *int64, present map[string]struct{},
 ) (int64, error) {
 	if present == nil {
 		return 0, errors.New("reconcile source message snapshot: nil snapshot")
@@ -3671,7 +4856,7 @@ func (s *Store) ReconcileSourceMessageSnapshot(
 
 	var missing []string
 	err := s.withTxContext(ctx, func(tx *loggedTx) error {
-		rows, err := tx.QueryContext(ctx, `
+		query := `
 			SELECT source_message_id
 			FROM messages
 			WHERE source_id = ?
@@ -3681,7 +4866,13 @@ func (s *Store) ReconcileSourceMessageSnapshot(
 			    SELECT 1 FROM source_merge_archive_only_messages am
 			    WHERE am.message_id = messages.id
 			  )
-		`, sourceID)
+		`
+		args := []any{sourceID}
+		if conversationID != nil {
+			query += ` AND conversation_id = ?`
+			args = append(args, *conversationID)
+		}
+		rows, err := tx.QueryContext(ctx, query, args...)
 		if err != nil {
 			return fmt.Errorf("reconcile source message snapshot: list live messages: %w", err)
 		}
@@ -3779,21 +4970,21 @@ func (s *Store) MarkMessagesDeletedFromReaderContext(ctx context.Context, source
 // This compatibility entry point is intentionally unscoped. New deletion
 // execution resolves a manifest source and uses
 // MarkMessageDeletedBySourceMessageID instead.
-func (s *Store) MarkMessageDeletedByGmailID(permanent bool, gmailID string) error {
-	return s.MarkMessageDeletedBySourceMessageID(0, permanent, gmailID)
+func (s *Store) MarkMessageDeletedByGmailID(ctx context.Context, permanent bool, gmailID string) error {
+	return s.MarkMessageDeletedBySourceMessageID(ctx, 0, permanent, gmailID)
 }
 
 // MarkMessageDeletedBySourceMessageID marks only the message belonging to
 // sourceID. A zero sourceID retains the legacy unscoped behavior for version-1
 // deletion manifests.
-func (s *Store) MarkMessageDeletedBySourceMessageID(sourceID int64, _ bool, gmailID string) error {
+func (s *Store) MarkMessageDeletedBySourceMessageID(ctx context.Context, sourceID int64, _ bool, gmailID string) error {
 	sourceClause := ""
 	args := []any{gmailID}
 	if sourceID > 0 {
 		sourceClause = " AND source_id = ?"
 		args = append(args, sourceID)
 	}
-	_, err := s.db.Exec(fmt.Sprintf(`
+	_, err := s.db.ExecContext(ctx, fmt.Sprintf(`
 		UPDATE messages
 		SET deleted_from_source_at = %s
 		WHERE source_message_id = ?%s AND deleted_from_source_at IS NULL
@@ -3811,13 +5002,13 @@ func (s *Store) MarkMessageDeletedBySourceMessageID(sourceID int64, _ bool, gmai
 //
 // This compatibility entry point is intentionally unscoped. New deletion
 // execution uses MarkMessagesDeletedBySourceMessageIDBatch.
-func (s *Store) MarkMessagesDeletedByGmailIDBatch(gmailIDs []string) error {
-	return s.MarkMessagesDeletedBySourceMessageIDBatch(0, gmailIDs)
+func (s *Store) MarkMessagesDeletedByGmailIDBatch(ctx context.Context, gmailIDs []string) error {
+	return s.MarkMessagesDeletedBySourceMessageIDBatch(ctx, 0, gmailIDs)
 }
 
 // MarkMessagesDeletedBySourceMessageIDBatch scopes batch archive marking to
 // sourceID. A zero sourceID preserves legacy version-1 behavior.
-func (s *Store) MarkMessagesDeletedBySourceMessageIDBatch(sourceID int64, gmailIDs []string) error {
+func (s *Store) MarkMessagesDeletedBySourceMessageIDBatch(ctx context.Context, sourceID int64, gmailIDs []string) error {
 	if len(gmailIDs) == 0 {
 		return nil
 	}
@@ -3845,13 +5036,13 @@ func (s *Store) MarkMessagesDeletedBySourceMessageIDBatch(sourceID int64, gmailI
 			`UPDATE messages SET deleted_from_source_at = %s WHERE source_message_id IN (%s)%s AND deleted_from_source_at IS NULL`,
 			s.dialect.Now(), strings.Join(placeholders, ","), sourceClause)
 
-		if _, err := s.db.Exec(query, args...); err != nil {
+		if _, err := s.db.ExecContext(ctx, query, args...); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
 			// Fall back to individual updates for this chunk
 			for _, id := range chunk {
-				s.MarkMessageDeletedBySourceMessageID(sourceID, false, id) //nolint:errcheck,gosec // best-effort
+				s.MarkMessageDeletedBySourceMessageID(ctx, sourceID, false, id) //nolint:errcheck,gosec // best-effort
 			}
 		}
 	}
@@ -3868,9 +5059,11 @@ func (s *Store) CountMessagesForSource(sourceID int64) (int64, error) {
 // CountMessagesForSource.
 func (s *Store) CountMessagesForSourceContext(ctx context.Context, sourceID int64) (int64, error) {
 	var count int64
+	scope, scopeArgs := s.incomingScopeClause(ctx, "messages.id", "messages.source_id")
+	args := append([]any{sourceID}, scopeArgs...)
 	err := s.db.QueryRowContext(ctx, fmt.Sprintf(`
-		SELECT COUNT(*) FROM messages WHERE source_id = ? AND %s
-	`, LiveMessagesWhere("", true)), sourceID).Scan(&count)
+		SELECT COUNT(*) FROM messages WHERE source_id = ? AND %s%s
+	`, LiveMessagesWhere("", true), scope), args...).Scan(&count)
 	return count, err
 }
 
@@ -3880,8 +5073,8 @@ func (s *Store) CountMessagesWithRaw(sourceID int64) (int64, error) {
 	err := s.db.QueryRow(fmt.Sprintf(`
 		SELECT COUNT(*) FROM messages m
 		JOIN message_raw mr ON m.id = mr.message_id
-		WHERE m.source_id = ? AND %s
-	`, LiveMessagesWhere("m", true)), sourceID).Scan(&count)
+		WHERE m.source_id = ? AND %s AND %s
+	`, LiveMessagesWhere("m", true), SourceNativeMessagesWhere("m", "sources")), sourceID).Scan(&count)
 	return count, err
 }
 
@@ -3919,7 +5112,7 @@ func (s *Store) CountMessagesPerMailbox(sourceID int64) (map[string]int64, error
 
 // GetRandomMessageIDs returns a random sample of message IDs for a source.
 func (s *Store) GetRandomMessageIDs(sourceID int64, limit int) ([]int64, error) {
-	live := LiveMessagesWhere("", true)
+	live := LiveMessagesWhere("", true) + " AND " + SourceNativeMessagesWhere("messages", "sources")
 	rows, err := s.db.Query(fmt.Sprintf(`
 		SELECT id FROM messages
 		WHERE source_id = ? AND %s
@@ -3949,7 +5142,11 @@ func (s *Store) UpsertFTS(messageID int64, subject, bodyText, fromAddr, toAddrs,
 	return s.UpsertFTSContext(context.Background(), messageID, subject, bodyText, fromAddr, toAddrs, ccAddrs)
 }
 
-// UpsertFTSContext honors cancellation during UpsertFTS.
+// UpsertFTSContext writes caller-supplied search fields, honoring cancellation.
+// It propagates dialect errors, including PostgreSQL overflow, without the
+// terminal policy used by PersistMessageContext. Earlier message commits are
+// outside this write; warning or retry decisions belong to the caller.
+// See docs/architecture/storage.md#full-text-index for the indexing contracts.
 func (s *Store) UpsertFTSContext(ctx context.Context, messageID int64, subject, bodyText, fromAddr, toAddrs, ccAddrs string) error {
 	doc := FTSDoc{
 		MessageID: messageID,
@@ -3960,7 +5157,7 @@ func (s *Store) UpsertFTSContext(ctx context.Context, messageID int64, subject, 
 		CcAddrs:   ccAddrs,
 	}
 	return s.withSyncMessageWriteContext(ctx, messageID, func(q querier) error {
-		if !s.fts5Available {
+		if !s.FTS5Available() {
 			return nil
 		}
 		return s.dialect.FTSUpsert(q, doc)
@@ -3969,9 +5166,12 @@ func (s *Store) UpsertFTSContext(ctx context.Context, messageID int64, subject, 
 
 // IndexStoredMessageContext fills or refreshes a message's search entry from stored
 // rows. Unchanged entries are left alone, and unavailable FTS is a no-op.
+// Load, comparison and upsert errors propagate, including PostgreSQL overflow
+// while FTSMatches builds the expected vector. This entry does not use the
+// savepoint/terminal policy of PersistMessageContext; callers own any warning.
 func (s *Store) IndexStoredMessageContext(ctx context.Context, messageID int64) error {
 	return s.withSyncMessageWriteContext(ctx, messageID, func(q querier) error {
-		if !s.fts5Available {
+		if !s.FTS5Available() {
 			return nil
 		}
 		row, err := s.loadDerivedEmailText(q, messageID)
@@ -3987,6 +5187,29 @@ func (s *Store) IndexStoredMessageContext(ctx context.Context, messageID int64) 
 			return nil
 		}
 		return s.dialect.FTSUpsert(q, row.fts)
+	})
+}
+
+// RefreshStoredMessageFTSContext refreshes a message's search entry from stored
+// rows using PersistMessageContext's savepoint-protected overflow policy:
+// recognized PostgreSQL tsvector overflows retain a terminal unsearchable
+// marker while other errors propagate.
+func (s *Store) RefreshStoredMessageFTSContext(ctx context.Context, messageID int64) error {
+	return s.withSourceMaintenanceGateContext(ctx, func(tx *loggedTx) error {
+		q := boundQuerier{ctx: ctx, q: tx}
+		if err := s.requireSyncMessageSourceTx(q, messageID); err != nil {
+			return err
+		}
+		if !s.FTS5Available() {
+			return nil
+		}
+		row, err := s.loadDerivedEmailText(q, messageID)
+		if err != nil {
+			return fmt.Errorf("load stored message for search: %w", err)
+		}
+		row.fts.Body = row.body
+		_, err = s.upsertFTSOrUnsearchable(q, row.fts)
+		return err
 	})
 }
 
@@ -4009,10 +5232,16 @@ func (s *Store) BackfillFTSContext(
 	ctx context.Context,
 	progress func(done, total int64),
 ) (int64, error) {
-	if !s.fts5Available {
+	if !s.FTS5Available() {
 		return 0, nil
 	}
+	return s.backfillFTSMissingContext(ctx, progress)
+}
 
+func (s *Store) backfillFTSMissingContext(
+	ctx context.Context,
+	progress func(done, total int64),
+) (int64, error) {
 	minID, maxID, err := s.messageIDRangeContext(ctx)
 	if err != nil {
 		return 0, err
@@ -4063,7 +5292,7 @@ func (s *Store) RebuildFTSContext(
 		return 0, err
 	}
 	if maxID == 0 {
-		s.fts5Available = true
+		s.setFTS5Available(true)
 		return 0, nil
 	}
 
@@ -4071,7 +5300,7 @@ func (s *Store) RebuildFTSContext(
 	if err != nil {
 		return indexed, err
 	}
-	s.fts5Available = true
+	s.setFTS5Available(true)
 	return indexed, nil
 }
 
@@ -4202,6 +5431,11 @@ func (s *Store) backfillFTSBatchContext(
 	}
 	var affected int64
 	err := s.runMaintenance(ctx, func(ctx context.Context, tx *loggedTx) error {
+		if s.IsPostgreSQL() {
+			var err error
+			affected, err = s.backfillPostgresFTS(ctx, tx, batchSQL, fromID, toID)
+			return err
+		}
 		result, err := tx.ExecContext(ctx, batchSQL, fromID, toID)
 		if err != nil {
 			return err
@@ -4286,26 +5520,25 @@ func (s *Store) RecomputeConversationStatsForConversationContext(ctx context.Con
 }
 
 func (s *Store) recomputeConversationStatsWith(q querier, whereClause string, arg any) error {
+	// Avoid a self-join: SQLite may scan all conversations for each source row.
+	const messageCount = `(SELECT COUNT(*) FROM messages WHERE conversation_id = conversations.id AND deleted_at IS NULL)`
+	const participantCount = `(SELECT COUNT(*) FROM conversation_participants WHERE conversation_id = conversations.id)`
+	const lastMessageAt = `(SELECT MAX(COALESCE(sent_at, received_at, internal_date)) FROM messages WHERE conversation_id = conversations.id AND deleted_at IS NULL)`
 	_, err := q.Exec(fmt.Sprintf(`
-		UPDATE conversations SET
-			message_count = (
-				SELECT COUNT(*) FROM messages
-				WHERE conversation_id = conversations.id
-				  AND deleted_at IS NULL
-			),
-			participant_count = (
-				SELECT COUNT(*) FROM conversation_participants
-				WHERE conversation_id = conversations.id
-			),
-			last_message_at = (
-				SELECT MAX(COALESCE(sent_at, received_at, internal_date))
-				FROM messages
-				WHERE conversation_id = conversations.id
-				  AND deleted_at IS NULL
-			),
+		UPDATE conversations
+		SET message_count = %s,
+			participant_count = %s,
+			last_message_at = %s,
 			last_message_preview = %s
 		WHERE %s
-	`, latestConversationPreviewSubquery, whereClause), arg)
+		  AND (
+			conversations.message_count IS DISTINCT FROM %s
+			OR conversations.participant_count IS DISTINCT FROM %s
+			OR conversations.last_message_at IS DISTINCT FROM %s
+			OR conversations.last_message_preview IS DISTINCT FROM %s
+		  )
+	`, messageCount, participantCount, lastMessageAt, latestConversationPreviewSubquery, whereClause,
+		messageCount, participantCount, lastMessageAt, latestConversationPreviewSubquery), arg)
 	if err != nil {
 		return fmt.Errorf("recompute conversation stats: %w", err)
 	}
@@ -4315,8 +5548,8 @@ func (s *Store) recomputeConversationStatsWith(q querier, whereClause string, ar
 // RecomputeConversationPreviewIfMatches refreshes one denormalized preview
 // from current message state only if it still equals expected. It returns
 // whether the guarded row was updated.
-func (s *Store) RecomputeConversationPreviewIfMatches(conversationID int64, expected string) (bool, error) {
-	result, err := s.db.Exec(s.Rebind(fmt.Sprintf(`UPDATE conversations
+func (s *Store) RecomputeConversationPreviewIfMatches(ctx context.Context, conversationID int64, expected string) (bool, error) {
+	result, err := s.db.ExecContext(ctx, s.Rebind(fmt.Sprintf(`UPDATE conversations
 		SET last_message_preview = %s
 		WHERE id = ? AND last_message_preview = ?`, latestConversationPreviewSubquery)),
 		conversationID, expected)
@@ -4355,6 +5588,7 @@ func (s *Store) ForEachTeamsHostedContentBody(sourceID int64, fn func(messageID 
 // instead of re-fetching everything or repeatedly walking unchanged
 // exclusions.
 func (s *Store) ForEachTeamsIncompleteHostedContentBody(
+	ctx context.Context,
 	sourceID int64,
 	policy attachmentpolicy.Policy,
 	fn func(messageID int64, bodyHTML string) error,
@@ -4366,7 +5600,7 @@ func (s *Store) ForEachTeamsIncompleteHostedContentBody(
 	}
 	var buf []bodyRow
 
-	rows, err := s.db.Query(`
+	rows, err := s.db.QueryContext(ctx, `
 		SELECT mb.message_id, mb.body_html,
 		       (SELECT COUNT(*) FROM attachments a
 		        WHERE a.message_id = mb.message_id
@@ -4414,7 +5648,7 @@ func (s *Store) ForEachTeamsIncompleteHostedContentBody(
 		return err
 	}
 	for _, r := range buf {
-		refs, err := s.MessageTeamsInlineAttachments(r.id)
+		refs, err := s.MessageTeamsInlineAttachments(ctx, r.id)
 		if err != nil {
 			return err
 		}
@@ -4434,7 +5668,7 @@ func (s *Store) ForEachTeamsIncompleteHostedContentBody(
 				continue
 			}
 			if !membershipLoaded {
-				membership, err = s.AttachmentConversationMembership(r.id)
+				membership, err = s.AttachmentConversationMembershipContext(ctx, r.id)
 				if err != nil {
 					return err
 				}
@@ -4539,23 +5773,130 @@ func (s *Store) EnsureConversationWithType(sourceID int64, sourceConversationID,
 
 // EnsureConversationWithTypeContext honors cancellation during EnsureConversationWithType.
 func (s *Store) EnsureConversationWithTypeContext(ctx context.Context, sourceID int64, sourceConversationID, conversationType, title string) (int64, error) {
+	return s.ensureConversationPolicyContext(ctx, sourceID, sourceConversationID, conversationType, title, false)
+}
+
+func (s *Store) ensureConversationPolicyContext(ctx context.Context, sourceID int64, providerID, conversationType, title string, legacy bool) (int64, error) {
 	if err := s.requireSyncSource(sourceID); err != nil {
 		return 0, err
 	}
-	if s.syncGeneration != nil {
-		var id int64
-		err := s.withTxContext(ctx, func(tx *loggedTx) error {
-			var err error
-			id, err = ensureConversationWithType(boundQuerier{ctx: ctx, q: tx}, s.dialect, sourceID, sourceConversationID, conversationType, title)
-			return err
-		})
+	if id, ok, err := s.ensureClassifiedConversationContext(ctx, sourceID, providerID, conversationType, title, legacy); err != nil || ok {
 		return id, err
 	}
-	return ensureConversationWithType(boundQuerier{ctx: ctx, q: s.db}, s.dialect, sourceID, sourceConversationID, conversationType, title)
+	// Classifying a new room takes the exclusive policy lock. A transaction
+	// that already holds the shared lock would wait on itself.
+	if tx := writableSnapshot(ctx, s.db.DB); tx != nil && tx.conversationPolicyShared {
+		return 0, errors.New("create a new conversation before its source write transaction")
+	}
+	var id int64
+	err := s.withConversationPolicyWrite(ctx, func(tx *loggedTx) error {
+		var err error
+		if legacy {
+			id, err = ensureConversation(boundQuerier{ctx: ctx, q: tx}, s.dialect, sourceID, providerID, title)
+		} else {
+			id, err = ensureConversationWithType(boundQuerier{ctx: ctx, q: tx}, s.dialect, sourceID, providerID, conversationType, title)
+		}
+		if err != nil {
+			return err
+		}
+		settings, _, err := s.conversationPolicySettingsTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		_, err = s.refreshConversationPolicyTx(ctx, tx, settings, time.Now(), conversationPolicyRefreshPlan{ids: []int64{id}})
+		return err
+	})
+	return id, err
+}
+
+// ensureClassifiedConversationContext updates an existing conversation under
+// the shared policy fence when the update cannot change eligibility, so a
+// re-synced thread does not wait for long analytical reads. Eligibility reads
+// only policy rows and source types, never the conversation type or title.
+// A room that still needs its first policy row reports !ok and takes the
+// exclusive path, which classifies it in the same transaction.
+func (s *Store) ensureClassifiedConversationContext(ctx context.Context, sourceID int64, providerID, conversationType, title string, legacy bool) (int64, bool, error) {
+	// A new conversation always needs the exclusive path. Check outside any
+	// transaction so creation pays no extra transaction; the shared
+	// transaction below re-checks everything it relies on.
+	var exists bool
+	if err := s.db.QueryRowContext(ctx, s.Rebind(`SELECT EXISTS(SELECT 1 FROM conversations
+		WHERE source_id = ? AND source_conversation_id = ?)`), sourceID, providerID).Scan(&exists); err != nil {
+		return 0, false, fmt.Errorf("check existing conversation: %w", err)
+	}
+	if !exists {
+		return 0, false, nil
+	}
+	var id int64
+	var ok bool
+	err := s.withConversationPolicySharedTx(ctx, func(tx *loggedTx) error {
+		if s.IsPostgreSQL() {
+			return nil
+		}
+		// Reserve the SQLite writer before reading. A deferred transaction
+		// whose read snapshot predates another commit cannot upgrade to a
+		// write, and fails at once instead of waiting.
+		if _, err := tx.ExecContext(ctx, `UPDATE embedding_change_clock SET sequence = sequence WHERE singleton = 1`); err != nil {
+			return fmt.Errorf("reserve writer for conversation update: %w", err)
+		}
+		return nil
+	}, func(tx *loggedTx) error {
+		var classified bool
+		var sourceType, sourceIdentifier, priorType string
+		err := tx.QueryRowContext(ctx, `SELECT c.id,
+			EXISTS(SELECT 1 FROM conversation_policy p WHERE p.conversation_id = c.id),
+			src.source_type, src.identifier, c.conversation_type
+			FROM conversations c JOIN sources src ON src.id = c.source_id
+			WHERE c.source_id = ? AND c.source_conversation_id = ?`, sourceID, providerID).
+			Scan(&id, &classified, &sourceType, &sourceIdentifier, &priorType)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("find conversation for policy fast path: %w", err)
+		}
+		if !classified {
+			if conversationpolicy.Supported(sourceType) {
+				return nil
+			}
+			settings, _, err := s.conversationPolicySettingsTx(ctx, tx)
+			if err != nil {
+				return err
+			}
+			for _, override := range settings.Overrides {
+				if override.SourceType == sourceType && override.SourceIdentifier == sourceIdentifier && override.ConversationID == providerID {
+					return nil
+				}
+			}
+		}
+		if s.ensureConversationFastPathHook != nil {
+			s.ensureConversationFastPathHook()
+		}
+		q := boundQuerier{ctx: ctx, q: tx}
+		if legacy {
+			id, err = ensureConversation(q, s.dialect, sourceID, providerID, title)
+		} else {
+			id, err = ensureConversationWithType(q, s.dialect, sourceID, providerID, conversationType, title)
+		}
+		if err != nil {
+			return err
+		}
+		ok = true
+		// A Beeper self proof is valid only for the room type it was observed
+		// in, so a type change can change the room's attributed activity.
+		if !legacy && priorType != conversationType {
+			return markConversationPolicyActivityDirtyWith(q, id)
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	return id, ok, nil
 }
 
 // SetConversationTitle applies an explicit provider title, including removal.
-func (s *Store) SetConversationTitle(sourceID, conversationID int64, title string) error {
+func (s *Store) SetConversationTitle(ctx context.Context, sourceID, conversationID int64, title string) error {
 	if err := s.requireSyncSource(sourceID); err != nil {
 		return err
 	}
@@ -4566,9 +5907,9 @@ func (s *Store) SetConversationTitle(sourceID, conversationID int64, title strin
 		return err
 	}
 	if s.syncGeneration != nil {
-		return s.withTx(func(tx *loggedTx) error { return write(tx) })
+		return s.withTxContext(ctx, func(tx *loggedTx) error { return write(boundQuerier{ctx: ctx, q: tx}) })
 	}
-	return write(s.db)
+	return write(boundQuerier{ctx: ctx, q: s.db})
 }
 
 func ensureConversationWithType(q querier, dialect Dialect, sourceID int64, sourceConversationID, conversationType, title string) (int64, error) {
@@ -4646,11 +5987,11 @@ func ensureConversationWithTypePolicy(
 // invalid phone numbers to prevent database pollution.
 // Also creates a participant_identifiers row with the given identifierType
 // (e.g., "whatsapp", "imessage", "google_voice").
-func (s *Store) EnsureParticipantByPhone(phone, displayName, identifierType string) (int64, error) {
+func (s *Store) EnsureParticipantByPhone(ctx context.Context, phone, displayName, identifierType string) (int64, error) {
 	var id int64
-	err := s.withAttributionTxContext(context.Background(), attributionLock{Exclusive: true}, func(tx *loggedTx) error {
+	err := s.withAttributionTxContext(ctx, attributionLock{Exclusive: true}, func(tx *loggedTx) error {
 		var err error
-		id, err = s.ensureParticipantByPhoneTx(context.Background(), tx, phone, displayName, identifierType)
+		id, err = s.ensureParticipantByPhoneTx(ctx, tx, phone, displayName, identifierType)
 		return err
 	})
 	if err != nil {
@@ -4670,6 +6011,25 @@ func (s *Store) EnsurePhoneParticipantContext(ctx context.Context, phone, displa
 	})
 	if err != nil {
 		return 0, err
+	}
+	return id, nil
+}
+
+// EnsurePhoneParticipantFromSourceContext is EnsurePhoneParticipantContext
+// for a number read from one source's message. The number is recorded as that
+// source's observation, so the source supports exactly this number for the
+// participant, whatever identifier row carries it, until the source is deleted.
+func (s *Store) EnsurePhoneParticipantFromSourceContext(ctx context.Context, sourceID int64, phone, displayName string) (int64, error) {
+	id, err := s.EnsurePhoneParticipantContext(ctx, phone, displayName)
+	if err != nil {
+		return 0, err
+	}
+	sourceRef := "message_sender"
+	if _, err := s.RecordContactObservationContext(ctx, id, ParticipantContactObservationInput{
+		SourceID: &sourceID, AddressKind: ContactAddressPhone, OriginalValue: phone,
+		Envelope: ValueEnvelopeInput{Source: ProvenanceArchiveObservation, SourceRef: &sourceRef},
+	}); err != nil {
+		return 0, fmt.Errorf("record message sender phone for participant %d: %w", id, err)
 	}
 	return id, nil
 }
@@ -4868,187 +6228,255 @@ func (s *Store) MergeParticipantsContext(ctx context.Context, oldID, newID int64
 	// fence, serializing the curated binding check with promotion and
 	// link/unlink mutations before this transaction repoints any references.
 	return s.withAttributionTxContext(ctx, attributionLock{Exclusive: true}, func(tx *loggedTx) error {
-		if err := s.lockParticipantDirectoryMutationTxContext(
-			ctx, tx,
-		); err != nil {
-			return err
-		}
-		if err := s.lockParticipantObservationMergeTx(
-			ctx, tx, oldID, newID,
-		); err != nil {
-			return err
-		}
-		if err := s.verifyParticipantsExistTxContext(ctx, tx, oldID, newID); err != nil {
-			return err
-		}
-		edges, err := s.loadComponentEdgesTxContext(ctx, tx, oldID, newID)
-		if err != nil {
-			return err
-		}
-		personID, unionMembers, err := s.personForClusterUnionTx(
-			ctx, tx, oldID, newID, edges,
-		)
-		if err != nil {
-			return err
-		}
-		personRevisionBumped := false
-		if personID != 0 {
-			changed, err := s.mergePersonBindingsTx(
-				ctx, tx, personID, oldID, unionMembers)
-			if err != nil {
-				return err
-			}
-			if changed {
-				if err := s.bumpPersonRevisionsTx(
-					ctx, tx, personID); err != nil {
-					return err
-				}
-				personRevisionBumped = true
-			}
-		}
+		return s.mergeParticipantsTx(ctx, tx, oldID, newID)
+	})
+}
 
-		// The merge must not lose contact metadata: fill gaps on the survivor
-		// from the absorbed row, carrying the email's analytics domain with it.
-		// Email and phone are UNIQUE, so the absorbed row must release each
-		// value before the survivor can take it.
-		var oldEmail, oldDomain, oldPhone sql.NullString
-		if err := tx.QueryRowContext(ctx, `SELECT NULLIF(email_address, ''), NULLIF(domain, ''), NULLIF(phone_number, '') FROM participants WHERE id = ?`, oldID).
-			Scan(&oldEmail, &oldDomain, &oldPhone); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE participants SET email_address = NULL, phone_number = NULL WHERE id = ?`, oldID); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE participants SET
-				email_address = COALESCE(NULLIF(email_address, ''), ?),
-				domain        = COALESCE(NULLIF(domain, ''), ?),
-				phone_number  = COALESCE(NULLIF(phone_number, ''), ?)
-			WHERE id = ?`, oldEmail, oldDomain, oldPhone, newID); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE messages SET sender_id = ? WHERE sender_id = ?`, newID, oldID); err != nil {
-			return err
-		}
-		// Drop old rows that would collide with an existing row of the new
-		// participant, then repoint the remainder.
-		if err := repointReactionSourceEvents(ctx, tx, oldID, newID); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `
-			DELETE FROM reactions WHERE participant_id = ? AND EXISTS (
-				SELECT 1 FROM reactions r2 WHERE r2.message_id = reactions.message_id
-				  AND r2.participant_id = ? AND r2.reaction_type = reactions.reaction_type
-				  AND r2.reaction_value = reactions.reaction_value)`, oldID, newID); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE reactions SET participant_id = ? WHERE participant_id = ?`, newID, oldID); err != nil {
-			return err
-		}
-		// Collide on the full unique key including the normalized envelope
-		// address (idx_message_recipients_envelope), not just (message_id,
-		// recipient_type): a row of the absorbed participant whose envelope
-		// snapshot differs from every surviving row's must survive the
-		// repoint, or the merge would destroy the immutable alias evidence
-		// identity discovery classifies from.
-		if _, err := tx.ExecContext(ctx, `
-			DELETE FROM message_recipients WHERE participant_id = ? AND EXISTS (
-				SELECT 1 FROM message_recipients m2 WHERE m2.message_id = message_recipients.message_id
-				  AND m2.participant_id = ? AND m2.recipient_type = message_recipients.recipient_type
-				  AND LOWER(COALESCE(m2.email_address, '')) = LOWER(COALESCE(message_recipients.email_address, '')))`, oldID, newID); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE message_recipients SET participant_id = ? WHERE participant_id = ?`, newID, oldID); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `
-			DELETE FROM conversation_participants WHERE participant_id = ? AND EXISTS (
-				SELECT 1 FROM conversation_participants c2 WHERE c2.conversation_id = conversation_participants.conversation_id
-				  AND c2.participant_id = ?)`, oldID, newID); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE conversation_participants SET participant_id = ? WHERE participant_id = ?`, newID, oldID); err != nil {
-			return err
-		}
-		// Identifier values are globally unique, so a plain repoint suffices.
-		if _, err := tx.ExecContext(ctx, `UPDATE participant_identifiers SET participant_id = ? WHERE participant_id = ?`, newID, oldID); err != nil {
-			return err
-		}
-		if err := s.rewriteObservationsForMergeTx(
-			ctx, tx, oldID, newID,
-		); err != nil {
-			return err
-		}
-		if err := s.rewriteIdentityMatchCandidatesForMergeTx(
-			ctx, tx, oldID, newID, edges,
-		); err != nil {
-			return err
-		}
-		// Sender and identifier repoints can add or remove identity evidence.
-		// Repair the primary-store provenance before committing the merge.
-		if err := refreshParticipantMessageAttributionContext(
-			ctx, tx, newID,
-		); err != nil {
-			return err
-		}
-		if err := s.refreshAccountAttributionForParticipantsTx(ctx, tx, []int64{oldID, newID}); err != nil {
-			return err
-		}
-		// Repoint (and, if needed, restructure) any link edges referencing
-		// oldID before the delete below drops them via ON DELETE CASCADE.
-		if err := s.rewriteLinksForMergeContext(ctx, tx, oldID, newID); err != nil {
-			return err
-		}
-		// Candidate and link endpoints must both reference the survivor before
-		// unsupported generated matches are withdrawn. Otherwise an owned link
-		// can evade cleanup because it still names the absorbed participant.
-		if err := s.reconcileObservationIdentityMatchesForParticipantTxContext(
-			ctx, tx, newID,
-		); err != nil {
-			return err
-		}
-		// Bump unconditionally, even when the merge touched no link edges:
-		// absorbing a participant whose email matches a confirmed account
-		// identity changes owner_participants' content (the baked dataset
-		// still lists the deleted oldID), and the refresh this triggers is
-		// cheap and idempotent, so it is not worth tracking that case
-		// separately from the link-touching one.
-		if _, err := s.bumpIdentityRevisionContext(ctx, tx); err != nil {
-			return err
-		}
-		// Also bump the account-identity revision: the primary rows were
-		// repaired above, but existing message Parquet shards still bake the
-		// pre-merge attribution and require a full rebuild.
-		if err := s.bumpAccountIdentityRevisionContext(ctx, tx); err != nil {
-			return err
-		}
-		if err := s.bumpParticipantIdentifierRevision(ctx, tx); err != nil {
-			return err
-		}
-		if err := rewritePersonMergeParticipantLineageTx(
-			ctx, tx, oldID, newID,
-		); err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `DELETE FROM participants WHERE id = ?`, oldID)
+// mergeParticipantsTx retains the caller's policy and exclusive attribution
+// ownership while repairing the complete participant identity and history.
+func (s *Store) mergeParticipantsTx(ctx context.Context, tx *loggedTx, oldID, newID int64) error {
+	if err := s.lockParticipantDirectoryMutationTxContext(
+		ctx, tx,
+	); err != nil {
+		return err
+	}
+	if err := s.lockParticipantObservationMergeTx(
+		ctx, tx, oldID, newID,
+	); err != nil {
+		return err
+	}
+	if err := s.verifyParticipantsExistTxContext(ctx, tx, oldID, newID); err != nil {
+		return err
+	}
+	edges, err := s.loadComponentEdgesTxContext(ctx, tx, oldID, newID)
+	if err != nil {
+		return err
+	}
+	personID, unionMembers, err := s.personForClusterUnionTx(
+		ctx, tx, oldID, newID, edges,
+	)
+	if err != nil {
+		return err
+	}
+	personRevisionBumped := false
+	if personID != 0 {
+		changed, err := s.mergePersonBindingsTx(
+			ctx, tx, personID, oldID, unionMembers)
 		if err != nil {
 			return err
 		}
-		if personID != 0 {
-			if err := s.publishPersonIdentityScopeChangesTx(
-				ctx, tx, []int64{personID},
-				peoplesweep.EvidenceEffectIdentityReassigned); err != nil {
+		if changed {
+			if err := s.advanceCardDAVAutomaticBindingBaselineTx(ctx, tx, personID); err != nil {
 				return err
 			}
-			if personRevisionBumped {
-				return s.invalidatePersonEnrichmentIdentitiesAfterRevisionTx(
-					ctx, tx, personID)
+
+			if err := s.bumpPersonRevisionsTx(
+				ctx, tx, personID); err != nil {
+				return err
 			}
-			return s.invalidatePersonEnrichmentIdentitiesTx(
+			personRevisionBumped = true
+		}
+	}
+
+	// The merge must not lose contact metadata: fill gaps on the survivor
+	// from the absorbed row, carrying the email's analytics domain with it.
+	// Email and phone are UNIQUE, so the absorbed row must release each
+	// value before the survivor can take it.
+	var oldEmail, oldDomain, oldPhone, oldName sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT NULLIF(email_address, ''), NULLIF(domain, ''), NULLIF(phone_number, ''), CASE WHEN NULLIF(TRIM(COALESCE(display_name, '')), '') IS NOT NULL THEN display_name END FROM participants WHERE id = ?`, oldID).
+		Scan(&oldEmail, &oldDomain, &oldPhone, &oldName); err != nil {
+		return err
+	}
+	var survivorName sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT CASE WHEN NULLIF(TRIM(COALESCE(display_name, '')), '') IS NOT NULL THEN display_name END FROM participants WHERE id = ?`, newID).
+		Scan(&survivorName); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE participants SET email_address = NULL, phone_number = NULL WHERE id = ?`, oldID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE participants SET
+			email_address = COALESCE(NULLIF(email_address, ''), ?),
+			domain        = COALESCE(NULLIF(domain, ''), ?),
+			phone_number  = COALESCE(NULLIF(phone_number, ''), ?),
+			display_name  = CASE WHEN NULLIF(TRIM(COALESCE(display_name, '')), '') IS NULL THEN ? ELSE display_name END
+		WHERE id = ?`, oldEmail, oldDomain, oldPhone, oldName, newID); err != nil {
+		return err
+	}
+	if oldName.Valid && !survivorName.Valid {
+		if err := s.bumpParticipantDisplayNameRevisionContext(ctx, tx); err != nil {
+			return err
+		}
+	}
+	// Repointing senders and recipients can change which messages count
+	// as the account owner's, so rooms holding them need a full rescan.
+	roomRows, err := tx.QueryContext(ctx, `
+		SELECT conversation_id FROM messages WHERE sender_id = ? AND conversation_id IS NOT NULL
+		UNION
+		SELECT m.conversation_id FROM message_recipients mr JOIN messages m ON m.id = mr.message_id
+		WHERE mr.participant_id = ? AND mr.recipient_type IN ('from','mention') AND m.conversation_id IS NOT NULL`, oldID, oldID)
+	if err != nil {
+		return err
+	}
+	mergedRooms, err := scanInt64Rows(roomRows)
+	if closeErr := roomRows.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if err := markConversationPolicyActivitiesDirtyWith(boundQuerier{ctx: ctx, q: tx}, mergedRooms); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE messages SET sender_id = ? WHERE sender_id = ?`, newID, oldID); err != nil {
+		return err
+	}
+	// Drop old rows that would collide with an existing row of the new
+	// participant, then repoint the remainder.
+	if err := repointReactionSourceEvents(ctx, tx, oldID, newID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM reactions WHERE participant_id = ? AND EXISTS (
+			SELECT 1 FROM reactions r2 WHERE r2.message_id = reactions.message_id
+			  AND r2.participant_id = ? AND r2.reaction_type = reactions.reaction_type
+			  AND r2.reaction_value = reactions.reaction_value)`, oldID, newID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE reactions SET participant_id = ? WHERE participant_id = ?`, newID, oldID); err != nil {
+		return err
+	}
+	// Collide on the full unique key including the normalized envelope
+	// address (idx_message_recipients_envelope), not just (message_id,
+	// recipient_type): a row of the absorbed participant whose envelope
+	// snapshot differs from every surviving row's must survive the
+	// repoint, or the merge would destroy the immutable alias evidence
+	// identity discovery classifies from.
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM message_recipients WHERE participant_id = ? AND EXISTS (
+			SELECT 1 FROM message_recipients m2 WHERE m2.message_id = message_recipients.message_id
+			  AND m2.participant_id = ? AND m2.recipient_type = message_recipients.recipient_type
+			  AND LOWER(COALESCE(m2.email_address, '')) = LOWER(COALESCE(message_recipients.email_address, '')))`, oldID, newID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE message_recipients SET participant_id = ? WHERE participant_id = ?`, newID, oldID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM conversation_participants WHERE participant_id = ? AND EXISTS (
+			SELECT 1 FROM conversation_participants c2 WHERE c2.conversation_id = conversation_participants.conversation_id
+			  AND c2.participant_id = ?)`, oldID, newID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE conversation_participants SET participant_id = ? WHERE participant_id = ?`, newID, oldID); err != nil {
+		return err
+	}
+	if err := s.repointMessagingRouteParticipantsTx(ctx, tx, oldID, newID); err != nil {
+		return err
+	}
+	// Identifier values are globally unique, so a plain repoint suffices.
+	if _, err := tx.ExecContext(ctx, `UPDATE participant_identifiers SET participant_id = ? WHERE participant_id = ?`, newID, oldID); err != nil {
+		return err
+	}
+	if oldEmail.Valid {
+		// Preserve the absorbed primary email as an unscoped identifier. A
+		// survivor with its own primary address cannot store this value in
+		// email_address, and CardDAV reconciliation needs the alias to support
+		// transferred bindings.
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO participant_identifiers (
+				participant_id, identifier_type, identifier_value, is_primary
+			) SELECT ?, 'email', ?, FALSE
+			WHERE NOT EXISTS (SELECT 1 FROM participants WHERE id = ? AND LOWER(email_address) = LOWER(?))
+			ON CONFLICT (identifier_type, identifier_value) DO NOTHING
+		`, newID, oldEmail.String, newID, oldEmail.String); err != nil {
+			return fmt.Errorf("preserve absorbed participant email: %w", err)
+		}
+		var retained bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM participants WHERE id = ? AND LOWER(email_address) = LOWER(?)) OR EXISTS (SELECT 1 FROM participant_identifiers WHERE participant_id = ? AND identifier_type = 'email' AND identifier_value = ?)`, newID, oldEmail.String, newID, oldEmail.String).Scan(&retained); err != nil {
+			return err
+		}
+		if !retained {
+			return fmt.Errorf("absorbed participant email belongs to another identity: %w: %w", ErrIdentifierAddressConflict, ErrPersonBindingConflict)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE source_import_items SET name = ? WHERE provider LIKE 'beeper-roster:%' AND name = ?`, strconv.FormatInt(newID, 10), strconv.FormatInt(oldID, 10)); err != nil {
+		return err
+	}
+	if err := s.rewriteObservationsForMergeTx(
+		ctx, tx, oldID, newID,
+	); err != nil {
+		return err
+	}
+	if err := s.rewriteIdentityMatchCandidatesForMergeTx(
+		ctx, tx, oldID, newID, edges,
+	); err != nil {
+		return err
+	}
+	// Sender and identifier repoints can add or remove identity evidence.
+	// Repair the primary-store provenance before committing the merge.
+	if err := refreshParticipantMessageAttributionContext(
+		ctx, tx, newID,
+	); err != nil {
+		return err
+	}
+	if err := s.refreshAccountAttributionForParticipantsTx(ctx, tx, []int64{oldID, newID}); err != nil {
+		return err
+	}
+	// Repoint (and, if needed, restructure) any link edges referencing
+	// oldID before the delete below drops them via ON DELETE CASCADE.
+	if err := s.rewriteLinksForMergeContext(ctx, tx, oldID, newID); err != nil {
+		return err
+	}
+	// Candidate and link endpoints must both reference the survivor before
+	// unsupported generated matches are withdrawn. Otherwise an owned link
+	// can evade cleanup because it still names the absorbed participant.
+	if err := s.reconcileObservationIdentityMatchesForParticipantTxContext(
+		ctx, tx, newID,
+	); err != nil {
+		return err
+	}
+	// Bump unconditionally, even when the merge touched no link edges:
+	// absorbing a participant whose email matches a confirmed account
+	// identity changes owner_participants' content (the baked dataset
+	// still lists the deleted oldID), and the refresh this triggers is
+	// cheap and idempotent, so it is not worth tracking that case
+	// separately from the link-touching one.
+	if _, err := s.bumpIdentityRevisionContext(ctx, tx); err != nil {
+		return err
+	}
+	// Also bump the account-identity revision: the primary rows were
+	// repaired above, but existing message Parquet shards still bake the
+	// pre-merge attribution and require a full rebuild.
+	if err := s.bumpAccountIdentityRevisionContext(ctx, tx); err != nil {
+		return err
+	}
+	if err := s.bumpParticipantIdentifierRevision(ctx, tx); err != nil {
+		return err
+	}
+	if err := rewritePersonMergeParticipantLineageTx(
+		ctx, tx, oldID, newID,
+	); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `DELETE FROM participants WHERE id = ?`, oldID)
+	if err != nil {
+		return err
+	}
+	if personID != 0 {
+		if err := s.publishPersonIdentityScopeChangesTx(
+			ctx, tx, []int64{personID}); err != nil {
+			return err
+		}
+		if personRevisionBumped {
+			return s.invalidatePersonEnrichmentIdentitiesAfterRevisionTx(
 				ctx, tx, personID)
 		}
-		return nil
-	})
+		return s.invalidatePersonEnrichmentIdentitiesTx(
+			ctx, tx, personID)
+	}
+	return nil
 }
 
 // ParticipantByIdentifier returns the participant an identifier points at,
@@ -5071,6 +6499,22 @@ func (s *Store) ParticipantByIdentifierContext(ctx context.Context, identifierTy
 	return id, hasPhone, err
 }
 
+// ParticipantByPhoneContext returns the participant ID currently owning phone,
+// or 0 when no participant has that phone_number.
+func (s *Store) ParticipantByPhoneContext(ctx context.Context, phone string) (int64, error) {
+	if phone == "" {
+		return 0, nil
+	}
+	var id int64
+	err := s.db.QueryRowContext(ctx, s.dialect.Rebind(`
+		SELECT id FROM participants WHERE phone_number = ?
+	`), phone).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return id, err
+}
+
 // AdoptLegacyParticipantIdentifier atomically upgrades one legacy identifier
 // to a scoped value. The legacy value is consumed on success, so another
 // account cannot claim the same unscoped identifier after the first account
@@ -5083,6 +6527,7 @@ func (s *Store) ParticipantByIdentifierContext(ctx context.Context, identifierTy
 // of the same type, such as a phone value. The identity lock serializes this
 // migration with other participant-identifier writers and source cleanup.
 func (s *Store) AdoptLegacyParticipantIdentifier(
+	ctx context.Context,
 	identifierType, legacyValue, scopedValue, scopedPrefix string,
 ) (int64, error) {
 	identifierType = strings.TrimSpace(identifierType)
@@ -5097,11 +6542,11 @@ func (s *Store) AdoptLegacyParticipantIdentifier(
 	}
 
 	var adoptedID int64
-	err := s.withTx(func(tx *loggedTx) error {
+	err := s.withTxContext(ctx, func(tx *loggedTx) error {
 		// Fast path for the common case where a concurrent import already
 		// created the scoped identifier.
 		var currentID int64
-		lookupErr := tx.QueryRow(`
+		lookupErr := tx.QueryRowContext(ctx, `
 			SELECT participant_id FROM participant_identifiers
 			WHERE identifier_type = ? AND identifier_value = ?
 		`, identifierType, scopedValue).Scan(&currentID)
@@ -5115,10 +6560,10 @@ func (s *Store) AdoptLegacyParticipantIdentifier(
 		// The write path must take the identity lock before touching
 		// participant_identifiers. Re-check all rows after the lock because
 		// another identity mutation may have completed while this call waited.
-		if err := s.lockIdentityMutationTx(tx); err != nil {
+		if err := s.lockIdentityMutationTxContext(ctx, tx); err != nil {
 			return err
 		}
-		lookupErr = tx.QueryRow(`
+		lookupErr = tx.QueryRowContext(ctx, `
 			SELECT participant_id FROM participant_identifiers
 			WHERE identifier_type = ? AND identifier_value = ?
 		`, identifierType, scopedValue).Scan(&currentID)
@@ -5132,7 +6577,7 @@ func (s *Store) AdoptLegacyParticipantIdentifier(
 		var legacyID int64
 		lookup := `SELECT participant_id FROM participant_identifiers
 			WHERE identifier_type = ? AND identifier_value = ?` + s.dialect.SelectForUpdate()
-		lookupErr = tx.QueryRow(lookup, identifierType, legacyValue).Scan(&legacyID)
+		lookupErr = tx.QueryRowContext(ctx, lookup, identifierType, legacyValue).Scan(&legacyID)
 		if errors.Is(lookupErr, sql.ErrNoRows) {
 			return nil
 		}
@@ -5145,7 +6590,7 @@ func (s *Store) AdoptLegacyParticipantIdentifier(
 		// the raw value ambiguous.
 		var hasScoped bool
 		if scopedPrefix != "" {
-			if err := tx.QueryRow(`
+			if err := tx.QueryRowContext(ctx, `
 				SELECT EXISTS (
 					SELECT 1 FROM participant_identifiers
 					WHERE participant_id = ? AND identifier_type = ?
@@ -5156,24 +6601,24 @@ func (s *Store) AdoptLegacyParticipantIdentifier(
 			}
 		}
 		if hasScoped {
-			if _, err := tx.Exec(`DELETE FROM participant_identifiers
+			if _, err := tx.ExecContext(ctx, `DELETE FROM participant_identifiers
 				WHERE identifier_type = ? AND identifier_value = ?`,
 				identifierType, legacyValue); err != nil {
 				return fmt.Errorf("remove ambiguous legacy participant identifier: %w", err)
 			}
-			if err := s.bumpParticipantIdentifierRevision(context.Background(), tx); err != nil {
+			if err := s.bumpParticipantIdentifierRevision(ctx, tx); err != nil {
 				return err
 			}
 			return nil
 		}
 
-		if _, err := tx.Exec(`UPDATE participant_identifiers
+		if _, err := tx.ExecContext(ctx, `UPDATE participant_identifiers
 			SET identifier_value = ?
 			WHERE identifier_type = ? AND identifier_value = ?`,
 			scopedValue, identifierType, legacyValue); err != nil {
 			return fmt.Errorf("migrate legacy participant identifier: %w", err)
 		}
-		if err := s.bumpParticipantIdentifierRevision(context.Background(), tx); err != nil {
+		if err := s.bumpParticipantIdentifierRevision(ctx, tx); err != nil {
 			return err
 		}
 		adoptedID = legacyID
@@ -5183,6 +6628,38 @@ func (s *Store) AdoptLegacyParticipantIdentifier(
 		return 0, err
 	}
 	return adoptedID, nil
+}
+
+// AssociateParticipantIdentifierContext merges an address-free owner into pid
+// and binds the identifier to the survivor in the same identity transaction.
+func (s *Store) AssociateParticipantIdentifierContext(ctx context.Context, identifierType, identifierValue string, pid int64) (int64, error) {
+	survivor := pid
+	err := s.withAttributionTxContext(ctx, attributionLock{Exclusive: true}, func(tx *loggedTx) error {
+		ctx := withWritableSnapshot(ctx, s.db.DB, tx)
+		previous, exists, err := participantIdentifierTargetTx(ctx, tx, identifierType, identifierValue)
+		if err != nil {
+			return err
+		}
+		if exists && previous != pid {
+			var bare bool
+			if err := tx.QueryRowContext(ctx, `SELECT NULLIF(email_address, '') IS NULL AND NULLIF(phone_number, '') IS NULL FROM participants WHERE id = ?`, previous).Scan(&bare); err != nil {
+				return err
+			}
+			if bare {
+				if err := s.MergeParticipantsContext(ctx, previous, pid); err != nil {
+					if !errors.Is(err, ErrPersonBindingConflict) {
+						return err
+					}
+					survivor = previous
+				}
+			}
+		}
+		return s.SetParticipantIdentifierContext(ctx, survivor, identifierType, identifierValue)
+	})
+	if err != nil {
+		return 0, err
+	}
+	return survivor, nil
 }
 
 // SetParticipantIdentifier points identifier (type, value) at participantID,
@@ -5233,76 +6710,80 @@ func (s *Store) SetParticipantIdentifierContext(ctx context.Context, participant
 	// no-op case under the lock: a concurrent call may have set the same
 	// mapping while we waited.
 	return s.withAttributionTxContext(ctx, attributionLock{Exclusive: true}, func(tx *loggedTx) error {
-		existingParticipantID, exists, err := participantIdentifierTargetTx(
-			ctx, tx, identifierType, identifierValue,
-		)
-		if err != nil || (exists && existingParticipantID == participantID) {
-			return err
-		}
-		serviceSlug, scopeKind, scopeValue := participantIdentifierClassificationValues(
-			identifierType, identifierValue,
-		)
-		classificationColumns, err := s.participantIdentifierClassificationColumnsTx(ctx, tx)
-		if err != nil {
-			return err
-		}
-		var setErr error
-		if classificationColumns {
-			_, setErr = tx.ExecContext(ctx, `
-				INSERT INTO participant_identifiers (
-					participant_id, identifier_type, identifier_value, is_primary,
-					service_id, scope_kind, scope_value
-				) VALUES (?, ?, ?, FALSE,
-					(SELECT id FROM communication_services WHERE slug = ?), ?, ?)
-				ON CONFLICT (identifier_type, identifier_value) DO UPDATE SET
-					participant_id = excluded.participant_id,
-					service_id = COALESCE(excluded.service_id, participant_identifiers.service_id),
-					scope_kind = CASE WHEN excluded.service_id IS NOT NULL
-						THEN excluded.scope_kind ELSE participant_identifiers.scope_kind END,
-					scope_value = CASE WHEN excluded.service_id IS NOT NULL
-						THEN excluded.scope_value ELSE participant_identifiers.scope_value END
-			`, participantID, identifierType, identifierValue,
-				serviceSlug, scopeKind, scopeValue)
-		} else {
-			// Cache inspection can open a legacy archive before InitSchema adds
-			// service metadata. Preserve that read/repair workflow; the v2
-			// migration classifies this row when the schema is initialized.
-			_, setErr = tx.ExecContext(ctx, `
-				INSERT INTO participant_identifiers (
-					participant_id, identifier_type, identifier_value, is_primary
-				) VALUES (?, ?, ?, FALSE)
-				ON CONFLICT (identifier_type, identifier_value) DO UPDATE SET
-					participant_id = excluded.participant_id
-			`, participantID, identifierType, identifierValue)
-		}
-		if setErr != nil {
-			return fmt.Errorf("set participant identifier: %w", setErr)
-		}
-		if err := s.bumpParticipantIdentifierRevision(ctx, tx); err != nil {
-			return err
-		}
-		var ownerEvidence bool
-		if err := tx.QueryRowContext(ctx, `
-			SELECT EXISTS (SELECT 1 FROM account_identities ai WHERE `+ownerIdentifierMatch("?", "?", "ai.address", "")+`)
-		`, identifierType, identifierValue, identifierType, identifierValue).Scan(&ownerEvidence); err != nil {
-			return fmt.Errorf("check identifier owner evidence: %w", err)
-		}
-		if !ownerEvidence {
-			return nil
-		}
-		if err := refreshParticipantMessageAttributionContext(
-			ctx, tx, existingParticipantID, participantID,
-		); err != nil {
-			return err
-		}
-		if err := s.refreshAccountAttributionForParticipantsTx(ctx, tx, []int64{existingParticipantID, participantID}); err != nil {
-			return err
-		}
-		if _, err := s.bumpIdentityRevisionContext(ctx, tx); err != nil {
-			return err
-		}
-		return s.bumpAccountIdentityRevisionContext(ctx, tx)
+		return s.setParticipantIdentifierTx(ctx, tx, participantID, identifierType, identifierValue)
 	})
+}
+
+func (s *Store) setParticipantIdentifierTx(ctx context.Context, tx *loggedTx, participantID int64, identifierType, identifierValue string) error {
+	existingParticipantID, exists, err := participantIdentifierTargetTx(
+		ctx, tx, identifierType, identifierValue,
+	)
+	if err != nil || (exists && existingParticipantID == participantID) {
+		return err
+	}
+	serviceSlug, scopeKind, scopeValue := participantIdentifierClassificationValues(
+		identifierType, identifierValue,
+	)
+	classificationColumns, err := s.participantIdentifierClassificationColumnsTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	var setErr error
+	if classificationColumns {
+		_, setErr = tx.ExecContext(ctx, `
+			INSERT INTO participant_identifiers (
+				participant_id, identifier_type, identifier_value, is_primary,
+				service_id, scope_kind, scope_value
+			) VALUES (?, ?, ?, FALSE,
+				(SELECT id FROM communication_services WHERE slug = ?), ?, ?)
+			ON CONFLICT (identifier_type, identifier_value) DO UPDATE SET
+				participant_id = excluded.participant_id,
+				service_id = COALESCE(excluded.service_id, participant_identifiers.service_id),
+				scope_kind = CASE WHEN excluded.service_id IS NOT NULL
+					THEN excluded.scope_kind ELSE participant_identifiers.scope_kind END,
+				scope_value = CASE WHEN excluded.service_id IS NOT NULL
+					THEN excluded.scope_value ELSE participant_identifiers.scope_value END
+		`, participantID, identifierType, identifierValue,
+			serviceSlug, scopeKind, scopeValue)
+	} else {
+		// Cache inspection can open a legacy archive before InitSchema adds
+		// service metadata. Preserve that read/repair workflow; the v2
+		// migration classifies this row when the schema is initialized.
+		_, setErr = tx.ExecContext(ctx, `
+			INSERT INTO participant_identifiers (
+				participant_id, identifier_type, identifier_value, is_primary
+			) VALUES (?, ?, ?, FALSE)
+			ON CONFLICT (identifier_type, identifier_value) DO UPDATE SET
+				participant_id = excluded.participant_id
+		`, participantID, identifierType, identifierValue)
+	}
+	if setErr != nil {
+		return fmt.Errorf("set participant identifier: %w", setErr)
+	}
+	if err := s.bumpParticipantIdentifierRevision(ctx, tx); err != nil {
+		return err
+	}
+	var ownerEvidence bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS (SELECT 1 FROM account_identities ai WHERE `+ownerIdentifierMatch("?", "?", "ai.address", "")+`)
+	`, identifierType, identifierValue, identifierType, identifierValue).Scan(&ownerEvidence); err != nil {
+		return fmt.Errorf("check identifier owner evidence: %w", err)
+	}
+	if !ownerEvidence {
+		return nil
+	}
+	if err := refreshParticipantMessageAttributionContext(
+		ctx, tx, existingParticipantID, participantID,
+	); err != nil {
+		return err
+	}
+	if err := s.refreshAccountAttributionForParticipantsTx(ctx, tx, []int64{existingParticipantID, participantID}); err != nil {
+		return err
+	}
+	if _, err := s.bumpIdentityRevisionContext(ctx, tx); err != nil {
+		return err
+	}
+	return s.bumpAccountIdentityRevisionContext(ctx, tx)
 }
 
 // ParticipantEmailRepair is one maintenance rewrite of a participant's
@@ -5322,15 +6803,15 @@ type ParticipantEmailRepair struct {
 // is the recovery story: the rewrite makes the address valid UTF-8, so a
 // rerun's scan can never rediscover a row whose rewrite committed without
 // its refresh, and a failed batch rolls back entirely and stays discoverable.
-func (s *Store) RepairParticipantEmailAddresses(repairs []ParticipantEmailRepair) error {
+func (s *Store) RepairParticipantEmailAddresses(ctx context.Context, repairs []ParticipantEmailRepair) error {
 	if len(repairs) == 0 {
 		return nil
 	}
-	ctx := context.Background()
 	return s.withAttributionTxContext(ctx, attributionLock{Exclusive: true}, func(tx *loggedTx) error {
 		participantIDs := make([]int64, 0, len(repairs))
 		for _, repair := range repairs {
-			result, err := tx.Exec(
+			result, err := tx.ExecContext(
+				ctx,
 				`UPDATE participants SET email_address = ? WHERE id = ?
 				 AND (email_address IS NULL OR email_address <> ?)`,
 				repair.EmailAddress, repair.ParticipantID, repair.EmailAddress,
@@ -5351,7 +6832,7 @@ func (s *Store) RepairParticipantEmailAddresses(repairs []ParticipantEmailRepair
 		for start := 0; start < len(participantIDs); start += chunkSize {
 			end := min(start+chunkSize, len(participantIDs))
 			if err := refreshParticipantMessageAttributionContext(
-				context.Background(), tx, participantIDs[start:end]...,
+				ctx, tx, participantIDs[start:end]...,
 			); err != nil {
 				return err
 			}
@@ -5359,14 +6840,14 @@ func (s *Store) RepairParticipantEmailAddresses(repairs []ParticipantEmailRepair
 				return err
 			}
 		}
-		if _, err := s.bumpIdentityRevision(tx); err != nil {
+		if _, err := s.bumpIdentityRevisionContext(ctx, tx); err != nil {
 			return err
 		}
-		if err := s.bumpAccountIdentityRevision(tx); err != nil {
+		if err := s.bumpAccountIdentityRevisionContext(ctx, tx); err != nil {
 			return err
 		}
 		return s.invalidateParticipantPersonEnrichmentTx(
-			context.Background(), tx, participantIDs...)
+			ctx, tx, participantIDs...)
 	})
 }
 
@@ -5423,75 +6904,9 @@ func (s *Store) EnsureParticipantByIdentifierContext(ctx context.Context, identi
 
 	var participantID int64
 	err := s.withAttributionTxContext(ctx, attributionLock{Exclusive: true}, func(tx *loggedTx) error {
-		err := tx.QueryRowContext(ctx, `
-			SELECT participant_id FROM participant_identifiers
-			WHERE identifier_type = ? AND identifier_value = ?
-		`, identifierType, identifierValue).Scan(&participantID)
-		if err == nil {
-			if displayName != "" {
-				result, err := tx.ExecContext(ctx, `
-					UPDATE participants SET display_name = ?
-					WHERE id = ? AND (display_name IS NULL OR display_name = '')
-				`, displayName, participantID)
-				if err != nil {
-					return fmt.Errorf("backfill participant display name: %w", err)
-				}
-				changed, err := s.bumpParticipantDisplayNameRevisionIfChangedContext(ctx, tx, result)
-				if err != nil {
-					return err
-				}
-				if changed {
-					return s.invalidateParticipantPersonEnrichmentTx(
-						ctx, tx, participantID)
-				}
-			}
-			return nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("lookup participant identifier: %w", err)
-		}
-
-		now := s.dialect.Now()
-		if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
-			INSERT INTO participants (display_name, created_at, updated_at)
-			VALUES (?, %s, %s)
-			RETURNING id
-		`, now, now), displayName).Scan(&participantID); err != nil {
-			return fmt.Errorf("insert participant: %w", err)
-		}
-		if err := s.bumpParticipantDisplayNameRevisionContext(ctx, tx); err != nil {
-			return err
-		}
-		classificationColumns, err := s.participantIdentifierClassificationColumnsTx(ctx, tx)
-		if err != nil {
-			return err
-		}
-		if !classificationColumns {
-			_, err = tx.ExecContext(ctx, `
-				INSERT INTO participant_identifiers (
-					participant_id, identifier_type, identifier_value, display_value, is_primary
-				) VALUES (?, ?, ?, ?, TRUE)
-			`, participantID, identifierType, identifierValue, identifierValue)
-			if err != nil {
-				return fmt.Errorf("insert participant identifier: %w", err)
-			}
-		} else {
-			serviceSlug, scopeKind, scopeValue := participantIdentifierClassificationValues(
-				identifierType, identifierValue,
-			)
-			_, err = tx.ExecContext(ctx, `
-				INSERT INTO participant_identifiers (
-					participant_id, identifier_type, identifier_value, display_value,
-					is_primary, service_id, scope_kind, scope_value
-				) VALUES (?, ?, ?, ?, TRUE,
-					(SELECT id FROM communication_services WHERE slug = ?), ?, ?)
-			`, participantID, identifierType, identifierValue, identifierValue,
-				serviceSlug, scopeKind, scopeValue)
-			if err != nil {
-				return fmt.Errorf("insert participant identifier: %w", err)
-			}
-		}
-		return s.bumpParticipantIdentifierRevision(ctx, tx)
+		var err error
+		participantID, err = s.ensureParticipantByIdentifierTx(ctx, tx, identifierType, identifierValue, displayName)
+		return err
 	})
 	if err != nil {
 		return 0, err
@@ -5499,41 +6914,168 @@ func (s *Store) EnsureParticipantByIdentifierContext(ctx context.Context, identi
 	return participantID, nil
 }
 
+// ParticipantIdentifier names one participant by a non-email identifier.
+type ParticipantIdentifier struct {
+	Type        string
+	Value       string
+	DisplayName string
+}
+
+// EnsureParticipantsByIdentifierContext resolves each identifier in order, as
+// EnsureParticipantByIdentifierContext does, in one transaction. It returns
+// one participant ID per identifier.
+func (s *Store) EnsureParticipantsByIdentifierContext(ctx context.Context, identifiers []ParticipantIdentifier) ([]int64, error) {
+	if len(identifiers) == 0 {
+		return nil, nil
+	}
+	cleaned := make([]ParticipantIdentifier, len(identifiers))
+	for i, identifier := range identifiers {
+		identifier.Type = strings.TrimSpace(identifier.Type)
+		identifier.Value = strings.TrimSpace(identifier.Value)
+		if identifier.Type == "" {
+			return nil, errors.New("identifier type is required")
+		}
+		if identifier.Value == "" {
+			return nil, errors.New("identifier value is required")
+		}
+		cleaned[i] = identifier
+	}
+	ids := make([]int64, len(cleaned))
+	err := s.withAttributionTxContext(ctx, attributionLock{Exclusive: true}, func(tx *loggedTx) error {
+		for i, identifier := range cleaned {
+			var err error
+			ids[i], err = s.ensureParticipantByIdentifierTx(ctx, tx, identifier.Type, identifier.Value, identifier.DisplayName)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+func (s *Store) ensureParticipantByIdentifierTx(ctx context.Context, tx *loggedTx, identifierType, identifierValue, displayName string) (participantID int64, err error) {
+	err = tx.QueryRowContext(ctx, `
+		SELECT participant_id FROM participant_identifiers
+		WHERE identifier_type = ? AND identifier_value = ?
+	`, identifierType, identifierValue).Scan(&participantID)
+	if err == nil {
+		if displayName != "" {
+			result, err := tx.ExecContext(ctx, `
+				UPDATE participants SET display_name = ?
+				WHERE id = ? AND (display_name IS NULL OR display_name = '')
+			`, displayName, participantID)
+			if err != nil {
+				return participantID, fmt.Errorf("backfill participant display name: %w", err)
+			}
+			changed, err := s.bumpParticipantDisplayNameRevisionIfChangedContext(ctx, tx, result)
+			if err != nil {
+				return participantID, err
+			}
+			if changed {
+				return participantID, s.invalidateParticipantPersonEnrichmentTx(
+					ctx, tx, participantID)
+			}
+		}
+		return participantID, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return participantID, fmt.Errorf("lookup participant identifier: %w", err)
+	}
+
+	now := s.dialect.Now()
+	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+		INSERT INTO participants (display_name, created_at, updated_at)
+		VALUES (?, %s, %s)
+		RETURNING id
+	`, now, now), displayName).Scan(&participantID); err != nil {
+		return participantID, fmt.Errorf("insert participant: %w", err)
+	}
+	if err := s.bumpParticipantDisplayNameRevisionContext(ctx, tx); err != nil {
+		return participantID, err
+	}
+	classificationColumns, err := s.participantIdentifierClassificationColumnsTx(ctx, tx)
+	if err != nil {
+		return participantID, err
+	}
+	if !classificationColumns {
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO participant_identifiers (
+				participant_id, identifier_type, identifier_value, display_value, is_primary
+			) VALUES (?, ?, ?, ?, TRUE)
+		`, participantID, identifierType, identifierValue, identifierValue)
+		if err != nil {
+			return participantID, fmt.Errorf("insert participant identifier: %w", err)
+		}
+	} else {
+		serviceSlug, scopeKind, scopeValue := participantIdentifierClassificationValues(
+			identifierType, identifierValue,
+		)
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO participant_identifiers (
+				participant_id, identifier_type, identifier_value, display_value,
+				is_primary, service_id, scope_kind, scope_value
+			) VALUES (?, ?, ?, ?, TRUE,
+				(SELECT id FROM communication_services WHERE slug = ?), ?, ?)
+		`, participantID, identifierType, identifierValue, identifierValue,
+			serviceSlug, scopeKind, scopeValue)
+		if err != nil {
+			return participantID, fmt.Errorf("insert participant identifier: %w", err)
+		}
+	}
+	return participantID, s.bumpParticipantIdentifierRevision(ctx, tx)
+}
+
 // UpdateParticipantDisplayNameByPhone updates the display_name for an existing
 // participant identified by phone number. Only updates if display_name is currently
 // empty. Returns true if a participant was found and updated, false if not found
 // or name was already set. Does NOT create new participants.
-func (s *Store) UpdateParticipantDisplayNameByPhone(phone, displayName string) (bool, error) {
+func (s *Store) UpdateParticipantDisplayNameByPhone(ctx context.Context, phone, displayName string) (bool, error) {
 	if phone == "" || displayName == "" {
 		return false, nil
 	}
 
 	var updated bool
-	err := s.withTx(func(tx *loggedTx) error {
-		if err := s.lockIdentityMutationTx(tx); err != nil {
+	var namedParticipantIDs []int64
+	err := s.withTxContext(ctx, func(tx *loggedTx) error {
+		if err := s.lockIdentityMutationTxContext(ctx, tx); err != nil {
 			return err
 		}
-		participantIDs, err := s.participantIdentityUpdateIDsTx(tx,
+		participantIDs, err := s.participantIdentityUpdateIDsTx(ctx, tx,
 			`SELECT id FROM participants
 			 WHERE phone_number = ? AND (display_name IS NULL OR display_name = '')`, phone)
 		if err != nil {
 			return err
 		}
-		result, err := tx.Exec(fmt.Sprintf(`
+		result, err := tx.ExecContext(ctx, fmt.Sprintf(`
 			UPDATE participants SET display_name = ?, updated_at = %s
 			WHERE phone_number = ? AND (display_name IS NULL OR display_name = '')
 		`, s.dialect.Now()), displayName, phone)
 		if err != nil {
 			return err
 		}
-		updated, err = s.bumpParticipantDisplayNameRevisionIfChanged(tx, result)
-		if err != nil || !updated {
+		updated, err = s.bumpParticipantDisplayNameRevisionIfChangedContext(ctx, tx, result)
+		if err != nil {
 			return err
 		}
-		return s.invalidateParticipantPersonEnrichmentTx(
-			context.Background(), tx, participantIDs...)
+		if updated {
+			if err := s.invalidateParticipantPersonEnrichmentTx(
+				ctx, tx, participantIDs...,
+			); err != nil {
+				return err
+			}
+		}
+		namedParticipantIDs, err = s.participantIdentityUpdateIDsTx(ctx, tx,
+			`SELECT id FROM participants WHERE phone_number = ? AND display_name = ?`, phone, displayName)
+		return err
 	})
 	if err != nil {
+		return false, err
+	}
+	if err := s.recordVCardParticipantDisplayNameObservations(namedParticipantIDs, displayName); err != nil {
 		return false, err
 	}
 	return updated, nil
@@ -5549,17 +7091,18 @@ func (s *Store) UpdateParticipantDisplayNameByPhone(phone, displayName string) (
 // AND the participant has an "imessage" identifier — so contact-driven
 // names from other sources (Gmail, WhatsApp, Google Voice) are preserved.
 // Returns true if a participant was updated.
-func (s *Store) UpdateImessageParticipantDisplayNameByPhone(phone, displayName string) (bool, error) {
+func (s *Store) UpdateImessageParticipantDisplayNameByPhone(ctx context.Context, phone, displayName string) (bool, error) {
 	if phone == "" || displayName == "" {
 		return false, nil
 	}
 
 	var updated bool
-	err := s.withTx(func(tx *loggedTx) error {
-		if err := s.lockIdentityMutationTx(tx); err != nil {
+	var namedParticipantIDs []int64
+	err := s.withTxContext(ctx, func(tx *loggedTx) error {
+		if err := s.lockIdentityMutationTxContext(ctx, tx); err != nil {
 			return err
 		}
-		participantIDs, err := s.participantIdentityUpdateIDsTx(tx, `SELECT id FROM participants
+		participantIDs, err := s.participantIdentityUpdateIDsTx(ctx, tx, `SELECT id FROM participants
 			WHERE phone_number = ?
 			  AND (display_name IS NULL OR display_name = '' OR display_name = phone_number)
 			  AND (display_name IS NULL OR display_name <> ?)
@@ -5571,7 +7114,7 @@ func (s *Store) UpdateImessageParticipantDisplayNameByPhone(phone, displayName s
 		if err != nil {
 			return err
 		}
-		result, err := tx.Exec(fmt.Sprintf(`
+		result, err := tx.ExecContext(ctx, fmt.Sprintf(`
 			UPDATE participants SET display_name = ?, updated_at = %s
 			WHERE phone_number = ?
 			  AND (display_name IS NULL OR display_name = '' OR display_name = phone_number)
@@ -5585,14 +7128,27 @@ func (s *Store) UpdateImessageParticipantDisplayNameByPhone(phone, displayName s
 		if err != nil {
 			return err
 		}
-		updated, err = s.bumpParticipantDisplayNameRevisionIfChanged(tx, result)
-		if err != nil || !updated {
+		updated, err = s.bumpParticipantDisplayNameRevisionIfChangedContext(ctx, tx, result)
+		if err != nil {
 			return err
 		}
-		return s.invalidateParticipantPersonEnrichmentTx(
-			context.Background(), tx, participantIDs...)
+		if updated {
+			if err := s.invalidateParticipantPersonEnrichmentTx(
+				ctx, tx, participantIDs...,
+			); err != nil {
+				return err
+			}
+		}
+		namedParticipantIDs, err = s.participantIdentityUpdateIDsTx(ctx, tx, `SELECT id FROM participants
+			WHERE phone_number = ? AND display_name = ?
+			  AND EXISTS (SELECT 1 FROM participant_identifiers pi
+			    WHERE pi.participant_id = participants.id AND pi.identifier_type = 'imessage')`, phone, displayName)
+		return err
 	})
 	if err != nil {
+		return false, err
+	}
+	if err := s.recordVCardParticipantDisplayNameObservations(namedParticipantIDs, displayName); err != nil {
 		return false, err
 	}
 	return updated, nil
@@ -5608,20 +7164,20 @@ func (s *Store) UpdateImessageParticipantDisplayNameByPhone(phone, displayName s
 // shape, preserving named group chats from Messages.app.
 //
 // Returns the number of conversations whose title was changed.
-func (s *Store) RetitleImessageChats() (int64, error) {
-	direct, err := s.retitleImessageDirectChats()
+func (s *Store) RetitleImessageChats(ctx context.Context) (int64, error) {
+	direct, err := s.retitleImessageDirectChats(ctx)
 	if err != nil {
 		return 0, err
 	}
-	groups, err := s.retitleImessageGroupChats()
+	groups, err := s.retitleImessageGroupChats(ctx)
 	if err != nil {
 		return 0, err
 	}
 	return direct + groups, nil
 }
 
-func (s *Store) retitleImessageDirectChats() (int64, error) {
-	result, err := s.db.Exec(fmt.Sprintf(`
+func (s *Store) retitleImessageDirectChats(ctx context.Context) (int64, error) {
+	result, err := s.db.ExecContext(ctx, fmt.Sprintf(`
 		UPDATE conversations
 		SET title = (
 		    SELECT p.display_name
@@ -5665,8 +7221,8 @@ func (s *Store) retitleImessageDirectChats() (int64, error) {
 	return result.RowsAffected()
 }
 
-func (s *Store) retitleImessageGroupChats() (int64, error) {
-	rows, err := s.db.Query(`
+func (s *Store) retitleImessageGroupChats(ctx context.Context) (int64, error) {
+	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, title
 		FROM conversations
 		WHERE conversation_type = 'group_chat'
@@ -5696,7 +7252,7 @@ func (s *Store) retitleImessageGroupChats() (int64, error) {
 
 	var updated int64
 	for _, group := range groups {
-		participants, err := s.imessageTitleParticipants(group.id)
+		participants, err := s.imessageTitleParticipants(ctx, group.id)
 		if err != nil {
 			return updated, err
 		}
@@ -5713,7 +7269,7 @@ func (s *Store) retitleImessageGroupChats() (int64, error) {
 			continue
 		}
 
-		result, err := s.db.Exec(fmt.Sprintf(`
+		result, err := s.db.ExecContext(ctx, fmt.Sprintf(`
 			UPDATE conversations SET title = ?, updated_at = %s
 			WHERE id = ? AND title = ?
 		`, s.dialect.Now()), newTitle, group.id, group.title)
@@ -5735,8 +7291,8 @@ type imessageTitleParticipant struct {
 	email       string
 }
 
-func (s *Store) imessageTitleParticipants(conversationID int64) ([]imessageTitleParticipant, error) {
-	rows, err := s.db.Query(`
+func (s *Store) imessageTitleParticipants(ctx context.Context, conversationID int64) ([]imessageTitleParticipant, error) {
+	rows, err := s.db.QueryContext(ctx, `
 		SELECT
 			COALESCE(NULLIF(p.display_name, ''), ''),
 			COALESCE(NULLIF(p.phone_number, ''), ''),
@@ -5850,38 +7406,69 @@ func (p imessageTitleParticipant) hasRealDisplayName() bool {
 // existing participant identified by email address. Only updates if
 // display_name is currently empty. Returns true if a participant was
 // found and updated, false if not found or name was already set. Does
-// NOT create new participants. The lookup is case-insensitive.
-func (s *Store) UpdateParticipantDisplayNameByEmail(email, displayName string) (bool, error) {
+// NOT create new participants. The lookup is case-insensitive. The name is
+// recorded as an independently imported contact.
+func (s *Store) UpdateParticipantDisplayNameByEmail(ctx context.Context, email, displayName string) (bool, error) {
+	return s.updateParticipantDisplayNameByEmail(ctx, email, displayName, nil)
+}
+
+// UpdateParticipantDisplayNameFromSourceContext is
+// UpdateParticipantDisplayNameByEmail for a sender name read from a message
+// that sourceID imported. The name's support belongs to that source, so
+// deleting the source removes it.
+func (s *Store) UpdateParticipantDisplayNameFromSourceContext(ctx context.Context, sourceID int64, email, displayName string) (bool, error) {
+	return s.updateParticipantDisplayNameByEmail(ctx, email, displayName, &sourceID)
+}
+
+func (s *Store) updateParticipantDisplayNameByEmail(ctx context.Context, email, displayName string, sourceID *int64) (bool, error) {
 	if email == "" || displayName == "" {
 		return false, nil
 	}
 
 	var updated bool
-	err := s.withTx(func(tx *loggedTx) error {
-		if err := s.lockIdentityMutationTx(tx); err != nil {
+	var namedParticipantIDs []int64
+	err := s.withTxContext(ctx, func(tx *loggedTx) error {
+		if err := s.lockIdentityMutationTxContext(ctx, tx); err != nil {
 			return err
 		}
-		participantIDs, err := s.participantIdentityUpdateIDsTx(tx,
+		participantIDs, err := s.participantIdentityUpdateIDsTx(ctx, tx,
 			`SELECT id FROM participants
 			 WHERE LOWER(email_address) = LOWER(?)
 			   AND (display_name IS NULL OR display_name = '')`, email)
 		if err != nil {
 			return err
 		}
-		result, err := tx.Exec(fmt.Sprintf(`
+		result, err := tx.ExecContext(ctx, fmt.Sprintf(`
 			UPDATE participants SET display_name = ?, updated_at = %s
 			WHERE LOWER(email_address) = LOWER(?) AND (display_name IS NULL OR display_name = '')
 		`, s.dialect.Now()), displayName, email)
 		if err != nil {
 			return err
 		}
-		updated, err = s.bumpParticipantDisplayNameRevisionIfChanged(tx, result)
-		if err != nil || !updated {
+		updated, err = s.bumpParticipantDisplayNameRevisionIfChangedContext(ctx, tx, result)
+		if err != nil {
 			return err
 		}
-		return s.invalidateParticipantPersonEnrichmentTx(
-			context.Background(), tx, participantIDs...)
+		if updated {
+			if err := s.invalidateParticipantPersonEnrichmentTx(
+				ctx, tx, participantIDs...,
+			); err != nil {
+				return err
+			}
+		}
+		namedParticipantIDs, err = s.participantIdentityUpdateIDsTx(ctx, tx,
+			`SELECT id FROM participants
+			 WHERE LOWER(email_address) = LOWER(?) AND display_name = ?`, email, displayName)
+		return err
 	})
+	if err != nil {
+		return false, err
+	}
+	if sourceID != nil {
+		err = s.recordSourceParticipantDisplayNameObservations(ctx, *sourceID, namedParticipantIDs, displayName)
+	} else {
+		err = s.recordVCardParticipantDisplayNameObservations(namedParticipantIDs, displayName)
+	}
 	if err != nil {
 		return false, err
 	}
@@ -5889,9 +7476,10 @@ func (s *Store) UpdateParticipantDisplayNameByEmail(email, displayName string) (
 }
 
 func (s *Store) participantIdentityUpdateIDsTx(
+	ctx context.Context,
 	tx *loggedTx, query string, args ...any,
 ) ([]int64, error) {
-	rows, err := tx.Query(query+` ORDER BY id`+s.dialect.SelectForUpdate(), args...)
+	rows, err := tx.QueryContext(ctx, query+` ORDER BY id`+s.dialect.SelectForUpdate(), args...)
 	if err != nil {
 		return nil, fmt.Errorf("lock participant identity updates: %w", err)
 	}
@@ -5908,6 +7496,36 @@ func (s *Store) participantIdentityUpdateIDsTx(
 		return nil, fmt.Errorf("iterate participant identity updates: %w", err)
 	}
 	return participantIDs, nil
+}
+
+func (s *Store) recordVCardParticipantDisplayNameObservations(participantIDs []int64, displayName string) error {
+	for _, participantID := range participantIDs {
+		_, err := s.RecordContactObservationContext(context.Background(), participantID, ParticipantContactObservationInput{
+			AddressKind:   ContactAddressDisplayName,
+			OriginalValue: displayName,
+			Envelope:      ValueEnvelopeInput{Source: ProvenanceVCardImport},
+		})
+		if err != nil {
+			return fmt.Errorf("record vCard display name for participant %d: %w", participantID, err)
+		}
+	}
+	return nil
+}
+
+// recordSourceParticipantDisplayNameObservations records a message sender's
+// name as an observation of the source that imported the message.
+func (s *Store) recordSourceParticipantDisplayNameObservations(ctx context.Context, sourceID int64, participantIDs []int64, displayName string) error {
+	sourceRef := "message_sender"
+	for _, participantID := range participantIDs {
+		_, err := s.RecordContactObservationContext(ctx, participantID, ParticipantContactObservationInput{
+			SourceID: &sourceID, AddressKind: ContactAddressDisplayName, OriginalValue: displayName,
+			Envelope: ValueEnvelopeInput{Source: ProvenanceArchiveObservation, SourceRef: &sourceRef},
+		})
+		if err != nil {
+			return fmt.Errorf("record message sender name for participant %d: %w", participantID, err)
+		}
+	}
+	return nil
 }
 
 // EnsureConversationParticipant adds a participant to a conversation.
@@ -5957,6 +7575,157 @@ func mergeConversationParticipantsWith(
 	return nil
 }
 
+// ConversationParticipantsContext lists the archived membership for a conversation.
+func (s *Store) ConversationParticipantsContext(ctx context.Context, conversationID int64) ([]ConversationParticipantRef, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT participant_id, COALESCE(role, '') FROM conversation_participants WHERE conversation_id = ? ORDER BY participant_id`, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	var members []ConversationParticipantRef
+	for rows.Next() {
+		var member ConversationParticipantRef
+		if err := rows.Scan(&member.ParticipantID, &member.Role); err != nil {
+			return nil, errors.Join(err, rows.Close())
+		}
+		members = append(members, member)
+	}
+	return members, errors.Join(rows.Err(), rows.Close())
+}
+
+// LookupConversationIDContext returns the conversation ID for a source and
+// provider conversation ID without creating a row when absent.
+func (s *Store) LookupConversationIDContext(ctx context.Context, sourceID int64, sourceConversationID string) (int64, bool, error) {
+	var id int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id FROM conversations WHERE source_id = ? AND source_conversation_id = ?`,
+		sourceID, sourceConversationID,
+	).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return id, true, nil
+}
+
+// ConversationMessageSender summarizes one archived sender in a conversation.
+type ConversationMessageSender struct {
+	ParticipantID int64
+	HasFromMe     bool
+}
+
+// ConversationMessageSendersContext lists each non-null sender_id across
+// archived messages in a conversation and whether any of their messages are
+// currently attributed to the owner.
+func (s *Store) ConversationMessageSendersContext(ctx context.Context, conversationID int64) ([]ConversationMessageSender, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT sender_id, MAX(CASE WHEN COALESCE(is_from_me, FALSE) THEN 1 ELSE 0 END)
+		FROM messages
+		WHERE conversation_id = ? AND sender_id IS NOT NULL
+		GROUP BY sender_id
+		ORDER BY sender_id`, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	var senders []ConversationMessageSender
+	for rows.Next() {
+		var sender ConversationMessageSender
+		var fromMe int
+		if err := rows.Scan(&sender.ParticipantID, &fromMe); err != nil {
+			return nil, errors.Join(err, rows.Close())
+		}
+		sender.HasFromMe = fromMe != 0
+		senders = append(senders, sender)
+	}
+	return senders, errors.Join(rows.Err(), rows.Close())
+}
+
+// ApplyBeeperRosterMemberContext commits current ownership and its receipt together.
+func (s *Store) ApplyBeeperRosterMemberContext(ctx context.Context, sourceID, conversationID int64, identifier, role, provider, checksum string) (int64, error) {
+	if err := s.requireSyncSource(sourceID); err != nil {
+		return 0, err
+	}
+	var participantID int64
+	err := s.withTxContext(ctx, func(tx *loggedTx) error {
+		q := boundQuerier{ctx: ctx, q: tx}
+		before, err := beginConversationParticipantJournal(q, s.dialect)
+		if err != nil {
+			return err
+		}
+		if err := s.requireSyncConversationSourceTx(q, conversationID); err != nil {
+			return err
+		}
+		query := `SELECT participant_id FROM participant_identifiers WHERE identifier_type = 'beeper' AND identifier_value = ?`
+		if s.dialect.DriverName() == postgresDriverName {
+			query += ` FOR SHARE`
+		}
+		if err := q.QueryRow(query, identifier).Scan(&participantID); err != nil {
+			return err
+		}
+		if err := mergeConversationParticipantsWith(q, s.dialect, conversationID, []ConversationParticipantRef{{ParticipantID: participantID, Role: role}}); err != nil {
+			return err
+		}
+		if err := consolidateConversationParticipantJournal(q, s.dialect, conversationID, before); err != nil {
+			return err
+		}
+		return s.writeBeeperRosterReceipt(q, sourceID, provider, identifier, checksum, participantID)
+	})
+	return participantID, err
+}
+
+func (s *Store) writeBeeperRosterReceipt(q querier, sourceID int64, provider, identifier, checksum string, owner int64) error {
+	if checksum == "" {
+		return nil
+	}
+	_, err := q.Exec(fmt.Sprintf(`INSERT INTO source_import_items (source_id, provider, provider_id, name, checksum, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'pending', %s, %s) ON CONFLICT(source_id, provider, provider_id) DO UPDATE SET name = excluded.name, checksum = excluded.checksum, status = excluded.status, updated_at = %s`, s.dialect.Now(), s.dialect.Now(), s.dialect.Now()), sourceID, provider, identifier, strconv.FormatInt(owner, 10), BeeperRosterReceiptChecksum(checksum, owner))
+	return err
+}
+
+// BeeperRosterRichPrefix marks receipts based on a phone number or email.
+const BeeperRosterRichPrefix = "rich:"
+
+// BeeperRosterReceiptChecksum binds the consumed inputs to their current owner.
+func BeeperRosterReceiptChecksum(inputs string, owner int64) string {
+	prefix := ""
+	if strings.HasPrefix(inputs, BeeperRosterRichPrefix) {
+		prefix = BeeperRosterRichPrefix
+	}
+	return prefix + fmt.Sprintf("%x", sha256.Sum256([]byte(inputs+":"+strconv.FormatInt(owner, 10))))
+}
+
+// BeeperRosterOwnersContext reads current identifier owners in bounded queries.
+func (s *Store) BeeperRosterOwnersContext(ctx context.Context, identifiers []string) (map[string]int64, error) {
+	owners := make(map[string]int64, len(identifiers))
+	err := queryInChunksContext(ctx, s.db, identifiers, nil, `SELECT identifier_value, participant_id FROM participant_identifiers WHERE identifier_type = 'beeper' AND identifier_value IN (%s)`, func(rows *loggedRows) error {
+		var key string
+		var id int64
+		if err := rows.Scan(&key, &id); err != nil {
+			return err
+		}
+		owners[key] = id
+		return nil
+	})
+	return owners, err
+}
+
+// RemoveBeeperRosterMemberContext removes one stale member from a scoped room.
+func (s *Store) RemoveBeeperRosterMemberContext(ctx context.Context, conversationID, participantID int64) error {
+	return s.withTxContext(ctx, func(tx *loggedTx) error {
+		q := boundQuerier{ctx: ctx, q: tx}
+		before, err := beginConversationParticipantJournal(q, s.dialect)
+		if err != nil {
+			return err
+		}
+		if err := s.requireSyncConversationSourceTx(q, conversationID); err != nil {
+			return err
+		}
+		if _, err := q.Exec(`DELETE FROM conversation_participants WHERE conversation_id = ? AND participant_id = ?`, conversationID, participantID); err != nil {
+			return err
+		}
+		return consolidateConversationParticipantJournal(q, s.dialect, conversationID, before)
+	})
+}
+
 // ReplaceConversationParticipants atomically replaces a conversation's
 // membership with a complete source snapshot.
 func (s *Store) ReplaceConversationParticipants(conversationID int64, participants []ConversationParticipantRef) error {
@@ -5983,17 +7752,9 @@ func replaceConversationParticipantsTx(
 	participants []ConversationParticipantRef,
 ) error {
 	q := boundQuerier{ctx: ctx, q: tx}
-	if dialect.DriverName() != postgresDriverName {
-		// Acquire SQLite's writer slot before taking the journal snapshot. A
-		// deferred transaction that reads first cannot upgrade its stale WAL
-		// snapshot if another writer commits before the membership DELETE.
-		if _, err := q.Exec(`UPDATE embedding_change_clock SET sequence = sequence WHERE singleton = 1`); err != nil {
-			return fmt.Errorf("lock conversation membership journal: %w", err)
-		}
-	}
-	var journalBefore int64
-	if err := q.QueryRow(`SELECT sequence FROM embedding_change_clock WHERE singleton = 1`).Scan(&journalBefore); err != nil {
-		return fmt.Errorf("read embedding change clock before membership snapshot: %w", err)
+	journalBefore, err := beginConversationParticipantJournal(q, dialect)
+	if err != nil {
+		return err
 	}
 	desired := make(map[int64]string, len(participants))
 	for _, participant := range participants {
@@ -6048,6 +7809,20 @@ func replaceConversationParticipantsTx(
 	return consolidateConversationParticipantJournal(q, dialect, conversationID, journalBefore)
 }
 
+func beginConversationParticipantJournal(q querier, dialect Dialect) (int64, error) {
+	// Acquire SQLite's writer slot before reading the journal snapshot.
+	if dialect.DriverName() != postgresDriverName {
+		if _, err := q.Exec(`UPDATE embedding_change_clock SET sequence = sequence WHERE singleton = 1`); err != nil {
+			return 0, fmt.Errorf("lock conversation membership journal: %w", err)
+		}
+	}
+	var before int64
+	if err := q.QueryRow(`SELECT sequence FROM embedding_change_clock WHERE singleton = 1`).Scan(&before); err != nil {
+		return 0, fmt.Errorf("read embedding change clock before membership snapshot: %w", err)
+	}
+	return before, nil
+}
+
 func consolidateConversationParticipantJournal(tx querier, dialect Dialect, conversationID, after int64) error {
 	var retained sql.NullInt64
 	err := tx.QueryRow(dialect.Rebind(`
@@ -6078,7 +7853,7 @@ func consolidateConversationParticipantJournal(tx querier, dialect Dialect, conv
 }
 
 // UpsertReaction inserts or ignores a reaction.
-func (s *Store) UpsertReaction(messageID, participantID int64, reactionType, reactionValue string, createdAt time.Time) error {
+func (s *Store) UpsertReaction(ctx context.Context, messageID, participantID int64, reactionType, reactionValue string, createdAt time.Time) error {
 	write := func(q querier) error {
 		if err := s.requireSyncMessageSourceTx(q, messageID); err != nil {
 			return err
@@ -6088,14 +7863,14 @@ func (s *Store) UpsertReaction(messageID, participantID int64, reactionType, rea
 		return err
 	}
 	if s.syncGeneration != nil {
-		return s.withTx(func(tx *loggedTx) error { return write(tx) })
+		return s.withTxContext(ctx, func(tx *loggedTx) error { return write(boundQuerier{ctx: ctx, q: tx}) })
 	}
-	return write(s.db)
+	return write(boundQuerier{ctx: ctx, q: s.db})
 }
 
 // UpsertReactionWithSourceID inserts a reaction and records the provider event
 // that produced it, so a later provider redaction can remove it by event ID.
-func (s *Store) UpsertReactionWithSourceID(messageID, participantID int64, reactionType, reactionValue, sourceReactionID string, createdAt time.Time) error {
+func (s *Store) UpsertReactionWithSourceID(ctx context.Context, messageID, participantID int64, reactionType, reactionValue, sourceReactionID string, createdAt time.Time) error {
 	write := func(q querier) error {
 		if err := s.requireSyncMessageSourceTx(q, messageID); err != nil {
 			return err
@@ -6115,14 +7890,14 @@ func (s *Store) UpsertReactionWithSourceID(messageID, participantID int64, react
 			sourceReactionID, messageID, participantID, reactionType, reactionValue)
 		return err
 	}
-	return s.withTx(func(tx *loggedTx) error { return write(tx) })
+	return s.withTxContext(ctx, func(tx *loggedTx) error { return write(boundQuerier{ctx: ctx, q: tx}) })
 }
 
 // DeleteReactionBySourceID forgets one provider reaction event in a
 // conversation and removes the visible reaction once no event backs it.
-func (s *Store) DeleteReactionBySourceID(sourceID, conversationID int64, sourceReactionID string) (bool, error) {
+func (s *Store) DeleteReactionBySourceID(ctx context.Context, sourceID, conversationID int64, sourceReactionID string) (bool, error) {
 	deleted := false
-	err := s.withSyncSourceWriteContext(context.Background(), sourceID, func(q querier) error {
+	err := s.withSyncSourceWriteContext(ctx, sourceID, func(q querier) error {
 		var reactionID int64
 		err := q.QueryRow(`SELECT rse.reaction_id FROM reaction_source_events rse
 			JOIN reactions r ON r.id = rse.reaction_id
@@ -6171,13 +7946,13 @@ func repointReactionSourceEvents(ctx context.Context, tx *loggedTx, loser, winne
 
 // MessageIDByMetadataValue finds a message in a conversation whose top-level
 // metadata key holds value, or returns 0.
-func (s *Store) MessageIDByMetadataValue(conversationID int64, key, value string) (int64, error) {
+func (s *Store) MessageIDByMetadataValue(ctx context.Context, conversationID int64, key, value string) (int64, error) {
 	field := "json_extract(metadata, '$.' || ?)"
 	if s.IsPostgreSQL() {
 		field = "metadata ->> CAST(? AS TEXT)"
 	}
 	var messageID int64
-	err := s.db.QueryRow(`SELECT id FROM messages
+	err := s.db.QueryRowContext(ctx, `SELECT id FROM messages
 		WHERE conversation_id = ? AND `+field+` = ?
 		ORDER BY id LIMIT 1`, conversationID, key, value).Scan(&messageID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -6196,6 +7971,37 @@ type ReactionRef struct {
 	CreatedAt     time.Time
 }
 
+// MessageReactionsBatchContext reads active reactions for messages.
+func (s *Store) MessageReactionsBatchContext(ctx context.Context, ids []int64) (map[int64][]ReactionRef, error) {
+	result := make(map[int64][]ReactionRef, len(ids))
+	err := queryInChunksContext(ctx, s.db, ids, nil, `SELECT message_id, participant_id, reaction_type, reaction_value, created_at FROM reactions WHERE removed_at IS NULL AND message_id IN (%s)`, func(rows *loggedRows) error {
+		var id int64
+		var r ReactionRef
+		var created sql.NullTime
+		if err := rows.Scan(&id, &r.ParticipantID, &r.Type, &r.Value, &created); err != nil {
+			return err
+		}
+		if created.Valid {
+			r.CreatedAt = created.Time
+		}
+		result[id] = append(result[id], r)
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("load message reactions: %w", err)
+	}
+	return result, nil
+}
+
+// ReactionMatches compares an archived reaction at the timestamp precision of the store.
+func (s *Store) ReactionMatches(stored, desired ReactionRef) bool {
+	if s.IsPostgreSQL() {
+		desired.CreatedAt = desired.CreatedAt.Truncate(time.Microsecond)
+	}
+	return stored.ParticipantID == desired.ParticipantID && stored.Type == desired.Type &&
+		stored.Value == desired.Value && stored.CreatedAt.Equal(desired.CreatedAt)
+}
+
 // ReplaceReactions replaces all reactions for a message atomically.
 func (s *Store) ReplaceReactions(messageID int64, reactions []ReactionRef) error {
 	return s.ReplaceReactionsContext(context.Background(), messageID, reactions)
@@ -6204,20 +8010,77 @@ func (s *Store) ReplaceReactions(messageID int64, reactions []ReactionRef) error
 // ReplaceReactionsContext honors cancellation during ReplaceReactions.
 func (s *Store) ReplaceReactionsContext(ctx context.Context, messageID int64, reactions []ReactionRef) error {
 	return s.withTxContext(ctx, func(tx *loggedTx) error {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM reactions WHERE message_id = ?`, messageID); err != nil {
-			return err
-		}
-		for _, r := range reactions {
-			if r.ParticipantID == 0 {
-				continue
-			}
-			if _, err := tx.ExecContext(ctx, s.dialect.InsertOrIgnore(`INSERT OR IGNORE INTO reactions (message_id, participant_id, reaction_type, reaction_value, created_at)
-				VALUES (?, ?, ?, ?, ?)`), messageID, r.ParticipantID, r.Type, r.Value, sql.NullTime{Time: r.CreatedAt, Valid: !r.CreatedAt.IsZero()}); err != nil {
-				return err
-			}
-		}
-		return nil
+		_, err := s.replaceReactionsWith(ctx, tx, messageID, reactions)
+		return err
 	})
+}
+
+type reactionIdentity struct {
+	participant int64
+	kind, value string
+}
+
+const (
+	reactionUpsertSQL = `INSERT INTO reactions (message_id, participant_id, reaction_type, reaction_value, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (message_id, participant_id, reaction_type, reaction_value)
+		DO UPDATE SET created_at = excluded.created_at, removed_at = NULL
+		WHERE reactions.created_at IS DISTINCT FROM excluded.created_at OR reactions.removed_at IS NOT NULL`
+	reactionDeleteSQL = `DELETE FROM reactions WHERE message_id = ? AND participant_id = ? AND reaction_type = ? AND reaction_value = ?`
+)
+
+func diffReactions(existing map[reactionIdentity]bool, desired []ReactionRef) (upserts []ReactionRef, deletes []reactionIdentity, added int64) {
+	seen := make(map[reactionIdentity]bool, len(desired))
+	for _, r := range desired {
+		key := reactionIdentity{r.ParticipantID, r.Type, r.Value}
+		if r.ParticipantID == 0 || seen[key] {
+			continue
+		}
+		seen[key] = true
+		upserts = append(upserts, r)
+		if !existing[key] {
+			added++
+		}
+	}
+	for key := range existing {
+		if !seen[key] {
+			deletes = append(deletes, key)
+		}
+	}
+	return upserts, deletes, added
+}
+
+func (s *Store) replaceReactionsWith(ctx context.Context, tx *loggedTx, messageID int64, reactions []ReactionRef) (int64, error) {
+	q := boundQuerier{ctx: ctx, q: tx}
+	rows, err := tx.QueryContext(ctx, `SELECT participant_id, reaction_type, reaction_value FROM reactions WHERE message_id = ?`, messageID)
+	if err != nil {
+		return 0, err
+	}
+	existing := make(map[reactionIdentity]bool)
+	for rows.Next() {
+		var key reactionIdentity
+		if err := rows.Scan(&key.participant, &key.kind, &key.value); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		existing[key] = true
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	upserts, deletes, added := diffReactions(existing, reactions)
+	for _, r := range upserts {
+		if _, err := q.Exec(reactionUpsertSQL, messageID, r.ParticipantID, r.Type, r.Value, sql.NullTime{Time: r.CreatedAt, Valid: !r.CreatedAt.IsZero()}); err != nil {
+			return 0, err
+		}
+	}
+	for _, key := range deletes {
+		if _, err := q.Exec(reactionDeleteSQL, messageID, key.participant, key.kind, key.value); err != nil {
+			return 0, err
+		}
+	}
+	return added, nil
 }
 
 // UpsertMessageRawWithFormat stores compressed raw data with an explicit format.
@@ -6255,11 +8118,23 @@ func (s *Store) UpsertMessageRawWithFormatContext(ctx context.Context, messageID
 				return errRawNeedsAttributionLock
 			}
 		}
-		if err := upsertMessageRawWithFormat(boundQuerier{ctx: ctx, q: tx}, messageID, rawData, format); err != nil {
+		if err := upsertEmailRaw(boundQuerier{ctx: ctx, q: tx}, messageID, rawData, format); err != nil {
 			return err
 		}
 		if err := s.extractEmailLinkageTx(ctx, tx, messageID, rawData, format, true); err != nil {
 			return err
+		}
+		if format == "beeper_json" {
+			if err := clearBeeperRawSourceMessageIDTx(ctx, tx, s.IsPostgreSQL(), messageID); err != nil {
+				return err
+			}
+		}
+		// Non-MIME raw has no linkage to derive, and only a replaced MIME payload
+		// leaves keys to clear. Anything else would look the message type up for nothing.
+		if format == "mime" || replacesMIME {
+			if _, err := s.refreshEmailLinkageTx(ctx, tx, messageID, emailLinkageForRaw(format, rawData)); err != nil {
+				return err
+			}
 		}
 		if err := s.refreshMeetingProjectionWith(ctx, tx, messageID); err != nil {
 			return err
@@ -6285,7 +8160,11 @@ func (s *Store) UpsertMessageRawWithFormatContext(ctx context.Context, messageID
 			return err
 		}
 	}
-	return s.withMessageAttributionTxContext(ctx, messageID, write)
+	err := s.withMessageAttributionTxContext(ctx, messageID, write)
+	if err == nil && format == emailLinkageRawFormat && hasCalendarToken(rawData) {
+		s.deriveEmailCalendarAfterCommit(ctx, messageID, rawData)
+	}
+	return err
 }
 
 // errRawNeedsAttributionLock rolls back a non-MIME raw write that found MIME
@@ -6345,9 +8224,9 @@ func (s *Store) AttachmentPathsUniqueToSource(sourceID int64) ([]string, error) 
 // points to the given content or thumbnail path. Use this immediately before
 // deleting a file to guard against a concurrent sync that added a new
 // reference after the candidate list was collected.
-func (s *Store) IsAttachmentPathReferenced(storagePath string) (bool, error) {
+func (s *Store) IsAttachmentPathReferenced(ctx context.Context, storagePath string) (bool, error) {
 	var count int
-	err := s.db.QueryRow(
+	err := s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM attachments WHERE storage_path = ? OR thumbnail_path = ?`,
 		storagePath, storagePath,
 	).Scan(&count)
@@ -6369,8 +8248,8 @@ func (s *Store) IsAttachmentPathReferenced(storagePath string) (bool, error) {
 // (message_id, empty-hash) match is used to avoid trivial duplicates,
 // but two concurrent empty-hash inserts on the same message may both
 // succeed.
-func (s *Store) UpsertAttachment(messageID int64, filename, mimeType, storagePath, contentHash string, size int) error {
-	return s.UpsertAttachmentRecord(context.Background(), messageID, AttachmentWrite{
+func (s *Store) UpsertAttachment(ctx context.Context, messageID int64, filename, mimeType, storagePath, contentHash string, size int) error {
+	return s.UpsertAttachmentRecord(ctx, messageID, AttachmentWrite{
 		Filename:    filename,
 		MIMEType:    mimeType,
 		StoragePath: storagePath,
@@ -6401,13 +8280,47 @@ func (s *Store) RecomputeMessageAttachmentStatsContext(ctx context.Context, mess
 	return s.withTxContext(ctx, func(tx *loggedTx) error { return write(boundQuerier{ctx: ctx, q: tx}) })
 }
 
+// RecomputeMessageSizeEstimateContext includes stored attachments after a body edit.
+func (s *Store) RecomputeMessageSizeEstimateContext(ctx context.Context, messageID int64) error {
+	return s.withTxContext(ctx, func(tx *loggedTx) error {
+		q := boundQuerier{ctx: ctx, q: tx}
+		if err := s.requireSyncMessageSourceTx(q, messageID); err != nil {
+			return err
+		}
+		return recomputeMessageSizeEstimateWith(q, messageID)
+	})
+}
+
+func recomputeMessageSizeEstimateWith(q querier, messageID int64) error {
+	var body sql.NullString
+	err := q.QueryRow(`SELECT body_text FROM message_bodies WHERE message_id = ?`, messageID).Scan(&body)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("read message body for size estimate: %w", err)
+	}
+	_, err = q.Exec(`UPDATE messages SET size_estimate = ? + (
+		SELECT COALESCE(SUM(size), 0) FROM attachments
+		WHERE message_id = ? AND content_hash IS NOT NULL AND content_hash != ''
+	) WHERE id = ?`, len(body.String), messageID, messageID)
+	return err
+}
+
 func recomputeMessageAttachmentStatsWith(q querier, messageID int64) error {
 	_, err := q.Exec(`
+		WITH stats AS (
+			SELECT COUNT(*) AS attachment_count
+			FROM attachments
+			WHERE message_id = ?
+		)
 		UPDATE messages
-		SET has_attachments = (SELECT COUNT(*) FROM attachments WHERE message_id = ?) > 0,
-		    attachment_count = (SELECT COUNT(*) FROM attachments WHERE message_id = ?)
-		WHERE id = ?
-	`, messageID, messageID, messageID)
+		SET has_attachments = stats.attachment_count > 0,
+		    attachment_count = stats.attachment_count
+		FROM stats
+		WHERE messages.id = ?
+		  AND (
+		    messages.has_attachments IS DISTINCT FROM (stats.attachment_count > 0)
+		    OR messages.attachment_count IS DISTINCT FROM stats.attachment_count
+		  )
+	`, messageID, messageID)
 	return err
 }
 
@@ -6546,7 +8459,7 @@ func nullIfZero(n int64) sql.NullInt64 {
 // excluded or unfinished, so an ordinary resync cannot detach archived media.
 // URL-backed reference/recording attachments are always left untouched.
 // The size estimate includes the stored body and downloaded attachment bytes.
-func (s *Store) ReplaceMessageInlineAttachments(messageID int64, refs []AttachmentRef, preserveLegacy bool) error {
+func (s *Store) ReplaceMessageInlineAttachments(ctx context.Context, messageID int64, refs []AttachmentRef, preserveLegacy bool) error {
 	deleteWhere := `source_attachment_id LIKE 'teams:inline:%'`
 	if !preserveLegacy {
 		deleteWhere += ` OR (
@@ -6560,32 +8473,18 @@ func (s *Store) ReplaceMessageInlineAttachments(messageID int64, refs []Attachme
 		  AND COALESCE(mime_type, '') = ''
 		)`
 	}
-	return s.withTx(func(tx *loggedTx) error {
-		if err := s.replaceMessageAttachmentsWhereTx(tx, messageID, deleteWhere, refs); err != nil {
+	return s.withTxContext(ctx, func(tx *loggedTx) error {
+		if err := s.replaceMessageAttachmentsWhereTxContext(ctx, tx, messageID, deleteWhere, refs); err != nil {
 			return err
 		}
-		var body sql.NullString
-		err := tx.QueryRow(`SELECT body_text FROM message_bodies WHERE message_id = ?`, messageID).Scan(&body)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("read Teams message body for size estimate: %w", err)
-		}
-		_, err = tx.Exec(`
-			UPDATE messages SET size_estimate = ? + (
-				SELECT COALESCE(SUM(size), 0) FROM attachments
-				WHERE message_id = ? AND content_hash != ''
-			) WHERE id = ?
-		`, len(body.String), messageID, messageID)
-		if err != nil {
-			return fmt.Errorf("update Teams message size estimate: %w", err)
-		}
-		return nil
+		return recomputeMessageSizeEstimateWith(boundQuerier{ctx: ctx, q: tx}, messageID)
 	})
 }
 
 // MessageTeamsInlineAttachments returns Teams-managed inline media rows keyed
 // by their stable hosted-content source identifier.
-func (s *Store) MessageTeamsInlineAttachments(messageID int64) (map[string]AttachmentRef, error) {
-	return s.messageProviderAttachments(messageID, "teams:inline:")
+func (s *Store) MessageTeamsInlineAttachments(ctx context.Context, messageID int64) (map[string]AttachmentRef, error) {
+	return s.messageProviderAttachmentsContext(ctx, messageID, "teams:inline:")
 }
 
 // ReplaceMessageBeeperAttachments replaces Beeper-managed attachment rows for
@@ -6670,14 +8569,14 @@ func (s *Store) beeperAttachmentMetadataChangedTx(
 // MessageBeeperAttachments returns the message's existing Beeper-managed
 // attachment rows keyed by source_attachment_id, so re-persisting a message
 // can keep already-downloaded media without re-fetching it.
-func (s *Store) MessageBeeperAttachments(messageID int64) (map[string]AttachmentRef, error) {
-	return s.messageProviderAttachments(messageID, "beeper:")
+func (s *Store) MessageBeeperAttachments(ctx context.Context, messageID int64) (map[string]AttachmentRef, error) {
+	return s.messageProviderAttachmentsContext(ctx, messageID, "beeper:")
 }
 
 // MessageProviderAttachments returns the message's rows whose
 // source_attachment_id starts with prefix, keyed by that ID.
-func (s *Store) MessageProviderAttachments(messageID int64, prefix string) (map[string]AttachmentRef, error) {
-	return s.messageProviderAttachments(messageID, prefix)
+func (s *Store) MessageProviderAttachments(ctx context.Context, messageID int64, prefix string) (map[string]AttachmentRef, error) {
+	return s.messageProviderAttachmentsContext(ctx, messageID, prefix)
 }
 
 // EndWaitingProviderAttachments ends a source's provider rows, keyed with
@@ -6729,7 +8628,7 @@ func (s *Store) EndWaitingProviderAttachments(ctx context.Context, sourceID int6
 
 // markFTSMessageUnsearchable shares the terminal PostgreSQL overflow policy.
 func markFTSMessageUnsearchable(q querier, messageID int64) error {
-	_, err := q.Exec(`UPDATE messages SET search_fts = ''::tsvector, indexing_version = ? WHERE id = ?`, CurrentFTSIndexingVersion, messageID)
+	_, err := q.Exec(`UPDATE messages SET search_fts = ''::tsvector, search_fts_fields = NULL, indexing_version = ? WHERE id = ?`, CurrentFTSIndexingVersion, messageID)
 	return err
 }
 
@@ -6741,12 +8640,34 @@ func ftsMessageUnsearchable(q querier, messageID int64) (bool, error) {
 	return terminal, err
 }
 
+// ReplaceMessageMatrixAttachments replaces Matrix-managed media occurrences.
+func (s *Store) ReplaceMessageMatrixAttachments(ctx context.Context, messageID int64, refs []AttachmentRef) error {
+	return s.withTxContext(ctx, func(tx *loggedTx) error {
+		if err := s.requireSyncMessageSourceTx(boundQuerier{ctx: ctx, q: tx}, messageID); err != nil {
+			return err
+		}
+		if err := s.replaceMessageAttachmentsWhereTxContext(ctx, tx, messageID, `source_attachment_id LIKE ?`, refs, "matrix:%"); err != nil {
+			return err
+		}
+		if err := recomputeMessageAttachmentStatsWith(boundQuerier{ctx: ctx, q: tx}, messageID); err != nil {
+			return err
+		}
+		return recomputeMessageSizeEstimateWith(boundQuerier{ctx: ctx, q: tx}, messageID)
+	})
+}
+
+// MessageMatrixAttachments returns Matrix-managed media keyed by MXC identity.
+func (s *Store) MessageMatrixAttachments(ctx context.Context, messageID int64) (map[string]AttachmentRef, error) {
+	return s.messageProviderAttachmentsContext(ctx, messageID, "matrix:")
+}
+
 // ArchivedRawMessage is one archived message paired with the verbatim provider
 // payload stored for it, decompressed.
 type ArchivedRawMessage struct {
-	MessageID      int64
-	ConversationID int64
-	RawData        []byte
+	MessageID       int64
+	ConversationID  int64
+	SourceMessageID string
+	RawData         []byte
 	// RawDecodeError reports a corrupt compressed payload separately from SQL errors.
 	RawDecodeError error
 	// BodyText is the currently stored plain-text body, so a caller
@@ -6785,13 +8706,7 @@ func (s *Store) ScanArchivedEmailContext(ctx context.Context, sourceID, afterID,
 	var raw []byte
 	var compression sql.NullString
 	dest := append([]any{&item.MessageID, &item.ConversationID, &raw, &compression}, item.stored.scanDest()...)
-	err := s.db.QueryRowContext(ctx, `SELECT m.id, m.conversation_id, r.raw_data, r.compression, `+s.derivedEmailTextColumns()+`
-		FROM messages m
-		JOIN message_raw r ON r.message_id = m.id
-		LEFT JOIN message_bodies b ON b.message_id = m.id
-		WHERE m.source_id = ? AND r.raw_format = 'mime' AND m.id > ? AND m.id <= ?
-		ORDER BY m.id
-		LIMIT 1`, sourceID, afterID, throughID).Scan(dest...)
+	err := s.db.QueryRowContext(ctx, s.archivedEmailScanSQL(), sourceID, afterID, throughID, "mime").Scan(dest...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil //nolint:nilnil // An exhausted archive scan has no row and no error.
 	}
@@ -6799,10 +8714,53 @@ func (s *Store) ScanArchivedEmailContext(ctx context.Context, sourceID, afterID,
 		return nil, fmt.Errorf("scan archived email: %w", err)
 	}
 	item.stored.fts.MessageID = item.MessageID
+	item.stored.fts.voiceLoaded = true
 	item.BodyText, item.Snippet = item.stored.body, item.stored.snippet
 	item.decodeArchivedEmail(raw, compression)
 	return item, nil
 }
+
+// archivedRawColumns and archivedRawFormatIs read message_raw through
+// correlated primary-key lookups rather than a join, so messages stays the
+// outer loop and the m.id order is the walk order. With a join, SQLite may
+// drive from message_raw and sort the remaining range, or build a Bloom filter
+// by reading every raw payload, on each call of a paged walk.
+const (
+	archivedRawColumns  = `(SELECT r.raw_data FROM message_raw r WHERE r.message_id = m.id), (SELECT r.compression FROM message_raw r WHERE r.message_id = m.id)`
+	archivedRawFormatIs = `(SELECT r.raw_format FROM message_raw r WHERE r.message_id = m.id) = ?`
+)
+
+// archivedEmailScanSQL selects ScanArchivedEmailContext's next row. Its
+// parameters are the source, afterID, throughID, and raw format.
+func (s *Store) archivedEmailScanSQL() string {
+	return `SELECT m.id, m.conversation_id, ` + archivedRawColumns + `, ` + s.derivedEmailTextColumns() + `
+		FROM messages m
+		LEFT JOIN message_bodies b ON b.message_id = m.id
+		WHERE m.source_id = ? AND m.id > ? AND m.id <= ? AND ` + archivedRawFormatIs + `
+		ORDER BY m.id
+		LIMIT 1`
+}
+
+// archivedRawScanSQL pages ScanArchivedRawMessagesContext. Its parameters are
+// the source, afterID, raw format, and limit.
+const archivedRawScanSQL = `SELECT m.id, m.conversation_id, COALESCE(m.source_message_id, ''), ` + archivedRawColumns + `, COALESCE(b.body_text, ''), COALESCE(m.snippet, '')
+		FROM messages m
+		LEFT JOIN message_bodies b ON b.message_id = m.id
+		WHERE m.source_id = ? AND m.id > ? AND ` + archivedRawFormatIs + `
+		ORDER BY m.id
+		LIMIT ?`
+
+// archivedRawConversationScanSQL pages
+// ScanArchivedRawMessagesForConversation. Its parameters are the source, the
+// conversation's source and source_conversation_id, afterID, raw format, and
+// limit.
+const archivedRawConversationScanSQL = `SELECT m.id, m.conversation_id, COALESCE(m.source_message_id, ''), ` + archivedRawColumns + `
+		FROM messages m
+		JOIN conversations c ON c.id = m.conversation_id
+		WHERE m.source_id = ? AND c.source_id = ?
+		  AND c.source_conversation_id = ? AND m.id > ? AND ` + archivedRawFormatIs + `
+		ORDER BY m.id
+		LIMIT ?`
 
 func (item *ArchivedRawMessage) decodeArchivedEmail(raw []byte, compression sql.NullString) {
 	fingerprint := rawMIMEFingerprint(raw, compression)
@@ -6820,15 +8778,7 @@ func (s *Store) ScanArchivedRawMessages(sourceID int64, format string, afterID i
 
 // ScanArchivedRawMessagesContext honors cancellation during ScanArchivedRawMessages.
 func (s *Store) ScanArchivedRawMessagesContext(ctx context.Context, sourceID int64, format string, afterID int64, limit int) ([]ArchivedRawMessage, error) {
-	rows, err := s.db.QueryContext(ctx, s.Rebind(`
-		SELECT m.id, m.conversation_id, r.raw_data, r.compression, COALESCE(b.body_text, ''), COALESCE(m.snippet, '')
-		FROM messages m
-		JOIN message_raw r ON r.message_id = m.id
-		LEFT JOIN message_bodies b ON b.message_id = m.id
-		WHERE m.source_id = ? AND r.raw_format = ? AND m.id > ?
-		ORDER BY m.id
-		LIMIT ?
-	`), sourceID, format, afterID, limit)
+	rows, err := s.db.QueryContext(ctx, s.Rebind(archivedRawScanSQL), sourceID, afterID, format, limit)
 	if err != nil {
 		return nil, fmt.Errorf("scan archived raw messages: %w", err)
 	}
@@ -6838,7 +8788,7 @@ func (s *Store) ScanArchivedRawMessagesContext(ctx context.Context, sourceID int
 		var item ArchivedRawMessage
 		var raw []byte
 		var compression sql.NullString
-		if err := rows.Scan(&item.MessageID, &item.ConversationID, &raw, &compression, &item.BodyText, &item.Snippet); err != nil {
+		if err := rows.Scan(&item.MessageID, &item.ConversationID, &item.SourceMessageID, &raw, &compression, &item.BodyText, &item.Snippet); err != nil {
 			return nil, err
 		}
 		if item.RawData, err = decompressArchivedRaw(item.MessageID, raw, compression); err != nil {
@@ -6854,18 +8804,10 @@ func (s *Store) ScanArchivedRawMessagesContext(ctx context.Context, sourceID int
 // joining message_bodies, so resolving a small slice of archive history does
 // not read every stored body for the source.
 func (s *Store) ScanArchivedRawMessagesForConversation(
+	ctx context.Context,
 	sourceID int64, sourceConversationID, format string, afterID int64, limit int,
 ) ([]ArchivedRawMessage, error) {
-	rows, err := s.db.Query(s.Rebind(`
-		SELECT m.id, m.conversation_id, r.raw_data, r.compression
-		FROM messages m
-		JOIN conversations c ON c.id = m.conversation_id
-		JOIN message_raw r ON r.message_id = m.id
-		WHERE m.source_id = ? AND c.source_id = ?
-		  AND c.source_conversation_id = ? AND r.raw_format = ? AND m.id > ?
-		ORDER BY m.id
-		LIMIT ?
-	`), sourceID, sourceID, sourceConversationID, format, afterID, limit)
+	rows, err := s.db.QueryContext(ctx, s.Rebind(archivedRawConversationScanSQL), sourceID, sourceID, sourceConversationID, afterID, format, limit)
 	if err != nil {
 		return nil, fmt.Errorf("scan archived raw messages for conversation: %w", err)
 	}
@@ -6875,7 +8817,7 @@ func (s *Store) ScanArchivedRawMessagesForConversation(
 		var item ArchivedRawMessage
 		var raw []byte
 		var compression sql.NullString
-		if err := rows.Scan(&item.MessageID, &item.ConversationID, &raw, &compression); err != nil {
+		if err := rows.Scan(&item.MessageID, &item.ConversationID, &item.SourceMessageID, &raw, &compression); err != nil {
 			return nil, err
 		}
 		if item.RawData, err = decompressArchivedRaw(item.MessageID, raw, compression); err != nil {
@@ -6889,12 +8831,43 @@ func (s *Store) ScanArchivedRawMessagesForConversation(
 // UpdateMessageDerivedText atomically updates the text fields derived from one
 // provider payload. A body, snippet, or FTS failure rolls the whole update
 // back, so callers can safely retry every derived field together.
+// It uses the direct FTS writer: overflow is an error, unlike email repair.
 func (s *Store) UpdateMessageDerivedText(
+	ctx context.Context,
 	messageID int64, bodyText, bodyHTML, snippet sql.NullString, fts FTSDoc,
 ) error {
 	fts.MessageID = messageID
-	return s.withTx(func(tx *loggedTx) error {
-		return s.updateMessageDerivedText(tx, messageID, bodyText, bodyHTML, snippet, fts, s.dialect.FTSUpsert)
+	return s.withTxContext(ctx, func(tx *loggedTx) error {
+		return s.updateMessageDerivedText(boundQuerier{ctx: ctx, q: tx}, messageID, bodyText, bodyHTML, snippet, fts, s.dialect.FTSUpsert)
+	})
+}
+
+// RepairMessageBodyContext atomically updates a message's body, snippet, and
+// canonical stored-envelope search index (falling back to unsearchable on FTS
+// value overflow), used when repairing a previously missing long-text payload.
+func (s *Store) RepairMessageBodyContext(
+	ctx context.Context,
+	messageID int64, bodyText, snippet sql.NullString,
+) error {
+	return s.withTxContext(ctx, func(tx *loggedTx) error {
+		q := boundQuerier{ctx: ctx, q: tx}
+		if err := s.requireSyncMessageSourceTx(q, messageID); err != nil {
+			return err
+		}
+		var fts FTSDoc
+		if s.FTS5Available() {
+			row, err := s.loadDerivedEmailText(q, messageID)
+			if err != nil {
+				return fmt.Errorf("load stored message for search: %w", err)
+			}
+			row.fts.Body = bodyText.String
+			fts = row.fts
+		}
+		upsert := func(q querier, doc FTSDoc) error {
+			_, err := s.upsertFTSOrUnsearchable(q, doc)
+			return err
+		}
+		return s.updateMessageDerivedText(q, messageID, bodyText, sql.NullString{}, snippet, fts, upsert)
 	})
 }
 
@@ -6921,6 +8894,106 @@ func (s *Store) writeDerivedEmailTextPendingRevision(ctx context.Context, tx *lo
 	return changed, setArchiveMetadataValueTx(ctx, tx, pendingDerivedEmailRevisionKey, "1")
 }
 
+// backfillPostgresFTS locks and indexes bounded pages inside the batch transaction.
+func (s *Store) backfillPostgresFTS(ctx context.Context, tx *loggedTx, query string, fromID, toID int64) (int64, error) {
+	env := storedFTSEnvelopeSQL("STRING_AGG")
+	lockSQL := `SELECT m.id FROM messages m WHERE m.id IN (` + query + `) ORDER BY m.id LIMIT 64 FOR UPDATE OF m`
+	charCap := strconv.Itoa(maxFTSBodyChars)
+	selectSQL := `SELECT m.id, LEFT(` + env.subject + `, ` + charCap + `), LEFT(COALESCE(b.body_text, ''), ` + charCap + `), LEFT(` + env.fromAddr + `, ` + charCap + `), LEFT(` + env.toAddrs + `, ` + charCap + `), LEFT(` + env.ccAddrs + `, ` + charCap + `), ` + voiceSearchSQL(true, "m.id") + `, r.raw_data, r.compression
+		FROM messages m LEFT JOIN message_bodies b ON b.message_id = m.id LEFT JOIN message_raw r ON r.message_id = m.id AND r.raw_format = 'beeper_json' WHERE m.id = ANY(?::bigint[]) AND ` + postgresFTSStalePredicate("m.") + ` ORDER BY m.id`
+	vector := pgFTSVectorFields("u.subject", "u.body", "u.sender", "u.to_addrs", "u.cc_addrs", "u.voice")
+	updateSQL := `WITH u AS (SELECT * FROM unnest(?::bigint[], ?::text[], ?::text[], ?::text[], ?::text[], ?::text[], ?::text[], ?::text[]) AS x(id, subject, body, sender, to_addrs, cc_addrs, voice, fields)) UPDATE messages m SET search_fts = ` + vector + `, search_fts_fields = CASE WHEN u.fields::jsonb = 'null'::jsonb THEN NULL ELSE ARRAY(SELECT jsonb_array_elements_text(u.fields::jsonb)) END, indexing_version = ` + strconv.Itoa(CurrentFTSIndexingVersion) + ` FROM u WHERE m.id = u.id`
+	var affected int64
+	for fromID < toID {
+		rows, err := tx.QueryContext(ctx, lockSQL, fromID, toID)
+		if err != nil {
+			return 0, err
+		}
+		lockedIDs, err := scanInt64Rows(rows)
+		if closeErr := rows.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return 0, err
+		}
+		if len(lockedIDs) == 0 {
+			break
+		}
+		// Read the envelope after locking, using a fresh READ COMMITTED snapshot.
+		rows, err = tx.QueryContext(ctx, selectSQL, lockedIDs)
+		if err != nil {
+			return 0, err
+		}
+		var ids []int64
+		var subjects, bodies, senders, tos, ccs, voices []string
+		var canonicalFields []string
+		bytes := 0
+		for rows.Next() {
+			var doc FTSDoc
+			var raw []byte
+			var compression sql.NullString
+			if err := rows.Scan(&doc.MessageID, &doc.Subject, &doc.Body, &doc.FromAddr, &doc.ToAddrs, &doc.CcAddrs, &doc.voice, &raw, &compression); err != nil {
+				_ = rows.Close()
+				return 0, err
+			}
+			doc.FromAddr = beeperFTSSender(raw, compression, doc.FromAddr)
+			doc, fields := preparePostgresFTSDoc(doc)
+			encoded, err := json.Marshal(fields, json.FormatNilSliceAsNull(true))
+			if err != nil {
+				_ = rows.Close()
+				return 0, err
+			}
+			size := len(doc.Subject) + len(doc.Body) + len(doc.FromAddr) + len(doc.ToAddrs) + len(doc.CcAddrs) + len(doc.voice) + len(encoded) + len(raw)
+			if len(ids) > 0 && bytes+size > 4*1024*1024 {
+				break
+			}
+			ids = append(ids, doc.MessageID)
+			subjects = append(subjects, doc.Subject)
+			bodies = append(bodies, doc.Body)
+			senders = append(senders, doc.FromAddr)
+			tos = append(tos, doc.ToAddrs)
+			ccs = append(ccs, doc.CcAddrs)
+			voices = append(voices, doc.voice)
+			canonicalFields = append(canonicalFields, string(encoded))
+			bytes += size
+		}
+		err = rows.Err()
+		if closeErr := rows.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return 0, err
+		}
+		if len(ids) == 0 {
+			fromID = lockedIDs[len(lockedIDs)-1] + 1
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, updateSQL, ids, subjects, bodies, senders, tos, ccs, voices, canonicalFields); err != nil {
+			return 0, err
+		}
+		affected += int64(len(ids))
+		fromID = ids[len(ids)-1] + 1
+	}
+	return affected, nil
+}
+
+func beeperFTSSender(raw []byte, compression sql.NullString, fallback string) string {
+	if len(raw) == 0 {
+		return fallback
+	}
+	decoded, err := decodeMessageRaw(raw, compression)
+	if err != nil {
+		return fallback
+	}
+	var message struct {
+		SenderName string `json:"senderName"`
+	}
+	if json.Unmarshal(decoded, &message) != nil {
+		return fallback
+	}
+	return message.SenderName
+}
+
 // derivedEmailText is a retained email's stored text and the search document
 // FTSUpsert would write for its stored envelope.
 type derivedEmailText struct {
@@ -6941,11 +9014,11 @@ func (s *Store) derivedEmailTextColumns() string {
 	}
 	envelope := storedFTSEnvelopeSQL(aggregate)
 	return `COALESCE(b.body_text, ''), COALESCE(b.body_html, ''), COALESCE(m.snippet, ''), ` +
-		envelope.subject + `, ` + envelope.fromAddr + `, ` + envelope.toAddrs + `, ` + envelope.ccAddrs
+		envelope.subject + `, ` + envelope.fromAddr + `, ` + envelope.toAddrs + `, ` + envelope.ccAddrs + `, ` + voiceSearchSQL(s.IsPostgreSQL(), "m.id")
 }
 
 func (row *derivedEmailText) scanDest() []any {
-	return []any{&row.body, &row.html, &row.snippet, &row.fts.Subject, &row.fts.FromAddr, &row.fts.ToAddrs, &row.fts.CcAddrs}
+	return []any{&row.body, &row.html, &row.snippet, &row.fts.Subject, &row.fts.FromAddr, &row.fts.ToAddrs, &row.fts.CcAddrs, &row.fts.voice}
 }
 
 func (s *Store) loadDerivedEmailText(q querier, messageID int64) (derivedEmailText, error) {
@@ -6953,6 +9026,7 @@ func (s *Store) loadDerivedEmailText(q querier, messageID int64) (derivedEmailTe
 	err := q.QueryRow(`SELECT `+s.derivedEmailTextColumns()+`
 		FROM messages m LEFT JOIN message_bodies b ON b.message_id = m.id WHERE m.id = ?`, messageID).
 		Scan(row.scanDest()...)
+	row.fts.voiceLoaded = err == nil
 	return row, err
 }
 
@@ -6967,7 +9041,7 @@ func (s *Store) derivedEmailTextMatchesContext(ctx context.Context, row derivedE
 	if !row.matches(bodyText, bodyHTML, snippet) {
 		return false, nil
 	}
-	if !s.fts5Available {
+	if !s.FTS5Available() {
 		return true, nil
 	}
 	q := boundQuerier{ctx: ctx, q: s.db}
@@ -7035,13 +9109,13 @@ func (s *Store) lockArchivedEmailTextContext(ctx context.Context, tx *loggedTx, 
 }
 
 func (s *Store) updateMessageDerivedText(q querier, messageID int64, bodyText, bodyHTML, snippet sql.NullString, fts FTSDoc, upsertFTS func(querier, FTSDoc) error) error {
-	if err := upsertMessageBody(q, s.dialect, s.fts5Available, messageID, bodyText, bodyHTML); err != nil {
+	if err := upsertMessageBody(q, s.dialect, s.FTS5Available(), messageID, bodyText, bodyHTML, false); err != nil {
 		return fmt.Errorf("update derived message body: %w", err)
 	}
 	if _, err := q.Exec(`UPDATE messages SET snippet = ? WHERE id = ?`, snippet, messageID); err != nil {
 		return fmt.Errorf("update derived message snippet: %w", err)
 	}
-	if s.fts5Available {
+	if s.FTS5Available() {
 		if err := upsertFTS(q, fts); err != nil {
 			return fmt.Errorf("update derived message FTS: %w", err)
 		}
@@ -7049,10 +9123,43 @@ func (s *Store) updateMessageDerivedText(q querier, messageID int64, bodyText, b
 	return nil
 }
 
-// upsertFTSOrUnsearchable applies the backfill's terminal policy when
-// PostgreSQL rejects the bounded search vector, keeping the caller's other
-// writes. It reports false when the row was already terminal.
+// hasUsableFromEnvelope reports whether any 'from' recipient set carries a
+// non-blank email address matching usableFromEnvelope.
+func hasUsableFromEnvelope(sets []RecipientSet) bool {
+	for _, rs := range sets {
+		if rs.Type != recipientTypeFrom {
+			continue
+		}
+		for _, addr := range rs.EmailAddresses {
+			if strings.TrimSpace(addr) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// pgFTSSavepointThresholdBytes is a conservative lower bound below which
+// PostgreSQL's 1 MiB tsvector limit cannot overflow, letting ordinary short
+// messages skip SAVEPOINT / RELEASE SAVEPOINT round-trips.
+const pgFTSSavepointThresholdBytes = 16 * 1024
+
+func ftsDocMayOverflowPG(doc FTSDoc) bool {
+	return len(doc.Subject)+len(doc.Body)+len(doc.FromAddr)+len(doc.ToAddrs)+len(doc.CcAddrs)+len(doc.voice) >= pgFTSSavepointThresholdBytes
+}
+
+// upsertFTSOrUnsearchable requires an existing transaction and isolates a
+// PostgreSQL FTS attempt with derived_fts. Only IsFTSValueTooLargeError permits
+// rolling back that attempt and recording a terminal empty vector; other errors
+// propagate for the caller to roll back. It reports false if overflow finds an
+// already terminal row, but still attempts indexing on every call.
 func (s *Store) upsertFTSOrUnsearchable(q querier, doc FTSDoc) (bool, error) {
+	if !s.IsPostgreSQL() {
+		if err := s.dialect.FTSUpsert(q, doc); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
 	if _, err := q.Exec("SAVEPOINT derived_fts"); err != nil {
 		return false, err
 	}
@@ -7082,7 +9189,7 @@ func markFTSOverflowUnsearchable(q querier, messageID int64) (bool, error) {
 // ArchivedSourceMessageIDs returns the subset of sourceMessageIDs already
 // archived for a source. Used to decide whether a page fetched from the
 // provider contains anything new without re-persisting it first.
-func (s *Store) ArchivedSourceMessageIDs(sourceID int64, sourceMessageIDs []string) (map[string]struct{}, error) {
+func (s *Store) ArchivedSourceMessageIDs(ctx context.Context, sourceID int64, sourceMessageIDs []string) (map[string]struct{}, error) {
 	out := make(map[string]struct{})
 	if len(sourceMessageIDs) == 0 {
 		return out, nil
@@ -7096,7 +9203,7 @@ func (s *Store) ArchivedSourceMessageIDs(sourceID int64, sourceMessageIDs []stri
 	}
 	query := s.Rebind(`SELECT source_message_id FROM messages WHERE source_id = ? AND source_message_id IN (` +
 		strings.Join(placeholders, ",") + `)`)
-	rows, err := s.db.Query(query, args...)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("look up archived source message IDs: %w", err)
 	}
@@ -7122,13 +9229,15 @@ type SourceMessageRef struct {
 // ListRecentMessagesForSource returns refs of the source's most recently
 // archived, non-tombstoned messages, for verifying that stored IDs still
 // resolve to the same content at the source.
-func (s *Store) ListRecentMessagesForSource(sourceID int64, limit int) ([]SourceMessageRef, error) {
-	rows, err := s.db.Query(`
+func (s *Store) ListRecentMessagesForSource(ctx context.Context, sourceID int64, limit int) ([]SourceMessageRef, error) {
+	rows, err := s.db.QueryContext(ctx, `
 		SELECT m.source_message_id, c.source_conversation_id, m.sent_at
 		FROM messages m
 		JOIN conversations c ON c.id = m.conversation_id
 		WHERE m.source_id = ? AND m.sent_at IS NOT NULL AND m.deleted_from_source_at IS NULL
  AND m.deleted_at IS NULL
+ AND COALESCE(m.source_message_id, '') NOT LIKE 'msgvault-invalidated:%'
+ AND COALESCE(m.source_message_id, '') NOT LIKE 'msgvault-archive:%'
  AND NOT EXISTS (SELECT 1 FROM source_merge_archive_only_messages am WHERE am.message_id = m.id)
 		ORDER BY m.sent_at DESC, m.id DESC
 		LIMIT ?
@@ -7288,6 +9397,48 @@ func (s *Store) MessageSlackAttachmentsContext(ctx context.Context, messageID in
 		}
 	}
 	return refs, nil
+}
+
+// MessagesWithSlackAttachmentsContext returns the subset of messageIDs that
+// currently have at least one Slack attachment row.
+func (s *Store) MessagesWithSlackAttachmentsContext(ctx context.Context, messageIDs []int64) (map[int64]bool, error) {
+	if len(messageIDs) == 0 {
+		return map[int64]bool{}, nil
+	}
+	db := ReadDBContext(ctx, s.db.DB)
+	var rows *sql.Rows
+	var err error
+	if s.IsPostgreSQL() {
+		rows, err = db.QueryContext(ctx, s.Rebind(
+			`SELECT message_id FROM attachments WHERE message_id = ANY(?::bigint[]) AND source_attachment_id LIKE 'slack:%' GROUP BY message_id`),
+			messageIDs,
+		)
+	} else {
+		args := make([]any, len(messageIDs))
+		for i, id := range messageIDs {
+			args[i] = id
+		}
+		rows, err = db.QueryContext(ctx,
+			`SELECT message_id FROM attachments WHERE message_id IN (`+sqlPlaceholders(len(messageIDs))+`) AND source_attachment_id LIKE 'slack:%' GROUP BY message_id`,
+			args...,
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("check Slack attachments batch: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	has := make(map[int64]bool)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan Slack attachment message id: %w", err)
+		}
+		has[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate Slack attachment message ids: %w", err)
+	}
+	return has, nil
 }
 
 // ReplaceMessageLinkAttachments replaces URL-backed attachment rows for a message.

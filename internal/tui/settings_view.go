@@ -5,34 +5,45 @@ import (
 	"strings"
 
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 	"go.kenn.io/msgvault/internal/textutil"
 )
 
+const (
+	settingsRestartSteps     = "On the daemon host, restart its service, or stop and rerun your foreground msgvault serve with the same flags. Otherwise, run:\nmsgvault daemon restart\nwith the same --home and --config."
+	settingsRestartNotice    = "Restart pending. " + settingsRestartSteps
+	settingsRestartNowNotice = "Restart pending. Press R to restart msgvault now; running syncs stop."
+	settingsRestartRetry     = "Restart pending. Press R to try again once the problem above is fixed. " + settingsRestartSteps
+	settingsRestartSaveFirst = "Restart pending. Save your changes, then press R to restart msgvault."
+	settingsRestartingNotice = "Restarting msgvault: stopping running syncs and waiting for open searches…"
+)
+
 func (m Model) renderSettingsView() string {
-	if m.settings.peopleControls.active {
-		return m.renderPeopleInferenceControls()
-	}
-	if m.settings.codex.active {
-		return m.renderCodexSettings()
-	}
+	title, body, actions, _ := m.settingsScreen()
+	v, footer := m.settingsViewport(title, body, actions)
+	return strings.Join([]string{ansi.Wrap(title, max(m.width, 20), ""), v.View(), footer}, "\n")
+}
+
+func (m Model) mainSettingsParts() (string, string, string, int) {
 	title := "Settings"
 	if m.settings.dirty() {
 		title += " *"
 	}
-	header := m.styles.titleBar.Render(title)
-	if m.settings.confirmDiscard {
-		return strings.Join([]string{
-			header,
-			"",
-			m.styles.modalTitle.Render("Discard unsaved changes?"),
-			"",
-			"Your settings drafts have not been saved.",
-			"",
-			"[Y] Discard and return    [N/Esc] Keep editing",
-		}, "\n")
+	var lines []string
+	if m.settings.status != "" {
+		status := textutil.SanitizeTerminalMultiline(m.settings.status)
+		if m.settings.statusIsError {
+			status = m.styles.err.Render(status)
+		} else {
+			status = m.styles.flash.Render(status)
+		}
+		lines = append(lines, status)
 	}
-
-	lines := []string{header}
+	if m.settings.restarting {
+		lines = append(lines, m.styles.flash.Render(settingsRestartingNotice))
+	} else if m.settingsRestartPending() {
+		lines = append(lines, m.styles.flash.Render(m.settingsRestartNoticeText()))
+	}
 	if status := m.settings.peopleInferenceStatus; status != nil {
 		configured := textutil.SanitizeTerminal(status.Configured)
 		running := textutil.SanitizeTerminal(status.Running)
@@ -46,43 +57,50 @@ func (m Model) renderSettingsView() string {
 		if status.ConfiguredFingerprint != "" {
 			lines = append(lines, strings.Join(wrapText("Profile fingerprint: "+textutil.SanitizeTerminal(status.ConfiguredFingerprint), max(m.width, 20)), "\n"))
 		}
-		if status.PendingRestart {
-			lines = append(lines, "Restart the daemon to apply the people inference selection.")
-		}
-	}
-	if m.settings.pendingRestart {
-		lines = append(lines, m.styles.flash.Render("Pending restart — saved changes take effect after the daemon restarts."))
 	}
 	if m.settings.loading {
-		return strings.Join(append(lines, "", m.styles.loading.Render("Loading settings…"), "", "[Esc] Back"), "\n")
+		return m.styles.titleBar.Render(title), strings.Join(append(lines, m.styles.loading.Render("Loading settings…")), "\n"), "[Esc] Back", 0
 	}
-
-	availableHeight := max(m.height-len(lines)-3, 4)
-	if m.settingsIsNarrow() {
+	titleBar := m.styles.titleBar.Render(title)
+	actions := m.settingsFooter()
+	if m.settings.restarting {
+		actions = "[Ctrl+C] Quit"
+	}
+	_, titleRows, _, footer := m.settingsViewportContent(titleBar, "", actions)
+	statusRows := settingsWrappedRows(lines, max(m.width, 20))
+	bodyRows := max(m.height-titleRows-len(footer)-1, 1)
+	availableHeight := bodyRows
+	if bodyRows-statusRows >= 4 {
+		availableHeight = bodyRows - statusRows
+	}
+	categoryRow := min(m.settings.groupCursor, max(availableHeight-1, 1)-1) + 1
+	narrow := m.settingsIsNarrow()
+	categoryWidth := min(max(m.width/4, 20), 30)
+	fieldWidth := max(m.width-categoryWidth-3, 30)
+	if narrow {
+		fieldWidth = max(m.width, 20)
+	}
+	rows := m.settingsFieldRows(fieldWidth, availableHeight)
+	fieldRow := min(m.settings.rowCursor, rows-1) + 1
+	var focus int
+	if narrow && !m.settings.narrowFields {
+		focus = categoryRow
+	} else if narrow {
+		focus = fieldRow
+	} else {
+		focus = min(categoryRow, fieldRow)
+	}
+	focus += statusRows
+	if narrow {
 		if m.settings.narrowFields {
 			lines = append(lines, m.renderSettingsFields(max(m.width, 20), availableHeight))
 		} else {
 			lines = append(lines, m.renderSettingsCategories(max(m.width, 20), availableHeight))
 		}
 	} else {
-		categoryWidth := min(max(m.width/4, 20), 30)
-		fieldWidth := max(m.width-categoryWidth-3, 30)
-		categories := m.renderSettingsCategories(categoryWidth, availableHeight)
-		fields := m.renderSettingsFields(fieldWidth, availableHeight)
-		lines = append(lines, lipgloss.JoinHorizontal(lipgloss.Top, categories, " │ ", fields))
+		lines = append(lines, lipgloss.JoinHorizontal(lipgloss.Top, m.renderSettingsCategories(categoryWidth, availableHeight), " │ ", m.renderSettingsFields(fieldWidth, availableHeight)))
 	}
-
-	if m.settings.status != "" {
-		status := textutil.SanitizeTerminalMultiline(m.settings.status)
-		if m.settings.statusIsError {
-			status = m.styles.err.Render(status)
-		} else {
-			status = m.styles.flash.Render(status)
-		}
-		lines = append(lines, status)
-	}
-	lines = append(lines, m.settingsFooter())
-	return strings.Join(lines, "\n")
+	return titleBar, strings.Join(lines, "\n"), actions, focus
 }
 
 func (m Model) renderSettingsCategories(width, height int) string {
@@ -118,9 +136,6 @@ func (m Model) renderSettingsCategories(width, height int) string {
 			sb.WriteString("\n")
 		}
 	}
-	if m.settingsIsNarrow() {
-		sb.WriteString("\n\n[↑/↓] Category  [Enter/l] Open  [Esc] Back")
-	}
 	return sb.String()
 }
 
@@ -140,7 +155,7 @@ func (m Model) renderSettingsFields(width, height int) string {
 		sb.WriteString("No settings in this category")
 		return sb.String()
 	}
-	maxRows := max(min(len(fields), height/2), 1)
+	maxRows := m.settingsFieldRows(width, height)
 	start := 0
 	if m.settings.rowCursor >= maxRows {
 		start = m.settings.rowCursor - maxRows + 1
@@ -179,6 +194,14 @@ func (m Model) renderSettingsFields(width, height int) string {
 		return strings.TrimSuffix(sb.String(), "\n")
 	}
 	sb.WriteString("\n")
+	sb.WriteString(settingsFieldDetail(selected, width))
+	return sb.String()
+}
+
+// settingsFieldDetail renders the description, key, metadata, and hints for
+// one field, wrapped to the field column so its height is the rows it takes.
+func settingsFieldDetail(selected SettingField, width int) string {
+	var sb strings.Builder
 	description := textutil.SanitizeTerminalMultiline(selected.Description)
 	if description != "" {
 		sb.WriteString(truncateRunes(description, max(width-1, 1)))
@@ -204,7 +227,19 @@ func (m Model) renderSettingsFields(width, height int) string {
 	if selected.Kind == SettingKindSecret && selected.Secret != nil && selected.Secret.Source != "" {
 		_, _ = fmt.Fprintf(&sb, "Credential source: %s\n", textutil.SanitizeTerminal(selected.Secret.Source))
 	}
-	return strings.TrimSuffix(sb.String(), "\n")
+	return ansi.Wrap(strings.TrimSuffix(sb.String(), "\n"), max(width-1, 1), "")
+}
+
+// settingsFieldRows sizes the field list from the selected field's detail
+// block, so the list fills the panel above it. Half the panel is the floor,
+// which keeps very short terminals at their previous count.
+func (m Model) settingsFieldRows(width, height int) int {
+	fields := m.settings.currentFields()
+	detail := 0
+	if selected, ok := m.settings.selectedField(); ok {
+		detail = lipgloss.Height(settingsFieldDetail(selected, width))
+	}
+	return max(min(len(fields), max(height-2-detail, height/2)), 1)
 }
 
 func (m Model) settingsFieldValue(field SettingField) string {
@@ -234,6 +269,10 @@ func (m Model) settingsFieldValue(field SettingField) string {
 }
 
 func (m Model) settingsFooter() string {
+	return m.settingsFooterKeys() + m.settingsRestartAction()
+}
+
+func (m Model) settingsFooterKeys() string {
 	peopleEntry := ""
 	if m.peopleInferenceBackend() != nil {
 		peopleEntry = "  [p] People inference"
@@ -258,4 +297,28 @@ func (m Model) settingsFooter() string {
 		return "[j/k] Row  [h/l] Category  [Enter] Set secret  [x] Clear" + peopleEntry + "  [Ctrl+S] Save  [Esc] Back"
 	}
 	return "[j/k] Row  [h/l] Category  [Enter] Edit  [Space] Toggle" + peopleEntry + "  [Ctrl+S] Save  [Esc] Back"
+}
+
+// settingsRestartNoticeText is the pending-restart notice: it offers R when
+// the current screen can restart now, says what to finish first on main
+// Settings, and gives the manual steps otherwise or after R fails.
+func (m Model) settingsRestartNoticeText() string {
+	s := m.settings
+	notice := settingsRestartNotice
+	switch {
+	case m.settingsRestartOffered() && s.restartFailed:
+		notice = settingsRestartRetry
+	case m.settingsRestartOffered():
+		notice = settingsRestartNowNotice
+	case s.dirty() && !s.peopleControls.active && !s.codex.active:
+		notice = settingsRestartSaveFirst
+	}
+	return strings.Join(wrapText(notice, max(m.width, 20)), "\n")
+}
+
+func (m Model) settingsRestartAction() string {
+	if m.settingsRestartOffered() {
+		return "  [R] Restart"
+	}
+	return ""
 }
