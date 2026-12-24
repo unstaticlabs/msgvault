@@ -149,7 +149,7 @@ func TestDownloadSnapshotExpiryAndShutdown(t *testing.T) {
 		must := require.New(t)
 		var cache downloadCache
 		defer cache.close()
-		key := downloadKey{attachment: 1}
+		key := downloadKey{caller: downloadCaller(t.Context()), attachment: 1}
 		load := func() (*downloadSnapshot, error) {
 			return &downloadSnapshot{data: []byte("first version")}, nil
 		}
