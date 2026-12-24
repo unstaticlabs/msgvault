@@ -362,6 +362,12 @@ func doRequestWithRootContext(
 	credential func(context.Context) (string, error),
 ) (*http.Response, error) {
 	requestContext := req.Context()
+	// A relayed request already carries its caller's credential, so a retry
+	// must not refresh it with the client's own. This reads the request's
+	// context because the root context, which may replace it, has no caller.
+	if authz.CallerCredential(requestContext) != "" {
+		credential = nil
+	}
 	var (
 		mergedCtx            context.Context
 		stopRootCancellation func() bool

@@ -15,6 +15,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/msgvault/internal/authz"
 )
 
 func TestDaemonClientRetries429WithRetryAfterAndCredentialRefresh(t *testing.T) {
@@ -100,6 +101,54 @@ func TestDaemonClientRetries429WithRetryAfterAndCredentialRefresh(t *testing.T) 
 		require.Len(bodies, 2)
 		assert.Equal(bodies[0], bodies[1])
 	})
+}
+
+func TestDaemonClientRetries429WithTheCallersCredential(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		background bool
+	}{
+		{name: "cancelable request"},
+		// Without its own cancellation a request runs on the client's root
+		// context, which does not know the caller.
+		{name: "request on the root context", background: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				assert := assert.New(t)
+				require := require.New(t)
+				var auths []string
+				srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					auths = append(auths, r.Header.Get("Authorization"))
+					w.Header().Set("Content-Type", "application/json")
+					if len(auths)%2 == 1 {
+						w.Header().Set("Retry-After", "1")
+						w.WriteHeader(http.StatusTooManyRequests)
+						_, _ = w.Write([]byte(`{"error":"rate_limit_exceeded","message":"slow down"}`))
+						return
+					}
+					_, _ = w.Write([]byte(`{"accounts":[]}`))
+				}))
+				client, err := New(Config{
+					URL: srv.URL, AllowInsecure: true, HTTPClient: srv.Client(), Context: t.Context(),
+					Credential: func(context.Context) (string, error) { return "service", nil },
+				})
+				require.NoError(err)
+
+				ctx := t.Context()
+				if tc.background {
+					ctx = context.WithoutCancel(ctx)
+				}
+				_, err = client.GetCLIAccounts(authz.WithCallerCredential(ctx, "caller"))
+				require.NoError(err)
+				_, err = client.GetCLIAccounts(ctx)
+				require.NoError(err)
+				assert.Equal([]string{"Bearer caller", "Bearer caller", "Bearer service", "Bearer service"}, auths)
+			})
+		})
+	}
 }
 
 func TestDaemonClientDoesNotRetry429WithoutRetryAfter(t *testing.T) {
