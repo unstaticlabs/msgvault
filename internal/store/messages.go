@@ -8357,6 +8357,8 @@ func recomputeMessageAttachmentStatsWith(q querier, messageID int64) error {
 }
 
 type AttachmentRef struct {
+	// ID is the archive row, set by MIME attachment reads. Writes ignore it.
+	ID                 int64
 	Filename           string
 	MimeType           string
 	StoragePath        string

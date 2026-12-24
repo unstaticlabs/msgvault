@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 )
 
@@ -82,4 +83,40 @@ func ReplyDraftIDForKey(sourceID, parentID int64, key string) string {
 	sum := sha256.Sum256([]byte("msgvault draft-reply\x00" + strconv.FormatInt(sourceID, 10) +
 		"\x00" + strconv.FormatInt(parentID, 10) + "\x00" + key))
 	return "draft-" + hex.EncodeToString(sum[:16])
+}
+
+// ReplyDraftIDWithAttachments extends the ID of a keyed draft with the
+// archived attachments its request named, in any order. The ID then records
+// the request, and later edits of the draft do not change it.
+func ReplyDraftIDWithAttachments(keyedID string, attachmentIDs []int64) string {
+	if len(attachmentIDs) == 0 {
+		return keyedID
+	}
+	hash := sha256.New()
+	for _, id := range slices.Sorted(slices.Values(attachmentIDs)) {
+		hash.Write([]byte(strconv.FormatInt(id, 10) + "\x00"))
+	}
+	return keyedID + "-" + hex.EncodeToString(hash.Sum(nil)[:8])
+}
+
+// ReplyDraftForKeyContext returns the draft that a request with this key
+// created, whichever attachments it named, or ErrReplyDraftNotFound.
+func (s *Store) ReplyDraftForKeyContext(ctx context.Context, sourceID int64, keyedID string) (string, error) {
+	var draftID string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT draft_id FROM (
+			SELECT draft_id FROM imap_drafts WHERE source_id = ? AND (draft_id = ? OR draft_id LIKE ?)
+			UNION ALL
+			SELECT draft_id FROM gmail_drafts WHERE source_id = ? AND (draft_id = ? OR draft_id LIKE ?)
+		) keyed
+		ORDER BY draft_id
+		LIMIT 1
+	`, sourceID, keyedID, keyedID+"-%", sourceID, keyedID, keyedID+"-%").Scan(&draftID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrReplyDraftNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("find reply draft for an idempotency key: %w", err)
+	}
+	return draftID, nil
 }

@@ -8,6 +8,10 @@ func init() {
 
 const draftFromFlag = "from"
 
+func addDraftAttachFlag(command *cobra.Command) {
+	command.Flags().StringArray(draftAttachFlag, nil, "ID of an archived attachment to attach, repeatable; email drafts only")
+}
+
 func newDraftReplyCommand() *cobra.Command {
 	command := &cobra.Command{
 		Use:   "draft-reply <message-id>",
@@ -26,6 +30,7 @@ func newDraftReplyCommand() *cobra.Command {
 	command.Flags().String("account", "", "destination source account or display name")
 	command.Flags().Int64("source-id", 0, "exact destination source ID")
 	command.Flags().String(draftIdempotencyKeyFlag, "", "retry key; repeating it returns the draft its first request created")
+	addDraftAttachFlag(command)
 	addDraftLintFlags(command)
 	command.Flags().Bool("json", false, "emit one JSON result")
 	return command

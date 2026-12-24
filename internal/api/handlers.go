@@ -4640,12 +4640,10 @@ func (s *Server) handleGetAttachmentContent(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to open attachment")
 		return
 	}
-	reader, withheld, apiErr := s.textAttachmentReader(w, r, content, attachments)
+	reader, withheld, apiErr := s.textAttachmentReader(r, content, attachments)
 	if reader == nil {
 		_ = content.Close()
-		if apiErr != nil {
-			writeAPIHTTPError(w, apiErr)
-		}
+		writeAPIHTTPError(w, apiErr)
 		return
 	}
 	releaseReadSnapshot(r)

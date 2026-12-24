@@ -339,8 +339,9 @@ func TestValidateOnlyEditWritesNothing(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = ownership.Release() })
 		events, err := lintRun(t, f.adapter, nil, "draft-edit", adopted.DraftID, "--revision", strconv.FormatInt(adopted.Revision, 10), "--body", "candidate", "--validate-only", "--json")
-		require.EqualError(t, err, "invalid_draft")
-		assert.Empty(t, events)
+		require.NoError(t, err, "validation needs no source lock")
+		assert.Equal(t, true, lintObject(t, events)["valid"])
+		assert.Zero(t, f.client.updateCalls)
 	})
 }
 
