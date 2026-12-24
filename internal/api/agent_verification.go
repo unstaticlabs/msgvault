@@ -315,7 +315,13 @@ func GrantReadsAttachment(ctx context.Context, loader MessageBodyLoader, grant *
 		return true, nil
 	}
 	reader, withheld, apiErr := screenAttachment(ctx, loader, bytes.NewReader(content), []query.AttachmentInfo{attachment})
-	if apiErr != nil || withheld {
+	if apiErr != nil {
+		if apiErr.GetStatus() != http.StatusForbidden {
+			return false, apiErr
+		}
+		return false, nil //nolint:nilerr // a masked file is an answer, not a failure
+	}
+	if withheld {
 		return false, nil
 	}
 	readable, err := io.ReadAll(reader)

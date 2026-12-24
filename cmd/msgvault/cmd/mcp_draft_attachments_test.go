@@ -8,8 +8,10 @@ import (
 	"encoding/hex"
 	"encoding/json/v2"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -151,7 +153,8 @@ func (f attachDraftFixture) blobPath(content []byte) string {
 
 // otherMessage archives a message on another mailbox, or on this one when
 // source is nil.
-func (f attachDraftFixture) otherMessage(t *testing.T, source *store.Source, key, from, body string) int64 {
+func (f attachDraftFixture) otherMessage(t *testing.T, source *store.Source, key, body string) int64 {
+	const from = "sender@example.test"
 	t.Helper()
 	if source == nil {
 		source = f.source
@@ -293,11 +296,12 @@ func TestMCPDraftAttachArchivedFiles(t *testing.T) {
 	for _, tool := range []string{mcpserver.ToolDraftCompose, mcpserver.ToolDraftReply} {
 		t.Run(tool, func(t *testing.T) {
 			forEachDraftProvider(t, func(t *testing.T, f attachDraftFixture) {
+				t.Helper()
 				assert, require := assert.New(t), require.New(t)
 				pdf := []byte("%PDF-1.7\n\x00\x01 synthetic")
 				latin := []byte("caf\xe9;1\r\n")
 				first := f.archive(t, f.parentID, "Offre été.pdf", "application/pdf", pdf)
-				second := f.archive(t, f.otherMessage(t, nil, "files", "sender@example.test", "two files"), "table.csv", "text/csv", latin)
+				second := f.archive(t, f.otherMessage(t, nil, "files", "two files"), "table.csv", "text/csv", latin)
 				args := f.replyArgs(first, second)
 				if tool == mcpserver.ToolDraftCompose {
 					args = f.composeArgs(first, second)
@@ -332,6 +336,7 @@ func TestMCPDraftAttachArchivedFiles(t *testing.T) {
 
 func TestMCPDraftAttachRefusesBeforeAnyWrite(t *testing.T) {
 	forEachDraftProvider(t, func(t *testing.T, f attachDraftFixture) {
+		t.Helper()
 		good := f.archive(t, f.parentID, "good.pdf", "application/pdf", []byte("good"))
 		same := f.archive(t, f.parentID, "copy.pdf", "application/pdf", []byte("good"))
 		missing := f.archive(t, f.parentID, "missing.pdf", "application/pdf", []byte("missing"))
@@ -376,12 +381,13 @@ func TestMCPDraftAttachRefusesBeforeAnyWrite(t *testing.T) {
 
 func TestMCPDraftAttachFollowsAgentGrant(t *testing.T) {
 	forEachDraftProvider(t, func(t *testing.T, f attachDraftFixture) {
+		t.Helper()
 		assert, require := assert.New(t), require.New(t)
 		readable := f.archive(t, f.parentID, "readable.pdf", "application/pdf", []byte("\x00readable"))
 		other, err := f.store.GetOrCreateSource("mbox", "other-mailbox")
 		require.NoError(err)
-		hidden := f.archive(t, f.otherMessage(t, other, "hidden", "sender@example.test", "hidden"), "hidden-name.pdf", "application/pdf", []byte("\x00hidden"))
-		codes := f.archive(t, f.otherMessage(t, nil, "codes", "sender@example.test", "Your verification code is 482913"), "code-482913.pdf", "application/pdf", []byte("\x00code"))
+		hidden := f.archive(t, f.otherMessage(t, other, "hidden", "hidden"), "hidden-name.pdf", "application/pdf", []byte("\x00hidden"))
+		codes := f.archive(t, f.otherMessage(t, nil, "codes", "Your verification code is 482913"), "code-482913.pdf", "application/pdf", []byte("\x00code"))
 		nested := f.archive(t, f.parentID, "mail.eml", "message/rfc822", []byte("Subject: inner\r\n\r\ninner"))
 
 		refusal := func(result *sdkmcp.CallToolResult, id int64) string {
@@ -413,7 +419,7 @@ func TestMCPDraftAttachCrossMailboxGrant(t *testing.T) {
 	f := newAttachDraftFixture(t, "imap")
 	other, err := f.store.GetOrCreateSource("mbox", "other-mailbox")
 	require.NoError(err)
-	id := f.archive(t, f.otherMessage(t, other, "other", "sender@example.test", "other"), "other.pdf", "application/pdf", []byte("\x00other"))
+	id := f.archive(t, f.otherMessage(t, other, "other", "other"), "other.pdf", "application/pdf", []byte("\x00other"))
 
 	// The grant can read both mailboxes, and still may not move a file between them.
 	server := mcpDraftTestDaemon(t, f.adapter, nil)
@@ -429,6 +435,7 @@ func TestMCPDraftAttachCrossMailboxGrant(t *testing.T) {
 
 func TestMCPDraftReplyIdempotencyKeyCoversAttachments(t *testing.T) {
 	forEachDraftProvider(t, func(t *testing.T, f attachDraftFixture) {
+		t.Helper()
 		assert, require := assert.New(t), require.New(t)
 		one := f.archive(t, f.parentID, "one.pdf", "application/pdf", []byte("one"))
 		two := f.archive(t, f.parentID, "two.pdf", "application/pdf", []byte("two"))
@@ -465,6 +472,7 @@ func TestMCPDraftReplyIdempotencyKeyCoversAttachments(t *testing.T) {
 
 func TestMCPDraftEditAttachments(t *testing.T) {
 	forEachDraftProvider(t, func(t *testing.T, f attachDraftFixture) {
+		t.Helper()
 		assert, require := assert.New(t), require.New(t)
 		one := f.archive(t, f.parentID, "one.pdf", "application/pdf", []byte("one"))
 		two := f.archive(t, f.parentID, "two.txt", "text/plain", []byte("two"))
@@ -475,9 +483,7 @@ func TestMCPDraftEditAttachments(t *testing.T) {
 		}
 		edit := func(body string, changes map[string]any) *sdkmcp.CallToolResult {
 			args := map[string]any{"draft_id": draft.DraftID, "revision": get().Revision, "body": body}
-			for key, value := range changes {
-				args[key] = value
-			}
+			maps.Copy(args, changes)
 			return callDraftTool(t, session, mcpserver.ToolDraftEdit, args)
 		}
 
@@ -509,10 +515,30 @@ func TestMCPDraftEditAttachments(t *testing.T) {
 	})
 }
 
+func TestMCPDraftEditSwapsLargeAttachments(t *testing.T) {
+	forEachDraftProvider(t, func(t *testing.T, f attachDraftFixture) {
+		t.Helper()
+		// One file fits the limit, and two do not.
+		first := f.archive(t, f.parentID, "first.bin", "application/octet-stream", bytes.Repeat([]byte{1}, 14<<20))
+		second := f.archive(t, f.parentID, "second.bin", "application/octet-stream", bytes.Repeat([]byte{2}, 14<<20))
+		session := f.ownerSession(t)
+		draft := draftToolSuccess(t, callDraftTool(t, session, mcpserver.ToolDraftCompose, f.composeArgs(first)))
+		current := draftToolSuccess(t, callDraftTool(t, session, mcpserver.ToolDraftGet, map[string]any{"draft_id": draft.DraftID}))
+		args := map[string]any{"draft_id": draft.DraftID, "revision": 1, "body": "swap", "attach": []int64{second}}
+		both := callDraftTool(t, session, mcpserver.ToolDraftEdit, args)
+		assert.True(t, both.IsError)
+		assert.True(t, strings.HasPrefix(mcpDraftResultText(t, both), "message_too_large"))
+		args["remove_attachment"] = []int64{current.attachment(t, "first.bin")}
+		edited := draftToolSuccess(t, callDraftTool(t, session, mcpserver.ToolDraftEdit, args))
+		require.Len(t, edited.Attachments, 1)
+		assert.Equal(t, "second.bin", edited.Attachments[0].Filename)
+	})
+}
+
 func TestMCPDraftEditAttachmentsOnForward(t *testing.T) {
 	assert := assert.New(t)
 	f := newAttachDraftFixture(t, "imap")
-	one := f.archive(t, f.otherMessage(t, nil, "files", "sender@example.test", "file"), "one.pdf", "application/pdf", []byte("one"))
+	one := f.archive(t, f.otherMessage(t, nil, "files", "file"), "one.pdf", "application/pdf", []byte("one"))
 	session := f.ownerSession(t)
 	forward := draftToolSuccess(t, callDraftTool(t, session, mcpserver.ToolDraftForward, map[string]any{
 		"message_id": f.parentID, "source_id": f.source.ID, "from": f.from, "to": []string{"to@example.test"}, "body": "note",
@@ -692,12 +718,12 @@ func TestDraftAttachStaysInsideVisibleSources(t *testing.T) {
 	f := newAttachDraftFixture(t, "imap")
 	other, err := f.store.GetOrCreateSource("mbox", "other-user")
 	require.NoError(err)
-	hidden := f.archive(t, f.otherMessage(t, other, "hidden", "sender@example.test", "hidden"), "hidden.pdf", "application/pdf", []byte("hidden"))
+	hidden := f.archive(t, f.otherMessage(t, other, "hidden", "hidden"), "hidden.pdf", "application/pdf", []byte("hidden"))
 	ctx := sourcescope.WithSourceIDs(t.Context(), []int64{f.source.ID})
 	args := []string{"draft-compose", "--source-id", strconv.FormatInt(f.source.ID, 10), "--from", f.from, "--to", "to@example.test", "--body", "text", "--attach"}
 	run := func(id int64) string {
 		var hint string
-		err := f.adapter.runCLIComposeDraft(ctx, api.CLIRunRequest{Args: append(args[:len(args):len(args)], strconv.FormatInt(id, 10))}, func(event api.CLIRunEvent) error {
+		err := f.adapter.runCLIComposeDraft(ctx, api.CLIRunRequest{Args: append(slices.Clip(args), strconv.FormatInt(id, 10))}, func(event api.CLIRunEvent) error {
 			hint += event.Data
 			return nil
 		})
@@ -711,15 +737,15 @@ func TestDraftAttachStaysInsideVisibleSources(t *testing.T) {
 }
 
 func TestDraftAttachFlagsRefuseOtherDrafts(t *testing.T) {
-	assert := assert.New(t)
+	require := require.New(t)
 	for _, value := range []string{"0", "-1", "/etc/hosts", "https://example.test/file"} {
 		_, err := parseDraftComposeArgs([]string{"draft-compose", "--source-id", "1", "--to", "to@example.test", "--body", "text", "--attach", value})
-		assert.ErrorContains(err, "invalid_args", value)
+		require.ErrorContains(err, "invalid_args", value)
 	}
 	_, err := parseDraftComposeArgs([]string{"draft-compose", "--conversation", "1", "--body", "text", "--attach", "1"})
-	assert.ErrorContains(err, "invalid_args")
+	require.ErrorContains(err, "invalid_args")
 	_, err = parseDraftForwardArgs([]string{"draft-forward", "1", "--attach", "1"})
-	assert.ErrorContains(err, "invalid_args")
+	require.ErrorContains(err, "invalid_args")
 	_, err = parseDraftLifecycleArgs([]string{"draft-delete", "draft-1", "--revision", "1", "--remove-attachment", "1"})
-	assert.ErrorContains(err, "invalid_args")
+	require.ErrorContains(err, "invalid_args")
 }

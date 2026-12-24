@@ -138,7 +138,7 @@ func draftToolHandler(command, positional string) catalogToolHandler {
 				for _, value := range ids {
 					id, err := getIDArg(map[string]any{key: value}, key)
 					if err != nil {
-						return toolErrorResult("invalid_args: " + err.Error()), nil
+						return toolErrorResult("invalid_args: " + err.Error()), nil //nolint:nilerr // a tool reports bad arguments in its result
 					}
 					values = append(values, strconv.FormatInt(id, 10))
 				}

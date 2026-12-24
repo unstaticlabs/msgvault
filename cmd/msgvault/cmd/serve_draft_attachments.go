@@ -37,20 +37,20 @@ const (
 	maxAttachedDraftBytes = 36_700_160
 )
 
-// draftAttachmentRefusal refuses a request over an attachment it names. The
+// draftAttachmentRefusedError refuses a request over an attachment it names. The
 // message reaches the caller, so it holds no file name and no stored content.
-type draftAttachmentRefusal struct{ message string }
+type draftAttachmentRefusedError struct{ message string }
 
-func (e *draftAttachmentRefusal) Error() string { return e.message }
+func (e *draftAttachmentRefusedError) Error() string { return e.message }
 
 func refuseDraftAttachment(code, format string, args ...any) error {
-	return draftReplyError(code, &draftAttachmentRefusal{message: fmt.Sprintf(format, args...)})
+	return draftReplyError(code, &draftAttachmentRefusedError{message: fmt.Sprintf(format, args...)})
 }
 
 // explainDraftAttachmentRefusal emits the guidance of an attachment refusal
 // and returns err unchanged.
 func explainDraftAttachmentRefusal(emit func(api.CLIRunEvent) error, asJSON bool, err error) error {
-	if refusal, ok := errors.AsType[*draftAttachmentRefusal](err); ok {
+	if refusal, ok := errors.AsType[*draftAttachmentRefusedError](err); ok {
 		emitDraftHint(emit, asJSON, err.Error(), refusal.message)
 	}
 	return err
@@ -249,6 +249,9 @@ func (a *storeAPIAdapter) attachArchivedFiles(ctx context.Context, target *draft
 }
 
 func editDraftFiles(draft imaplib.ReplyDraft, remove []string, add []imaplib.ForwardAttachment) (imaplib.ReplyDraft, error) {
+	if len(remove)+len(add) == 0 {
+		return draft, nil
+	}
 	edited, err := imaplib.EditDraftAttachments(draft, remove, add)
 	if errors.Is(err, imaplib.ErrDraftAttachmentFixed) {
 		return draft, refuseDraftAttachment("attachment_not_removable", "A file to remove is part of the formatted text, for example an inline image. Remove it in your mail app.")
@@ -296,14 +299,18 @@ func (a *storeAPIAdapter) buildDraftEdit(
 			remove = append(remove, key)
 			kept = slices.Delete(kept, index, index+1)
 		}
+		// Remove first, so the size check counts only the files that stay.
+		if replacement, err = editDraftFiles(replacement, remove, nil); err != nil {
+			return imaplib.ReplyDraft{}, nil, err
+		}
 		files, added, err := a.loadDraftAttachments(ctx, intent.Attach, grant, sourceID, kept, len(replacement.Raw))
 		if err != nil {
 			return imaplib.ReplyDraft{}, nil, err
 		}
-		if replacement, err = editDraftFiles(replacement, remove, files); err != nil {
+		if replacement, err = editDraftFiles(replacement, nil, files); err != nil {
 			return imaplib.ReplyDraft{}, nil, err
 		}
-		refs = append(kept, added...)
+		refs = slices.Concat(kept, added)
 	}
 	if imaplib.IsGeneratedForward(replacement.Raw) {
 		if _, err := prepareIMAPDraftAttachmentWrites(ctx, replacement.Parsed, refs); err != nil {
