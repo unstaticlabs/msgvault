@@ -513,6 +513,8 @@ import (
 // 5.116.0 applies per-user source visibility to statistics, accounts, source
 // and scheduler status, identities, collections, attachments, inline images,
 // files, import jobs and deletion batches.
+// 5.117.0 keeps one reply draft per message and destination in the CLI runner
+// and adds draft-reply --idempotency-key.
 // 5.118.0 applies per-user source visibility to people, organizations, match
 // candidates, day entries, operation history, visual index status, settings and
 // the seed of a similar-message search. CardDAV reads, person merge history and

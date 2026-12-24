@@ -682,6 +682,7 @@ See [draft lint and validation](#draft-lint-and-validation) for shared write opt
 msgvault draft-reply <message-id> --body <text>
 msgvault draft-reply <message-id> --all --account <account> --from <address> --body <text>
 msgvault draft-reply <message-id> --source-id 42 --body= --json
+msgvault draft-reply <message-id> --body <text> --idempotency-key <key> --json
 ```
 
 Pass `--all` to include the parent sender along with the To and Cc recipients.
@@ -689,6 +690,36 @@ msgvault deduplicates them in order, strips the destination account's confirmed
 identities, and never copies the parent's Bcc recipients. Pass `--account` or
 `--source-id` to choose a destination. An offline parent requires one of those selectors, and msgvault never treats
 imported provenance as provider credentials.
+
+A message has at most one managed reply draft in each destination account.
+While one exists, another `draft-reply` to the same message writes nothing and
+returns `draft_exists` with that draft's ID and revision, without its content,
+and a `next_step` that names the command that frees the message.
+Read it with `draft-get`, or change it with `draft-edit` at that revision. An
+assistant whose token may not read that draft receives only the code. Two
+requests sent at the same moment cannot both write: the second returns
+`sync_active`, and once the first has created its draft, a retry returns
+`draft_exists`. A draft that you sent or deleted in another mail app may still
+count. Run `draft-delete` to clear it: when the server confirms that the draft
+is gone, the command returns `already_absent` and frees the message. An IMAP
+draft also stops counting when a sync records that it left the mailbox. A sync
+does not record this if `imap_skip_folders` skips the Drafts folder, or if the
+sync ends with errors. If the UIDVALIDITY of a skipped Drafts folder changed,
+the message stays blocked, and no command frees it.
+
+`--idempotency-key` makes a retry after a lost response safe. Use up to 128
+bytes of printable text. Repeating the key for the same message and destination
+returns the draft it created with the status `replayed`, as `draft-get` shows
+it without its content, and writes nothing. The replay reads the archive and
+does not contact the mail server. If that draft was deleted with `draft-delete`,
+or a sync recorded that it left its IMAP mailbox, the key returns
+`draft_discarded`; use a new key to draft another reply. Reusing a key with
+another body returns the old draft as `replayed` and ignores the new body.
+
+If the caller disconnects while the provider writes the draft, the daemon still
+finishes the write and records the draft, for up to one minute. The key does not
+cover a daemon crash or a provider connection that breaks during the write, nor
+a `remote_accepted_local_failed` result: check the mailbox before you retry.
 
 The daemon appends the composed message to the configured literal mailbox with
 the `\Draft` flag, then saves the local message and its `(mailbox, uidvalidity,

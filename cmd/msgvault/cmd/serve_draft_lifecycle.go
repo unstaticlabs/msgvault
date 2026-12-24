@@ -35,7 +35,14 @@ type draftLifecycleIntent struct {
 	ConversationID int64
 }
 
-const draftLifecycleActive = "active"
+const (
+	draftLifecycleActive = "active"
+	// draftLifecycleAbsent marks a managed draft that sync saw leave its
+	// mailbox and that msgvault has not discarded.
+	draftLifecycleAbsent = "absent"
+	// draftStatusDeleted reports a delete that removed the provider draft.
+	draftStatusDeleted = "deleted"
+)
 
 type draftLifecycleReceipt struct {
 	Mailbox     string `json:"mailbox"`
@@ -77,6 +84,7 @@ type draftLifecycleOutput struct {
 	ProviderObservation  *draftLifecycleObservation `json:"provider_observation,omitempty"`
 	Observation          *draftLifecycleObservation `json:"observation,omitempty"`
 	ManualReconciliation bool                       `json:"manual_reconciliation,omitempty"`
+	NextStep             string                     `json:"next_step,omitempty"`
 }
 
 func parseDraftLifecycleArgs(args []string) (draftLifecycleIntent, error) {
@@ -364,6 +372,9 @@ func emitDraftLifecycleOutput(
 		fmt.Fprintf(&data, "old draft ID remains blocked at revision %d\n", output.Revision)
 		fmt.Fprintln(&data, "manual action: reconcile the provider receipt and local state before retrying")
 	}
+	if output.NextStep != "" {
+		fmt.Fprintf(&data, "next step: %s\n", textutil.SanitizeTerminal(output.NextStep))
+	}
 	return emit(api.CLIRunEvent{Type: stream, Data: data.String() + draftLintText(intent.lint)})
 }
 
@@ -597,7 +608,7 @@ func (a *storeAPIAdapter) runCLIDraftLifecycle(
 		defer a.releaseDraftSourceAndRefreshCache(ctx, source, execution)
 		status := "edited"
 		if intent.Operation == api.CLIRunDraftDeleteCommand {
-			status = "deleted"
+			status = draftStatusDeleted
 		} else {
 			intent.lint = draftlint.Check(draftlint.Input{Kind: draftEditLintKind(replacement.Raw), Channel: keyEmail, Body: intent.Body})
 		}
@@ -640,6 +651,9 @@ func (a *storeAPIAdapter) runCLIDraftLifecycle(
 		UID:         draft.CurrentReceipt.UID,
 	}
 	inspection, err := client.InspectDraft(ctx, providerReceipt)
+	if err == nil && draftUIDAbsent(inspection) && intent.Operation == api.CLIRunDraftDeleteCommand {
+		return a.runDraftDelete(ctx, intent, draft, source, client, inspection, execution, emit)
+	}
 	if err != nil || !inspection.Present || inspection.Deleted || !inspection.Draft || !inspection.UIDPlus {
 		provider := draftLifecycleObservationOutput(inspection)
 		output, outputErr := a.draftLifecycleOutput(ctx, draft, "refused", provider, nil)
@@ -682,7 +696,9 @@ func (a *storeAPIAdapter) runDraftEdit(
 	if err != nil {
 		return draftReplyError("claim_failed", err)
 	}
-	appendResult, err := client.AppendDraft(ctx, draft.CurrentReceipt.Mailbox, replacement.Raw)
+	appendCtx, cancelAppend := draftWriteContext(ctx)
+	defer cancelAppend()
+	appendResult, err := client.AppendDraft(appendCtx, draft.CurrentReceipt.Mailbox, replacement.Raw)
 	if err != nil {
 		code := appendResult.Code
 		if code == "" {
@@ -785,7 +801,9 @@ func (a *storeAPIAdapter) runDraftEdit(
 		}
 		return draftReplyError("cancelled", ctx.Err())
 	}
-	removed, err := client.RemoveDraft(ctx, imaplib.DraftReceipt{Mailbox: draft.CurrentReceipt.Mailbox, UIDValidity: draft.CurrentReceipt.UIDValidity, UID: draft.CurrentReceipt.UID})
+	removeCtx, cancelRemove := draftWriteContext(ctx)
+	defer cancelRemove()
+	removed, err := client.RemoveDraft(removeCtx, imaplib.DraftReceipt{Mailbox: draft.CurrentReceipt.Mailbox, UIDValidity: draft.CurrentReceipt.UIDValidity, UID: draft.CurrentReceipt.UID})
 	evidenceCtx, cancelCleanupEvidence := localDraftEvidenceContext(ctx)
 	defer cancelCleanupEvidence()
 	if err != nil || !removed.Complete {
@@ -844,6 +862,17 @@ func (a *storeAPIAdapter) emitDraftLifecyclePending(
 	_ = emitDraftLifecycleOutput(emit, cliStreamStderr, intent, output)
 }
 
+// draftUIDAbsent reports whether the server answered for the draft's exact UID,
+// under its recorded UIDVALIDITY, that no such message exists. A failed SELECT,
+// a changed UIDVALIDITY, or a failed FETCH returns another code and proves
+// nothing.
+func draftUIDAbsent(observation imaplib.DraftObservation) bool {
+	return !observation.Present && observation.Code == "absent"
+}
+
+// runDraftDelete removes the provider draft and discards the managed draft.
+// When the inspection already proved the UID absent, it writes nothing to the
+// provider and only discards the managed draft.
 func (a *storeAPIAdapter) runDraftDelete(
 	ctx context.Context,
 	intent draftLifecycleIntent,
@@ -858,8 +887,16 @@ func (a *storeAPIAdapter) runDraftDelete(
 	if err != nil {
 		return draftReplyError("claim_failed", err)
 	}
-	removed, err := client.RemoveDraft(ctx, imaplib.DraftReceipt{Mailbox: draft.CurrentReceipt.Mailbox, UIDValidity: draft.CurrentReceipt.UIDValidity, UID: draft.CurrentReceipt.UID})
-	if err != nil || !removed.Complete {
+	status, removed := draftStatusDeleted, inspection
+	absent := draftUIDAbsent(inspection)
+	if absent {
+		status = draftStatusAlreadyAbsent
+	} else {
+		removeCtx, cancelRemove := draftWriteContext(ctx)
+		defer cancelRemove()
+		removed, err = client.RemoveDraft(removeCtx, draftProviderReceipt(draft.CurrentReceipt))
+	}
+	if err != nil || (!absent && !removed.Complete) {
 		evidenceCtx, cancel := localDraftEvidenceContext(ctx)
 		defer cancel()
 		code := draftLifecycleObservationCode(removed, "cleanup_incomplete")
@@ -900,7 +937,7 @@ func (a *storeAPIAdapter) runDraftDelete(
 		return draftReplyError("cleanup_local_failed", err)
 	}
 	defer a.releaseDraftSourceAndRefreshCache(ctx, source, execution)
-	output, err := a.draftLifecycleOutput(evidenceCtx, finished, "deleted", nil, draftLifecycleObservationOutput(removed))
+	output, err := a.draftLifecycleOutput(evidenceCtx, finished, status, nil, draftLifecycleObservationOutput(removed))
 	if err != nil {
 		return draftReplyError("draft_read_failed", err)
 	}
@@ -1200,7 +1237,7 @@ func (a *storeAPIAdapter) runDraftRecover(
 		refreshScheduled = true
 		status := "edited"
 		if finished.DiscardedAt != nil {
-			status = "deleted"
+			status = draftStatusDeleted
 		}
 		output, outputErr := a.draftRecoveryOutput(evidenceCtx, finished, status, nil, nil, grant)
 		if outputErr != nil {
@@ -1274,7 +1311,9 @@ func (a *storeAPIAdapter) runDraftRecover(
 
 	cleanupObservation := originalObservation
 	if originalObservation.Present {
-		cleanupObservation, err = client.RemoveDraft(ctx, draftProviderReceipt(draft.Pending.OriginalReceipt))
+		removeCtx, cancelRemove := draftWriteContext(ctx)
+		defer cancelRemove()
+		cleanupObservation, err = client.RemoveDraft(removeCtx, draftProviderReceipt(draft.Pending.OriginalReceipt))
 		if err != nil || !cleanupObservation.Complete {
 			code := draftLifecycleObservationCode(cleanupObservation, "cleanup_incomplete")
 			if !cleanupObservation.WriteAttempted {
@@ -1320,7 +1359,7 @@ func (a *storeAPIAdapter) runDraftRecover(
 	refreshScheduled = true
 	status := "edited"
 	if finished.DiscardedAt != nil {
-		status = "deleted"
+		status = draftStatusDeleted
 	}
 	output, err := a.draftRecoveryOutput(evidenceCtx, finished, status, nil, draftLifecycleObservationOutput(cleanupObservation), grant)
 	if err != nil {
