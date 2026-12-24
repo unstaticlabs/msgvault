@@ -898,7 +898,7 @@
                 scrollAnchor={exploreState.current.scrollAnchor}
                 restoring={loader.restoring}
                 onOpen={openRow}
-                onScrollAnchor={(key, offset) => exploreState.replaceTransient({ scrollAnchor: { key, offset } })}
+                onScrollAnchor={(key, offset, row) => exploreState.replaceTransient({ scrollAnchor: { key, offset, row } })}
                 onLoadMore={loader.loadMore}
                 onLoadThroughEnd={loader.loadThroughEnd}
                 onActiveKey={(activeRow) => exploreState.replaceTransient({ activeRow })}
@@ -932,7 +932,7 @@
                 errorAction={searchErrorAction}
                 pageError={loader.pageError && (searchMessage ?? loader.pageError)}
                 onOpen={openRow}
-                onScrollAnchor={(key, offset) => exploreState.replaceTransient({ scrollAnchor: { key, offset } })}
+                onScrollAnchor={(key, offset, row) => exploreState.replaceTransient({ scrollAnchor: { key, offset, row } })}
                 onLoadMore={loader.loadMore}
                 onLoadThroughEnd={loader.loadThroughEnd}
                 onActiveKey={(activeRow) => exploreState.replaceTransient({ activeRow })}

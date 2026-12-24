@@ -38,7 +38,7 @@ func (s *Server) oidcLoginInfo() *OIDCLoginInfo {
 	return &OIDCLoginInfo{ProviderName: s.oidc.Name(), StartURL: sessionOIDCStartPath}
 }
 
-func (s *Server) registerOIDCSessionRoutes(api huma.API) {
+func registerOIDCSessionRoutes(api huma.API) {
 	registerRawHumaRoute(api, huma.Operation{
 		OperationID: "startOIDCLogin",
 		Method:      http.MethodGet,
@@ -47,7 +47,7 @@ func (s *Server) registerOIDCSessionRoutes(api huma.API) {
 		Summary:     "Redirect the browser to the identity provider",
 		Errors:      []int{http.StatusNotFound, http.StatusBadGateway, http.StatusTooManyRequests},
 		Responses:   rawHumaResponses(http.StatusFound),
-	}, s.handleOIDCStart)
+	}, withServer((*Server).handleOIDCStart))
 	registerRawHumaRoute(api, huma.Operation{
 		OperationID: "completeOIDCLogin",
 		Method:      http.MethodGet,
@@ -56,7 +56,7 @@ func (s *Server) registerOIDCSessionRoutes(api huma.API) {
 		Summary:     "Complete an identity-provider login and create a browser session",
 		Errors:      []int{http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusBadGateway, http.StatusTooManyRequests},
 		Responses:   rawHumaResponses(http.StatusFound),
-	}, s.handleOIDCCallback)
+	}, withServer((*Server).handleOIDCCallback))
 }
 
 func (s *Server) handleOIDCStart(w http.ResponseWriter, r *http.Request) {

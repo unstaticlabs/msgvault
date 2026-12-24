@@ -42,12 +42,12 @@ type EmailWorkExportManifest struct {
 	Copies        []EmailWorkExportCopy `json:"copies"`
 }
 
-func (s *Server) registerEmailWorkExportRoute(api huma.API) {
+func registerEmailWorkExportRoute(api huma.API) {
 	op := rawAPIV1Operation("exportEmailWorkItem", http.MethodPost, "/explore/email-work/export", "Export every permitted archived copy and its provenance")
 	op.Tags = []string{"Exploration"}
 	op.RequestBody = jsonRequestBodyFor[EmailWorkExportRequest](api)
 	op.Responses = binaryResponsesFor(api, "application/zip", http.StatusConflict, http.StatusServiceUnavailable)
-	registerRawHumaRoute(api, op, s.handleEmailWorkExport)
+	registerRawHumaRoute(api, op, withServer((*Server).handleEmailWorkExport))
 }
 
 // Build the complete, revision-pinned archive before publishing any bytes.

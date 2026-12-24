@@ -145,6 +145,7 @@ func emailWorkPopulationFixture(t *testing.T, unavailable ...bool) *DuckDBEngine
 		delivery = append(delivery, fmt.Sprintf("(%d::BIGINT,%d::BIGINT,NULL::VARCHAR,%t,false,%t)", id, source, sent, complete))
 	}
 	pb := newParquetBuilder(t)
+	pb.relationshipIndex = true
 	b.addMessageTables(pb)
 	b.addAuxiliaryTables(pb)
 	b.addAttachmentsTable(pb)

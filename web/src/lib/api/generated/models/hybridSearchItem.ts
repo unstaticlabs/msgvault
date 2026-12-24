@@ -4,6 +4,7 @@
 import type { HybridSearchItemInboxState } from "./hybridSearchItemInboxState";
 import type { HybridSearchItemReadState } from "./hybridSearchItemReadState";
 import type { HybridSearchMatch } from "./hybridSearchMatch";
+import type { MessageRecipients } from "./messageRecipients";
 import type { ScoreBreakdown } from "./scoreBreakdown";
 
 export interface HybridSearchItem {
@@ -26,6 +27,8 @@ export interface HybridSearchItem {
   matches_truncated?: boolean;
   message_type?: string;
   read_state?: HybridSearchItemReadState;
+  /** Recipient names and addresses from query engine responses for GET /messages/filter, /messages/{id}, /search/domains, /search/fast, and /search/deep. */
+  recipients?: MessageRecipients;
   score?: ScoreBreakdown;
   sent_at: string;
   size_bytes: number;

@@ -11,9 +11,11 @@ import type { MessageDetailReadState } from "./messageDetailReadState";
 import type { MessageDetailSenderClass } from "./messageDetailSenderClass";
 import type { MessageDetailSenderClassBasis } from "./messageDetailSenderClassBasis";
 import type { MessageDetailSenderRelationship } from "./messageDetailSenderRelationship";
+import type { MessageRecipients } from "./messageRecipients";
 import type { SenderAuthVerdict } from "./senderAuthVerdict";
 
 export interface MessageDetail {
+  attachment_count?: number;
   attachments: AttachmentInfo[];
   bcc?: string[];
   body: string;
@@ -47,6 +49,8 @@ export interface MessageDetail {
   linked_message_ids?: number[];
   message_type?: string;
   read_state?: MessageDetailReadState;
+  /** Recipient names and addresses from query engine responses for GET /messages/filter, /messages/{id}, /search/domains, /search/fast, and /search/deep. */
+  recipients?: MessageRecipients;
   related_message_id?: number;
   sender_auth?: SenderAuthVerdict;
   /** Authentication-gated sender identity class, derived at read time. */

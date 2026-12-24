@@ -145,7 +145,7 @@ func TestInspectCacheReadiness(t *testing.T) {
 }
 
 func TestCacheSchemaVersionIncludesProviderMailboxStateAndEmailWorkFacts(t *testing.T) {
-	assert.Equal(t, 47, CacheSchemaVersion)
+	assert.Equal(t, 48, CacheSchemaVersion)
 }
 
 func TestInspectCacheMarkerReadinessSkipsDatasetFingerprint(t *testing.T) {
@@ -171,7 +171,7 @@ func TestInspectCacheMarkerReadinessSkipsDatasetFingerprint(t *testing.T) {
 }
 
 func TestCacheSchemaVersionIncludesRelationshipContributions(t *testing.T) {
-	assert.Equal(t, 47, CacheSchemaVersion)
+	assert.Equal(t, 48, CacheSchemaVersion)
 }
 
 func TestInspectCacheReadinessNamesStaleSchemaAndDrift(t *testing.T) {

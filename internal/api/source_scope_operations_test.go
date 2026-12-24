@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -123,4 +124,94 @@ func TestMeetingContextAnswersAlikeForHiddenAndMissingMessages(t *testing.T) {
 	status, body = read(routeScopeLimited, f.unseen.message)
 	assert.Equal(t, wantStatus, status)
 	assert.Equal(t, want, body)
+}
+
+// A read that waits for a backup freeze must not name the operation to a
+// caller who does not administer the archive.
+func TestBackupFreezeAnswerNamesTheOperationForAdministratorsOnly(t *testing.T) {
+	limit := operationGateWaitLimit
+	operationGateWaitLimit = time.Millisecond
+	t.Cleanup(func() { operationGateWaitLimit = limit })
+	require := require.New(t)
+	st := testutil.NewTestStore(t)
+	source, err := st.GetOrCreateSource("gmail", "own@example.test")
+	require.NoError(err)
+	user, err := st.RecordUserLogin(t.Context(), store.UserLogin{
+		Issuer: "https://idp.example.test", Subject: "limited", Email: "limited@users.example.test", Role: "member",
+	})
+	require.NoError(err)
+	require.NoError(st.SetUserSources(t.Context(), user.ID, []int64{source.ID}))
+	srv := NewServerWithOptions(ServerOptions{
+		Config: &config.Config{
+			Server: config.ServerConfig{APIKey: "admin-key-value"},
+			Auth: config.AuthConfig{APIKeys: []config.APIKeyConfig{
+				{Name: "member", Key: "member-key-value", Role: "member", User: "limited@users.example.test"},
+				{Name: "viewer", Key: "viewer-key-value", Role: "viewer", User: "limited@users.example.test"},
+				{Name: "sidecar", Key: "sidecar-key-value", Role: "admin", OnBehalfOf: true},
+			}},
+		},
+		Store: st, UserStore: st, OperationGate: NewSerialOperationGate(), Logger: testLogger(),
+	})
+	t.Cleanup(func() { require.NoError(srv.Shutdown(context.WithoutCancel(t.Context()))) })
+	begin := loopbackRequest(t.Context(), backupFreezeBeginPath, nil)
+	begin.Header.Set("X-Api-Key", "admin-key-value")
+	started := httptest.NewRecorder()
+	srv.Router().ServeHTTP(started, begin)
+	require.Equal(http.StatusOK, started.Code, started.Body.String())
+
+	for name, caller := range map[string]struct {
+		headers http.Header
+		named   bool
+	}{
+		"administrator": {withKey("admin-key-value"), true},
+		"member":        {withKey("member-key-value"), false},
+		"viewer":        {withKey("viewer-key-value"), false},
+		"acting user":   {withKey("sidecar-key-value", authz.ActingUserHeader, "limited@users.example.test"), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			response := performSessionRequest(t, srv, http.MethodGet, "/api/v1/messages", nil, caller.headers, false)
+			assert.Equal(t, http.StatusServiceUnavailable, response.Code, response.Body.String())
+			assert.Contains(t, response.Body.String(), "operation_in_progress")
+			if caller.named {
+				assert.Contains(t, response.Body.String(), "backup freeze")
+			} else {
+				assert.Contains(t, response.Body.String(), `"another operation is running"`)
+				assert.NotContains(t, response.Body.String(), "freeze")
+			}
+		})
+	}
+}
+
+// A new sign-in replaces the credential of a source, so it is for
+// administrators, like the first sign-in.
+func TestReconnectIsForAdministratorsOnly(t *testing.T) {
+	for _, operation := range []string{"reconnectGmailSource", "completeMailSignIn"} {
+		role, ok := operationMinimumRole[operation]
+		assert.True(t, ok, operation)
+		assert.Equal(t, authz.RoleAdmin, role, operation)
+	}
+	require := require.New(t)
+	st := testutil.NewTestStore(t)
+	srv := NewServerWithOptions(ServerOptions{
+		Config: &config.Config{
+			Server: config.ServerConfig{APIKey: "admin-key-value"},
+			Auth: config.AuthConfig{APIKeys: []config.APIKeyConfig{
+				{Name: "member", Key: "member-key-value", Role: "member"},
+				{Name: "viewer", Key: "viewer-key-value", Role: "viewer"},
+			}},
+		},
+		Store: st, UserStore: st, Logger: testLogger(),
+	})
+	t.Cleanup(func() { require.NoError(srv.Shutdown(context.WithoutCancel(t.Context()))) })
+	for path, body := range map[string]string{
+		"/api/v1/mail-sign-in/reconnect": `{"source_id":1}`,
+		"/api/v1/mail-sign-in/callback":  `{"state":"synthetic","code":"synthetic"}`,
+	} {
+		for _, key := range []string{"member-key-value", "viewer-key-value"} {
+			response := performSessionRequest(t, srv, http.MethodPost, path, []byte(body), withKey(key), false)
+			assert.Equal(t, http.StatusForbidden, response.Code, "%s %s: %s", key, path, response.Body.String())
+		}
+		response := performSessionRequest(t, srv, http.MethodPost, path, []byte(body), withKey("admin-key-value"), false)
+		assert.NotEqual(t, http.StatusForbidden, response.Code, "%s: %s", path, response.Body.String())
+	}
 }

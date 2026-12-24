@@ -241,7 +241,11 @@ install_from_release() {
     fi
 
     info "Extracting..."
-    tar -xzf "$tmpdir/release.tar.gz" -C "$tmpdir" || return 1
+    tar -xzf "$tmpdir/release.tar.gz" -C "$tmpdir" || error "Could not unpack $filename"
+
+    local dest="$install_dir/$BINARY_NAME"
+    [ -f "$tmpdir/$BINARY_NAME" ] && [ ! -L "$tmpdir/$BINARY_NAME" ] || error "Binary not found in archive"
+    [ ! -d "$dest" ] || error "Cannot install: $dest is a directory"
 
     # Linux releases contain a main executable and its linked Codex helper.
     # Keep older helpers and publish the main executable last: a running
@@ -251,24 +255,20 @@ install_from_release() {
         [ -f "$helper" ] && [ ! -L "$helper" ] || error "Codex helper not found in Linux archive"
         local helper_digest helper_hash
         if command -v sha256sum &>/dev/null; then
-            helper_hash=$(sha256sum "$helper") || return 1
+            helper_hash=$(sha256sum "$helper") || error "Could not read the Codex helper"
         else
-            helper_hash=$(shasum -a 256 "$helper") || return 1
+            helper_hash=$(shasum -a 256 "$helper") || error "Could not read the Codex helper"
         fi
         helper_digest="${helper_hash%% *}"
-        [ -f "$tmpdir/${BINARY_NAME}" ] && [ ! -L "$tmpdir/${BINARY_NAME}" ] || error "Binary not found in archive"
-        install_binary "$helper" "$install_dir/msgvault-codex-bridge.$helper_digest" || return 1
+        install_binary "$helper" "$install_dir/msgvault-codex-bridge.$helper_digest" || error "Could not move the Codex helper to $install_dir"
     fi
 
-    if [ -f "$tmpdir/${BINARY_NAME}" ]; then
-        install_binary "$tmpdir/${BINARY_NAME}" "$install_dir/${BINARY_NAME}" || return 1
-    else
-        error "Binary not found in archive"
-    fi
+    install_binary "$tmpdir/$BINARY_NAME" "$dest" || error "Could not move $BINARY_NAME to $dest"
+    [ -f "$dest" ] && [ -x "$dest" ] || error "Could not install $BINARY_NAME: $dest is missing or not executable"
 
     # macOS code signing
-    if [ "$os" = "darwin" ] && [ -f "$install_dir/${BINARY_NAME}" ]; then
-        codesign -s - "$install_dir/${BINARY_NAME}" 2>/dev/null || true
+    if [ "$os" = "darwin" ]; then
+        codesign -s - "$dest" 2>/dev/null || true
     fi
 
     return 0

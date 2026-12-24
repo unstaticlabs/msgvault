@@ -15,7 +15,6 @@ import (
 
 	"github.com/inbucket/html2text"
 	"github.com/jhillyerd/enmime/v2"
-	"github.com/jhillyerd/enmime/v2/mediatype"
 )
 
 const (
@@ -27,7 +26,7 @@ const (
 
 // DecoderVersion invalidates saved inconclusive attachment repair outcomes.
 // Bump it on any msgvault parser change or enmime upgrade; older builds ignore higher versions.
-const DecoderVersion = 1
+const DecoderVersion = 2
 
 var envelopeParser = enmime.NewParser(
 	enmime.SetCustomParseMediaType(parseMediaTypeLenient),
@@ -52,9 +51,11 @@ type Message struct {
 	InReplyTo       string
 	ListID          string
 	AutoSubmitted   string
+	AutoRespond     string
 	Precedence      string
 	ListUnsubscribe bool
 	HasCalendarPart bool
+	HasReactionPart bool
 	References      []string
 	BodyText        string
 	BodyHTML        string
@@ -124,9 +125,9 @@ func parse(raw []byte, inspect func(*enmime.Part)) (*Message, error) {
 	restoreDeclaredUTF8(raw, root)
 	normalizeMalformedContentTypes(root)
 
-	env, err := envelopeParser.EnvelopeFromPart(root)
+	env, err := envelopeFromPart(root)
 	if err != nil {
-		return nil, fmt.Errorf("read MIME envelope: %w", err)
+		return nil, err
 	}
 	if err := env.GatherNestedErrors(); err != nil {
 		return nil, fmt.Errorf("read MIME envelope: gather nested errors: %w", err)
@@ -140,9 +141,11 @@ func parse(raw []byte, inspect func(*enmime.Part)) (*Message, error) {
 		BodyText:        env.Text,
 		BodyHTML:        env.HTML,
 		AutoSubmitted:   env.GetHeader("Auto-Submitted"),
+		AutoRespond:     env.GetHeader("X-Autorespond"),
 		Precedence:      env.GetHeader("Precedence"),
 		ListUnsubscribe: len(env.GetHeaderValues("List-Unsubscribe")) > 0,
 		HasCalendarPart: hasCalendarPart(root),
+		HasReactionPart: hasReactionPart(root),
 	}
 
 	// Parse date
@@ -237,6 +240,7 @@ func salvageHeaders(raw []byte) *Message {
 		InReplyTo:       strings.ToValidUTF8(firstHeader(headers, "in-reply-to"), "\uFFFD"),
 		ListID:          NormalizeListID(firstHeader(headers, "list-id")),
 		AutoSubmitted:   firstHeader(headers, "auto-submitted"),
+		AutoRespond:     firstHeader(headers, "x-autorespond"),
 		Precedence:      firstHeader(headers, "precedence"),
 		ListUnsubscribe: len(headers["list-unsubscribe"]) > 0,
 	}
@@ -372,7 +376,7 @@ func parseMediaTypeLenient(value string) (
 	invalidParams []string,
 	err error,
 ) {
-	mediaType, params, invalidParams, err = mediatype.Parse(value)
+	mediaType, params, invalidParams, err = parseAttachmentParams(value)
 	if err == nil {
 		// Text is a leaf even with a stray boundary parameter. enmime decodes
 		// it as such but otherwise reports content loss on its parent. Ignore
@@ -398,7 +402,7 @@ func salvageMediaTypeParams(value string) map[string]string {
 		return nil
 	}
 
-	_, params, _, err := mediatype.Parse(fallbackContentType + value[separator:])
+	_, params, _, err := parseAttachmentParams(fallbackContentType + value[separator:])
 	if err != nil {
 		return nil
 	}
@@ -702,9 +706,10 @@ func makeAttachment(part *enmime.Part, isInline bool) Attachment {
 }
 
 // parseReferences parses the References header into individual message IDs.
+// Bracketed IDs may be adjacent ("<a><b>") or separated by whitespace.
 func parseReferences(refs string) []string {
 	var result []string
-	for ref := range strings.FieldsSeq(refs) {
+	for ref := range strings.FieldsSeq(strings.ReplaceAll(refs, "><", "> <")) {
 		ref = strings.Trim(ref, "<>")
 		if ref != "" {
 			result = append(result, ref)
@@ -827,7 +832,7 @@ var blockTagRe = regexp.MustCompile(`(?i)<(/?)(p|div|br|hr|h[1-6]|li|tr|td|th|bl
 var scriptTagRe = regexp.MustCompile(`(?is)<script[^>]*>.*?</script>`)
 var styleTagRe = regexp.MustCompile(`(?is)<style[^>]*>.*?</style>`)
 var headTagRe = regexp.MustCompile(`(?is)<head[^>]*>.*?</head>`)
-var htmlTagRe = regexp.MustCompile(`<` + tagRest)
+var htmlTagRe = regexp.MustCompile(`<[a-zA-Z/!?]` + tagRest)
 
 // StripHTML removes HTML tags, decodes entities, and normalizes whitespace.
 // Block elements are converted to line breaks for readable plain text output.
@@ -836,6 +841,12 @@ var htmlTagRe = regexp.MustCompile(`<` + tagRest)
 // as all runs of spaces are collapsed. This is acceptable for email preview
 // where preserving exact code formatting is less important than readability.
 func StripHTML(rawHTML string) string {
+	return strings.TrimSpace(StripHTMLFragment(rawHTML, false))
+}
+
+// StripHTMLFragment is StripHTML without the final trim. For preformatted
+// fragments it also preserves spaces and blank lines.
+func StripHTMLFragment(rawHTML string, preformatted bool) string {
 	// Remove script, style, and head tags entirely (including their content)
 	text := scriptTagRe.ReplaceAllString(rawHTML, "")
 	text = styleTagRe.ReplaceAllString(text, "")
@@ -859,6 +870,10 @@ func StripHTML(rawHTML string) string {
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	text = strings.ReplaceAll(text, "\r", "\n")
 
+	if preformatted {
+		return text
+	}
+
 	// Replace non-breaking spaces with regular spaces
 	text = strings.ReplaceAll(text, "\u00A0", " ")
 
@@ -874,7 +889,7 @@ func StripHTML(rawHTML string) string {
 		text = strings.ReplaceAll(text, "\n\n\n", "\n\n")
 	}
 
-	return strings.TrimSpace(text)
+	return text
 }
 
 // HTMLBodyText returns the text Parse and GetBodyText produce for a message

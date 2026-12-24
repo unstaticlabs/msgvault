@@ -321,6 +321,10 @@ func TestImportContractEmailSubjectAndHTMLBody(t *testing.T) {
 	}{
 		{"html", "<div>Hello &amp; goodbye</div>", "Hello & goodbye", map[string]any{"html_content": map[string]any{"reply": "<div>Hello &amp; goodbye</div>"}}},
 		{"plain_text_address", "Contact <support@example.com> for help.", "Contact <support@example.com> for help.", map[string]any{"text_content": map[string]any{"full": "Contact <support@example.com> for help."}, "html_content": map[string]any{"full": "<p>Contact support for help.</p>"}}},
+		{"empty_plain_reply", "<div>Review &amp; confirm</div>", "Review & confirm", map[string]any{"text_content": map[string]any{"reply": ""}, "html_content": map[string]any{"reply": "<div>Review &amp; confirm</div>"}}},
+		{"blank_plain_reply", "<div>Review &amp; confirm</div>", "Review & confirm", map[string]any{"text_content": map[string]any{"reply": "   "}, "html_content": map[string]any{"reply": "<div>Review &amp; confirm</div>"}}},
+		{"no_plain_reply", "<div>Review &amp; confirm</div>", "Review & confirm", map[string]any{"text_content": map[string]any{}, "html_content": map[string]any{"reply": "<div>Review &amp; confirm</div>"}}},
+		{"plain_reply", "Plain reply", "Plain reply", map[string]any{"text_content": map[string]any{"reply": "Plain reply"}, "html_content": map[string]any{"reply": "<div>Plain reply</div>"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -759,4 +763,41 @@ func TestImportContractRelatedMessageSubset(t *testing.T) {
 	queried, err := engine.GetMessage(t.Context(), id)
 	must.NoError(err)
 	checks.Nil(queried.RelatedMessageID)
+}
+
+func TestImportContractShortPhone(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"fresh", "previously_failed"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			contact := map[string]any{"id": int64(8), "type": "contact", "phone_number": "+12345"}
+			api := newContractAPI(t, 100, []map[string]any{chatwootapi.Message(101, 1767225601, contact)})
+			api.AddMessage(43, 102, now())
+			st := testutil.NewTestStore(t)
+			imp, _ := contractRegister(t, st, api)
+			identifier := imp.actorIdentifier(Actor{ID: 8, Type: "contact"})
+			var previousID int64
+			if name == "previously_failed" {
+				// Older imports bound the participant before the phone observation failed.
+				var err error
+				previousID, err = st.EnsureParticipantByPhone(ctx, "+12345", "", SourceType)
+				require.NoError(t, err)
+				require.NoError(t, st.SetParticipantIdentifierContext(ctx, previousID, SourceType, identifier))
+			}
+			_, err := imp.Import(ctx, ImportOptions{InboxID: 7})
+			require.NoError(t, err)
+			assert.Equal(t, []int64{101, 102}, contractMessageIDs(t, st))
+			sender := contractSender(t, st, contractArchivedMessageID(t, st, "101"))
+			require.True(t, sender.Valid)
+			if previousID != 0 {
+				assert.Equal(t, previousID, sender.Int64)
+			} else {
+				id, hasPhone, err := st.ParticipantByIdentifierContext(ctx, SourceType, identifier)
+				require.NoError(t, err)
+				require.Equal(t, sender.Int64, id)
+				assert.False(t, hasPhone)
+			}
+		})
+	}
 }

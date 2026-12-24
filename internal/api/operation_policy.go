@@ -155,11 +155,13 @@ var operationPolicies = map[string]OperationPolicy{
 	"linkIdentityParticipants":   {},
 	"unlinkIdentityParticipants": {},
 
-	"getMailSignIn":   {},
-	"listMailFiles":   {},
-	"startMailSignIn": {},
-	"createImportJob": {},
-	"getImportJob":    {},
+	"getMailSignIn":        {},
+	"listMailFiles":        {},
+	"startMailSignIn":      {},
+	"reconnectGmailSource": {},
+	"completeMailSignIn":   {},
+	"createImportJob":      {},
+	"getImportJob":         {},
 
 	"createKataIssue":     {},
 	"findKataIssues":      {},

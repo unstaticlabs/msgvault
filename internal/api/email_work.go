@@ -32,11 +32,11 @@ func emailWorkAuthorityKey(ctx context.Context) string {
 	}{Kind: string(principal.Kind), Role: string(principal.Role), UserID: principal.UserID, Sources: sources}, false)
 }
 
-func (s *Server) registerEmailWorkRoutes(api huma.API) {
-	s.registerEmailWorkActionRoutes(api)
-	s.registerEmailWorkExportRoute(api)
-	s.registerEmailWorkPreparationRoute(api)
-	registerExploreRoute[EmailWorkMembersHTTPRequest, query.EmailWorkMembersResponse](api, "getEmailWorkMembers", "/explore/email-work/members", "Read every permitted source copy and link evidence in an email work item", s.handleEmailWorkMembers)
+func registerEmailWorkRoutes(api huma.API) {
+	registerEmailWorkActionRoutes(api)
+	registerEmailWorkExportRoute(api)
+	registerEmailWorkPreparationRoute(api)
+	registerExploreRoute[EmailWorkMembersHTTPRequest, query.EmailWorkMembersResponse](api, "getEmailWorkMembers", "/explore/email-work/members", "Read every permitted source copy and link evidence in an email work item", withServer((*Server).handleEmailWorkMembers))
 }
 
 func (s *Server) handleEmailWorkMembers(w http.ResponseWriter, r *http.Request) {
