@@ -27,7 +27,11 @@ func createPart(writer *multipart.Writer, header textproto.MIMEHeader) (io.Write
 		}
 		folded[name] = lines
 	}
-	return writer.CreatePart(folded)
+	part, err := writer.CreatePart(folded)
+	if err != nil {
+		return nil, fmt.Errorf("create MIME part: %w", err)
+	}
+	return part, nil
 }
 
 // foldParameters starts a new line before each parameter of a header value.
