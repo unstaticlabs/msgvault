@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/msgvault/internal/persontiers"
+	"go.kenn.io/msgvault/internal/sourcescope"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/testutil/storetest"
 )
@@ -151,6 +152,42 @@ func TestPreviewPersonTiersReadsMoreSavedPeopleThanOnePage(t *testing.T) {
 	require.NoError(err)
 	require.Len(preview.People, 1)
 	assert.Equal(late.ID, preview.People[0].PersonID)
+}
+
+func TestPreviewPersonTiersListsOnlyPeopleOfTheRequestSources(t *testing.T) {
+	require := require.New(t)
+	p := newTierPeople(t)
+	other, err := p.f.Store.GetOrCreateSource("gmail", "other@example.test")
+	require.NoError(err)
+	conversation, err := p.f.Store.EnsureConversation(t.Context(), other.ID, "other", "Synthetic")
+	require.NoError(err)
+	regular, err := p.f.Store.GetPersonContext(t.Context(), p.regular)
+	require.NoError(err)
+	_, err = p.f.Store.UpsertMessageContext(t.Context(), &store.Message{
+		SourceID: other.ID, ConversationID: conversation, SourceMessageID: "other-1", MessageType: "email",
+		SenderID: sql.NullInt64{Int64: regular.ParticipantIDs[0], Valid: true},
+	})
+	require.NoError(err)
+	projectTierSignals(t, p.f, "UTC", 25)
+
+	for name, scope := range map[string]struct{ sources, want []int64 }{
+		"unrestricted":      {nil, []int64{p.latest, p.frequent, p.regular}},
+		"first source":      {[]int64{p.f.Source.ID}, []int64{p.latest, p.frequent}},
+		"both sources":      {[]int64{p.f.Source.ID, other.ID}, []int64{p.latest, p.frequent, p.regular}},
+		"no visible source": {[]int64{}, []int64{}},
+	} {
+		ctx := t.Context()
+		if scope.sources != nil {
+			ctx = sourcescope.WithSourceIDs(ctx, scope.sources)
+		}
+		preview, err := p.f.Store.PreviewPersonTiersContext(ctx, tierOptions())
+		require.NoError(err, name)
+		people := make([]int64, 0, len(preview.People))
+		for _, person := range preview.People {
+			people = append(people, person.PersonID)
+		}
+		assert.Equal(t, scope.want, people, name)
+	}
 }
 
 func TestExplainPersonTierShowsCountsAgainstThresholds(t *testing.T) {

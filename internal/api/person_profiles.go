@@ -219,6 +219,13 @@ func (s *Server) handleSemanticPersonSearch(w http.ResponseWriter, r *http.Reque
 		s.writePersonSearchError(r.Context(), w, err)
 		return
 	}
+	results, err = keepVisible(r.Context(), s, store.ScopedPerson, results, func(result personsearch.Result) []int64 {
+		return []int64{result.Person.ID}
+	})
+	if err != nil {
+		s.writeVisibilityError(w, err)
+		return
+	}
 	response := PersonSearchResponse{Results: make([]PersonSearchResult, len(results))}
 	for i, result := range results {
 		response.Results[i] = PersonSearchResult{Person: result.Person, Score: result.Score}
@@ -279,6 +286,17 @@ func (s *Server) handleCreatePerson(w http.ResponseWriter, r *http.Request) {
 	}
 	if request.ParticipantID <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid_participant_id", "participant_id must be a positive integer")
+		return
+	}
+	if !s.requireVisibleRecords(w, r, store.ScopedParticipant, request.ParticipantID) {
+		return
+	}
+	existing, err := profiles.PersonForParticipantsContext(r.Context(), []int64{request.ParticipantID})
+	if err != nil {
+		s.writePersonError(w, err)
+		return
+	}
+	if existing != nil && !s.requireVisibleRecords(w, r, store.ScopedPerson, existing.ID) {
 		return
 	}
 	person, created, err := profiles.CreatePersonFromParticipantWithDisplayNameContext(
@@ -348,6 +366,9 @@ func (s *Server) handleGetPersonByUID(w http.ResponseWriter, r *http.Request) {
 		s.writePersonError(w, err)
 		return
 	}
+	if !s.requireVisibleRecords(w, r, store.ScopedPerson, person.ID) {
+		return
+	}
 	s.fillPersonSenderCeiling(r.Context(), person)
 	writePerson(w, http.StatusOK, person)
 }
@@ -360,6 +381,13 @@ func (s *Server) handleListPeople(w http.ResponseWriter, r *http.Request) {
 	persons, err := profiles.ListPersonsContext(r.Context())
 	if err != nil {
 		s.writePersonError(w, err)
+		return
+	}
+	persons, err = keepVisible(r.Context(), s, store.ScopedPerson, persons, func(person store.Person) []int64 {
+		return []int64{person.ID}
+	})
+	if err != nil {
+		s.writeVisibilityError(w, err)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")

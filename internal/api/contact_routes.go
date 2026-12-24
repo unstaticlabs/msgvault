@@ -153,6 +153,13 @@ func (s *Server) handleGetPersonMessagingRoutes(w http.ResponseWriter, r *http.R
 		s.writeContactLookupError(w, err)
 		return
 	}
+	if sees, err := s.visibleRecords(r.Context(), store.ScopedPerson, []int64{page.PersonID}); err != nil {
+		s.writeVisibilityError(w, err)
+		return
+	} else if !sees(page.PersonID) {
+		s.writeContactLookupError(w, store.ErrPersonNotFound)
+		return
+	}
 	writeJSON(w, http.StatusOK, page)
 }
 

@@ -542,6 +542,9 @@ func (s *Server) handleMergeOrganization(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "invalid_organization", "losing_organization_id must be a positive integer")
 		return
 	}
+	if !s.requireVisibleRecords(w, r, store.ScopedOrganization, body.LosingOrganizationID) {
+		return
+	}
 	organization, err := organizations.MergeOrganizationsContext(r.Context(), id, revision, body.LosingOrganizationID, body.LosingRevision)
 	if err != nil {
 		s.writeOrganizationError(w, err)

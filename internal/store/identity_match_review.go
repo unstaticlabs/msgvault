@@ -55,7 +55,7 @@ func (s *Store) ListIdentityMatchReviewsContext(
 		offset = 0
 	}
 	args := make([]any, 0, len(states)+2)
-	query := identityMatchCandidateSelect
+	query := identityMatchCandidateSelect + ` WHERE 1=1`
 	if len(states) > 0 {
 		placeholders := make([]string, len(states))
 		for i, state := range states {
@@ -65,9 +65,11 @@ func (s *Store) ListIdentityMatchReviewsContext(
 			placeholders[i] = "?"
 			args = append(args, state)
 		}
-		query += ` WHERE c.state IN (` + strings.Join(placeholders, ",") + `)`
+		query += ` AND c.state IN (` + strings.Join(placeholders, ",") + `)`
 	}
-	query += ` ORDER BY c.id LIMIT ? OFFSET ?`
+	scope, scopeArgs := matchCandidateScopeClause(ctx, "c.id")
+	query += scope + ` ORDER BY c.id LIMIT ? OFFSET ?`
+	args = append(args, scopeArgs...)
 	args = append(args, limit, offset)
 	result := make([]IdentityMatchCandidate, 0, limit)
 	err := s.withReadSnapshotContext(ctx, func(tx *loggedTx) error {

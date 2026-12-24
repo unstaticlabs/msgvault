@@ -709,7 +709,13 @@ func (s *Server) handleOperationStatus(w http.ResponseWriter, r *http.Request) {
 	response := OperationStatusResponse{
 		Lanes: make([]OperationLaneStatus, 0, len(operations.LaneRegistry())),
 	}
+	scoped := principalFromContext(r.Context()).Scoped()
 	for _, definition := range operations.LaneRegistry() {
+		// Only a source sync belongs to one source; the other lanes work on
+		// the whole archive.
+		if scoped && definition.Kind != operations.KindSourceSync {
+			continue
+		}
 		lane := OperationLaneStatus{
 			Kind: definition.Kind, Lane: definition.Lane,
 			Configured:          s.operationLaneConfigured(r.Context(), definition.Kind, visualConfigured),

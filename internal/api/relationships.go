@@ -274,6 +274,14 @@ func (s *Server) hydrateRelationshipRows(ctx context.Context, rows []query.Relat
 		}
 		return &relationshipDirectoryError{err: err}
 	}
+	personIDs := make([]int64, 0, len(people))
+	for _, person := range people {
+		personIDs = append(personIDs, person.ID)
+	}
+	seesPerson, err := s.visibleRecords(ctx, store.ScopedPerson, personIDs)
+	if err != nil {
+		return &relationshipDirectoryError{err: err}
+	}
 	for index := range rows {
 		members := rows[index].MemberIDs
 		if len(members) == 0 {
@@ -283,7 +291,7 @@ func (s *Server) hydrateRelationshipRows(ctx context.Context, rows []query.Relat
 		ambiguous := false
 		for _, participantID := range members {
 			person, ok := people[participantID]
-			if !ok {
+			if !ok || !seesPerson(person.ID) {
 				continue
 			}
 			if matchedPersonID != 0 && matchedPersonID != person.ID {

@@ -175,7 +175,11 @@ func (s *Server) resolvePrincipal(ctx context.Context, principal authz.Principal
 		return principal, nil
 	}
 	resolved, err := s.lookupVisibility(ctx, principal)
-	s.visibility.put(key, visibilityEntry{principal: resolved, err: err})
+	// A refusal lasts as long as its binding. Any other failure belongs to this
+	// request alone, such as a caller that went away, and must not answer the next.
+	if err == nil || errors.Is(err, errUserDisabled) {
+		s.visibility.put(key, visibilityEntry{principal: resolved, err: err})
+	}
 	if err != nil {
 		return authz.Principal{}, err
 	}

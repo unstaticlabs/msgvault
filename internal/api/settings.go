@@ -216,6 +216,15 @@ type settingDefinition struct {
 	read                  func(*config.Config) any
 }
 
+// sourceSelectionSettings name accounts, chats, and channels of sources, so
+// only an administrator reads them.
+var sourceSelectionSettings = []string{
+	"vector.embed.scope.accounts",
+	"beeper.accounts", "beeper.exclude_accounts",
+	"telegram.chats", "telegram.exclude_chats", "telegram.channels",
+	"slack.channels", "slack.exclude_channels",
+}
+
 var settingsCatalog = []settingDefinition{
 	liveStringSetting("web.default_search_mode", "browser", []string{exploreSearchModeFullText, exploreSearchModeSemantic, exploreSearchModeHybrid}, func(c *config.Config) string { return c.Web.DefaultSearchMode }),
 	liveStringSetting("web.theme", "browser", []string{"system", "light", "dark"}, func(c *config.Config) string { return c.Web.Theme }),
@@ -582,6 +591,11 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "settings_read_failed", "Could not read settings")
 		return
+	}
+	if s.requestPrincipal(r).Scoped() {
+		response.Settings = slices.DeleteFunc(response.Settings, func(setting Setting) bool {
+			return slices.Contains(sourceSelectionSettings, setting.Key)
+		})
 	}
 	w.Header().Set(etagHeaderName, snapshot.ETag)
 	w.Header().Set(settingsCredentialETagHeader, credentials.ETag)

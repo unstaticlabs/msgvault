@@ -2690,6 +2690,12 @@ func (a *storeAPIAdapter) ListPersonUIDsContext(ctx context.Context, personID in
 	return a.store.ListPersonUIDsContext(ctx, personID)
 }
 
+func (a *storeAPIAdapter) VisibleRecordsContext(
+	ctx context.Context, record store.ScopedRecord, ids []int64,
+) (map[int64]bool, error) {
+	return a.store.VisibleRecordsContext(ctx, record, ids)
+}
+
 func (a *storeAPIAdapter) DayContext(
 	ctx context.Context, request store.DayRequest,
 ) (*store.DayPage, error) {

@@ -140,6 +140,9 @@ func (s *Server) handleMergePersons(w http.ResponseWriter, r *http.Request) {
 			"absorbed_person_id must name a different positive person ID")
 		return
 	}
+	if !s.requireVisibleRecords(w, r, store.ScopedPerson, body.AbsorbedPersonID) {
+		return
+	}
 	revisions, ok := personMergeIfMatch(w, r, survivorID, body.AbsorbedPersonID)
 	if !ok {
 		return
@@ -292,6 +295,9 @@ func (s *Server) handleDecidePersonMergeCandidate(w http.ResponseWriter, r *http
 	}
 	if body.PersonID <= 0 {
 		writeError(w, http.StatusBadRequest, "person_merge_invalid", "person_id must be positive")
+		return
+	}
+	if !s.requireVisibleRecords(w, r, store.ScopedPerson, body.PersonID) {
 		return
 	}
 	revision, ok := personIfMatch(w, r, body.PersonID)

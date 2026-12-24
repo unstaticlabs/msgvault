@@ -496,6 +496,9 @@ func (s *Server) handleCreateDayEntry(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if !s.requireVisibleRecords(w, r, store.ScopedPerson, request.PersonIDs...) {
+		return
+	}
 	entry, err := activityStore.CreateDailyNoteEntryContext(
 		r.Context(), store.DailyNoteEntryInput{
 			LocalDate: date, Body: request.Body, Author: request.Author,

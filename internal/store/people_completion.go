@@ -40,10 +40,11 @@ func (s *Store) CompletePersonProfilesContext(
 	queryTextLike := escapeLike(queryText)
 	queryUsernameLike := escapeLike(queryUsername)
 	currentEmployment := s.dialect.BoolTrueExpr("e.is_current")
+	scope, args := personScopeClause(ctx, "person_participants.person_id")
 	rows, err := s.db.QueryContext(ctx, `
 		WITH bindings AS (
 			SELECT person_id, MIN(participant_id) AS participant_id
-			FROM person_participants GROUP BY person_id
+			FROM person_participants WHERE 1=1`+scope+` GROUP BY person_id
 		), raw_primitives AS (
 			SELECT b.participant_id, p.display_name AS profile_label,
 			       'name' AS kind,
@@ -150,7 +151,7 @@ func (s *Store) CompletePersonProfilesContext(
 		ORDER BY match_rank, kind_rank, LOWER(display_label), participant_id,
 		         kind, LOWER(value), source
 		LIMIT ?
-	`, queryText, queryTextLike, queryUsername, queryUsernameLike, queryDigits, limit)
+	`, append(args, queryText, queryTextLike, queryUsername, queryUsernameLike, queryDigits, limit)...)
 	if err != nil {
 		return nil, fmt.Errorf("complete person profiles: %w", err)
 	}

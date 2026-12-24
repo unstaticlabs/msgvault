@@ -11,6 +11,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"go.kenn.io/msgvault/internal/query"
+	"go.kenn.io/msgvault/internal/store"
 )
 
 type IdentitySearchSort struct {
@@ -246,7 +247,11 @@ func (s *Server) handleGetParticipant(w http.ResponseWriter, r *http.Request) {
 		s.writeExploreUnavailable(r.Context(), w, query.CacheAbsent)
 		return
 	}
-	members := s.clusterMemberIDs(id)
+	members, err := s.visibleClusterMembers(r.Context(), id)
+	if err != nil {
+		s.writeVisibilityError(w, err)
+		return
+	}
 	person, err := analyzer.GetPerson(r.Context(), id, query.Context{}, members)
 	if err != nil {
 		s.writeExploreError(r.Context(), w, err)
@@ -298,6 +303,9 @@ func (s *Server) attachPersonProfile(
 	if profile == nil {
 		return
 	}
+	if sees, err := s.visibleRecords(ctx, store.ScopedPerson, []int64{profile.ID}); err != nil || !sees(profile.ID) {
+		return
+	}
 	person.Profile = &query.PersonProfile{
 		ID: profile.ID, DisplayName: profile.DisplayName, Revision: profile.Revision,
 	}
@@ -322,6 +330,22 @@ func (s *Server) clusterMemberIDs(id int64) []int64 {
 	return members
 }
 
+// visibleClusterMembers is clusterMemberIDs without the members that only a
+// source hidden from the caller mentions. The requested ID always stays: the
+// engine decides whether the caller sees it.
+func (s *Server) visibleClusterMembers(ctx context.Context, id int64) ([]int64, error) {
+	members := s.clusterMemberIDs(id)
+	sees, err := s.visibleRecords(ctx, store.ScopedParticipant, members)
+	if err != nil {
+		return nil, err
+	}
+	members = slices.DeleteFunc(members, func(member int64) bool { return member != id && !sees(member) })
+	if len(members) < 2 {
+		return nil, nil
+	}
+	return members, nil
+}
+
 // attachPersonCluster sets person.Cluster from the store's edge graph when
 // id is linked (members has ≥2 entries, as returned by clusterMemberIDs).
 // Canonical is members[0]: ClusterMembers returns members sorted ascending,
@@ -343,6 +367,9 @@ func (s *Server) attachPersonCluster(person *query.PersonSummary, id int64, memb
 	}
 	clusterEdges := make([]query.PersonClusterEdge, 0, len(edges))
 	for _, e := range edges {
+		if !slices.Contains(members, e.A) || !slices.Contains(members, e.B) {
+			continue
+		}
 		clusterEdges = append(clusterEdges, query.PersonClusterEdge{ParticipantA: e.A, ParticipantB: e.B})
 	}
 	person.Cluster = &query.PersonCluster{CanonicalID: members[0], MemberIDs: members, Edges: clusterEdges}
@@ -365,7 +392,12 @@ func (s *Server) handleParticipantContextSummary(w http.ResponseWriter, r *http.
 	// Scope the summary to the whole identity cluster so alias-owned
 	// activity counts, matching the person detail, timeline, and files
 	// search for the same identity.
-	result, err := analyzer.GetPersonSummary(r.Context(), id, explore, s.clusterMemberIDs(id))
+	members, err := s.visibleClusterMembers(r.Context(), id)
+	if err != nil {
+		s.writeVisibilityError(w, err)
+		return
+	}
+	result, err := analyzer.GetPersonSummary(r.Context(), id, explore, members)
 	if err != nil {
 		s.writeExploreError(r.Context(), w, err)
 		return

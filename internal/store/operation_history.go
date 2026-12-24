@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.kenn.io/msgvault/internal/operations"
+	"go.kenn.io/msgvault/internal/sourcescope"
 )
 
 var ErrOperationHistoryConsistencyConflict = errors.New("operation history consistency conflict")
@@ -28,6 +29,13 @@ func (s *Store) listOperationHistorySnapshot(
 	selected, err := selectedDurableOperationKinds(query.Kinds)
 	if err != nil {
 		return operations.HistorySnapshot{}, err
+	}
+	if sourcescope.Restricted(ctx) {
+		// Only a source sync belongs to one source; the other ledgers count
+		// work over the whole archive.
+		selected = slices.DeleteFunc(selected, func(kind operations.Kind) bool {
+			return kind != operations.KindSourceSync
+		})
 	}
 	fetchLimit := query.Limit + 1
 	snapshot := operations.HistorySnapshot{

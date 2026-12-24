@@ -66,6 +66,11 @@ func (s *Server) handleGetPersonNetwork(w http.ResponseWriter, r *http.Request) 
 		s.writePersonNetworkError(w, err)
 		return
 	}
+	graph, err = s.visibleNetwork(r.Context(), graph)
+	if err != nil {
+		s.writeVisibilityError(w, err)
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, graph)
 }

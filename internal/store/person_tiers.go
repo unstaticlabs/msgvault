@@ -133,8 +133,10 @@ func comparePersonTierRows(a, b PersonTierRow) int {
 // personTierPageContext returns the next saved people after afterID, in ID
 // order, with their display names.
 func personTierPage(ctx context.Context, tx *loggedTx, afterID int64) ([]int64, map[int64]*string, error) {
+	scope, scopeArgs := personScopeClause(ctx, "persons.id")
+	args := append([]any{afterID}, scopeArgs...)
 	rows, err := tx.QueryContext(ctx,
-		`SELECT id,display_name FROM persons WHERE id>? ORDER BY id LIMIT ?`, afterID, personTierPageSize)
+		`SELECT id,display_name FROM persons WHERE id>?`+scope+` ORDER BY id LIMIT ?`, append(args, personTierPageSize)...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("page people for tiers: %w", err)
 	}

@@ -300,7 +300,7 @@ func (s *Store) GetOrganizationContext(ctx context.Context, id int64) (*Organiza
 func (s *Store) ListOrganizationsContext(
 	ctx context.Context, filter OrganizationFilter,
 ) ([]Organization, error) {
-	where, args := s.organizationWhere(filter)
+	where, args := s.organizationWhere(ctx, filter)
 	limit, offset := organizationPage(filter)
 	args = append(args, limit, offset)
 	rows, err := s.db.QueryContext(ctx, `SELECT `+organizationColumns+
@@ -328,7 +328,7 @@ func (s *Store) ListOrganizationsContext(
 func (s *Store) CountOrganizationsContext(
 	ctx context.Context, filter OrganizationFilter,
 ) (int64, error) {
-	where, args := s.organizationWhere(filter)
+	where, args := s.organizationWhere(ctx, filter)
 	var count int64
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM organizations`+where, args...).Scan(&count); err != nil {
@@ -580,7 +580,7 @@ func validateOrganizationInput(input OrganizationInput) (OrganizationInput, erro
 	return input, nil
 }
 
-func (s *Store) organizationWhere(filter OrganizationFilter) (string, []any) {
+func (s *Store) organizationWhere(ctx context.Context, filter OrganizationFilter) (string, []any) {
 	conditions := make([]string, 0, 2)
 	args := make([]any, 0, 1)
 	if !filter.IncludeRetired {
@@ -600,6 +600,10 @@ func (s *Store) organizationWhere(filter OrganizationFilter) (string, []any) {
 			AND (alias.active_from IS NULL OR `+activeFrom+`)
 			AND alias.name_normalized LIKE ? ESCAPE '\'))`)
 		args = append(args, query+"%", time.Now().UTC(), query+"%")
+	}
+	if scope, scopeArgs := organizationScopeClause(ctx, "organizations.id"); scope != "" {
+		conditions = append(conditions, strings.TrimPrefix(scope, " AND "))
+		args = append(args, scopeArgs...)
 	}
 	if len(conditions) == 0 {
 		return "", args

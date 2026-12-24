@@ -1,0 +1,213 @@
+package store
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+
+	"go.kenn.io/msgvault/internal/sourcescope"
+)
+
+// ScopedRecord names a kind of record a caller addresses by ID.
+type ScopedRecord string
+
+const (
+	ScopedPerson             ScopedRecord = "person"
+	ScopedEmployment         ScopedRecord = "employment"
+	ScopedPersonRelationship ScopedRecord = "person_relationship"
+	ScopedOrganization       ScopedRecord = "organization"
+	ScopedMatchCandidate     ScopedRecord = "identity_match_candidate"
+	ScopedDailyNoteEntry     ScopedRecord = "daily_note_entry"
+	ScopedParticipant        ScopedRecord = "participant"
+)
+
+// visibleRecordsChunk bounds the IDs of one visibility query.
+const visibleRecordsChunk = 200
+
+// participantSourceEvidence lists where a participant is tied to a source.
+// %s is the participant column.
+var participantSourceEvidence = []string{
+	`SELECT 1 FROM messages scope_m WHERE scope_m.sender_id = %s`,
+	`SELECT 1 FROM message_recipients scope_r JOIN messages scope_m ON scope_m.id = scope_r.message_id WHERE scope_r.participant_id = %s`,
+	`SELECT 1 FROM conversation_participants scope_cp JOIN conversations scope_m ON scope_m.id = scope_cp.conversation_id WHERE scope_cp.participant_id = %s`,
+	`SELECT 1 FROM participant_contact_observations scope_m WHERE scope_m.participant_id = %s AND scope_m.source_id IS NOT NULL`,
+}
+
+// participantEvidence matches a participant tied to a source that scope, a
+// clause on scope_m.source_id, admits.
+func participantEvidence(participant, scope string, scopeArgs []any) (string, []any) {
+	branches := make([]string, len(participantSourceEvidence))
+	var args []any
+	for i, query := range participantSourceEvidence {
+		branches[i] = "EXISTS (" + fmt.Sprintf(query, participant) + scope + ")"
+		args = append(args, scopeArgs...)
+	}
+	return strings.Join(branches, " OR "), args
+}
+
+// personScopeClause keeps the people whose archive evidence lies entirely in
+// the request's visible sources. A profile, its facts and its activity merge
+// everything known about a person without recording the source of each value,
+// so a person who also appears in another source is left out as a whole, and so
+// is one that no visible source mentions. An unrestricted request adds nothing.
+func personScopeClause(ctx context.Context, person string) (string, []any) {
+	if !sourcescope.Restricted(ctx) {
+		return "", nil
+	}
+	visible, visibleArgs := sourceScopeClause(ctx, "scope_m.source_id")
+	hidden := " AND NOT (" + strings.TrimPrefix(visible, " AND ") + ")"
+	evidence := func(scope string) (string, []any) {
+		tied, args := participantEvidence("scope_pp.participant_id", scope, visibleArgs)
+		return `EXISTS (SELECT 1 FROM person_participants scope_pp WHERE scope_pp.person_id = ` + person +
+			` AND (` + tied + `))`, args
+	}
+	seen, args := evidence(visible)
+	unseen, unseenArgs := evidence(hidden)
+	args = append(args, unseenArgs...)
+	// Facts outlive a changed identity binding, so the sweep journal counts too.
+	journal := `EXISTS (SELECT 1 FROM person_sweep_changes scope_m WHERE scope_m.person_id = ` + person +
+		` AND scope_m.source_id IS NOT NULL` + hidden + `)`
+	args = append(args, visibleArgs...)
+	return " AND " + seen + " AND NOT " + unseen + " AND NOT " + journal, args
+}
+
+// organizationScopeClause hides an organization that employs, or employed, a
+// person the request may not see.
+func organizationScopeClause(ctx context.Context, organization string) (string, []any) {
+	person, args := personScopeClause(ctx, "scope_e.person_id")
+	if person == "" {
+		return "", nil
+	}
+	// A merge moves the employments, so a retired organization follows the one
+	// it was merged into.
+	return ` AND NOT EXISTS (SELECT 1 FROM employments scope_e WHERE scope_e.organization_id = COALESCE(
+		(SELECT scope_o.merged_into_id FROM organizations scope_o WHERE scope_o.id = ` + organization + `), ` + organization + `)
+		AND NOT (1=1` + person + `))`, args
+}
+
+// matchCandidateScopeClause keeps the match candidates drawn only from visible
+// sources. One that records no source, such as an address-book match, is
+// hidden.
+func matchCandidateScopeClause(ctx context.Context, candidate string) (string, []any) {
+	if !sourcescope.Restricted(ctx) {
+		return "", nil
+	}
+	visible, visibleArgs := sourceScopeClause(ctx, "scope_cs.source_id")
+	visible = strings.TrimPrefix(visible, " AND ")
+	var args []any
+	clause := ` AND EXISTS (SELECT 1 FROM identity_match_candidate_sources scope_cs WHERE scope_cs.candidate_id = ` + candidate + `)`
+	clause += ` AND NOT EXISTS (SELECT 1 FROM identity_match_candidate_sources scope_cs WHERE scope_cs.candidate_id = ` + candidate +
+		` AND NOT (` + visible + `))`
+	args = append(args, visibleArgs...)
+	clause += ` AND NOT EXISTS (SELECT 1 FROM identity_match_evidence scope_ev
+		JOIN identity_match_evidence_sources scope_cs ON scope_cs.evidence_id = scope_ev.id
+		WHERE scope_ev.candidate_id = ` + candidate + ` AND NOT (` + visible + `))`
+	args = append(args, visibleArgs...)
+	left, leftArgs := matchEndpointScope(ctx, "scope_c.left_kind", "scope_c.left_id")
+	right, rightArgs := matchEndpointScope(ctx, "scope_c.right_kind", "scope_c.right_id")
+	clause += ` AND EXISTS (SELECT 1 FROM identity_match_candidates scope_c WHERE scope_c.id = ` + candidate +
+		` AND (` + left + `) AND (` + right + `))`
+	args = append(args, leftArgs...)
+	return clause, append(args, rightArgs...)
+}
+
+// matchEndpointScope matches one side of a match candidate that a restricted
+// request may see. An address-book resource names no source and never matches.
+func matchEndpointScope(ctx context.Context, kind, id string) (string, []any) {
+	visible, visibleArgs := sourceScopeClause(ctx, "scope_m.source_id")
+	participant, args := participantEvidence(id, visible, visibleArgs)
+	person, personArgs := personScopeClause(ctx, id)
+	owner, ownerArgs := personScopeClause(ctx, "scope_cp.person_id")
+	clause := `(` + kind + ` = 'participant' AND (` + participant + `))
+		OR (` + kind + ` = 'observation' AND EXISTS (SELECT 1 FROM participant_contact_observations scope_m WHERE scope_m.id = ` + id + visible + `))
+		OR (` + kind + ` = 'person'` + person + `)
+		OR (` + kind + ` = 'contact_point' AND EXISTS (SELECT 1 FROM person_contact_points scope_cp WHERE scope_cp.id = ` + id + owner + `))`
+	args = append(args, visibleArgs...)
+	args = append(args, personArgs...)
+	return clause, append(args, ownerArgs...)
+}
+
+// dailyNoteScopeClause hides a note linked to a person the request may not see.
+func dailyNoteScopeClause(ctx context.Context, entry string) (string, []any) {
+	person, args := personScopeClause(ctx, "scope_np.person_id")
+	if person == "" {
+		return "", nil
+	}
+	return ` AND NOT EXISTS (SELECT 1 FROM daily_note_entry_persons scope_np WHERE scope_np.entry_id = ` + entry +
+		` AND NOT (1=1` + person + `))`, args
+}
+
+// participantScopeClause keeps the participants a visible source mentions.
+func participantScopeClause(ctx context.Context, participant string) (string, []any) {
+	if !sourcescope.Restricted(ctx) {
+		return "", nil
+	}
+	visible, visibleArgs := sourceScopeClause(ctx, "scope_m.source_id")
+	evidence, args := participantEvidence(participant, visible, visibleArgs)
+	return " AND (" + evidence + ")", args
+}
+
+// scopedRecords maps each record to its table and the scope clause of its ID.
+var scopedRecords = map[ScopedRecord]struct {
+	query string
+	scope func(ctx context.Context) (string, []any)
+}{
+	ScopedPerson: {`SELECT r.id FROM persons r`, func(ctx context.Context) (string, []any) {
+		return personScopeClause(ctx, "r.id")
+	}},
+	ScopedEmployment: {`SELECT r.id FROM employments r`, func(ctx context.Context) (string, []any) {
+		return personScopeClause(ctx, "r.person_id")
+	}},
+	ScopedPersonRelationship: {`SELECT r.id FROM person_relationships r`, func(ctx context.Context) (string, []any) {
+		source, args := personScopeClause(ctx, "r.source_person_id")
+		target, targetArgs := personScopeClause(ctx, "r.target_person_id")
+		return source + target, append(args, targetArgs...)
+	}},
+	ScopedOrganization: {`SELECT r.id FROM organizations r`, func(ctx context.Context) (string, []any) {
+		return organizationScopeClause(ctx, "r.id")
+	}},
+	ScopedMatchCandidate: {`SELECT r.id FROM identity_match_candidates r`, func(ctx context.Context) (string, []any) {
+		return matchCandidateScopeClause(ctx, "r.id")
+	}},
+	ScopedDailyNoteEntry: {`SELECT r.id FROM daily_note_entries r`, func(ctx context.Context) (string, []any) {
+		return dailyNoteScopeClause(ctx, "r.id")
+	}},
+	ScopedParticipant: {`SELECT r.id FROM participants r`, func(ctx context.Context) (string, []any) {
+		return participantScopeClause(ctx, "r.id")
+	}},
+}
+
+// VisibleRecordsContext returns which of the given records the request's
+// source scope admits. A record that does not exist is not visible.
+func (s *Store) VisibleRecordsContext(ctx context.Context, record ScopedRecord, ids []int64) (map[int64]bool, error) {
+	definition, ok := scopedRecords[record]
+	if !ok {
+		return nil, fmt.Errorf("check record visibility: unknown record %q", record)
+	}
+	visible := make(map[int64]bool, len(ids))
+	scope, scopeArgs := definition.scope(ctx)
+	for chunk := range slices.Chunk(ids, visibleRecordsChunk) {
+		in, args := messageExportInClause("r.id", chunk)
+		if err := s.collectVisibleRecords(ctx, visible, definition.query+` WHERE `+in+scope, append(args, scopeArgs...)); err != nil {
+			return nil, fmt.Errorf("check %s visibility: %w", record, err)
+		}
+	}
+	return visible, nil
+}
+
+func (s *Store) collectVisibleRecords(ctx context.Context, visible map[int64]bool, query string, args []any) error {
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		visible[id] = true
+	}
+	return rows.Err()
+}

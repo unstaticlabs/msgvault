@@ -23,8 +23,13 @@ func (s *Server) handleParticipantInboxes(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	members, err := s.visibleClusterMembers(r.Context(), participantID)
+	if err != nil {
+		s.writeVisibilityError(w, err)
+		return
+	}
 	person, err := people.GetPerson(
-		r.Context(), participantID, query.Context{}, s.clusterMemberIDs(participantID),
+		r.Context(), participantID, query.Context{}, members,
 	)
 	if err != nil {
 		s.writeExploreError(r.Context(), w, err)

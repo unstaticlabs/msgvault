@@ -1952,6 +1952,11 @@ func (s *Server) handleSimilarSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The neighbors of a message describe it, so the seed itself must be visible.
+	if !s.requireVisibleMessage(w, r, seedID) {
+		return
+	}
+
 	limit, _, err := queryInt(r, "limit")
 	if err != nil {
 		s.rejectBadParam(w, err)

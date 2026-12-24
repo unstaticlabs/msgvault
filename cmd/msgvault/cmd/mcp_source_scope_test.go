@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -197,4 +198,128 @@ func writeSyntheticAttachment(t *testing.T, st *store.Store, cfg *config.Config,
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
 	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 	require.NoError(t, st.UpsertAttachment(t.Context(), message, "note.txt", "text/plain", hash[:2]+"/"+hash, hash, len(content)))
+}
+
+// The people, organization, and operation tools read through the daemon, so a
+// caller bound to one source gets the people that source alone mentions.
+func TestMCPPeopleToolsKeepCallersWithinTheirSources(t *testing.T) {
+	requirements := require.New(t)
+	home := t.TempDir()
+	st, err := store.Open(filepath.Join(home, "msgvault.db"))
+	requirements.NoError(err)
+	t.Cleanup(func() { requirements.NoError(st.Close()) })
+	requirements.NoError(st.InitSchema())
+	cfg := config.NewDefaultConfig()
+	cfg.HomeDir, cfg.Data.DataDir = home, home
+	cfg.Server.APIKey = "server-key-value"
+	cfg.Auth.APIKeys = []config.APIKeyConfig{
+		{Name: "sidecar", Key: "sidecar-key-value", Role: "admin", OnBehalfOf: true},
+		{Name: "limited", Key: "limited-key-value", Role: "viewer", User: "limited@users.example.test"},
+		{Name: "owner", Key: "owner-key-value", Role: "admin", User: "owner@users.example.test"},
+	}
+
+	people := map[string]*store.Person{}
+	sources := map[string]int64{}
+	for _, marker := range []string{"SEEN", "UNSEEN"} {
+		source, err := st.GetOrCreateSource("gmail", marker+"@example.test")
+		requirements.NoError(err)
+		sources[marker] = source.ID
+		conversation, err := st.EnsureConversation(t.Context(), source.ID, marker, "Synthetic")
+		requirements.NoError(err)
+		participant, err := st.EnsureParticipant(marker+"@people.example.test", marker+"NAME", "people.example.test")
+		requirements.NoError(err)
+		_, err = st.UpsertMessageContext(t.Context(), &store.Message{
+			SourceID: source.ID, ConversationID: conversation, SourceMessageID: marker + "-m", MessageType: "email",
+			SenderID: sql.NullInt64{Int64: participant, Valid: true},
+		})
+		requirements.NoError(err)
+		person, _, err := st.CreatePersonFromParticipantWithDisplayNameContext(t.Context(), participant, new(marker+"NAME"))
+		requirements.NoError(err)
+		people[marker] = person
+		organization, err := st.CreateOrganizationContext(t.Context(), store.OrganizationInput{
+			Name: marker + "ORG", Kind: store.OrganizationKindCompany,
+		})
+		requirements.NoError(err)
+		_, err = st.AddEmploymentContext(t.Context(), store.EmploymentInput{
+			PersonID: person.ID, OrganizationID: organization.ID, Source: store.ProvenanceUser,
+		})
+		requirements.NoError(err)
+	}
+	for email, role := range map[string]string{"limited@users.example.test": "viewer", "owner@users.example.test": "admin"} {
+		user, err := st.RecordUserLogin(t.Context(), store.UserLogin{
+			Issuer: "https://idp.example.test", Subject: email, Email: email, Role: role,
+		})
+		requirements.NoError(err)
+		if role == "viewer" {
+			requirements.NoError(st.SetUserSources(t.Context(), user.ID, []int64{sources["SEEN"]}))
+		}
+	}
+
+	daemon := api.NewServerWithOptions(api.ServerOptions{
+		Config: cfg, Store: &storeAPIAdapter{store: st}, UserStore: st, OperationHistoryReader: st,
+		Engine: query.NewEngine(st.DB(), false), Logger: slog.New(slog.DiscardHandler),
+	})
+	t.Cleanup(func() { requirements.NoError(daemon.Shutdown(context.WithoutCancel(t.Context()))) })
+	daemonServer := httptest.NewServer(daemon.Router())
+	t.Cleanup(daemonServer.Close)
+	client, err := daemonclient.New(daemonclient.Config{URL: daemonServer.URL, APIKey: "sidecar-key-value", AllowInsecure: true})
+	requirements.NoError(err)
+	t.Cleanup(func() { _ = client.Close() })
+	handler, closeHandler := mcpserver.NewHTTPHandler(
+		daemonMCPServeOptions(t.Context(), client, &invocation{cfg: cfg}),
+		mcpserver.HTTPOptions{APIKey: "server-key-value", Keys: mcpNamedKeys(cfg)})
+	t.Cleanup(closeHandler)
+	sidecar := httptest.NewServer(handler)
+	t.Cleanup(sidecar.Close)
+
+	call := func(t *testing.T, key, tool string, args map[string]any) string {
+		t.Helper()
+		sdk := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "test", Version: "1"}, nil)
+		session, err := sdk.Connect(t.Context(), &sdkmcp.StreamableClientTransport{
+			Endpoint: sidecar.URL + "/mcp", HTTPClient: &http.Client{Transport: bearerRoundTripper{key}},
+		}, nil)
+		require.NoError(t, err)
+		defer func() { _ = session.Close() }()
+		result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: tool, Arguments: args})
+		require.NoError(t, err)
+		result.Meta = nil
+		data, err := json.Marshal(result)
+		require.NoError(t, err)
+		return string(data)
+	}
+
+	for tool, args := range map[string]map[string]any{
+		mcpserver.ToolListDirectoryPeople:   {},
+		mcpserver.ToolFindContactCandidates: {"query": "NAME"},
+		mcpserver.ToolListOrganizations:     {},
+	} {
+		t.Run(tool, func(t *testing.T) {
+			assert.Contains(t, call(t, "owner-key-value", tool, args), "UNSEEN", "administrator")
+			limited := call(t, "limited-key-value", tool, args)
+			assert.Contains(t, limited, "SEEN")
+			assert.NotContains(t, limited, "UNSEEN")
+		})
+	}
+	for tool, argument := range map[string]func(*store.Person) map[string]any{
+		mcpserver.ToolExplainPersonTier:        func(p *store.Person) map[string]any { return map[string]any{"person_id": p.ID} },
+		mcpserver.ToolGetPersonMessagingRoutes: func(p *store.Person) map[string]any { return map[string]any{"person_uid": p.VCardUID} },
+	} {
+		t.Run(tool, func(t *testing.T) {
+			assert.NotContains(t, call(t, "owner-key-value", tool, argument(people["UNSEEN"])), `"isError":true`, "administrator")
+			assert.NotContains(t, call(t, "limited-key-value", tool, argument(people["SEEN"])), `"isError":true`)
+			refused := call(t, "limited-key-value", tool, argument(people["UNSEEN"]))
+			assert.Contains(t, refused, `"isError":true`)
+			assert.NotContains(t, refused, "UNSEEN")
+		})
+	}
+
+	// The identities of a person come from the production store adapter.
+	for key, want := range map[string]int{"server-key-value": http.StatusOK, "limited-key-value": http.StatusNotFound} {
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+			fmt.Sprintf("/api/v1/people/%d/identities", people["UNSEEN"].ID), nil)
+		request.Header.Set("Authorization", "Bearer "+key)
+		response := httptest.NewRecorder()
+		daemon.Router().ServeHTTP(response, request)
+		assert.Equal(t, want, response.Code, "%s: %s", key, response.Body.String())
+	}
 }

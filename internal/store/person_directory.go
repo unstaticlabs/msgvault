@@ -303,7 +303,7 @@ func (s *Store) directoryPeoplePageContext(
 // each chunk that leaves the page short. Hydration stays separate so
 // current categories and employments are never read outside that window.
 func (s *Store) selectDirectoryPeopleTx(ctx context.Context, tx *loggedTx, query normalizedDirectoryPeopleQuery, after *directoryPeopleCursor) ([]directoryPersonCandidate, error) {
-	querySQL, args := s.directoryCandidateProjectionSQL(query)
+	querySQL, args := s.directoryCandidateProjectionSQL(ctx, query)
 	var rawAfter *directoryRawCandidateCursor
 	if after != nil {
 		rawAfter = &directoryRawCandidateCursor{quality: after.Quality, sortKey: after.SortKey, orderName: after.OrderKey, personID: after.PersonID}
@@ -348,7 +348,7 @@ func (s *Store) currentOrganizationMembershipSQL() string {
 		AND organization.retired_at IS NULL AND organization.merged_into_id IS NULL`
 }
 
-func (s *Store) directoryCandidateProjectionSQL(query normalizedDirectoryPeopleQuery) (string, []any) {
+func (s *Store) directoryCandidateProjectionSQL(ctx context.Context, query normalizedDirectoryPeopleQuery) (string, []any) {
 	where, filterArgs := []string{}, []any{}
 	if query.contactState != "" {
 		where, filterArgs = append(where, "dp.contact_state = ?"), append(filterArgs, query.contactState)
@@ -376,6 +376,8 @@ func (s *Store) directoryCandidateProjectionSQL(query normalizedDirectoryPeopleQ
 	if len(where) > 0 {
 		filterSQL = strings.Join(where, " AND ")
 	}
+	scope, scopeArgs := personScopeClause(ctx, "dp.person_id")
+	filterSQL, filterArgs = filterSQL+scope, append(filterArgs, scopeArgs...)
 	var args []any
 	var querySQL string
 	sortExpression := "dp.order_key"
@@ -402,7 +404,7 @@ func (s *Store) directoryCursorAnchorTx(
 	query normalizedDirectoryPeopleQuery,
 	personID int64,
 ) (directoryPersonCandidate, error) {
-	querySQL, args := s.directoryCandidateProjectionSQL(query)
+	querySQL, args := s.directoryCandidateProjectionSQL(ctx, query)
 	querySQL = `SELECT person_id, match_quality, sort_key, order_key FROM (` + querySQL + `) candidate WHERE person_id = ?`
 	args = append(args, personID)
 	candidates, err := s.selectDirectoryRawCandidateChunkTx(ctx, tx, querySQL, args, nil, 1, query.sort)

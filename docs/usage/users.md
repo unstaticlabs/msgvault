@@ -27,21 +27,41 @@ It also applies to what names or counts a source:
 - import jobs, and deletion batches bound to one source, follow that source; a
   user with limited sources does not see a batch that names no source.
 
+It applies to people and to what is derived from them:
+
+- a user with limited sources sees a **person** when at least one visible source
+  mentions them and no other source does. A profile, its facts, its history and
+  its activity merge everything known about a person, without the source of
+  each value, so a person that an invisible source also mentions is *not found*
+  as a whole. The same rule covers search, the directory, completions, tiers,
+  messaging routes, relationships and the person network;
+- an **organization** is hidden when it employs, or employed, a person the user
+  cannot see. An organization with no employment on record stays visible;
+- an **identity match candidate** is visible when every source and both sides
+  behind it are visible. A match with an address-book card names no source and
+  is hidden;
+- a **day entry** linked to a person the user cannot see is hidden;
+- **operation history** lists only the sync runs of visible sources. Indexing,
+  enrichment and address-book runs cover the whole archive and are left out;
+- the visual index status reports the state of the index without its counters,
+  and the settings page leaves out the settings that select accounts, chats or
+  channels;
+- a **similar-message search** needs a visible message to start from.
+
+These reads record no source and need an administrator: CardDAV connections,
+books, runs, conflicts and publications; the history of person merges; and task
+search in a connected task service.
+
 Some parts of the archive are shared between users on purpose, or are not yet
 partitioned by source:
 
-- the people graph — people, organizations, relationships, and their
-  archive-wide activity rollups. This includes the evidence behind person
-  facts, which **can quote messages** from a source the user cannot see, and
-  identity match candidates;
 - attachment blobs, which are content-addressed and deduplicated across
   sources: a user reads a blob when any visible source holds it;
 - Saved Views, which are definitions, not results — running one applies the
   caller's visibility;
-- operational information: operation history (sync and indexing runs with
-  their counters and error codes), attachment indexing progress, address-book
-  sync connections, the settings page (including configured account lists),
-  and task search in a connected task service;
+- vocabularies and service state: attribute definitions, relationship types,
+  communication services, the other settings, and the state of the analytics
+  cache and of a connected task service;
 - `POST /api/v1/query`, which stays administrator-only because arbitrary SQL
   cannot be confined.
 

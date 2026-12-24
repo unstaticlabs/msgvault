@@ -86,6 +86,8 @@ func (s *Store) FindContactCandidatesContext(
 	}
 	page := &ContactCandidatePage{Candidates: []ContactCandidate{}}
 	predicate, args := contactCandidatePredicate(q.Query)
+	scope, scopeArgs := personScopeClause(ctx, "p.id")
+	predicate, args = predicate+scope, append(args, scopeArgs...)
 	err := s.withReadSnapshotContext(ctx, func(tx *loggedTx) error {
 		var err error
 		page.IdentityRevision, err = s.currentIdentityRevisionTxContext(ctx, tx)

@@ -307,6 +307,13 @@ func (s *Server) handleListPersonRelationships(w http.ResponseWriter, r *http.Re
 		s.writeRelationshipError(w, err)
 		return
 	}
+	views, err = keepVisible(r.Context(), s, store.ScopedPerson, views, func(view store.PersonRelationshipView) []int64 {
+		return []int64{view.CounterpartPersonID}
+	})
+	if err != nil {
+		s.writeVisibilityError(w, err)
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, PersonRelationshipsResponse{Relationships: views})
 }
@@ -318,6 +325,9 @@ func (s *Server) handleCreatePersonRelationship(w http.ResponseWriter, r *http.R
 	}
 	var request CreatePersonRelationshipRequest
 	if !decodePersonRequest(w, r, &request) {
+		return
+	}
+	if !s.requireVisibleRecords(w, r, store.ScopedPerson, request.SourcePersonID, request.TargetPersonID) {
 		return
 	}
 	startDate, ok := relationshipPartialDate(w, "start_date", request.StartDate)
@@ -447,6 +457,16 @@ func (s *Server) handleListRelationshipReviews(w http.ResponseWriter, r *http.Re
 	reviews, err := relationships.ListRelationshipReviewsContext(r.Context(), opts)
 	if err != nil {
 		s.writeRelationshipError(w, err)
+		return
+	}
+	reviews, err = keepVisible(r.Context(), s, store.ScopedPerson, reviews, func(review store.RelationshipReview) []int64 {
+		if review.MatchedPersonID != nil {
+			return []int64{review.PersonID, *review.MatchedPersonID}
+		}
+		return []int64{review.PersonID}
+	})
+	if err != nil {
+		s.writeVisibilityError(w, err)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
