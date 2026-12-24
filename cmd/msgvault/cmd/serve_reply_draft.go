@@ -63,6 +63,9 @@ type draftReplyTarget struct {
 	attachmentWrites *[]store.AttachmentWrite
 	// attachmentIDs are the archived attachments the request named.
 	attachmentIDs []int64
+	// attachmentFiles identifies the content and name of each of them, once the
+	// files are read.
+	attachmentFiles []string
 	// idempotencyKey is the draft-reply retry key, empty when none was given.
 	idempotencyKey string
 	grant          *agentgrant.Grant
@@ -545,6 +548,13 @@ func (a *storeAPIAdapter) replyEmailDraft(ctx context.Context, intent draftReply
 	messageIDValue, err := validateComposedDraftMetadata(reply)
 	if err != nil {
 		return err
+	}
+	target.attachmentIDs = intent.Attach
+	if len(intent.Attach) > 0 && !intent.ValidateOnly {
+		// A retry must not depend on files that left the archive.
+		if _, settled, err := a.settleKeyedReply(ctx, target, intent.JSON, emit); settled || err != nil {
+			return err
+		}
 	}
 	if reply, err = a.attachArchivedFiles(ctx, &target, reply, intent.Attach); err != nil {
 		return explainDraftAttachmentRefusal(emit, intent.JSON, err)

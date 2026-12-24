@@ -233,7 +233,9 @@ limits, notification behavior, and reconciliation instructions.
 The API publishes its generated OpenAPI contract at `/openapi.json`.
 `msgvault openapi` prints the checked-in contract without starting a daemon or
 opening an archive. OpenAPI `info.version` is the **API schema version**;
-it is separate from the binary release version. The current schema is **5.126.0**.
+it is separate from the binary release version. The current schema is **5.127.0**.
+
+Schema 5.127.0 also lists the draft files that a mail application did not mark as attachments, or sent without a `Content-Type`. These entries have no `attachment_id`.
 
 Schema 5.126.0 calculates the relationship temperatures of people lists, searches, participants and summaries from the sources that the caller can see. It also reads the owner addresses and the groups of meeting transcripts from these sources. Administrators get the same values as before.
 

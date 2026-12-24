@@ -160,7 +160,8 @@ names files that are already in the archive, and `remove_attachment` uses the
 IDs that `draft_get` lists; see
 [draft attachments](../cli-reference.md#draft-attachments). A tool result leaves
 out a `raw_mime` or `candidate_content` value above 64 KiB and sets
-`raw_mime_omitted` or `candidate_content_omitted`; the command line returns it.
+`raw_mime_omitted` or `candidate_content_omitted`; run `msgvault draft-get <draft-id> --json` on the
+command line to get it.
 
 Pass `to`, `cc`, and `bcc` as arrays of strings. Before editing, deleting, or
 recovering a draft, call `draft_get` to read its current revision. Conversation

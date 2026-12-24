@@ -82,7 +82,7 @@ func renderRichDraft(envelope plainTextEnvelope, body string, formatted *string,
 		if err := writeTextPart(writer, body); err != nil {
 			return ReplyDraft{}, err
 		}
-		part, err := writer.CreatePart(header)
+		part, err := createPart(writer, header)
 		if err != nil {
 			return ReplyDraft{}, fmt.Errorf("create HTML alternative: %w", err)
 		}
@@ -149,7 +149,7 @@ func (u *richDraftBody) multipart(w *multipart.Writer, src io.Reader, mediaType,
 				return err
 			}
 		}
-		out, err := w.CreatePart(part.Header)
+		out, err := createPart(w, part.Header)
 		if err != nil {
 			return fmt.Errorf("create rich draft MIME part: %w", err)
 		}

@@ -224,7 +224,7 @@ func writeTextPart(writer *multipart.Writer, value string) error {
 	header.Set("Content-Type", "text/plain; charset=utf-8")
 	header.Set("Content-Disposition", "inline")
 	header.Set("Content-Transfer-Encoding", "quoted-printable")
-	part, err := writer.CreatePart(header)
+	part, err := createPart(writer, header)
 	if err != nil {
 		return fmt.Errorf("create text part: %w", err)
 	}
@@ -249,9 +249,6 @@ func writeBinaryPart(writer *multipart.Writer, attachment ForwardAttachment) err
 		contentType = "application/octet-stream"
 	}
 	params := make(map[string]string)
-	if attachment.Filename != "" {
-		params["name"] = attachment.Filename
-	}
 	mediaType, _, _ := mime.ParseMediaType(contentType)
 	if mediaType == "" {
 		mediaType = "application/octet-stream"
@@ -259,7 +256,7 @@ func writeBinaryPart(writer *multipart.Writer, attachment ForwardAttachment) err
 	if strings.HasPrefix(mediaType, "text/") {
 		params["charset"] = "utf-8" // the archive stores text parts decoded to UTF-8
 	}
-	header.Set("Content-Type", mime.FormatMediaType(mediaType, params))
+	header.Set("Content-Type", formatNamedMediaType(mediaType, params, "name", attachment.Filename))
 	disposition := strings.ToLower(strings.TrimSpace(attachment.Disposition))
 	if disposition == "" {
 		if attachment.IsInline || attachment.ContentID != "" {
@@ -270,11 +267,7 @@ func writeBinaryPart(writer *multipart.Writer, attachment ForwardAttachment) err
 	} else if disposition != "inline" {
 		disposition = "attachment" // RFC 2183: unknown dispositions are attachments.
 	}
-	dispositionParams := make(map[string]string)
-	if attachment.Filename != "" {
-		dispositionParams["filename"] = attachment.Filename
-	}
-	header.Set("Content-Disposition", mime.FormatMediaType(disposition, dispositionParams))
+	header.Set("Content-Disposition", formatNamedMediaType(disposition, nil, "filename", attachment.Filename))
 	if attachment.ContentID != "" {
 		header.Set("Content-ID", "<"+strings.Trim(attachment.ContentID, "<>")+">")
 	}
@@ -282,7 +275,7 @@ func writeBinaryPart(writer *multipart.Writer, attachment ForwardAttachment) err
 	if mediaType == "message/rfc822" {
 		header.Set("Content-Transfer-Encoding", "8bit")
 	}
-	part, err := writer.CreatePart(header)
+	part, err := createPart(writer, header)
 	if err != nil {
 		return fmt.Errorf("create forwarded attachment: %w", err)
 	}
@@ -473,7 +466,7 @@ func rewriteMixedText(body io.Reader, boundary, text string, forward bool) ([]by
 				return nil, "", errors.New("draft has an invalid editable note part")
 			}
 			if forward {
-				created, err := writer.CreatePart(part.Header)
+				created, err := createPart(writer, part.Header)
 				if err != nil {
 					return nil, "", fmt.Errorf("create draft part: %w", err)
 				}
