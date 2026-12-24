@@ -451,6 +451,9 @@ func (s *Server) handleIdentityLinkMutation(
 		return
 	}
 
+	if !s.requireVisibleRecords(w, r, store.ScopedParticipant, req.ParticipantA, req.ParticipantB) {
+		return
+	}
 	revision, err := mutate(linker, req.ParticipantA, req.ParticipantB)
 	switch {
 	case errors.Is(err, store.ErrPersonBindingConflict):

@@ -216,6 +216,10 @@ func (s *Server) handlePatchEmployment(w http.ResponseWriter, r *http.Request) {
 		s.writeEmploymentError(w, err)
 		return
 	}
+	if !s.requireVisibleRecords(w, r, store.ScopedPerson, input.PersonID) ||
+		!s.requireVisibleRecords(w, r, store.ScopedOrganization, input.OrganizationID) {
+		return
+	}
 	employment, err := employments.UpdateEmploymentContext(r.Context(), id, revision, input)
 	if err != nil {
 		s.writeEmploymentError(w, err)

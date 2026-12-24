@@ -283,6 +283,9 @@ func (s *Server) handleSetPersonAttribute(w http.ResponseWriter, r *http.Request
 	if source == "" {
 		source = store.ProvenanceUser
 	}
+	if !s.requireVisibleAttributeTarget(w, r, request.Value) {
+		return
+	}
 	write, err := attributes.SetPersonAttributeValueContext(r.Context(),
 		store.PersonAttributeValueInput{
 			PersonID: personID, DefinitionSlug: slug, Ordinal: request.Ordinal,

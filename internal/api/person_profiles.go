@@ -291,17 +291,13 @@ func (s *Server) handleCreatePerson(w http.ResponseWriter, r *http.Request) {
 	if !s.requireVisibleRecords(w, r, store.ScopedParticipant, request.ParticipantID) {
 		return
 	}
-	existing, err := profiles.PersonForParticipantsContext(r.Context(), []int64{request.ParticipantID})
-	if err != nil {
-		s.writePersonError(w, err)
-		return
-	}
-	if existing != nil && !s.requireVisibleRecords(w, r, store.ScopedPerson, existing.ID) {
-		return
-	}
 	person, created, err := profiles.CreatePersonFromParticipantWithDisplayNameContext(
-		r.Context(), request.ParticipantID, request.DisplayName,
+		scopedStoreReadContext(r.Context()), request.ParticipantID, request.DisplayName,
 	)
+	if errors.Is(err, store.ErrParticipantNotFound) && principalFromContext(r.Context()).Scoped() {
+		writeAPIHTTPError(w, missingRecordError(store.ScopedParticipant))
+		return
+	}
 	if err != nil {
 		s.writePersonError(w, err)
 		return

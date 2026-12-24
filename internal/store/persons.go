@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.kenn.io/msgvault/internal/personenrichment"
+	"go.kenn.io/msgvault/internal/sourcescope"
 )
 
 var (
@@ -79,6 +80,8 @@ func (s *Store) CreatePersonFromParticipantContext(
 // CreatePersonFromParticipantWithDisplayNameContext promotes a cluster with
 // an optional initial name. A nil name seeds the first observed cluster name;
 // an explicit blank stores no name. Existing profiles retain their saved name.
+// A request limited to some sources gets ErrParticipantNotFound, and changes
+// nothing, when it may not see the resulting person.
 func (s *Store) CreatePersonFromParticipantWithDisplayNameContext(
 	ctx context.Context, participantID int64, displayName *string,
 ) (*Person, bool, error) {
@@ -117,7 +120,19 @@ func (s *Store) CreatePersonFromParticipantWithDisplayNameContext(
 			return err
 		}
 		person, created, err = s.createPersonFromComponentTx(ctx, tx, members, personIDs, displayName)
-		return err
+		if err != nil || !sourcescope.Restricted(ctx) {
+			return err
+		}
+		// The cluster can hold identities the request may not see. The rollback
+		// then leaves no trace of the promotion.
+		visible, err := visibleRecords(ctx, tx, ScopedPerson, []int64{person.ID})
+		if err != nil {
+			return err
+		}
+		if !visible[person.ID] {
+			return fmt.Errorf("participant %d: %w", participantID, ErrParticipantNotFound)
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, false, err

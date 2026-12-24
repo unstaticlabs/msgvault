@@ -340,6 +340,112 @@ func TestMembersCannotReachHiddenPeopleThroughWrites(t *testing.T) {
 	assert.Equal(t, http.StatusOK, status, body)
 }
 
+func TestMembersCannotNameHiddenRecordsInWrites(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	f := newPeopleScopeFixture(t)
+
+	job, err := f.st.GetEmploymentContext(t.Context(), f.seenJob)
+	require.NoError(err)
+	patch := func(person, organization int64) (int, string) {
+		response := performSessionRequest(t, f.srv, http.MethodPatch, "/api/v1/employments/"+itoa(f.seenJob),
+			[]byte(`{"person_id":`+itoa(person)+`,"organization_id":`+itoa(organization)+`,"source":"user"}`),
+			withKey(routeScopeMember, "If-Match", employmentETag(*job)), false)
+		return response.Code, response.Body.String()
+	}
+	for _, target := range [][2]int64{
+		{f.unseenPerson.id, f.seenPerson.organization}, {f.seenPerson.id, f.unseenPerson.organization},
+	} {
+		status, body := patch(target[0], target[1])
+		assert.Equal(http.StatusNotFound, status, body)
+	}
+	status, body := patch(f.seenPerson.id, f.seenPerson.organization)
+	assert.Equal(http.StatusOK, status, body)
+
+	link := func(a, b int64) (int, string) {
+		return f.send(t, routeScopeMember, http.MethodPost, "/api/v1/identity/links",
+			`{"participant_a":`+itoa(a)+`,"participant_b":`+itoa(b)+`}`)
+	}
+	status, body = link(f.seenPerson.participant, f.unseenPerson.participant)
+	assert.Equal(http.StatusNotFound, status, body)
+	// The shared participant is visible, the shared person is not.
+	status, body = link(f.seenPerson.participant, f.sharedPerson.participant)
+	assert.Equal(http.StatusConflict, status, body)
+	assert.NotContains(body, sharedMarker)
+	assert.Contains(body, "person_binding_conflict", "the answer names no profile")
+
+	for path, base := range map[string]string{
+		"/api/v1/people/" + itoa(f.seenPerson.id) + "/attributes/any":              `{`,
+		"/api/v1/organizations/" + itoa(f.seenPerson.organization) + "/attributes": `{"definition_slug":"any","source":"user",`,
+	} {
+		method := http.MethodPut
+		if strings.Contains(path, "organizations") {
+			method = http.MethodPost
+		}
+		status, body = f.send(t, routeScopeMember, method, path,
+			base+`"value":{"type":"record_reference","record_type":"person","record_id":`+itoa(f.unseenPerson.id)+`}}`)
+		assert.Equal(http.StatusNotFound, status, "%s: %s", path, body)
+		assert.Contains(body, "person_profile_not_found", path)
+	}
+}
+
+func TestMembersCannotPromoteAClusterWithAHiddenIdentity(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	f := newPeopleScopeFixture(t)
+	mention := func(marker string, message int64) int64 {
+		id, err := f.st.EnsureParticipant(strings.ToLower(marker)+"@cluster.example.test", marker+"NAME", "cluster.example.test")
+		require.NoError(err)
+		require.NoError(f.st.ReplaceMessageRecipients(message, "x-"+strings.ToLower(marker), []int64{id}, []string{marker + "NAME"}))
+		return id
+	}
+	hidden, visible := mention("HIDDENALIAS", f.unseen.message), mention("OWNALIAS", f.seen.message)
+	_, err := f.st.LinkParticipants(hidden, visible)
+	require.NoError(err)
+	before, err := f.st.ListPersonsContext(t.Context())
+	require.NoError(err)
+
+	body := `{"participant_id":` + itoa(visible) + `}`
+	status, answer := f.send(t, routeScopeMember, http.MethodPost, "/api/v1/people", body)
+	assert.Equal(http.StatusNotFound, status, answer)
+	assert.NotContains(answer, "HIDDENALIAS")
+	after, err := f.st.ListPersonsContext(t.Context())
+	require.NoError(err)
+	assert.Len(after, len(before), "the refusal leaves no profile")
+
+	status, answer = f.send(t, routeScopeAdmin, http.MethodPost, "/api/v1/people", body)
+	assert.Equal(http.StatusCreated, status, answer)
+}
+
+func TestRetiredOrganizationFollowsEveryMerge(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	f := newPeopleScopeFixture(t)
+	ctx := t.Context()
+	create := func(name string) *store.Organization {
+		organization, err := f.st.CreateOrganizationContext(ctx, store.OrganizationInput{Name: name, Kind: store.OrganizationKindCompany})
+		require.NoError(err)
+		return organization
+	}
+	first, second := create("FIRSTORG"), create("SECONDORG")
+	merged, err := f.st.MergeOrganizationsContext(ctx, second.ID, second.Revision, first.ID, first.Revision)
+	require.NoError(err)
+	path := "/api/v1/organizations/" + itoa(first.ID)
+	status, body := f.get(t, routeScopeLimited, path)
+	assert.Equal(http.StatusOK, status, body)
+
+	final, err := f.st.GetOrganizationContext(ctx, f.unseenPerson.organization)
+	require.NoError(err)
+	_, err = f.st.MergeOrganizationsContext(ctx, final.ID, final.Revision, merged.ID, merged.Revision)
+	require.NoError(err)
+	for _, id := range []int64{first.ID, second.ID, final.ID} {
+		status, body = f.get(t, routeScopeLimited, "/api/v1/organizations/"+itoa(id))
+		assert.Equal(http.StatusNotFound, status, body)
+	}
+	status, body = f.get(t, routeScopeAdmin, path)
+	assert.Equal(http.StatusOK, status, body)
+}
+
 func TestPeopleReadsThatNameNoSourceNeedAnAdministrator(t *testing.T) {
 	f := newPeopleScopeFixture(t)
 	for _, path := range []string{

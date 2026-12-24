@@ -381,7 +381,8 @@ func (s *Server) writePersonMergeRequired(
 	personIDs := append([]int64(nil), conflict.PersonIDs...)
 	slices.Sort(personIDs)
 	personIDs = slices.Compact(personIDs)
-	if len(personIDs) != 2 {
+	// The fallback answer reports the conflict without the profiles.
+	if len(personIDs) != 2 || s.recordAccessError(r.Context(), store.ScopedPerson, personIDs...) != nil {
 		return false
 	}
 	profiles, ok := s.store.(PersonProfileStore)

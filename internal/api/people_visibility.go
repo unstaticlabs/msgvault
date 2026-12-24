@@ -154,6 +154,15 @@ func (s *Server) requireVisibleRecords(w http.ResponseWriter, r *http.Request, r
 	return true
 }
 
+// requireVisibleAttributeTarget refuses an attribute value that refers to a
+// person outside the caller's sources. The store accepts no other reference.
+func (s *Server) requireVisibleAttributeTarget(w http.ResponseWriter, r *http.Request, value store.AttributeValue) bool {
+	if value.RecordType == nil || value.RecordID == nil || *value.RecordType != string(store.AttributeObjectPerson) {
+		return true
+	}
+	return s.requireVisibleRecords(w, r, store.ScopedPerson, *value.RecordID)
+}
+
 // authorizeRecord applies scopedRecordOperations to one request. A malformed
 // ID is left to the handler, which rejects it.
 func (s *Server) authorizeRecord(ctx huma.Context) bool {

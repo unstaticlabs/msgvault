@@ -79,11 +79,17 @@ func organizationScopeClause(ctx context.Context, organization string) (string, 
 	if person == "" {
 		return "", nil
 	}
-	// A merge moves the employments, so a retired organization follows the one
-	// it was merged into.
-	return ` AND NOT EXISTS (SELECT 1 FROM employments scope_e WHERE scope_e.organization_id = COALESCE(
-		(SELECT scope_o.merged_into_id FROM organizations scope_o WHERE scope_o.id = ` + organization + `), ` + organization + `)
-		AND NOT (1=1` + person + `))`, args
+	// A merge moves the employments, so a retired organization follows every
+	// later merge to the one that holds them.
+	return ` AND NOT EXISTS (
+		WITH RECURSIVE scope_heir(id) AS (
+			SELECT scope_o.id FROM organizations scope_o WHERE scope_o.id = ` + organization + `
+			UNION
+			SELECT scope_o.merged_into_id FROM organizations scope_o JOIN scope_heir ON scope_heir.id = scope_o.id
+			WHERE scope_o.merged_into_id IS NOT NULL
+		)
+		SELECT 1 FROM employments scope_e JOIN scope_heir ON scope_heir.id = scope_e.organization_id
+		WHERE NOT (1=1` + person + `))`, args
 }
 
 // matchCandidateScopeClause keeps the match candidates drawn only from visible
