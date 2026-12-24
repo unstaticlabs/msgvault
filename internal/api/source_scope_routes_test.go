@@ -30,6 +30,8 @@ const (
 	routeScopeLimited = "route-limited-key"
 	routeScopeMember  = "route-member-key"
 	routeScopeEmpty   = "route-empty-key"
+	// routeScopeOther sees only the source "unseen".
+	routeScopeOther = "route-other-key"
 
 	routeSeenAccount   = "seen@example.test"
 	routeUnseenAccount = "unseen@example.test"
@@ -83,6 +85,7 @@ func newRouteScopeFixture(t *testing.T) routeScopeFixture {
 			{Name: "limited", Key: routeScopeLimited, Role: "viewer", User: "limited@users.example.test"},
 			{Name: "member", Key: routeScopeMember, Role: "member", User: "limited@users.example.test"},
 			{Name: "empty", Key: routeScopeEmpty, Role: "viewer", User: "empty@users.example.test"},
+			{Name: "other", Key: routeScopeOther, Role: "viewer", User: "other@users.example.test"},
 		}},
 		Accounts: []config.AccountSchedule{
 			{Email: routeSeenAccount, Schedule: "0 1 * * *", Enabled: true},
@@ -133,6 +136,7 @@ func newRouteScopeFixture(t *testing.T) routeScopeFixture {
 	for email, sources := range map[string][]int64{
 		"limited@users.example.test": {seen.id},
 		"empty@users.example.test":   {},
+		"other@users.example.test":   {unseen.id},
 	} {
 		user, err := st.RecordUserLogin(t.Context(), store.UserLogin{
 			Issuer: "https://idp.example.test", Subject: email, Email: email, DisplayName: email, Role: "viewer",
@@ -406,6 +410,7 @@ func TestCachedExploreCountsStayWithTheirSources(t *testing.T) {
 			Server: config.ServerConfig{APIKey: routeScopeAdmin},
 			Auth: config.AuthConfig{APIKeys: []config.APIKeyConfig{
 				{Name: "empty", Key: routeScopeEmpty, Role: "viewer", User: "empty@users.example.test"},
+				{Name: "other", Key: routeScopeOther, Role: "viewer", User: "other@users.example.test"},
 			}},
 		},
 		Store: &mockStore{stats: &StoreStats{}}, UserStore: st,
