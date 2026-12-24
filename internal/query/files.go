@@ -196,7 +196,7 @@ func (e *DuckDBEngine) SearchFiles(ctx context.Context, request FileSearchReques
 	} else {
 		queryText = fileSearchSQL(filePopulationSQL(exploreConditions, fileConditions), order)
 	}
-	rows, err := e.db.QueryContext(ctx, queryText, args...)
+	rows, err := e.queryVisible(ctx, queryText, args...)
 	if err != nil {
 		return nil, fmt.Errorf("search analytical files: %w", err)
 	}
@@ -329,7 +329,7 @@ func (e *DuckDBEngine) GroupFiles(ctx context.Context, request FileGroupRequest)
 	SELECT *, COUNT(*) OVER () AS total_count FROM grouped
 ` + analyticalGroupPageSQL(spec.pageLabel, order, "")
 	args = append(args, limit, request.Page.Offset)
-	rows, err := e.db.QueryContext(ctx, queryText, args...)
+	rows, err := e.queryVisible(ctx, queryText, args...)
 	if err != nil {
 		return nil, fmt.Errorf("group analytical files: %w", err)
 	}

@@ -527,7 +527,9 @@ import (
 // Upstream 5.121.0 shows field labels and recorded values for person merge review candidates.
 // Upstream 5.122.0 lets Explore entry pages change size between requests and return up to 5,000 rows.
 // 5.124.0 calculates the relationship calendar ranks from the visible sources.
-const APISchemaVersion = "5.124.0"
+// 5.126.0 calculates the relationship temperatures of people lists, searches,
+// participants and summaries from the sources that the caller can see.
+const APISchemaVersion = "5.126.0"
 
 // OpenAPIDocument builds the API schema from the same Huma route registration
 // used by the daemon. It binds no socket and needs no database.

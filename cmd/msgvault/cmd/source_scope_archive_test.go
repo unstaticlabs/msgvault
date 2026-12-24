@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -15,16 +16,20 @@ import (
 	"testing"
 	"time"
 
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/msgvault/internal/api"
 	"go.kenn.io/msgvault/internal/config"
+	"go.kenn.io/msgvault/internal/daemonclient"
+	mcpserver "go.kenn.io/msgvault/internal/mcp"
 	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/store"
 )
 
 const (
 	scopedLimitedUser = "limited"
+	scopedOtherUser   = "neighbor"
 	scopedEmptyUser   = "empty"
 	scopedAdmin       = "admin"
 	// scopedOtherMarker is part of every name that only the other sources give.
@@ -44,6 +49,7 @@ type scopedArchive struct {
 
 	own, ownChat, other, otherChat int64
 	otherMessage                   int64
+	meetings, otherMeetings        [2]int64
 	messages                       int
 }
 
@@ -82,16 +88,26 @@ func newScopedArchive(t *testing.T, extra func(a *scopedArchive)) *scopedArchive
 	a.message(t, a.own, "mail-b", "email_thread", "email", day(5), "V3", "ME", "V12", "V6")
 	a.message(t, a.own, "mail-c", "email_thread", "email", day(400), "ME", "V7", "V12")
 	a.message(t, a.ownChat, "chat-a", "group_chat", "whatsapp", day(4), "V9", "ME", "V12", "V2")
-	a.message(t, a.own, "meeting-a", "meeting", "meeting_transcript", day(6), "ME", "V3", "V12")
+	a.meetings[0] = a.message(t, a.own, "meeting-a", "meeting", "meeting_transcript", day(6), "ME", "V3", "V12")
+	a.meetings[1] = a.message(t, a.own, "meeting-b", "meeting", "meeting_transcript", day(7), "ME", "V3", "V12", "V9")
+	for _, account := range []int64{a.own, a.ownChat, a.other, a.otherChat} {
+		require.NoError(st.AddAccountIdentity(account, "me@people.example.test", "manual"))
+	}
 	hash := strings.Repeat("ab", 32)
 	require.NoError(st.UpsertAttachment(t.Context(), first, "plan.pdf", "application/pdf", "ab/"+hash, hash, 9))
+	_, err = st.DB().ExecContext(t.Context(), `UPDATE messages SET has_attachments = TRUE, attachment_count = 1 WHERE id = ?`, first)
+	require.NoError(err)
 	a.link(t, "V6", "V7")
 	a.person(t, "V6", "Curated Six")
 	a.otherMessage = a.message(t, a.other, "other-a", "email_thread", "email", day(10), "ME", "O1", "O4", "O8", "O11")
+	a.otherMeetings[0] = a.message(t, a.other, "other-meeting-a", "meeting", "meeting_transcript", day(8), "ME", "O4", "O8")
+	a.otherMeetings[1] = a.message(t, a.other, "other-meeting-b", "meeting", "meeting_transcript", day(9), "ME", "O4", "O8", "O1")
 	if extra != nil {
 		extra(a)
 	}
-	for user, sources := range map[string][]int64{scopedLimitedUser: {a.own, a.ownChat}, scopedEmptyUser: {}} {
+	for user, sources := range map[string][]int64{
+		scopedLimitedUser: {a.own, a.ownChat}, scopedOtherUser: {a.other, a.otherChat}, scopedEmptyUser: {},
+	} {
 		address := user + "@users.example.test"
 		account, err := st.RecordUserLogin(t.Context(), store.UserLogin{
 			Issuer: "https://idp.example.test", Subject: address, Email: address, Role: "member",
@@ -160,7 +176,7 @@ func (a *scopedArchive) serve(t *testing.T, home string) {
 	cfg.HomeDir, cfg.Data.DataDir = home, home
 	cfg.Server.APIKey = scopedAdmin
 	cfg.Server.AuthRateLimitRPS = new(0.0)
-	for _, user := range []string{scopedLimitedUser, scopedEmptyUser} {
+	for _, user := range []string{scopedLimitedUser, scopedOtherUser, scopedEmptyUser} {
 		cfg.Auth.APIKeys = append(cfg.Auth.APIKeys,
 			config.APIKeyConfig{Name: user, Key: user, Role: "member", User: user + "@users.example.test"})
 	}
@@ -196,17 +212,12 @@ func (a *scopedArchive) ask(t *testing.T, user, read string) (int, string) {
 	return response.Code, response.Body.String()
 }
 
-var (
-	// scopedVolatile matches the values that differ between two builds of the
-	// same archive.
-	scopedVolatile = regexp.MustCompile(`"(archive_uid|cache_revision|identity_revision|candidate_snapshot_id|created_at|updated_at|vcard_uid|person_uid|uid|next_cursor|as_of)":("[^"]*"|[0-9]+)`)
-	// scopedArchiveScore matches the scores that rank an identity against the
-	// whole archive. They are not limited by source.
-	scopedArchiveScore = regexp.MustCompile(`"(current_relationship_temperature|peak_relationship_temperature|peak_relationship_year)":[0-9.]+`)
-)
+// scopedVolatile matches the values that differ between two builds of the same
+// archive.
+var scopedVolatile = regexp.MustCompile(`"(archive_uid|cache_revision|identity_revision|candidate_snapshot_id|created_at|updated_at|vcard_uid|person_uid|uid|next_cursor|as_of)":("[^"]*"|[0-9]+)`)
 
 func scopedAnswer(body string) string {
-	return scopedArchiveScore.ReplaceAllString(scopedVolatile.ReplaceAllString(body, `"$1":0`), `"$1":0`)
+	return scopedVolatile.ReplaceAllString(body, `"$1":0`)
 }
 
 // scopedReads lists reads of participants, people, explore, files and
@@ -224,6 +235,10 @@ func (a *scopedArchive) scopedReads() map[string][]string {
 			`POST /explore/groups {"grouping":["domain"],"group_key":"people.example.test"}`,
 			`POST /explore/groups {"grouping":["message_type"],"group_key":"email"}`,
 		},
+	}
+	for _, name := range []string{"V2", "V7", "V9"} {
+		reads["calendar"] = append(reads["calendar"], fmt.Sprintf(`POST /relationships/%d/calendar {"year":%d,"timezone":"UTC"}`,
+			a.participants[name], scopedArchiveNoon.AddDate(0, 0, -7).Year()))
 	}
 	for _, direction := range []string{"asc", "desc"} {
 		for _, field := range []string{"activity_count", "display_label"} {
@@ -297,7 +312,11 @@ func TestOtherSourcesDoNotChangeWhatALimitedUserReads(t *testing.T) {
 			a.message(t, a.other, fmt.Sprintf("other-c%d", i), "email_thread", "email", sent.AddDate(-2, 0, 0), "O4", "ME", "O1")
 		}
 		a.message(t, a.otherChat, "other-chat", "group_chat", "whatsapp", scopedArchiveNoon, "O1", "ME", "O4", "O8")
-		a.message(t, a.other, "other-meeting", "meeting", "meeting_transcript", scopedArchiveNoon, "ME", "O1", "O4")
+		a.joinMeetings(t, a.other, a.meetings, "O1", "O4")
+		// The accounts of the other sources belong to a correspondent.
+		for _, account := range []int64{a.other, a.otherChat} {
+			require.NoError(t, a.st.AddAccountIdentity(account, "v2@people.example.test", "manual"))
+		}
 	})
 	require.Equal(t, plain.participants, full.participants)
 	_, admin := full.ask(t, scopedAdmin, `POST /participants/search {"predicate":{}}`)
@@ -447,7 +466,7 @@ func TestCacheEvidenceLimitsCuratedNames(t *testing.T) {
 					test.trace(t, a)
 				}
 			})
-			people, ok := query.NewScopedEngineWithPeople(a.engine, []int64{a.own, a.ownChat}, test.store).(query.PeopleAnalyzer)
+			people, ok := query.NewScopedEngineWithPeople(a.engine, []int64{a.own, a.ownChat}, test.store, nil).(query.PeopleAnalyzer)
 			require.True(t, ok)
 			found, err := people.SearchPeople(t.Context(), query.PersonSearchRequest{Query: "marigold"})
 			require.NoError(t, err)
@@ -457,4 +476,122 @@ func TestCacheEvidenceLimitsCuratedNames(t *testing.T) {
 			assert.Equal(t, map[bool]string{true: "Marigold", false: "NameV5"}[test.found], person.DisplayLabel)
 		})
 	}
+}
+
+// joinMeetings adds a copy of a meeting to one source and links two meetings of
+// the other sources with it.
+func (a *scopedArchive) joinMeetings(t *testing.T, source int64, meetings [2]int64, to ...string) {
+	t.Helper()
+	note := func(id int64) store.MeetingLinkRef {
+		return store.MeetingLinkRef{Kind: "msg", OccurrenceRef: store.OccurrenceRef{MessageID: id}}
+	}
+	copied := a.message(t, source, "joining-meeting", "meeting", "meeting_transcript", scopedArchiveNoon, "ME", to...)
+	for _, meeting := range meetings {
+		_, err := a.st.DecideMeetingLinkContext(t.Context(), note(meeting), note(copied), "link")
+		require.NoError(t, err)
+	}
+}
+
+// tools opens an MCP session of one user, with the options that the command
+// builds for a daemon.
+func (a *scopedArchive) tools(t *testing.T, user string) func(name string, arguments map[string]any) string {
+	t.Helper()
+	require := require.New(t)
+	daemon := httptest.NewServer(a.srv.Router())
+	t.Cleanup(daemon.Close)
+	client, err := daemonclient.New(daemonclient.Config{URL: daemon.URL, APIKey: user, AllowInsecure: true, Context: t.Context()})
+	require.NoError(err)
+	t.Cleanup(func() { _ = client.Close() })
+	handler, closeHandler := mcpserver.NewHTTPHandler(daemonMCPServeOptions(t.Context(), client, &invocation{}), mcpserver.HTTPOptions{})
+	t.Cleanup(closeHandler)
+	listener := httptest.NewServer(handler)
+	t.Cleanup(listener.Close)
+	sdk := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "people-fixture", Version: "1"}, nil)
+	session, err := sdk.Connect(t.Context(), &sdkmcp.StreamableClientTransport{Endpoint: listener.URL}, nil)
+	require.NoError(err)
+	t.Cleanup(func() { _ = session.Close() })
+	return func(name string, arguments map[string]any) string {
+		result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: name, Arguments: arguments})
+		require.NoError(err, "%s %v", name, arguments)
+		content, err := json.Marshal(result.Content)
+		require.NoError(err)
+		return strings.ReplaceAll(string(content), `\"`, `"`)
+	}
+}
+
+// TestPeopleValuesCompareTheVisibleSources adds data to the sources of one user
+// and reads the values of the other user, through HTTP and MCP.
+func TestPeopleValuesCompareTheVisibleSources(t *testing.T) {
+	addTo := func(sources func(a *scopedArchive) [2]int64, address, own string, meetings func(a *scopedArchive) [2]int64, people ...string) *scopedArchive {
+		return newScopedArchive(t, func(a *scopedArchive) {
+			for _, source := range sources(a) {
+				require.NoError(t, a.st.AddAccountIdentity(source, address, "manual"))
+				require.NoError(t, a.st.AddAccountIdentity(source, own, "manual"))
+			}
+			for i := range 4 {
+				a.message(t, sources(a)[0], fmt.Sprintf("added-%d", i), "email_thread", "email", scopedArchiveNoon.AddDate(0, 0, -i), "ME", people...)
+			}
+			a.joinMeetings(t, sources(a)[0], meetings(a), people...)
+		})
+	}
+	plain := newScopedArchive(t, nil)
+	users := map[string]struct {
+		people  []string
+		changed *scopedArchive
+	}{
+		scopedLimitedUser: {[]string{"V2", "V3", "V7", "V9", "V12", "ME"}, addTo(
+			func(a *scopedArchive) [2]int64 { return [2]int64{a.other, a.otherChat} }, "v3@people.example.test", "o8@people.example.test",
+			func(a *scopedArchive) [2]int64 { return a.meetings }, "O1", "O4")},
+		scopedOtherUser: {[]string{"O1", "O4", "O8", "O11", "ME"}, addTo(
+			func(a *scopedArchive) [2]int64 { return [2]int64{a.own, a.ownChat} }, "o4@people.example.test", "v12@people.example.test",
+			func(a *scopedArchive) [2]int64 { return a.otherMeetings }, "V2", "V5")},
+	}
+	calendar := func(a *scopedArchive, name string) string {
+		return fmt.Sprintf(`POST /relationships/%d/calendar {"year":%d}`, a.participants[name], scopedArchiveNoon.Year())
+	}
+	for user, test := range users {
+		t.Run(user, func(t *testing.T) {
+			before, after := plain.tools(t, user), test.changed.tools(t, user)
+			compare := func(want, got, read string) {
+				assert.Equal(t, scopedAnswer(want), scopedAnswer(got), read)
+				assert.NotContains(t, got, "internal server error", read)
+			}
+			var scores int
+			reads := []string{`POST /participants/search {"predicate":{}}`, `POST /participants/search {"predicate":{},"identity_query":"name"}`}
+			for _, name := range test.people {
+				id := plain.participants[name]
+				reads = append(reads, calendar(plain, name), fmt.Sprintf("GET /participants/%d", id), fmt.Sprintf("POST /participants/%d/summary {}", id))
+				arguments := map[string]any{"participant_id": id}
+				want := before(mcpserver.ToolGetPersonRelationship, arguments)
+				compare(want, after(mcpserver.ToolGetPersonRelationship, arguments), "relationship of "+name)
+				scores += strings.Count(want, `"population":`)
+			}
+			assert.Positive(t, scores)
+			for _, read := range reads {
+				status, want := plain.ask(t, user, read)
+				gotStatus, got := test.changed.ask(t, user, read)
+				assert.Equal(t, status, gotStatus, read)
+				compare(want, got, read)
+			}
+			arguments := map[string]any{"query": "name"}
+			compare(before(mcpserver.ToolSearchPeople, arguments), after(mcpserver.ToolSearchPeople, arguments), "search")
+		})
+	}
+
+	t.Run("own addresses", func(t *testing.T) {
+		// The added address of a visible source makes its identity the owner.
+		for user, own := range map[string]struct{ changed, address, person string }{
+			scopedOtherUser: {scopedLimitedUser, "O8", "O1"}, scopedLimitedUser: {scopedOtherUser, "V12", "V9"},
+		} {
+			changed := users[own.changed].changed
+			status, body := plain.ask(t, user, calendar(plain, own.address))
+			assert.Equal(t, http.StatusOK, status, body)
+			status, body = changed.ask(t, user, calendar(changed, own.address))
+			assert.Equal(t, http.StatusNotFound, status, body)
+			status, body = changed.ask(t, user, calendar(changed, own.person))
+			assert.Equal(t, http.StatusOK, status, body)
+			answer := changed.tools(t, user)(mcpserver.ToolGetPersonRelationship, map[string]any{"participant_id": changed.participants[own.address]})
+			assert.Contains(t, answer, "participant_not_found: this contact has no relationship calendar")
+		}
+	})
 }

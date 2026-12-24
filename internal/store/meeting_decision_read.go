@@ -20,23 +20,62 @@ func (s *Store) MeetingTranscriptGroupsContext(ctx context.Context, through int6
 		return nil, err
 	}
 	defer release()
-	var seeds []meetingDecisionEndpoint
-	groups := make(map[int64]int64)
-	rows, err := s.meetingSQLReader(ctx).QueryContext(ctx, `SELECT id FROM messages WHERE message_type = 'meeting_transcript' AND deleted_at IS NULL AND sent_at IS NOT NULL AND id <= ? ORDER BY id`, through)
+	seeds, err := s.meetingTranscriptIDs(ctx, "id <= ?", []any{through})
+	if err != nil {
+		return nil, err
+	}
+	return s.groupMeetingTranscripts(ctx, seeds)
+}
+
+// MeetingTranscriptGroupsAmongContext resolves the given transcripts in one
+// graph of the sources that the context admits. It leaves out a message that
+// these sources do not show, and one that is not a transcript.
+func (s *Store) MeetingTranscriptGroupsAmongContext(ctx context.Context, messageIDs []int64) (map[int64]int64, error) {
+	ctx, release, err := s.BeginReadSnapshotContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	scope, scopeArgs := sourceScopeClause(ctx, "source_id")
+	var seeds []int64
+	for batch := range slices.Chunk(messageIDs, 500) {
+		args := make([]any, 0, len(batch)+len(scopeArgs))
+		for _, id := range batch {
+			args = append(args, id)
+		}
+		found, err := s.meetingTranscriptIDs(ctx, "id IN (?"+strings.Repeat(",?", len(batch)-1)+")"+scope, append(args, scopeArgs...))
+		if err != nil {
+			return nil, err
+		}
+		seeds = append(seeds, found...)
+	}
+	return s.groupMeetingTranscripts(ctx, seeds)
+}
+
+// meetingTranscriptIDs lists the live transcripts that match a trusted condition.
+func (s *Store) meetingTranscriptIDs(ctx context.Context, condition string, args []any) ([]int64, error) {
+	rows, err := s.meetingSQLReader(ctx).QueryContext(ctx, `SELECT id FROM messages WHERE message_type = 'meeting_transcript' AND deleted_at IS NULL AND sent_at IS NOT NULL AND `+condition+` ORDER BY id`, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close() //nolint:errcheck // read-only cursor
+	var ids []int64
 	for rows.Next() {
 		var id int64
 		if err := rows.Scan(&id); err != nil {
 			return nil, err
 		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func (s *Store) groupMeetingTranscripts(ctx context.Context, messageIDs []int64) (map[int64]int64, error) {
+	seeds := make([]meetingDecisionEndpoint, 0, len(messageIDs))
+	groups := make(map[int64]int64, len(messageIDs))
+	for _, id := range messageIDs {
 		seeds = append(seeds, meetingDecisionEndpoint{ID: id, Kind: meetingRefMessage})
 		groups[id] = id
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
 	}
 	if len(seeds) == 0 {
 		return groups, nil

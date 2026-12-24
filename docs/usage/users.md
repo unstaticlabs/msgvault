@@ -49,8 +49,7 @@ It applies to people and to what is derived from them:
   directory search matches the names of visible organizations only;
 - an **identity** is a participant with everything linked to it. A user links or
   unlinks participants, and accepts a match, only when no invisible source
-  mentions the identity. The activity calendar and the relationship score need
-  the same, because they add up every message of the identity;
+  mentions the identity. The activity calendar needs the same;
 - a **participant** is one address or number, and is visible when a visible
   source mentions it. Of an identity that is visible in part, the user sees the
   visible participants only: their names, addresses and activity, under the ID of
@@ -62,6 +61,13 @@ It applies to people and to what is derived from them:
 - an **identity match candidate** is visible when every source and both sides
   behind it are visible. A match with an address-book card names no source and
   is hidden;
+- the **relationship temperature** compares the people of the visible sources
+  only, in people lists, searches, profiles and the activity calendar, so it can
+  differ from the temperature that an administrator reads. A confirmed address
+  of a visible account counts as the owner, and an address that only an
+  invisible account confirms is a correspondent. Transcripts count as one
+  meeting when the visible sources join them. Completions show no temperature to
+  a user with limited sources;
 - a **day entry** linked to a person the user cannot see is hidden;
 - **operation history** lists only the sync runs of visible sources. Indexing,
   enrichment and address-book runs cover the whole archive and are left out;
@@ -83,17 +89,13 @@ partitioned by source:
 - the names, addresses and numbers of a participant that a visible source
   mentions: the archive keeps one record for each participant, whichever source
   supplied its values;
-- the links between participants, which decide what belongs to one identity;
-- scores computed over the whole archive, such as the relationship temperature
-  in people lists and profiles. The activity calendar is different: its ranks and
-  temperatures compare the people of the visible sources only, so they can differ
-  from the score in a list;
+- the links between participants, which decide what belongs to one identity. Two
+  visible participants stay one identity when an invisible one joins them;
 - the order of the semantic people search: the text of a person profile holds
   the names of linked people and organizations, and these names can influence
   the order;
-- the existence of a partly visible identity: its activity calendar and
-  relationship score answer as absent, although some of its messages are
-  visible;
+- the existence of a partly visible identity: its activity calendar answers as
+  absent, although some of its messages are visible;
 - changed rights: a new role or a new set of sources can take up to 30 seconds
   to apply;
 - attachment blobs, which are content-addressed and deduplicated across

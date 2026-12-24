@@ -64,7 +64,7 @@ func (e *DuckDBEngine) ResolveExploreMeetings(
 	args = append(args, selectionArgs...)
 	args = append(args, limit+1)
 
-	rows, err := e.db.QueryContext(ctx, buildExploreLogicalSQLNoLists(conditions)+`),
+	rows, err := e.queryVisible(ctx, buildExploreLogicalSQLNoLists(conditions)+`),
 selected AS (
 	SELECT entry_kind, anchor_message_id, message_type
 	FROM logical_entries`+selection+`

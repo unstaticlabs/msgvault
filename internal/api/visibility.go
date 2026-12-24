@@ -305,7 +305,8 @@ func (s *Server) requestPrincipal(r *http.Request) authz.Principal {
 }
 
 // scopeEngine confines an engine to the principal's sources.
-// The archive store decides whose curated names the engine shows.
+// The archive store decides whose curated names the engine shows, and which
+// visible transcripts record one meeting.
 func (s *Server) scopeEngine(engine query.Engine, principal authz.Principal) query.Engine {
 	if engine == nil || !principal.Scoped() {
 		return engine
@@ -316,7 +317,11 @@ func (s *Server) scopeEngine(engine query.Engine, principal authz.Principal) que
 			return reader.VisibleRecordsContext(ctx, store.ScopedPerson, ids)
 		}
 	}
-	return query.NewScopedEngineWithPeople(engine, principal.VisibleSourceIDs, people)
+	var meetings query.MeetingGrouper
+	if grouper, ok := s.store.(MeetingGroupStore); ok {
+		meetings = grouper.MeetingTranscriptGroupsAmongContext
+	}
+	return query.NewScopedEngineWithPeople(engine, principal.VisibleSourceIDs, people, meetings)
 }
 
 // writeScopeError maps the scoped engine's refusals to client errors.

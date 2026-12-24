@@ -904,7 +904,7 @@ func TestContactStateOmitsAHiddenIntroducer(t *testing.T) {
 	}
 }
 
-// scoredEngine answers with the values the cache computes over all sources.
+// scoredEngine answers with fixed values.
 type scoredEngine struct {
 	peopleAPIEngine
 
@@ -949,7 +949,7 @@ func (*scoredEngine) RelationshipTimeline(context.Context, query.RelationshipTim
 	return &query.RelationshipTimelineResponse{}, nil
 }
 
-func TestArchiveWideActivityNeedsAWhollyVisibleIdentity(t *testing.T) {
+func TestRelationshipCalendarNeedsAWhollyVisibleIdentity(t *testing.T) {
 	assert := assert.New(t)
 	f := newPeopleScopeFixture(t)
 	whole := f.mention(t, "SEENWHOLE", f.seen.message)
@@ -957,7 +957,6 @@ func TestArchiveWideActivityNeedsAWhollyVisibleIdentity(t *testing.T) {
 	elsewhere := f.mention(t, "ELSEWHERE", f.unseen.message)
 	engine := &scoredEngine{}
 	f.srv.SetAnalyticsEngine(engine, "test")
-	const score = `"peak_relationship_year":1993`
 
 	for id, want := range map[int64]int{whole: http.StatusOK, shared: http.StatusNotFound, elsewhere: http.StatusNotFound} {
 		engine.rows = []int64{id}
@@ -966,22 +965,6 @@ func TestArchiveWideActivityNeedsAWhollyVisibleIdentity(t *testing.T) {
 		assert.Equal(want, status, body)
 		status, body = f.send(t, routeScopeAdmin, http.MethodPost, path, `{"year":2026}`)
 		assert.Equal(http.StatusOK, status, body)
-		for _, read := range []struct{ method, path, body string }{
-			{http.MethodPost, "/api/v1/participants/search", `{"predicate":{}}`},
-			{http.MethodGet, "/api/v1/participants/" + itoa(id), ""},
-			{http.MethodPost, "/api/v1/participants/" + itoa(id) + "/summary", `{}`},
-		} {
-			status, body = f.send(t, routeScopeAdmin, read.method, read.path, read.body)
-			assert.Equal(http.StatusOK, status, body)
-			assert.Contains(body, score, read.path)
-			status, body = f.send(t, routeScopeLimited, read.method, read.path, read.body)
-			wantRead := http.StatusOK
-			if id == elsewhere && strings.Contains(read.path, itoa(id)) {
-				wantRead = http.StatusNotFound
-			}
-			assert.Equal(wantRead, status, body)
-			assert.Equal(want == http.StatusOK, strings.Contains(body, score), "%s: %s", read.path, body)
-		}
 	}
 
 	engine.rows = []int64{whole, elsewhere}

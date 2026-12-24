@@ -53,10 +53,11 @@ func participantEvidenceSQL(ctx context.Context, participants string) string {
 // request reads the committed dataset. For a request limited to some sources,
 // a row holds what the visible members say: an identity that another source
 // mentions too, or whose curated name shownNamesContext does not list, loses
-// its other members, its curated name and its score. An identity without a
-// visible member has no row. The additional person_id is the
-// smallest visible member, which names the identity to the caller.
-func (e *DuckDBEngine) peopleDirectorySQL(ctx context.Context) string {
+// its other members and its curated name. An identity without a visible member
+// has no row. The additional person_id is the smallest visible member, which
+// names the identity to the caller. scores is the relation of
+// visibleScoresSQL; without it a limited request reads every score as 0.
+func (e *DuckDBEngine) peopleDirectorySQL(ctx context.Context, scores string) string {
 	committed := "read_parquet('" + quoteIdentitySQLPath(e.parquetPath(identityindex.DatasetPeople)) + "')"
 	if !sourcescope.Restricted(ctx) {
 		return committed
@@ -68,6 +69,9 @@ func (e *DuckDBEngine) peopleDirectorySQL(ctx context.Context) string {
 	}
 	rollups := "list_filter(d.source_rollups, lambda r: list_contains([" + strings.Join(visible, ",") + "]::BIGINT[], r.source_id))"
 	shown := shownNamesSQL(ctx)
+	if scores == "" {
+		scores = "(SELECT NULL::BIGINT AS canonical_id, 0 AS current_temperature, 0 AS peak_temperature, 0 AS peak_year WHERE false)"
+	}
 	return `(
 	WITH evidence AS (` + participantEvidenceSQL(ctx, "") + `
 	), member AS (
@@ -92,7 +96,7 @@ func (e *DuckDBEngine) peopleDirectorySQL(ctx context.Context) string {
 		                'Unknown person #' || person_id) AS visible_fallback
 		FROM scoped
 	)
-	SELECT * EXCLUDE (visible_ids, visible_rollups, whole, visible_primitives, visible_name, visible_fallback) REPLACE (
+	SELECT named.* EXCLUDE (visible_ids, visible_rollups, whole, visible_primitives, visible_name, visible_fallback) REPLACE (
 		CASE WHEN whole THEN display_label ELSE coalesce(visible_name, visible_fallback) END AS display_label,
 		CASE WHEN whole THEN partial_label ELSE visible_name IS NULL END AS partial_label,
 		visible_ids AS member_ids,
@@ -100,12 +104,12 @@ func (e *DuckDBEngine) peopleDirectorySQL(ctx context.Context) string {
 			list_transform(visible_primitives, lambda p: p.match_value),
 			list_transform(visible_primitives, lambda p: lower(p.display_value)))) END AS search_values,
 		CASE WHEN whole THEN search_primitives ELSE visible_primitives END AS search_primitives,
-		CASE WHEN whole THEN current_temperature ELSE 0 END AS current_temperature,
-		CASE WHEN whole THEN peak_temperature ELSE 0 END AS peak_temperature,
-		CASE WHEN whole THEN peak_year ELSE 0 END AS peak_year,
+		coalesce(score.current_temperature, 0) AS current_temperature,
+		coalesce(score.peak_temperature, 0) AS peak_temperature,
+		coalesce(score.peak_year, 0) AS peak_year,
 		list_max(list_transform(visible_rollups, lambda r: r.last_at)) AS last_at
 	)
-	FROM named
+	FROM named LEFT JOIN ` + scores + ` score ON score.canonical_id = named.canonical_id
 )`
 }
 
