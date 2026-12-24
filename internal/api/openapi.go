@@ -510,7 +510,10 @@ import (
 // roles and per-user source visibility, scoped mailbox reads, related-email
 // work items, saved view recovery, calendar occurrence coverage and paging,
 // and owner inbox-archive routes.
-const APISchemaVersion = "5.115.0"
+// 5.116.0 applies per-user source visibility to statistics, accounts, source
+// and scheduler status, identities, collections, attachments, inline images,
+// files, import jobs and deletion batches.
+const APISchemaVersion = "5.116.0"
 
 // OpenAPIDocument builds the API schema from the same Huma route registration
 // used by the daemon. It binds no socket and needs no database.

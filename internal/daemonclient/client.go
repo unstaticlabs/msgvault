@@ -362,6 +362,12 @@ func doRequestWithRootContext(
 	credential func(context.Context) (string, error),
 ) (*http.Response, error) {
 	requestContext := req.Context()
+	// A relayed request already carries its caller's credential, so a retry
+	// must not refresh it with the client's own. This reads the request's
+	// context because the root context, which may replace it, has no caller.
+	if authz.CallerCredential(requestContext) != "" {
+		credential = nil
+	}
 	var (
 		mergedCtx            context.Context
 		stopRootCancellation func() bool
@@ -518,7 +524,12 @@ type grantDecisionContextKey struct{}
 
 func requestEditor(apiKey, agentToken string, credential func(context.Context) (string, error), mode RequestMode, localDaemonToken string) apiclient.RequestEditorFn {
 	return func(ctx context.Context, req *http.Request) error {
-		if credential != nil {
+		// A service relaying a caller it cannot name sends that caller's own
+		// credential. A delegated client keeps its grant, which already
+		// confines it.
+		if caller := authz.CallerCredential(ctx); caller != "" && agentToken == "" {
+			req.Header.Set("Authorization", "Bearer "+caller)
+		} else if credential != nil {
 			bearer, err := credential(ctx)
 			if err != nil {
 				return err

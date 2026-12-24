@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,6 +24,9 @@ var (
 )
 
 type downloadKey struct {
+	// caller keeps one caller's snapshot from answering another, who may not
+	// see the same sources. get fills it in.
+	caller     string
 	operation  string
 	identity   string
 	message    query.MessageRef
@@ -41,6 +45,16 @@ type downloadSnapshot struct {
 	timer      *time.Timer
 }
 
+// downloadCaller names whoever bearerAuthHandler established for this request.
+func downloadCaller(ctx context.Context) string {
+	grant := grantFromContext(ctx)
+	caller := []string{string(grant.principal.Kind), grant.principal.Name, grant.principal.Email, string(grant.principal.Role)}
+	if grant.identity != nil {
+		caller = append(caller, grant.identity.Issuer, grant.identity.Subject)
+	}
+	return strings.Join(caller, "\x00")
+}
+
 // downloadCache retains at most 256 MiB across eight downloads. A digest pins
 // continuations to their initial bytes until a fresh read replaces the snapshot.
 type downloadCache struct {
@@ -53,6 +67,7 @@ type downloadCache struct {
 }
 
 func (c *downloadCache) get(ctx context.Context, key downloadKey, req chunkRequest, load func() (*downloadSnapshot, error)) (*downloadSnapshot, error) {
+	key.caller = downloadCaller(ctx)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	maxBytes := c.maxBytes

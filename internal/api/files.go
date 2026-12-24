@@ -863,7 +863,7 @@ func (s *Server) handleGetFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "file_metadata_unavailable", "Authoritative file metadata is unavailable")
 		return
 	}
-	if file == nil {
+	if file == nil || !s.requestPrincipal(r).Sees(file.SourceID) {
 		writeError(w, http.StatusNotFound, "file_not_found", "File not found")
 		return
 	}
@@ -905,7 +905,7 @@ func (s *Server) handleGetFileContent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "file_metadata_unavailable", "Authoritative file metadata is unavailable")
 		return
 	}
-	if file == nil {
+	if file == nil || !s.requestPrincipal(r).Sees(file.SourceID) {
 		writeError(w, http.StatusNotFound, "file_not_found", "File not found")
 		return
 	}

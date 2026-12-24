@@ -23,6 +23,7 @@ import (
 	"go.kenn.io/msgvault/internal/accountops"
 	"go.kenn.io/msgvault/internal/agentgrant"
 	"go.kenn.io/msgvault/internal/apiprotocol"
+	"go.kenn.io/msgvault/internal/authz"
 	"go.kenn.io/msgvault/internal/cacheops"
 	"go.kenn.io/msgvault/internal/cligrammar"
 	"go.kenn.io/msgvault/internal/clirun"
@@ -209,6 +210,10 @@ func (s *requestCLIStore) ListSources(sourceType string) ([]*store.Source, error
 }
 
 func (s *requestCLIStore) GetSourceByID(id int64) (*store.Source, error) {
+	// A source hidden from a user reads exactly like one that does not exist.
+	if !principalFromContext(s.ctx).Sees(id) {
+		return nil, fmt.Errorf("source %d: %w", id, store.ErrSourceNotFound)
+	}
 	return s.contextStore.GetSourceByIDContext(s.ctx, id)
 }
 
@@ -970,8 +975,20 @@ func (s *Server) handleCLIStats(w http.ResponseWriter, r *http.Request) {
 
 	account := r.URL.Query().Get("account")
 	collection := r.URL.Query().Get("collection")
+	principal := s.requestPrincipal(r)
 	if account == "" && collection == "" {
-		stats, err := s.getStats(r.Context())
+		var stats *store.Stats
+		var err error
+		if principal.Scoped() {
+			cliStore, apiErr := s.cliStore()
+			if apiErr != nil {
+				writeAPIHTTPError(w, apiErr)
+				return
+			}
+			stats, err = getCLIStatsForScope(r.Context(), bindCLIStoreContext(r.Context(), cliStore), principal.VisibleSourceIDs)
+		} else {
+			stats, err = s.getStats(r.Context())
+		}
 		if err != nil {
 			if s.writeIfContextError(w, err) {
 				return
@@ -981,7 +998,7 @@ func (s *Server) handleCLIStats(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, cliStatsResponse{
-			Stats: statsResponseFromStore(stats),
+			Stats: statsResponseForPrincipal(principal, stats),
 		})
 		return
 	}
@@ -1014,7 +1031,7 @@ func (s *Server) handleCLIStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, cliStatsResponse{
-		Stats:            statsResponseFromStore(stats),
+		Stats:            statsResponseForPrincipal(principal, stats),
 		ScopeLabel:       scope.displayName(),
 		ScopeSourceCount: len(sourceIDs),
 	})
@@ -1081,6 +1098,10 @@ func (s *Server) handleCLICacheStats(w http.ResponseWriter, r *http.Request) {
 		s.logger.Error("failed to get CLI cache stats", "error", err)
 		writeError(w, http.StatusInternalServerError, "cache_stats_failed", err.Error())
 		return
+	}
+	// The cache's totals cover the whole archive; only its state is shared.
+	if s.requestPrincipal(r).Scoped() {
+		stats = &cacheops.CacheStats{Status: stats.Status}
 	}
 	writeJSON(w, http.StatusOK, stats)
 }
@@ -2993,6 +3014,11 @@ func (s *Server) handleCLICollections(w http.ResponseWriter, r *http.Request) {
 
 	resp := make([]cliCollectionResponse, 0, len(collections))
 	for _, coll := range collections {
+		// Members are already narrowed to the caller's sources; a user who
+		// sees none of them does not see the collection either.
+		if s.requestPrincipal(r).Scoped() && len(coll.SourceIDs) == 0 {
+			continue
+		}
 		if s.requestAuthentication(r).Grant != nil {
 			if len(coll.SourceIDs) == 0 || slices.ContainsFunc(coll.SourceIDs, func(id int64) bool { return !slices.Contains(agentReadSourceIDs(r), id) }) {
 				continue
@@ -3694,7 +3720,8 @@ func (s *Server) handleCLIAttachment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var attachments []query.AttachmentInfo
-	if s.requestAuthentication(r).Grant != nil {
+	// A blob is served only when a source the caller may read holds it.
+	if s.sourceScopedRead(r) {
 		var apiErr *apiHTTPError
 		attachments, apiErr = s.attachmentCandidatesForRequest(r, contentHash)
 		if apiErr != nil {
@@ -3986,6 +4013,16 @@ func statsResponseFromStore(stats *store.Stats) StatsResponse {
 		TotalAttach:           stats.AttachmentCount,
 		DatabaseSize:          &stats.DatabaseSize,
 	}
+}
+
+// statsResponseForPrincipal omits the database size for a user with limited
+// sources: the file holds every source.
+func statsResponseForPrincipal(principal authz.Principal, stats *store.Stats) StatsResponse {
+	response := statsResponseFromStore(stats)
+	if principal.Scoped() {
+		response.DatabaseSize = nil
+	}
+	return response
 }
 
 func resolveCLIStatsScope(ctx context.Context, st CLIStore, account, collection string) (cliScope, error) {
