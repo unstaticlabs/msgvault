@@ -233,7 +233,9 @@ limits, notification behavior, and reconciliation instructions.
 The API publishes its generated OpenAPI contract at `/openapi.json`.
 `msgvault openapi` prints the checked-in contract without starting a daemon or
 opening an archive. OpenAPI `info.version` is the **API schema version**;
-it is separate from the binary release version. The current schema is **5.88.0**.
+it is separate from the binary release version. The current schema is **5.124.0**.
+
+Schema 5.124.0 calculates the ranks and temperatures of `POST /api/v1/relationships/{id}/calendar` from the sources that the caller can see. Administrators get the same values as before.
 
 Schema 5.123.0 adds `needs_sign_in` to source status and `POST /api/v1/mail-sign-in/reconnect` and `POST /api/v1/mail-sign-in/callback`, which [reconnect a Gmail source](#mail-sign-in). Both routes are for administrators only.
 

@@ -185,6 +185,45 @@ GROUP BY canonical_id, event_date
 ORDER BY canonical_id, event_date`
 }
 
+// RelationshipTemperatureSummarySQL ranks the people of one activity relation
+// against each other and selects the scores of one canonical person, the only
+// bound argument. The people dataset holds the same columns for the whole
+// archive. The relations are trusted DuckDB SQL; activity is named many times,
+// so it is materialized once.
+func RelationshipTemperatureSummarySQL(activity, groups string, effectiveAt time.Time) string {
+	return `
+WITH temperature_activity AS MATERIALIZED (SELECT * FROM ` + activity + `
+), ` + temperatureBuildRelation + ` AS MATERIALIZED (` +
+		buildRelationshipTemperatureDailySQL("temperature_activity", groups, effectiveAt) + `
+)` + relationshipTemperatureCTEs(effectiveAt) + `
+SELECT ` + currentTemperatureColumns + `,
+	   ` + annualTemperatureColumns + `
+FROM (SELECT ?::BIGINT AS canonical_id) d
+LEFT JOIN current_ranked cr USING (canonical_id)
+LEFT JOIN annual_rollups ar USING (canonical_id)
+LEFT JOIN peaks pk USING (canonical_id)`
+}
+
+// currentTemperatureColumns and annualTemperatureColumns read the joined
+// current_ranked cr, annual_rollups ar and peaks pk. A person without
+// qualifying activity gets zeros and an empty year list.
+const currentTemperatureColumns = `coalesce(cr.temperature, 0)::INTEGER AS current_temperature,
+	   coalesce(cr.score_rank, 0)::BIGINT AS current_temperature_rank,
+	   coalesce(cr.population, 0)::BIGINT AS current_temperature_population,
+	   coalesce(cr.raw_score, 0)::DOUBLE AS current_raw_score,
+	   coalesce(cr.sent_signal, 0)::DOUBLE AS current_sent_signal,
+	   coalesce(cr.received_volume, 0)::DOUBLE AS current_received_volume,
+	   coalesce(cr.meeting_signal, 0)::DOUBLE AS current_meeting_signal,
+	   coalesce(cr.modalities, 0)::INTEGER AS current_modalities`
+
+const annualTemperatureColumns = `coalesce(ar.annual_temperatures, []::STRUCT(
+	       year INTEGER, temperature INTEGER, rank BIGINT, population BIGINT,
+	       raw_score DOUBLE, sent_signal DOUBLE, received_volume DOUBLE,
+	       meeting_signal DOUBLE, modalities INTEGER
+	   )[]) AS annual_temperatures,
+	   coalesce(pk.peak_temperature, 0)::INTEGER AS peak_temperature,
+	   coalesce(pk.peak_year, 0)::INTEGER AS peak_year`
+
 // Daily rows can arrive in different orders after an append or a repair.
 // Sum floating-point terms in date order so rounding cannot break score ties.
 func relationshipTemperatureCTEs(effectiveAt time.Time) string {

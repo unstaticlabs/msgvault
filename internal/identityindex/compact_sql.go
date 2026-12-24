@@ -72,24 +72,11 @@ SELECT d.canonical_id, d.display_label, d.partial_label, d.member_ids,
 	   d.search_values, d.search_primitives, d.is_owner,
 	   t.activity_count, t.meeting_count, t.file_count,
        t.first_at, t.last_at, c.source_counts, r.source_rollups,
-	   coalesce(cr.temperature, 0)::INTEGER AS current_temperature,
-	   coalesce(cr.score_rank, 0)::BIGINT AS current_temperature_rank,
-	   coalesce(cr.population, 0)::BIGINT AS current_temperature_population,
-	   coalesce(cr.raw_score, 0)::DOUBLE AS current_raw_score,
-	   coalesce(cr.sent_signal, 0)::DOUBLE AS current_sent_signal,
-	   coalesce(cr.received_volume, 0)::DOUBLE AS current_received_volume,
-	   coalesce(cr.meeting_signal, 0)::DOUBLE AS current_meeting_signal,
-	   coalesce(cr.modalities, 0)::INTEGER AS current_modalities,
+	   ` + currentTemperatureColumns + `,
 	   DATE '` + effectiveAt.UTC().Format(time.DateOnly) + `' AS temperature_effective_date,
 	   TIMESTAMP '` + effectiveAt.UTC().Format("2006-01-02 15:04:05.999999999") + `' AS temperature_effective_at,
 	   ` + strconv.Itoa(RelationshipScoreVersion) + `::INTEGER AS temperature_score_version,
-	   coalesce(ar.annual_temperatures, []::STRUCT(
-	       year INTEGER, temperature INTEGER, rank BIGINT, population BIGINT,
-	       raw_score DOUBLE, sent_signal DOUBLE, received_volume DOUBLE,
-	       meeting_signal DOUBLE, modalities INTEGER
-	   )[]) AS annual_temperatures,
-	   coalesce(pk.peak_temperature, 0)::INTEGER AS peak_temperature,
-	   coalesce(pk.peak_year, 0)::INTEGER AS peak_year
+	   ` + annualTemperatureColumns + `
 FROM ` + directoryBuildRelation + ` d
 JOIN people_totals t USING (canonical_id)
 JOIN source_counts c USING (canonical_id)
