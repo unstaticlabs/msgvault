@@ -513,7 +513,9 @@ import (
 // 5.116.0 applies per-user source visibility to statistics, accounts, source
 // and scheduler status, identities, collections, attachments, inline images,
 // files, import jobs and deletion batches.
-const APISchemaVersion = "5.116.0"
+// 5.117.0 keeps one reply draft per message and destination in the CLI runner
+// and adds draft-reply --idempotency-key.
+const APISchemaVersion = "5.117.0"
 
 // OpenAPIDocument builds the API schema from the same Huma route registration
 // used by the daemon. It binds no socket and needs no database.

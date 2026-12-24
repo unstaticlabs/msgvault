@@ -38,14 +38,15 @@ const (
 type draftReplyIntent struct {
 	draftLintOptions
 
-	MessageID   int64
-	From        string
-	Body        string
-	JSON        bool
-	ReplyAll    bool
-	Account     string
-	SourceID    int64
-	SourceIDSet bool
+	MessageID      int64
+	From           string
+	Body           string
+	JSON           bool
+	ReplyAll       bool
+	Account        string
+	SourceID       int64
+	SourceIDSet    bool
+	IdempotencyKey string
 }
 
 // draftReplyTarget is the archived parent message and the granted source
@@ -59,7 +60,9 @@ type draftReplyTarget struct {
 	raw              []byte
 	forward          bool
 	attachmentWrites *[]store.AttachmentWrite
-	grant            *agentgrant.Grant
+	// idempotencyKey is the draft-reply retry key, empty when none was given.
+	idempotencyKey string
+	grant          *agentgrant.Grant
 }
 
 type draftReplyOutput struct {
@@ -98,7 +101,7 @@ func parseDraftReplyArgs(args []string) (draftReplyIntent, error) {
 	var intent draftReplyIntent
 	lintSeen := map[string]bool{}
 	var positional string
-	var fromSet, bodySet, jsonSet, allSet, accountSet, sourceIDSet bool
+	var fromSet, bodySet, jsonSet, allSet, accountSet, sourceIDSet, keySet bool
 	rest := args[1:]
 	for len(rest) > 0 {
 		arg := rest[0]
@@ -113,7 +116,7 @@ func parseDraftReplyArgs(args []string) (draftReplyIntent, error) {
 		}
 		name, value, hasValue := strings.Cut(nameValue, "=")
 		switch name {
-		case draftFromFlag, "body", "account", "source-id":
+		case draftFromFlag, "body", "account", "source-id", draftIdempotencyKeyFlag:
 			if !hasValue {
 				if len(rest) == 0 {
 					return invalidDraftReplyArgs("--%s requires a value", name)
@@ -121,10 +124,16 @@ func parseDraftReplyArgs(args []string) (draftReplyIntent, error) {
 				value, rest = rest[0], rest[1:]
 			}
 			if (name == draftFromFlag && fromSet) || (name == "body" && bodySet) ||
-				(name == "account" && accountSet) || (name == "source-id" && sourceIDSet) {
+				(name == "account" && accountSet) || (name == "source-id" && sourceIDSet) ||
+				(name == draftIdempotencyKeyFlag && keySet) {
 				return invalidDraftReplyArgs("--%s given more than once", name)
 			}
 			switch name {
+			case draftIdempotencyKeyFlag:
+				if !validDraftIdempotencyKey(value) {
+					return invalidDraftReplyArgs("--%s must be 1 to %d bytes of printable text", name, maxDraftIdempotencyKeyBytes)
+				}
+				intent.IdempotencyKey, keySet = value, true
 			case draftFromFlag:
 				intent.From, fromSet = value, true
 			case "body":
@@ -508,6 +517,7 @@ func (a *storeAPIAdapter) runCLIReplyDraft(
 	if err != nil {
 		return err
 	}
+	target.idempotencyKey = intent.IdempotencyKey
 	reply, err := imaplib.BuildReplyWithOptions(target.raw, from, intent.Body, imaplib.ReplyOptions{
 		ReplyAll: intent.ReplyAll, SelfAddresses: selfAddresses,
 	}, time.Now(), "")
@@ -612,6 +622,10 @@ func (a *storeAPIAdapter) createDraft(
 		return draftReplyError("sync_lock_failed", fmt.Errorf("source %d: %w", target.source.ID, err))
 	}
 	defer func() { _ = execution.Release() }()
+	draftID, settled, err := a.reserveReplyDraft(ctx, target, asJSON, emit)
+	if settled || err != nil {
+		return err
+	}
 
 	clientFactory := a.draftClientFactory
 	if clientFactory == nil {
@@ -641,7 +655,7 @@ func (a *storeAPIAdapter) createDraft(
 	}
 	evidenceCtx, cancelEvidence := localDraftEvidenceContext(ctx)
 	defer cancelEvidence()
-	draftRecord, err := a.store.PersistIMAPDraftContext(evidenceCtx, receiptModel, draftReplyParticipants(draft.Parsed), func(ids []int64) *store.MessagePersistData {
+	draftRecord, err := a.store.PersistIMAPDraftWithIDContext(evidenceCtx, draftID, receiptModel, draftReplyParticipants(draft.Parsed), func(ids []int64) *store.MessagePersistData {
 		return draftReplyPersistData(target, draft, receiptModel, messageIDValue, ids)
 	})
 	if err != nil {
@@ -684,7 +698,9 @@ func (a *storeAPIAdapter) appendDraftReplyWithClient(
 	raw []byte,
 	emit func(api.CLIRunEvent) error,
 ) (imaplib.DraftAppendResult, error) {
-	receipt, err := client.AppendDraft(ctx, target.mailbox, raw)
+	writeCtx, cancelWrite := draftWriteContext(ctx)
+	defer cancelWrite()
+	receipt, err := client.AppendDraft(writeCtx, target.mailbox, raw)
 	if err != nil {
 		if emit != nil {
 			_ = emit(api.CLIRunEvent{Type: cliStreamStderr, Data: receipt.Code + "\n"})

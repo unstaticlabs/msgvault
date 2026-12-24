@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -40,6 +41,25 @@ func TestDraftReplyArgsAcceptsSourceAndReplyAll(t *testing.T) {
 	assertions.Equal(int64(7), intent.SourceID)
 	assertions.True(intent.SourceIDSet)
 	assertions.True(intent.ReplyAll)
+}
+
+func TestDraftReplyArgsIdempotencyKey(t *testing.T) {
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	for _, args := range [][]string{
+		{"draft-reply", "42", "--body", "body", "--idempotency-key", "card 3840/parent 42"},
+		{"draft-reply", "42", "--body", "body", "--idempotency-key=card 3840/parent 42"},
+	} {
+		intent, err := parseDraftReplyArgs(args)
+		requirements.NoError(err)
+		assertions.Equal("card 3840/parent 42", intent.IdempotencyKey)
+	}
+	for _, key := range []string{"", strings.Repeat("k", maxDraftIdempotencyKeyBytes+1), "line\nbreak", "tab\tkey", "\xff"} {
+		_, err := parseDraftReplyArgs([]string{"draft-reply", "42", "--body", "body", "--idempotency-key", key})
+		requirements.ErrorContains(err, "invalid_args", "%q", key)
+	}
+	_, err := parseDraftReplyArgs([]string{"draft-reply", "42", "--body", "body", "--idempotency-key", "a", "--idempotency-key", "a"})
+	assertions.ErrorContains(err, "invalid_args")
 }
 
 func TestAuthorizeIMAPDraftUsesExactSource(t *testing.T) {

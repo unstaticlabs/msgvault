@@ -436,11 +436,17 @@ readable with `draft-get`, and ordinary archive garbage collection keeps it. You
 cannot edit a discarded draft, and repeating delete with its current revision
 returns `already_discarded`.
 
+If another mail app already sent, moved, or deleted the draft, `draft-delete`
+finds its exact UID gone under the recorded UIDVALIDITY. It then writes nothing
+to the server, marks the managed draft `discarded`, and returns
+`already_absent`. If UIDVALIDITY changed, the missing UID proves nothing, so the
+command returns `uidvalidity_mismatch` and keeps the managed draft.
+
 ### Provider checks before a change
 
 Before writing anything, msgvault rejects stale revisions, UIDVALIDITY changes,
-external moves, a missing `\Draft` flag, an existing `\Deleted` flag, or missing
-UIDPLUS. Edits also reject multipart drafts other than generated `draft-forward`
+edits to a draft that left its mailbox, a missing `\Draft` flag, an existing
+`\Deleted` flag, or missing UIDPLUS. Edits also reject multipart drafts other than generated `draft-forward`
 drafts. If a source sync is running, the
 command returns `sync_active`; retry after the sync finishes.
 

@@ -29,7 +29,7 @@ const (
 	gmailDraftStatusPending     = "pending"
 	gmailDraftStatusLocalFailed = "remote_accepted_local_failed"
 	gmailDraftDeleteOutcome     = "deleted"
-	gmailDraftAbsentOutcome     = "already_absent"
+	gmailDraftAbsentOutcome     = draftStatusAlreadyAbsent
 )
 
 // authorizeGmailDraft applies the daemon-start policy snapshot. Reads from
@@ -157,6 +157,10 @@ func (a *storeAPIAdapter) runGmailReplyDraft(
 			a.refreshDraftCache(evidenceCtx, target.source)
 		}
 	}
+	draftID, settled, err := a.reserveReplyDraft(ctx, target, intent.JSON, emit)
+	if settled || err != nil {
+		return err
+	}
 
 	clientFactory := a.gmailDraftClientFactory
 	if clientFactory == nil {
@@ -182,7 +186,9 @@ func (a *storeAPIAdapter) runGmailReplyDraft(
 	if strings.HasPrefix(threadID, "msgvault-archive:") {
 		threadID = ""
 	}
-	draft, err := client.CreateDraft(ctx, reply.Raw, threadID)
+	writeCtx, cancelWrite := draftWriteContext(ctx)
+	defer cancelWrite()
+	draft, err := client.CreateDraft(writeCtx, reply.Raw, threadID)
 	if err != nil {
 		return emitGmailDraftReplyFailure(emit, intent.JSON, target, messageIDValue, err)
 	}
@@ -203,8 +209,8 @@ func (a *storeAPIAdapter) runGmailReplyDraft(
 	}
 	evidenceCtx, cancel := localDraftEvidenceContext(ctx)
 	defer cancel()
-	localDraft, err := a.store.PersistGmailDraftContext(
-		evidenceCtx, receipt, gmailDraftParticipants(reply.Parsed),
+	localDraft, err := a.store.PersistGmailDraftWithIDContext(
+		evidenceCtx, draftID, receipt, gmailDraftParticipants(reply.Parsed),
 		gmailDraftReplyPersistData(target, reply, receipt, messageIDValue),
 	)
 	if err != nil {
@@ -578,6 +584,7 @@ type gmailDraftLifecycleOutput struct {
 	PendingReplacementGmailMessageID string                          `json:"pending_replacement_gmail_message_id,omitempty"`
 	ProviderObservation              *gmailDraftLifecycleObservation `json:"provider_observation,omitempty"`
 	Observation                      *gmailDraftLifecycleObservation `json:"observation,omitempty"`
+	NextStep                         string                          `json:"next_step,omitempty"`
 }
 
 func (a *storeAPIAdapter) gmailDraftLifecycleOutput(
@@ -741,6 +748,9 @@ func emitGmailDraftLifecycleOutput(
 	}
 	if output.Status == gmailDraftStatusPending || output.Status == "accepted_local_failed" {
 		fmt.Fprintf(&data, "retry draft-%s with --revision %d to reconcile with Gmail\n", output.PendingOperation, output.Revision)
+	}
+	if output.NextStep != "" {
+		fmt.Fprintf(&data, "next step: %s\n", textutil.SanitizeTerminal(output.NextStep))
 	}
 	return emit(api.CLIRunEvent{Type: stream, Data: data.String() + draftLintText(intent.lint)})
 }
@@ -1227,7 +1237,9 @@ func (a *storeAPIAdapter) runGmailDraftEdit(
 	if err != nil {
 		return draftReplyError("claim_failed", err)
 	}
-	updated, err := client.UpdateDraft(ctx, draft.CurrentReceipt.GmailDraftID, replacement.Raw, draft.CurrentReceipt.ThreadID)
+	writeCtx, cancelWrite := draftWriteContext(ctx)
+	defer cancelWrite()
+	updated, err := client.UpdateDraft(writeCtx, draft.CurrentReceipt.GmailDraftID, replacement.Raw, draft.CurrentReceipt.ThreadID)
 	if err != nil {
 		evidenceCtx, cancelEvidence := localDraftEvidenceContext(ctx)
 		defer cancelEvidence()
@@ -1301,7 +1313,9 @@ func (a *storeAPIAdapter) runGmailDraftDelete(
 	if err != nil {
 		return draftReplyError("claim_failed", err)
 	}
-	err = client.DeleteDraft(ctx, draft.CurrentReceipt.GmailDraftID)
+	writeCtx, cancelWrite := draftWriteContext(ctx)
+	defer cancelWrite()
+	err = client.DeleteDraft(writeCtx, draft.CurrentReceipt.GmailDraftID)
 	if err != nil {
 		evidenceCtx, cancelEvidence := localDraftEvidenceContext(ctx)
 		defer cancelEvidence()

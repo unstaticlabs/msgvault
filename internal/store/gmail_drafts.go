@@ -61,14 +61,31 @@ func (s *Store) PersistGmailDraftContext(
 	participants []ParticipantPersistData,
 	build func([]int64) *MessagePersistData,
 ) (GmailDraft, error) {
+	return s.PersistGmailDraftWithIDContext(ctx, "", receipt, participants, build)
+}
+
+// PersistGmailDraftWithIDContext is PersistGmailDraftContext under a draft ID
+// the caller chose, such as one derived from a retry key. An empty draftID
+// gets a new one.
+func (s *Store) PersistGmailDraftWithIDContext(
+	ctx context.Context,
+	draftID string,
+	receipt GmailDraftReceipt,
+	participants []ParticipantPersistData,
+	build func([]int64) *MessagePersistData,
+) (GmailDraft, error) {
 	if err := validateGmailDraftReceipt(receipt); err != nil {
 		return GmailDraft{}, err
 	}
 	if build == nil {
 		return GmailDraft{}, errors.New("persist Gmail draft requires a message builder")
 	}
-	draftID, err := newIMAPDraftID()
-	if err != nil {
+	if draftID == "" {
+		var err error
+		if draftID, err = newIMAPDraftID(); err != nil {
+			return GmailDraft{}, err
+		}
+	} else if err := gmailDrafts.validateID(draftID); err != nil {
 		return GmailDraft{}, err
 	}
 	var draft GmailDraft
@@ -458,6 +475,7 @@ func (s *Store) AdoptGmailDraftObservationContext(
 		err := tx.QueryRowContext(ctx, `
 			SELECT id FROM messages WHERE source_id = ? AND source_message_id = ?
 		`, draft.SourceID, observed.GmailMessageID).Scan(&messageID)
+		archivedBySync := err == nil
 		if errors.Is(err, sql.ErrNoRows) {
 			prepare := func(ctx context.Context, tx *loggedTx, data *MessagePersistData) (*MessagePersistData, error) {
 				if data == nil || data.Message == nil || data.Message.SourceID != draft.SourceID || data.Message.SourceMessageID != observed.GmailMessageID {
@@ -481,6 +499,18 @@ func (s *Store) AdoptGmailDraftObservationContext(
 		}
 		if err != nil {
 			return err
+		}
+		if archivedBySync {
+			// Sync archives the edit without the reply link that only msgvault
+			// records. The draft still answers the same message.
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE messages SET reply_to_message_id = (
+					SELECT predecessor.reply_to_message_id FROM messages predecessor WHERE predecessor.id = ?
+				)
+				WHERE id = ? AND source_id = ? AND reply_to_message_id IS NULL
+			`, draft.CurrentMessageID, messageID, draft.SourceID); err != nil {
+				return fmt.Errorf("keep Gmail draft reply link: %w", err)
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE messages SET deleted_from_source_at = `+s.dialect.Now()+`
