@@ -881,12 +881,14 @@ func (a *storeAPIAdapter) runDraftDelete(
 	if err != nil {
 		return draftReplyError("claim_failed", err)
 	}
-	status, removed := draftStatusAlreadyAbsent, inspection
-	if !draftUIDAbsent(inspection) {
-		status = "deleted"
+	status, removed := "deleted", inspection
+	absent := draftUIDAbsent(inspection)
+	if absent {
+		status = draftStatusAlreadyAbsent
+	} else {
 		removed, err = client.RemoveDraft(ctx, draftProviderReceipt(draft.CurrentReceipt))
 	}
-	if err != nil || (status == "deleted" && !removed.Complete) {
+	if err != nil || (!absent && !removed.Complete) {
 		evidenceCtx, cancel := localDraftEvidenceContext(ctx)
 		defer cancel()
 		code := draftLifecycleObservationCode(removed, "cleanup_incomplete")
