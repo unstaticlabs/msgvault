@@ -116,7 +116,7 @@ func (s *Server) handleCompleteParticipants(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	merged, err := s.mergeParticipantCompletions(queryText, observed.Rows, curated)
+	merged, err := s.mergeParticipantCompletions(r.Context(), queryText, observed.Rows, curated)
 	if err != nil {
 		s.logger.Error("merge people completions failed", "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error",
@@ -140,22 +140,26 @@ func (s *Server) handleCompleteParticipants(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) mergeParticipantCompletions(
-	queryText string, observed []query.PeopleCompletion, curated []store.PersonCompletion,
+	ctx context.Context, queryText string, observed []query.PeopleCompletion, curated []store.PersonCompletion,
 ) ([]query.PeopleCompletion, error) {
 	canonical := make(map[int64]int64)
-	canonicalID := func(id int64) int64 {
+	canonicalID := func(id int64) (int64, error) {
 		if cached, ok := canonical[id]; ok {
-			return cached
+			return cached, nil
 		}
 		resolved := id
-		if members := s.clusterMemberIDs(id); len(members) > 0 {
+		members, _, err := s.visibleClusterMembers(ctx, id)
+		if err != nil {
+			return 0, err
+		}
+		if len(members) > 0 {
 			resolved = members[0]
 			for _, member := range members {
 				canonical[member] = resolved
 			}
 		}
 		canonical[id] = resolved
-		return resolved
+		return resolved, nil
 	}
 	type completionKey struct {
 		participantID int64
@@ -169,7 +173,11 @@ func (s *Server) mergeParticipantCompletions(
 			return nil, fmt.Errorf("invalid observed completion target=%d kind=%q",
 				row.ParticipantID, row.Kind)
 		}
-		row.ParticipantID = canonicalID(row.ParticipantID)
+		id, err := canonicalID(row.ParticipantID)
+		if err != nil {
+			return nil, err
+		}
+		row.ParticipantID = id
 		row.MatchValue = query.NormalizePeopleCompletionText(row.MatchValue)
 		if _, matches := query.PeopleCompletionMatchRank(
 			row.Kind, queryText, row.MatchValue); !matches {
@@ -186,8 +194,12 @@ func (s *Server) mergeParticipantCompletions(
 			return nil, fmt.Errorf("invalid curated completion target=%d kind=%q",
 				profile.ParticipantID, profile.Kind)
 		}
+		id, err := canonicalID(profile.ParticipantID)
+		if err != nil {
+			return nil, err
+		}
 		row := query.PeopleCompletion{
-			ParticipantID: canonicalID(profile.ParticipantID),
+			ParticipantID: id,
 			DisplayLabel:  profile.DisplayLabel, Kind: kind, Value: profile.Value,
 			MatchValue: query.NormalizePeopleCompletionText(profile.MatchValue),
 			Source:     profile.Source,

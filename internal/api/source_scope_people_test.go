@@ -265,6 +265,8 @@ func TestPeopleSearchesCoverOnlyVisibleSources(t *testing.T) {
 	require.NoError(t, err)
 	f.srv.personSearchEngine = rankedPeople{people}
 	f.srv.vectorStatus = VectorStatusReady
+	// It returns no observed person: TestParticipantQueriesMatchVisibleValuesOnly
+	// covers those with a real cache, and this test the curated people.
 	f.srv.SetAnalyticsEngine(&peopleAPIEngine{completionResult: &query.PeopleCompletionResponse{}}, "test")
 	for path, body := range map[string]string{
 		"/api/v1/people/search":            `{"query":"name"}`,
@@ -932,7 +934,7 @@ func (e *scoredEngine) GetPersonSummary(context.Context, int64, query.ExploreReq
 }
 
 func (e *scoredEngine) Relationships(context.Context, query.RelationshipsRequest) (*query.RelationshipsResponse, error) {
-	return &query.RelationshipsResponse{Rows: []query.RelationshipRow{{CanonicalID: e.rows[0], MemberIDs: e.rows}}}, nil
+	return &query.RelationshipsResponse{Rows: []query.RelationshipRow{{CanonicalID: e.rows[0], MemberIDs: slices.Clone(e.rows)}}}, nil
 }
 
 func (*scoredEngine) ResolveCanonicalParticipant(_ context.Context, id int64) (int64, error) {
@@ -973,7 +975,11 @@ func TestArchiveWideActivityNeedsAWhollyVisibleIdentity(t *testing.T) {
 			assert.Equal(http.StatusOK, status, body)
 			assert.Contains(body, score, read.path)
 			status, body = f.send(t, routeScopeLimited, read.method, read.path, read.body)
-			assert.Equal(http.StatusOK, status, body)
+			wantRead := http.StatusOK
+			if id == elsewhere && strings.Contains(read.path, itoa(id)) {
+				wantRead = http.StatusNotFound
+			}
+			assert.Equal(wantRead, status, body)
 			assert.Equal(want == http.StatusOK, strings.Contains(body, score), "%s: %s", read.path, body)
 		}
 	}

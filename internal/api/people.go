@@ -251,9 +251,13 @@ func (s *Server) handleGetParticipant(w http.ResponseWriter, r *http.Request) {
 		s.writeExploreUnavailable(r.Context(), w, query.CacheAbsent)
 		return
 	}
-	members, err := s.visibleClusterMembers(r.Context(), id)
+	members, visible, err := s.visibleClusterMembers(r.Context(), id)
 	if err != nil {
 		s.writeVisibilityError(w, err)
+		return
+	}
+	if !visible {
+		writeError(w, http.StatusNotFound, "participant_not_found", "Participant cluster not found")
 		return
 	}
 	person, err := analyzer.GetPerson(r.Context(), id, query.Context{}, members)
@@ -341,19 +345,23 @@ func (s *Server) clusterMemberIDs(id int64) []int64 {
 }
 
 // visibleClusterMembers is clusterMemberIDs without the members that only a
-// source hidden from the caller mentions. The requested ID always stays: the
-// engine decides whether the caller sees it.
-func (s *Server) visibleClusterMembers(ctx context.Context, id int64) ([]int64, error) {
-	members := s.clusterMemberIDs(id)
-	sees, err := s.visibleRecords(ctx, store.ScopedParticipant, members)
+// source hidden from the caller mentions. visible is false when the caller does
+// not see id itself: the request then reads like one for a missing participant,
+// whatever id is linked to.
+func (s *Server) visibleClusterMembers(ctx context.Context, id int64) (members []int64, visible bool, err error) {
+	members = s.clusterMemberIDs(id)
+	sees, err := s.visibleRecords(ctx, store.ScopedParticipant, append([]int64{id}, members...))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	members = slices.DeleteFunc(members, func(member int64) bool { return member != id && !sees(member) })
+	if !sees(id) {
+		return nil, false, nil
+	}
+	members = slices.DeleteFunc(members, func(member int64) bool { return !sees(member) })
 	if len(members) < 2 {
-		return nil, nil
+		return nil, true, nil
 	}
-	return members, nil
+	return members, true, nil
 }
 
 // attachPersonCluster sets person.Cluster from the store's edge graph when
@@ -402,9 +410,13 @@ func (s *Server) handleParticipantContextSummary(w http.ResponseWriter, r *http.
 	// Scope the summary to the whole identity cluster so alias-owned
 	// activity counts, matching the person detail, timeline, and files
 	// search for the same identity.
-	members, err := s.visibleClusterMembers(r.Context(), id)
+	members, visible, err := s.visibleClusterMembers(r.Context(), id)
 	if err != nil {
 		s.writeVisibilityError(w, err)
+		return
+	}
+	if !visible {
+		writeError(w, http.StatusNotFound, "participant_not_found", "Participant cluster not found in the active analytical context")
 		return
 	}
 	result, err := analyzer.GetPersonSummary(r.Context(), id, explore, members)
@@ -502,7 +514,11 @@ func (s *Server) handleParticipantTimeline(w http.ResponseWriter, r *http.Reques
 	}
 	// Scope the timeline to the whole identity cluster so alias-owned
 	// activity appears, matching the person summary and files search.
-	members := s.clusterMemberIDs(id)
+	members, _, err := s.visibleClusterMembers(r.Context(), id)
+	if err != nil {
+		s.writeVisibilityError(w, err)
+		return
+	}
 	if len(members) == 0 {
 		members = []int64{id}
 	}

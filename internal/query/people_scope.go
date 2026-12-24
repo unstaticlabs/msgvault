@@ -1,0 +1,177 @@
+package query
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+
+	"go.kenn.io/msgvault/internal/identityindex"
+	"go.kenn.io/msgvault/internal/sourcescope"
+)
+
+// noVisibleParticipant is an ID no participant can have. It stands for a
+// participant that the caller may not see, so that a read limited to it runs
+// normally and answers as for one that does not exist.
+const noVisibleParticipant int64 = math.MaxInt64
+
+// participantEvidenceSQL lists the participants that messages mention, with
+// whether a visible source (seen) and any other source (elsewhere) does. A
+// predicate on participant_id narrows it when only some matter.
+func participantEvidenceSQL(ctx context.Context, participants string) string {
+	ids := sourcescope.IDs(ctx)
+	visible := make([]string, 0, len(ids)+1)
+	visible = append(visible, strconv.FormatInt(noVisibleSource, 10)) // No sources is no valid list.
+	for _, id := range ids {
+		visible = append(visible, strconv.FormatInt(id, 10))
+	}
+	where := ""
+	if participants != "" {
+		where = " WHERE participant_id IN (" + participants + ")"
+	}
+	return `SELECT participant_id, bool_or(visible) AS seen, bool_or(NOT visible) AS elsewhere FROM (
+		SELECT DISTINCT participant_id, visible FROM (
+			SELECT sender_id AS participant_id, source_id IN (` + strings.Join(visible, ",") + `) AS visible
+			FROM messages WHERE sender_id IS NOT NULL
+			UNION ALL
+			SELECT mr.participant_id, m.source_id IN (` + strings.Join(visible, ",") + `)
+			FROM message_recipients mr JOIN messages m ON m.id = mr.message_id
+			UNION ALL
+			SELECT cp.participant_id, m.visible
+			FROM conversation_participants cp JOIN (
+				SELECT DISTINCT conversation_id, source_id IN (` + strings.Join(visible, ",") + `) AS visible FROM messages
+			) m ON m.conversation_id = cp.conversation_id
+		)` + where + `
+	) GROUP BY participant_id`
+}
+
+// peopleDirectorySQL renders the relation that names identities: one row per
+// canonical ID with its label, members and search values. An unrestricted
+// request reads the committed dataset. For a request limited to some sources,
+// a row holds what the visible members say: an identity that another source
+// mentions too loses its other members, its curated name and its score, and an
+// identity without a visible member has no row. The additional person_id is the
+// smallest visible member, which names the identity to the caller.
+func (e *DuckDBEngine) peopleDirectorySQL(ctx context.Context) string {
+	committed := "read_parquet('" + quoteIdentitySQLPath(e.parquetPath(identityindex.DatasetPeople)) + "')"
+	if !sourcescope.Restricted(ctx) {
+		return committed
+	}
+	ids := sourcescope.IDs(ctx)
+	visible := make([]string, len(ids))
+	for i, id := range ids {
+		visible[i] = strconv.FormatInt(id, 10)
+	}
+	rollups := "list_filter(d.source_rollups, lambda r: list_contains([" + strings.Join(visible, ",") + "]::BIGINT[], r.source_id))"
+	return `(
+	WITH evidence AS (` + participantEvidenceSQL(ctx, "") + `
+	), member AS (
+		SELECT canonical_id, unnest(member_ids) AS participant_id FROM ` + committed + `
+	), identity AS (
+		SELECT m.canonical_id, min(m.participant_id) AS person_id,
+		       list(m.participant_id ORDER BY m.participant_id) AS visible_ids,
+		       bool_or(v.elsewhere) AS elsewhere
+		FROM member m JOIN evidence v ON v.participant_id = m.participant_id AND v.seen
+		GROUP BY m.canonical_id
+	), scoped AS (
+		SELECT d.*, i.person_id, i.visible_ids, ` + rollups + ` AS visible_rollups,
+		       NOT i.elsewhere AND len(i.visible_ids) = len(d.member_ids) AS whole,
+		       list_filter(d.search_primitives, lambda p: p.source <> 'person' AND list_contains(i.visible_ids, p.participant_id)) AS visible_primitives
+		FROM ` + committed + ` d JOIN identity i USING (canonical_id)
+	), named AS (
+		SELECT *, list_filter(visible_primitives, lambda p: p.kind = 'name')[1].display_value AS visible_name,
+		       coalesce(list_filter(visible_primitives, lambda p: p.participant_id = person_id AND p.kind = 'phone')[1].display_value,
+		                list_filter(visible_primitives, lambda p: p.participant_id = person_id AND p.kind = 'email')[1].display_value,
+		                list_filter(visible_primitives, lambda p: p.participant_id = person_id)[1].display_value,
+		                'Unknown person #' || person_id) AS visible_fallback
+		FROM scoped
+	)
+	SELECT * EXCLUDE (visible_ids, visible_rollups, whole, visible_primitives, visible_name, visible_fallback) REPLACE (
+		CASE WHEN whole THEN display_label ELSE coalesce(visible_name, visible_fallback) END AS display_label,
+		CASE WHEN whole THEN partial_label ELSE visible_name IS NULL END AS partial_label,
+		visible_ids AS member_ids,
+		CASE WHEN whole THEN search_values ELSE list_distinct(list_concat(
+			list_transform(visible_primitives, lambda p: p.match_value),
+			list_transform(visible_primitives, lambda p: lower(p.display_value)))) END AS search_values,
+		CASE WHEN whole THEN search_primitives ELSE visible_primitives END AS search_primitives,
+		CASE WHEN whole THEN current_temperature ELSE 0 END AS current_temperature,
+		CASE WHEN whole THEN peak_temperature ELSE 0 END AS peak_temperature,
+		CASE WHEN whole THEN peak_year ELSE 0 END AS peak_year,
+		list_max(list_transform(visible_rollups, lambda r: r.last_at)) AS last_at
+	)
+	FROM named
+)`
+}
+
+// visibleIdentity is what a caller limited to some sources reads of a linked
+// identity.
+type visibleIdentity struct {
+	// CanonicalID names the identity inside the cache. It can be a participant
+	// that the caller does not see; PersonID is the smallest one it does see.
+	CanonicalID, PersonID int64
+	// Label is the name that the visible participants give.
+	Label string
+	// Seen reports that the caller sees the requested participant itself.
+	Seen bool
+	// Whole reports that the caller sees every participant of the identity, and
+	// that no other source mentions any of them.
+	Whole bool
+}
+
+// visibleIdentities returns, for each given participant, the identity that it
+// belongs to as the sources of the request show it. A participant whose
+// identity no visible source mentions is absent.
+func (e *DuckDBEngine) visibleIdentities(ctx context.Context, participantIDs []int64) (map[int64]visibleIdentity, error) {
+	visible := make(map[int64]visibleIdentity, len(participantIDs))
+	if len(participantIDs) == 0 {
+		return visible, nil
+	}
+	if e.analyticsDir == "" {
+		return nil, &CacheUnavailableError{Readiness: CacheAbsent}
+	}
+	release, err := e.acquireQuerySlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	clusters := "read_parquet('" + quoteIdentitySQLPath(e.parquetPath(datasetParticipantClusters)) + "')"
+	rows, err := e.db.QueryContext(ctx, `WITH clusters AS (
+		SELECT participant_id, canonical_id FROM `+clusters+`
+	), requested AS (
+		SELECT r.id, coalesce(c.canonical_id, r.id) AS canonical_id
+		FROM (SELECT DISTINCT unnest(?::BIGINT[]) AS id) r LEFT JOIN clusters c ON c.participant_id = r.id
+	), member AS (
+		SELECT canonical_id, canonical_id AS participant_id FROM requested
+		UNION
+		SELECT canonical_id, participant_id FROM clusters WHERE canonical_id IN (SELECT canonical_id FROM requested)
+	), evidence AS (`+participantEvidenceSQL(ctx, "SELECT participant_id FROM member")+`
+	), identity AS (
+		SELECT m.canonical_id, min(m.participant_id) FILTER (WHERE v.seen) AS person_id,
+		       coalesce(bool_and(v.seen AND NOT v.elsewhere), FALSE) AND count(*) = count(v.participant_id) AS whole
+		FROM member m LEFT JOIN evidence v USING (participant_id)
+		GROUP BY m.canonical_id
+	), labeled AS (
+		SELECT i.*, `+sqlPersonDisplayLabelExpr(
+		sqlClusterBestNameExpr("pbn.id IN (SELECT m.participant_id FROM member m JOIN evidence v USING (participant_id) WHERE v.seen AND m.canonical_id = i.canonical_id)"), "pb")+` AS label
+		FROM identity i JOIN participants pb ON pb.id = i.person_id
+	)
+	SELECT r.id, l.canonical_id, l.person_id, l.label, coalesce(v.seen, FALSE), l.whole
+	FROM requested r JOIN labeled l USING (canonical_id) LEFT JOIN evidence v ON v.participant_id = r.id`, participantIDs)
+	if err != nil {
+		return nil, fmt.Errorf("read visible identities: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var id int64
+		var identity visibleIdentity
+		if err := rows.Scan(&id, &identity.CanonicalID, &identity.PersonID, &identity.Label, &identity.Seen, &identity.Whole); err != nil {
+			return nil, fmt.Errorf("scan visible identity: %w", err)
+		}
+		visible[id] = identity
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate visible identities: %w", err)
+	}
+	return visible, nil
+}

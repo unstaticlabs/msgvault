@@ -105,7 +105,7 @@ func (s *Server) resolveDirectMeetingScope(
 		if !s.requireVisibleReference(ctx, w, reference) {
 			return meetingScopeResolution{}, false
 		}
-		person, err := resolver.Resolve(ctx, s.store, reference, nil)
+		person, err := s.resolveReference(ctx, s.store, reference, nil)
 		if err != nil {
 			s.writePersonScopeError(w, reference, err, "meeting")
 			return meetingScopeResolution{}, false

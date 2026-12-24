@@ -65,9 +65,14 @@ type participantClusterExpander interface {
 func (s *Server) participantScope(
 	ctx context.Context, st *store.Store, participantID int64, directions []personscope.Direction,
 ) (*personscope.Scope, error) {
+	sees, err := s.visibleRecords(ctx, store.ScopedParticipant, []int64{participantID})
+	if err != nil {
+		return nil, err
+	}
 	var members []int64
-	var err error
-	if clusters, ok := s.queryEngineForContext(ctx).(participantClusterExpander); ok {
+	if !sees(participantID) {
+		members = []int64{participantID} // It reads like a missing one, which has no links.
+	} else if clusters, ok := s.queryEngineForContext(ctx).(participantClusterExpander); ok {
 		members, err = clusters.ExpandParticipantClusterMembers(ctx, []int64{participantID})
 	} else {
 		members, err = st.ClusterMembers(participantID)

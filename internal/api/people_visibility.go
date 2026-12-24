@@ -8,6 +8,7 @@ import (
 	"strconv"
 
 	"github.com/danielgtaylor/huma/v2"
+	"go.kenn.io/msgvault/internal/personscope"
 	"go.kenn.io/msgvault/internal/personscope/resolver"
 	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/store"
@@ -172,8 +173,8 @@ func (s *Server) requireVisibleAttributeTarget(w http.ResponseWriter, r *http.Re
 }
 
 // requireVisibleReference refuses a read limited to a person outside the
-// caller's sources. A participant needs no check: a read limited to one returns
-// messages, and it is empty when the caller sees none of them.
+// caller's sources. A participant never fails here: a missing one gives an empty
+// answer, and resolveReference reads a hidden one the same way.
 func (s *Server) requireVisibleReference(ctx context.Context, w http.ResponseWriter, reference resolver.Reference) bool {
 	if reference.Kind != resolver.ReferencePerson || reference.ID <= 0 {
 		return true
@@ -183,6 +184,28 @@ func (s *Server) requireVisibleReference(ctx context.Context, w http.ResponseWri
 		return false
 	}
 	return true
+}
+
+// unlinkedParticipants resolves a participant reference to that participant
+// alone.
+type unlinkedParticipants struct{}
+
+// resolveReference resolves the participants of a person reference. One outside
+// the caller's sources is linked to nothing, like a missing one, so a read
+// limited to it finds none of the messages of its linked participants.
+func (s *Server) resolveReference(
+	ctx context.Context, profiles any, reference resolver.Reference, directions []personscope.Direction,
+) (resolver.Resolution, error) {
+	if reference.Kind == resolver.ReferenceParticipant && reference.ID > 0 {
+		sees, err := s.visibleRecords(ctx, store.ScopedParticipant, []int64{reference.ID})
+		if err != nil {
+			return resolver.Resolution{}, err
+		}
+		if !sees(reference.ID) {
+			profiles = unlinkedParticipants{}
+		}
+	}
+	return resolver.Resolve(ctx, profiles, reference, directions)
 }
 
 // keepVisibleAttributes drops the values that refer to a person outside the

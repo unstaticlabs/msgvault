@@ -42,6 +42,13 @@ It applies to people and to what is derived from them:
   unlinks participants, and accepts a match, only when no invisible source
   mentions the identity. The activity calendar and the relationship score need
   the same, because they add up every message of the identity;
+- a **participant** is one address or number, and is visible when a visible
+  source mentions it. Of an identity that is visible in part, the user sees the
+  visible participants only: their names, addresses and activity, under the ID of
+  the smallest of them. Search and completions match those values, and order the
+  results by visible activity. A curated name appears when the whole identity is
+  visible. Any other participant is *not found*, also when it is linked to a
+  visible one, and a filter on it matches nothing;
 - an **identity match candidate** is visible when every source and both sides
   behind it are visible. A match with an address-book card names no source and
   is hidden;

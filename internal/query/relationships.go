@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.kenn.io/msgvault/internal/identityindex"
+	"go.kenn.io/msgvault/internal/sourcescope"
 )
 
 const (
@@ -344,9 +345,10 @@ func (e *DuckDBEngine) buildFilteredRelationshipsSQL(
 	if err != nil {
 		return "", nil, nil, err
 	}
-	directory := quoteIdentitySQLPath(
-		e.parquetPath(identityindex.DatasetPeople),
-	)
+	canonicalID := "a.canonical_id"
+	if sourcescope.Restricted(ctx) {
+		canonicalID = "d.person_id"
+	}
 	queryText := logicalSQL + `,
 meeting_owners AS (
 	` + identityindex.MeetingOwnerGroupsSQL("(SELECT entry_num AS message_id FROM logical_people WHERE NOT is_owner AND message_type = 'meeting_transcript')", "relationship_activity_expanded", "read_parquet('"+quoteIdentitySQLPath(e.parquetPath(identityindex.DatasetMeetingGroups))+"')") + `
@@ -394,7 +396,7 @@ meeting_owners AS (
 	FROM relationship_interactions
 	GROUP BY canonical_id
 )
-SELECT a.canonical_id,
+SELECT ` + canonicalID + `,
        d.display_label,
        CAST(to_json(d.member_ids) AS VARCHAR) AS member_ids,
        a.sent_decayed,
@@ -405,7 +407,7 @@ SELECT a.canonical_id,
        a.modality_mask,
        a.last_at
 FROM aggregated a
-JOIN read_parquet('` + directory + `') d USING (canonical_id)`
+JOIN ` + e.peopleDirectorySQL(ctx) + ` d USING (canonical_id)`
 	args = append(args,
 		identityindex.RelationshipDecayRate,
 		duckDBDateParam(now),

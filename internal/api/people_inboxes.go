@@ -23,9 +23,13 @@ func (s *Server) handleParticipantInboxes(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	members, err := s.visibleClusterMembers(r.Context(), participantID)
+	members, visible, err := s.visibleClusterMembers(r.Context(), participantID)
 	if err != nil {
 		s.writeVisibilityError(w, err)
+		return
+	}
+	if !visible {
+		writeError(w, http.StatusNotFound, "participant_not_found", "Participant cluster not found")
 		return
 	}
 	person, err := people.GetPerson(

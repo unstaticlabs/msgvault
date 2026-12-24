@@ -8,6 +8,7 @@ import (
 
 	"go.kenn.io/msgvault/internal/identityindex"
 	"go.kenn.io/msgvault/internal/search"
+	"go.kenn.io/msgvault/internal/sourcescope"
 )
 
 func identityRequestIsUnfiltered(request ExploreRequest) bool {
@@ -468,6 +469,10 @@ func (e *DuckDBEngine) searchPeople(
 	}
 	if strings.TrimSpace(request.Query) != "" && request.Explore.Search.Mode == SearchNone && (request.Sort.Field == "" || request.Sort.Field == "activity_count") {
 		order = "match_rank ASC, current_temperature DESC, last_at DESC, person_id ASC"
+		if sourcescope.Restricted(ctx) {
+			// A score compares an identity with the whole archive.
+			order = "match_rank ASC, last_at DESC, person_id ASC"
+		}
 	}
 	release, err := e.acquireQuerySlot(ctx)
 	if err != nil {
@@ -483,7 +488,7 @@ func (e *DuckDBEngine) searchPeople(
 		return nil, err
 	}
 
-	candidates, candidateArgs := e.identityPeopleCandidatesSQL(request.Query)
+	candidates, candidateArgs := e.identityPeopleCandidatesSQL(ctx, request.Query)
 	var queryText string
 	args := make([]any, 0, len(candidateArgs)+2)
 	if identityRequestIsUnfiltered(request.Explore) {
@@ -563,21 +568,23 @@ func (e *DuckDBEngine) searchPeople(
 }
 
 func (e *DuckDBEngine) identityPeopleCandidatesSQL(
-	searchText string,
+	ctx context.Context, searchText string,
 ) (string, []any) {
-	directory := quoteIdentitySQLPath(
-		e.parquetPath(identityindex.DatasetPeople),
-	)
+	directory := e.peopleDirectorySQL(ctx)
+	columns := "d.*, d.canonical_id AS person_id"
+	if sourcescope.Restricted(ctx) {
+		columns = "d.*" // It names its own person_id.
+	}
 	searchText = strings.TrimSpace(searchText)
 	if searchText == "" {
 		return `
-			SELECT d.*, d.canonical_id AS person_id, 0::INTEGER AS match_rank
-			FROM read_parquet('` + directory + `') d
+			SELECT ` + columns + `, 0::INTEGER AS match_rank
+			FROM ` + directory + ` d
 		`, nil
 	}
 	return `
 		SELECT * FROM (
-			SELECT d.*, d.canonical_id AS person_id,
+			SELECT ` + columns + `,
 			       list_min(list_transform(
 			           list_filter(d.search_values, lambda value: contains(value, lower(?))),
 			           lambda value: CASE
@@ -585,7 +592,7 @@ func (e *DuckDBEngine) identityPeopleCandidatesSQL(
 			               WHEN starts_with(value, lower(?)) THEN 1
 			               ELSE 2
 			           END))::INTEGER AS match_rank
-			FROM read_parquet('` + directory + `') d
+			FROM ` + directory + ` d
 		) matched
 		WHERE match_rank IS NOT NULL
 	`, []any{searchText, searchText, searchText}
