@@ -50,6 +50,10 @@ the current contracts; earlier records ([December](2026-12-upstream-compatibilit
 [November](2026-11-upstream-compatibility.md),
 [October](2026-10-upstream-compatibility.md)) use historical schema numbers.
 
+Upstream and the distribution number their contracts separately. Follow the
+[version number rules](../development.md#version-numbers-in-this-distribution)
+in each change and in each integration.
+
 The updater's release owner remains `unstaticlabs`, so a self-update cannot replace
 a downstream binary with an upstream build. Pull-request workflows execute the
 combined checkout's local reusable workflows. Upstream publishing removal does
