@@ -8,6 +8,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"go.kenn.io/msgvault/internal/agentgrant"
 	"go.kenn.io/msgvault/internal/api"
 	"go.kenn.io/msgvault/internal/store"
 )
@@ -31,7 +32,8 @@ func validDraftIdempotencyKey(key string) bool {
 //
 // A retry that repeats an earlier request's key receives the draft that
 // request created, which settles the request without a provider write.
-// Otherwise an existing reply draft refuses the request with draft_exists.
+// Otherwise an existing reply draft refuses the request with draft_exists. A
+// delegated caller that draft-get would refuse receives only the error code.
 // The returned ID is the one the new draft takes; it is empty, for a
 // generated ID, when the request has no key.
 func (a *storeAPIAdapter) reserveReplyDraft(
@@ -46,15 +48,19 @@ func (a *storeAPIAdapter) reserveReplyDraft(
 	var draftID string
 	if target.idempotencyKey != "" {
 		draftID = store.ReplyDraftIDForKey(target.source.ID, target.parent.ID, target.idempotencyKey)
-		show, discarded, err := a.loadReplyDraft(ctx, target.source, draftID)
+		show, discarded, err := a.loadReplyDraft(ctx, target.source, draftID, target.grant)
 		switch {
 		case errors.Is(err, store.ErrReplyDraftNotFound):
 			// No earlier request used this key.
 		case err != nil:
 			return "", false, draftReplyError("draft_read_failed", err)
 		case discarded:
-			_ = show(emit, cliStreamStderr, "draft_discarded", asJSON)
+			if show != nil {
+				_ = show(emit, cliStreamStderr, "draft_discarded", asJSON)
+			}
 			return "", false, draftReplyError("draft_discarded", errors.New("the draft created under this idempotency key was deleted"))
+		case show == nil:
+			return "", false, errReplyDraftExists()
 		default:
 			if err := show(emit, cliStreamStdout, draftReplyStatusReplayed, asJSON); err != nil {
 				return "", false, draftReplyError("output_failed", err)
@@ -69,20 +75,25 @@ func (a *storeAPIAdapter) reserveReplyDraft(
 	if err != nil {
 		return "", false, draftReplyError("draft_read_failed", err)
 	}
-	if show, _, err := a.loadReplyDraft(ctx, target.source, existingID); err == nil {
+	if show, _, err := a.loadReplyDraft(ctx, target.source, existingID, target.grant); err == nil && show != nil {
 		_ = show(emit, cliStreamStderr, "draft_exists", asJSON)
 	}
-	return "", false, draftReplyError("draft_exists", errors.New("the parent already has a managed reply draft on this source"))
+	return "", false, errReplyDraftExists()
+}
+
+func errReplyDraftExists() error {
+	return draftReplyError("draft_exists", errors.New("the parent already has a managed reply draft on this source"))
 }
 
 // loadReplyDraft reads the managed draft draftID on source, returning
 // store.ErrReplyDraftNotFound when the source holds no such draft. show emits
-// the draft as draft-get does, without its content, so any caller that may
-// create a draft can learn its ID and revision.
+// the draft as draft-get does, without its content. It is nil when grant may
+// not read the draft, for example one from a sender outside the grant.
 func (a *storeAPIAdapter) loadReplyDraft(
 	ctx context.Context,
 	source *store.Source,
 	draftID string,
+	grant *agentgrant.Grant,
 ) (show func(emit func(api.CLIRunEvent) error, stream, status string, asJSON bool) error, discarded bool, err error) {
 	if source.SourceType == "gmail" {
 		draft, err := a.store.GetGmailDraftContext(ctx, draftID)
@@ -94,6 +105,9 @@ func (a *storeAPIAdapter) loadReplyDraft(
 		}
 		if draft.SourceID != source.ID {
 			return nil, false, fmt.Errorf("draft %q belongs to source %d", draftID, draft.SourceID)
+		}
+		if !a.replyDraftReadable(ctx, grant, draft.SourceID, draft.CurrentMessageID) {
+			return nil, draft.DiscardedAt != nil, nil
 		}
 		show = func(emit func(api.CLIRunEvent) error, stream, status string, asJSON bool) error {
 			output := gmailDraftLifecycleOutputWithoutMessage(draft, status, nil, nil)
@@ -111,9 +125,22 @@ func (a *storeAPIAdapter) loadReplyDraft(
 	if draft.SourceID != source.ID {
 		return nil, false, fmt.Errorf("draft %q belongs to source %d", draftID, draft.SourceID)
 	}
+	if !a.replyDraftReadable(ctx, grant, draft.SourceID, draft.CurrentMessageID) {
+		return nil, draft.DiscardedAt != nil, nil
+	}
 	show = func(emit func(api.CLIRunEvent) error, stream, status string, asJSON bool) error {
 		output := draftLifecycleMetadata(draft, status, nil, nil)
 		return emitDraftLifecycleOutput(emit, stream, draftLifecycleIntent{JSON: asJSON, MetadataOnly: true}, output)
 	}
 	return show, draft.DiscardedAt != nil, nil
+}
+
+// replyDraftReadable reports whether draft-get would show the draft to the
+// caller. The owner has no grant and reads every draft.
+func (a *storeAPIAdapter) replyDraftReadable(ctx context.Context, grant *agentgrant.Grant, sourceID, currentMessageID int64) bool {
+	if grant == nil {
+		return true
+	}
+	_, err := a.authorizeDelegatedDraftLifecycle(ctx, draftLifecycleIntent{Operation: api.CLIRunDraftGetCommand}, grant, sourceID, currentMessageID)
+	return err == nil
 }

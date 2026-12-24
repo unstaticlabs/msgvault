@@ -694,7 +694,8 @@ imported provenance as provider credentials.
 A message has at most one managed reply draft in each destination account.
 While one exists, another `draft-reply` to the same message writes nothing and
 returns `draft_exists` with that draft's ID and revision, without its content.
-Read it with `draft-get`, or change it with `draft-edit` at that revision. Two
+Read it with `draft-get`, or change it with `draft-edit` at that revision. An
+assistant whose token may not read that draft receives only the code. Two
 requests sent at the same moment cannot both write: the second returns
 `sync_active`, and once the first has created its draft, a retry returns
 `draft_exists`. A Gmail draft counts until msgvault deletes it; once you send
