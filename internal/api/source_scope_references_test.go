@@ -21,8 +21,8 @@ import (
 )
 
 // recordReference matches a query parameter or a body field that names a
-// person, an organization, a participant or a conversation.
-var recordReference = regexp.MustCompile(`(^|_)(person|organization|participant|conversation|record)_(ids?|uid)$|^participant_[ab]$`)
+// person, an organization, a participant, a conversation or a merge.
+var recordReference = regexp.MustCompile(`(^|_)(person|organization|participant|conversation|merge|record)_(ids?|uid)$|^participant_[ab]$`)
 
 // answerStamp matches the values that change with the time or the request.
 var answerStamp = regexp.MustCompile(`"(cache_revision|checked_at)":"[^"]*"`)
@@ -93,6 +93,8 @@ func (f peopleScopeFixture) referenceRequests() map[string]referenceRequest {
 			`{"absorbed_person_id":%}`), http.MethodPost, personRevision+`, "person-%-r1"`),
 		"splitPersonMerge participant_ids": wants(with(post(participant, pathsOf("people", own.id, "/split")[0],
 			`{"merge_id":`+itoa(f.ownMerge)+`,"participant_ids":[%]}`), http.MethodPost, personRevision), "person_split_invalid_participants"),
+		"splitPersonMerge merge_id": wants(with(post("merge", pathsOf("people", own.id, "/split")[0],
+			`{"merge_id":%,"participant_ids":[`+itoa(own.participant)+`]}`), http.MethodPost, personRevision), "person_merge_not_found"),
 		"decidePersonMergeCandidate person_id": with(post(person, "/api/v1/person-merge-candidates/1/decision",
 			`{"person_id":%,"decision":"accept"}`), http.MethodPost, `"person-%-r1"`),
 		"createPersonRelationship source_person_id": post(person, "/api/v1/person-relationships",
@@ -176,24 +178,26 @@ func (f peopleScopeFixture) references(kind string) (hidden []string, missing st
 		hidden = []string{itoa(f.unseenPerson.participant)}
 	case "conversation":
 		hidden = []string{itoa(f.conversation(f.unseen.message))}
+	case "merge":
+		hidden = []string{itoa(f.otherMerge), itoa(f.splitMerge)}
 	}
 	return hidden, missing
 }
 
-// mergeOwn merges a second person into the seen one, so that a split can name
-// the merge.
-func (f peopleScopeFixture) mergeOwn(t *testing.T) (mergeID, revision int64) {
+// mergeTwin merges a second person into the given one, so that a split can name
+// the merge. The messages name the second person.
+func (f peopleScopeFixture) mergeTwin(t *testing.T, marker string, survivor, message int64) (mergeID, revision int64) {
 	t.Helper()
 	require := require.New(t)
 	ctx := t.Context()
-	absorbed, _, err := f.st.CreatePersonFromParticipantContext(ctx, f.mention(t, "SEENTWIN", f.seen.message))
+	absorbed, _, err := f.st.CreatePersonFromParticipantContext(ctx, f.mention(t, marker, message))
 	require.NoError(err)
-	own, err := f.st.GetPersonContext(ctx, f.seenPerson.id)
+	own, err := f.st.GetPersonContext(ctx, survivor)
 	require.NoError(err)
 	merged, err := f.st.MergePersonsContext(ctx, store.PersonMergeRequest{
 		SurvivorID: own.ID, AbsorbedID: absorbed.ID,
 		ExpectedSurvivorRevision: own.Revision, ExpectedAbsorbedRevision: absorbed.Revision,
-		IdempotencyKey: "own", Actor: "user",
+		IdempotencyKey: marker, Actor: "user",
 	})
 	require.NoError(err)
 	return merged.Merge.ID, merged.Person.Revision
@@ -227,7 +231,15 @@ func TestHiddenAndMissingReferencesGetTheSameAnswer(t *testing.T) {
 	people, err := f.st.ListPersonsContext(t.Context())
 	require.NoError(t, err)
 	f.srv.personSearchEngine, f.srv.vectorStatus = organizationPeople{rankedPeople{people}, f.st}, VectorStatusReady
-	f.ownMerge, f.ownRevision = f.mergeOwn(t)
+	f.ownMerge, f.ownRevision = f.mergeTwin(t, "SEENTWIN", f.seenPerson.id, f.seen.message)
+	f.otherMerge, _ = f.mergeTwin(t, "UNSEENTWIN", f.unseenPerson.id, f.unseen.message)
+	var revision int64
+	f.splitMerge, revision = f.mergeTwin(t, "SHAREDTWIN", f.sharedPerson.id, f.unseen.message)
+	_, err = f.st.SplitPersonMergeContext(t.Context(), store.PersonSplitRequest{
+		SourcePersonID: f.sharedPerson.id, MergeID: f.splitMerge, ExpectedSourceRevision: revision,
+		ParticipantIDs: []int64{f.mention(t, "SHAREDTWIN")}, IdempotencyKey: "split", Actor: "user",
+	})
+	require.NoError(t, err)
 
 	for name, request := range f.referenceRequests() {
 		t.Run(name, func(t *testing.T) {

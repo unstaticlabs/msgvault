@@ -32,6 +32,7 @@ type peopleScopeFixture struct {
 	seenMatch, unseenMatch, sharedMatch    int64
 	hiddenNote                             int64
 	ownMerge, ownRevision                  int64
+	otherMerge, splitMerge                 int64
 }
 
 type peopleScopePerson struct {

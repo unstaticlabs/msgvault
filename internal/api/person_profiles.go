@@ -16,6 +16,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"go.kenn.io/msgvault/internal/contactcadence"
+	"go.kenn.io/msgvault/internal/sourcescope"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/vector"
 	"go.kenn.io/msgvault/internal/vector/personsearch"
@@ -256,7 +257,8 @@ func (s *Server) writePersonSearchError(ctx context.Context, w http.ResponseWrit
 		s.writeIndexStale(ctx, w, err)
 	case errors.Is(err, personsearch.ErrPersonCoverageIncomplete):
 		var coverageErr *personsearch.CoverageIncompleteError
-		if errors.As(err, &coverageErr) && coverageErr.Rejected > 0 {
+		limited := sourcescope.Restricted(ctx) || principalFromContext(ctx).Scoped()
+		if errors.As(err, &coverageErr) && coverageErr.Rejected > 0 && !limited {
 			writeError(w, http.StatusServiceUnavailable, "index_building", fmt.Sprintf(
 				"The semantic person index has %d terminally rejected curated person profile record(s); run `msgvault embeddings resume --backstop` first to reconcile current profiles; if terminal rejections remain, correct or edit the affected current profiles so their source revisions change, then rerun the command",
 				coverageErr.Rejected))

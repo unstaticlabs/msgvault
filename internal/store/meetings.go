@@ -139,11 +139,13 @@ func (s *Store) validateMeetingContextIDs(ctx context.Context, tx *loggedTx, ids
 	if err != nil {
 		return err
 	}
+	// A message outside the caller's sources reads as a missing one.
+	visible, visibleArgs := sourceScopeClause(ctx, "m.source_id")
 	rows, err := tx.QueryContext(ctx, `
 		SELECT m.id, m.message_type, m.deleted_at, m.deleted_from_source_at, d.message_id IS NOT NULL
 		FROM messages m
 		LEFT JOIN meeting_details d ON d.message_id = m.id
-		WHERE `+clause, args...)
+		WHERE `+clause+visible, append(args, visibleArgs...)...)
 	if err != nil {
 		return fmt.Errorf("validate meeting context IDs: %w", err)
 	}

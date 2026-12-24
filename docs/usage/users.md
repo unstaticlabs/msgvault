@@ -30,6 +30,8 @@ It also applies to what names or counts a source:
   the last error of a schedule that also syncs an invisible source is left out;
 - statistics add up visible sources only, without the archive-wide database
   size, vector totals or analytics cache totals;
+- a request that must wait for a running operation learns only that the archive
+  is busy, not which operation runs;
 - import jobs, and deletion batches bound to one source, follow that source; a
   user with limited sources does not see a batch that names no source.
 
@@ -83,6 +85,9 @@ partitioned by source:
   supplied its values;
 - the links between participants, which decide what belongs to one identity;
 - scores computed over the whole archive, such as the relationship temperature;
+- the order of the semantic people search: the text of a person profile holds
+  the names of linked people and organizations, and these names can influence
+  the order;
 - the existence of a partly visible identity: its activity calendar and
   relationship score answer as absent, although some of its messages are
   visible;
