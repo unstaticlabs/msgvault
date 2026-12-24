@@ -54,6 +54,15 @@ a downstream binary with an upstream build. Pull-request workflows execute the
 combined checkout's local reusable workflows. Upstream publishing removal does
 not remove the downstream release and image workflows.
 
+`renovate.json` keeps two downstream keys through every upstream merge.
+`"forkProcessing": "enabled"` makes Renovate process this fork: the
+organization's Renovate app runs on all repositories and, in that mode, skips
+forks unless they set this key. `"dependencyDashboard": true` keeps the
+Dependency Dashboard on: the shared `github>kenn-io/actions//renovate/release-age`
+preset that upstream's file extends turns it off, and a key in `renovate.json`
+overrides its presets. When an upstream merge conflicts on these lines, keep
+both keys as well as upstream's change.
+
 ## Qualify publisher artifacts before tagging
 
 The Release workflow supports a build-only dispatch with an exact commit SHA,
