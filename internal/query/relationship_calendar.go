@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -151,7 +152,14 @@ func (e *DuckDBEngine) relationshipTemperatureSummary(
 	var response RelationshipCalendarResponse
 	var effectiveAt time.Time
 	var annualJSON string
-	person := "read_parquet('" + directory + "')\nWHERE canonical_id = ? AND NOT is_owner"
+	person := "read_parquet('" + directory + "')\nWHERE canonical_id = ?"
+	if !sourcescope.Restricted(ctx) {
+		person += " AND NOT is_owner"
+	} else if owners, err := e.relationshipOwnerCanonicalIDs(ctx); err != nil {
+		return nil, time.Time{}, err
+	} else if slices.Contains(owners, canonicalID) {
+		return nil, time.Time{}, ErrRelationshipPersonNotFound
+	}
 	err := e.db.QueryRowContext(ctx, "SELECT temperature_effective_at, temperature_score_version FROM "+person,
 		canonicalID).Scan(&effectiveAt, &response.ScoreVersion)
 	switch {
@@ -164,8 +172,11 @@ func (e *DuckDBEngine) relationshipTemperatureSummary(
 	// caller gets the same calculation over the visible sources.
 	scores := person
 	if sourcescope.Restricted(ctx) {
-		scores = "(" + identityindex.RelationshipTemperatureSummarySQL(
-			relationshipCalendarActivity(ctx), e.meetingGroupsRelation(), effectiveAt) + ")"
+		scores, err = e.limitActivitySQL(ctx, "("+identityindex.RelationshipTemperatureSummarySQL(
+			"relationship_activity_expanded", e.datasetSQL(identityindex.DatasetMeetingGroups), effectiveAt)+")")
+		if err != nil {
+			return nil, time.Time{}, err
+		}
 	}
 	err = e.db.QueryRowContext(ctx, `
 		SELECT current_temperature, current_temperature_rank,
@@ -212,32 +223,11 @@ func (e *DuckDBEngine) relationshipTemperatureSummary(
 	return &response, effectiveAt, nil
 }
 
-// relationshipCalendarActivity is the activity that the caller may count: all
-// of it, or the rows of the visible sources.
-func relationshipCalendarActivity(ctx context.Context) string {
-	if !sourcescope.Restricted(ctx) {
-		return "relationship_activity_expanded"
-	}
-	visible := make([]string, 0)
-	for _, id := range sourcescope.IDs(ctx) {
-		visible = append(visible, strconv.FormatInt(id, 10))
-	}
-	condition := "false"
-	if len(visible) > 0 {
-		condition = "source_id IN (" + strings.Join(visible, ",") + ")"
-	}
-	return "(SELECT * FROM relationship_activity_expanded WHERE " + condition + ")"
-}
-
-func (e *DuckDBEngine) meetingGroupsRelation() string {
-	return "read_parquet('" + quoteIdentitySQLPath(e.parquetPath(identityindex.DatasetMeetingGroups)) + "')"
-}
-
 func (e *DuckDBEngine) relationshipOwnerCanonicalIDs(ctx context.Context) ([]int64, error) {
 	if err := e.relationshipQuerySetsError(); err != nil {
 		return nil, err
 	}
-	rows, err := e.db.QueryContext(ctx, "SELECT canonical_id FROM relationship_owner_canonicals")
+	rows, err := e.queryVisible(ctx, "SELECT canonical_id FROM relationship_owner_canonicals")
 	if err != nil {
 		return nil, fmt.Errorf("query relationship owner canonicals: %w", err)
 	}
@@ -281,15 +271,14 @@ func (e *DuckDBEngine) relationshipCalendarDays(
 		canonicalIDs = append(canonicalIDs, strconv.FormatInt(owner, 10))
 	}
 	cutoff := effectiveAt.UTC()
-	countable := relationshipCalendarActivity(ctx)
 	activity := fmt.Sprintf(`(
-		SELECT * FROM %[6]s
+		SELECT * FROM relationship_activity_expanded
 		WHERE occurred_year IN (%[1]s)
 		  AND occurred_at >= TIMESTAMP '%[2]s'
 		  AND occurred_at < TIMESTAMP '%[3]s'
 		  AND canonical_id IN (%[4]s)
 		  AND message_id IN (
-		    SELECT message_id FROM %[6]s
+		    SELECT message_id FROM relationship_activity_expanded
 		    WHERE canonical_id = %[5]d AND occurred_year IN (%[1]s)
 		  )
 	)`,
@@ -297,17 +286,17 @@ func (e *DuckDBEngine) relationshipCalendarDays(
 		startUTC.Format("2006-01-02 15:04:05.999999999"),
 		endUTC.Format("2006-01-02 15:04:05.999999999"),
 		strings.Join(canonicalIDs, ","),
-		request.CanonicalID, countable,
+		request.CanonicalID,
 	)
 	// The facts SQL names each relation at several places, and DuckDB expands
 	// the activity view at every textual reference. Naming the window and the
 	// transcript rows once as CTEs keeps planning from repeating that work.
 	// Owner meeting evidence reads only transcript rows.
-	facts := identityindex.RelationshipTemperatureFactsSQL("calendar_activity", "calendar_transcripts", e.meetingGroupsRelation(), cutoff)
-	rows, err := e.db.QueryContext(ctx, `
+	facts := identityindex.RelationshipTemperatureFactsSQL("calendar_activity", "calendar_transcripts", e.datasetSQL(identityindex.DatasetMeetingGroups), cutoff)
+	rows, err := e.queryVisible(ctx, `
 		WITH calendar_activity AS MATERIALIZED `+activity+`,
 		calendar_transcripts AS (
-		  SELECT * FROM `+countable+`
+		  SELECT * FROM relationship_activity_expanded
 		  WHERE message_type = 'meeting_transcript'
 		),
 		relationship_facts AS (

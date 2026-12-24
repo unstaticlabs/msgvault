@@ -188,20 +188,35 @@ ORDER BY canonical_id, event_date`
 // RelationshipTemperatureSummarySQL ranks the people of one activity relation
 // against each other and selects the scores of one canonical person, the only
 // bound argument. The people dataset holds the same columns for the whole
-// archive. The relations are trusted DuckDB SQL; activity is named many times,
-// so it is materialized once.
+// archive. The relations are trusted DuckDB SQL.
 func RelationshipTemperatureSummarySQL(activity, groups string, effectiveAt time.Time) string {
-	return `
-WITH temperature_activity AS MATERIALIZED (SELECT * FROM ` + activity + `
-), ` + temperatureBuildRelation + ` AS MATERIALIZED (` +
-		buildRelationshipTemperatureDailySQL("temperature_activity", groups, effectiveAt) + `
-)` + relationshipTemperatureCTEs(effectiveAt) + `
+	return rankedActivitySQL(activity, groups, effectiveAt) + `
 SELECT ` + currentTemperatureColumns + `,
 	   ` + annualTemperatureColumns + `
 FROM (SELECT ?::BIGINT AS canonical_id) d
 LEFT JOIN current_ranked cr USING (canonical_id)
 LEFT JOIN annual_rollups ar USING (canonical_id)
 LEFT JOIN peaks pk USING (canonical_id)`
+}
+
+// RelationshipTemperaturesSQL is RelationshipTemperatureSummarySQL for every
+// person with qualifying activity, without the year list and the signals.
+func RelationshipTemperaturesSQL(activity, groups string, effectiveAt time.Time) string {
+	return rankedActivitySQL(activity, groups, effectiveAt) + `
+SELECT cr.canonical_id, cr.temperature::INTEGER AS current_temperature,
+	   coalesce(pk.peak_temperature, 0)::INTEGER AS peak_temperature,
+	   coalesce(pk.peak_year, 0)::INTEGER AS peak_year
+FROM current_ranked cr LEFT JOIN peaks pk USING (canonical_id)`
+}
+
+// rankedActivitySQL opens the scoring CTEs over an activity relation, which the
+// facts name many times and which is therefore materialized once.
+func rankedActivitySQL(activity, groups string, effectiveAt time.Time) string {
+	return `
+WITH temperature_activity AS MATERIALIZED (SELECT * FROM ` + activity + `
+), ` + temperatureBuildRelation + ` AS MATERIALIZED (` +
+		buildRelationshipTemperatureDailySQL("temperature_activity", groups, effectiveAt) + `
+)` + relationshipTemperatureCTEs(effectiveAt)
 }
 
 // currentTemperatureColumns and annualTemperatureColumns read the joined

@@ -146,7 +146,7 @@ func (e *DuckDBEngine) RelationshipTimeline(ctx context.Context, request Relatio
 		quoteIdentitySQLPath(e.parquetGlob()),
 		quoteIdentitySQLPath(e.parquetPath(datasetConversations)),
 	)
-	rows, err := e.db.QueryContext(ctx, queryText, args...)
+	rows, err := e.queryVisible(ctx, queryText, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query relationship timeline: %w", err)
 	}

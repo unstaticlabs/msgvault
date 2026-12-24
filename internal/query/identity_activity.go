@@ -281,7 +281,7 @@ LIMIT ?`
 	}
 	args = append(args, maxCandidates+1)
 
-	rows, err := e.db.QueryContext(ctx, queryText, args...)
+	rows, err := e.queryVisible(ctx, queryText, args...)
 	if err != nil {
 		return request, fmt.Errorf("narrow identity fact candidates: %w", err)
 	}
@@ -469,10 +469,6 @@ func (e *DuckDBEngine) searchPeople(
 	}
 	if strings.TrimSpace(request.Query) != "" && request.Explore.Search.Mode == SearchNone && (request.Sort.Field == "" || request.Sort.Field == "activity_count") {
 		order = "match_rank ASC, current_temperature DESC, last_at DESC, person_id ASC"
-		if sourcescope.Restricted(ctx) {
-			// A score compares an identity with the whole archive.
-			order = "match_rank ASC, last_at DESC, person_id ASC"
-		}
 	}
 	release, err := e.acquireQuerySlot(ctx)
 	if err != nil {
@@ -488,13 +484,26 @@ func (e *DuckDBEngine) searchPeople(
 		return nil, err
 	}
 
-	candidates, candidateArgs := e.identityPeopleCandidatesSQL(ctx, request.Query)
+	scores, regrouped := "", false
+	if sourcescope.Restricted(ctx) {
+		activity, err := e.visibleActivityFor(ctx)
+		if err != nil {
+			return nil, err
+		}
+		// The cached source rollups count meetings by the groups of all sources.
+		visible, err := e.visibleScoresFor(ctx, activity)
+		if err != nil {
+			return nil, err
+		}
+		scores, regrouped = visible.relation, len(activity.meetings) > 0
+	}
+	candidates, candidateArgs := e.identityPeopleCandidatesSQL(ctx, request.Query, scores)
 	var queryText string
 	args := make([]any, 0, len(candidateArgs)+2)
 	if identityRequestIsUnfiltered(request.Explore) {
 		queryText = e.unfilteredPeopleSQL(candidates, order)
 		args = append(args, candidateArgs...)
-	} else if identityRequestIsSourceOnly(request.Explore) && !e.sourceRollupFastPathDisabled {
+	} else if identityRequestIsSourceOnly(request.Explore) && !e.sourceRollupFastPathDisabled && !regrouped {
 		queryText = e.sourceFilteredPeopleSQL(candidates, order, len(request.Explore.Context.SourceIDs))
 		args = append(args, candidateArgs...)
 		for _, sourceID := range request.Explore.Context.SourceIDs {
@@ -520,7 +529,7 @@ func (e *DuckDBEngine) searchPeople(
 	}
 	args = append(args, limit, request.Page.Offset)
 
-	rows, err := e.db.QueryContext(ctx, queryText, args...)
+	rows, err := e.queryVisible(ctx, queryText, args...)
 	if err != nil {
 		return nil, fmt.Errorf("search indexed people: %w", err)
 	}
@@ -568,9 +577,9 @@ func (e *DuckDBEngine) searchPeople(
 }
 
 func (e *DuckDBEngine) identityPeopleCandidatesSQL(
-	ctx context.Context, searchText string,
+	ctx context.Context, searchText, scores string,
 ) (string, []any) {
-	directory := e.peopleDirectorySQL(ctx)
+	directory := e.peopleDirectorySQL(ctx, scores)
 	columns := "d.*, d.canonical_id AS person_id"
 	if sourcescope.Restricted(ctx) {
 		columns = "d.*" // It names its own person_id.
@@ -827,7 +836,7 @@ func (e *DuckDBEngine) searchDomains(
 	}
 	args = append(args, limit, request.Page.Offset)
 
-	rows, err := e.db.QueryContext(ctx, queryText, args...)
+	rows, err := e.queryVisible(ctx, queryText, args...)
 	if err != nil {
 		return nil, fmt.Errorf("search indexed domains: %w", err)
 	}

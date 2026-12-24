@@ -222,7 +222,7 @@ func (e *DuckDBEngine) queryRelationshipCandidates(
 		defer cleanup()
 	}
 
-	rows, err := e.db.QueryContext(ctx, queryText, queryArgs...)
+	rows, err := e.queryVisible(ctx, queryText, queryArgs...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("query indexed relationships: %w", err)
 	}
@@ -407,7 +407,7 @@ SELECT ` + canonicalID + `,
        a.modality_mask,
        a.last_at
 FROM aggregated a
-JOIN ` + e.peopleDirectorySQL(ctx) + ` d USING (canonical_id)`
+JOIN ` + e.peopleDirectorySQL(ctx, "") + ` d USING (canonical_id)`
 	args = append(args,
 		identityindex.RelationshipDecayRate,
 		duckDBDateParam(now),

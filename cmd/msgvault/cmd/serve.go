@@ -2696,6 +2696,10 @@ func (a *storeAPIAdapter) VisibleRecordsContext(
 	return a.store.VisibleRecordsContext(ctx, record, ids)
 }
 
+func (a *storeAPIAdapter) MeetingTranscriptGroupsAmongContext(ctx context.Context, messageIDs []int64) (map[int64]int64, error) {
+	return a.store.MeetingTranscriptGroupsAmongContext(ctx, messageIDs)
+}
+
 func (a *storeAPIAdapter) DayContext(
 	ctx context.Context, request store.DayRequest,
 ) (*store.DayPage, error) {

@@ -236,6 +236,41 @@ func TestMeetingTranscriptGroupsFollowChoices(t *testing.T) {
 	})
 }
 
+func TestMeetingTranscriptGroupsAmongVisibleSources(t *testing.T) {
+	require := require.New(t)
+	st := newRFC822IDBackfillBackendStore(t)
+	noteIn := func(key string) (int64, int64) {
+		_, note := projectionFixture(t, st, key, "meeting_json", `{}`)
+		source, err := st.GetOrCreateSource("meeting_import", key+"@example.com")
+		require.NoError(err)
+		_, err = st.db.ExecContext(t.Context(), `UPDATE messages SET sent_at = ?, source_id = ? WHERE id = ?`,
+			time.Date(2027, 3, 14, 10, 0, 0, 0, time.UTC), source.ID, note)
+		require.NoError(err)
+		return source.ID, note
+	}
+	first, firstNote := noteIn("among-first")
+	second, secondNote := noteIn("among-second")
+	joining, joiningNote := noteIn("among-joining")
+	for _, note := range []int64{firstNote, secondNote} {
+		_, err := st.DecideMeetingLinkContext(t.Context(), MeetingLinkRef{Kind: "msg", MessageID: note}, MeetingLinkRef{Kind: "msg", MessageID: joiningNote}, "link")
+		require.NoError(err)
+	}
+	notes := []int64{firstNote, secondNote, joiningNote}
+	for name, test := range map[string]struct {
+		ctx  context.Context
+		want map[int64]int64
+	}{
+		"all sources":     {t.Context(), map[int64]int64{firstNote: firstNote, secondNote: firstNote, joiningNote: firstNote}},
+		"visible sources": {sourcescope.WithSourceIDs(t.Context(), []int64{first, second}), map[int64]int64{firstNote: firstNote, secondNote: secondNote}},
+		"joining source":  {sourcescope.WithSourceIDs(t.Context(), []int64{second, joining}), map[int64]int64{secondNote: secondNote, joiningNote: secondNote}},
+		"no source":       {sourcescope.WithSourceIDs(t.Context(), nil), map[int64]int64{}},
+	} {
+		groups, err := st.MeetingTranscriptGroupsAmongContext(test.ctx, notes)
+		require.NoError(err, name)
+		require.Equal(test.want, groups, name)
+	}
+}
+
 func TestMeetingLinkDecisionConflictIdempotenceAndClear(t *testing.T) {
 	for _, order := range [][3]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}} {
 		for _, reverse := range []bool{false, true} {

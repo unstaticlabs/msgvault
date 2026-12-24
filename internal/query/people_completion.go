@@ -94,7 +94,7 @@ func (e *DuckDBEngine) CompletePeople(
 	digits := peopleCompletionDigits(queryText)
 	person, order := "canonical_id", "current_temperature DESC, last_at DESC"
 	if sourcescope.Restricted(ctx) {
-		// A score compares an identity with the whole archive.
+		// A score of the visible sources is too slow to rank each keystroke.
 		person, order = "person_id", "last_at DESC"
 	}
 	rows, err := e.db.QueryContext(ctx, `
@@ -115,7 +115,7 @@ func (e *DuckDBEngine) CompletePeople(
 			               ELSE false
 			           END
 			       )) AS primitive
-			FROM `+e.peopleDirectorySQL(ctx)+` d, params
+			FROM `+e.peopleDirectorySQL(ctx, "")+` d, params
 		), candidates AS (
 			SELECT d.participant_id,
 			       d.display_label,
@@ -183,9 +183,6 @@ func (e *DuckDBEngine) CompletePeople(
 			&row.CurrentRelationshipTemperature, &row.LastAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan analytical people completion: %w", err)
-		}
-		if sourcescope.Restricted(ctx) {
-			row.CurrentRelationshipTemperature = 0
 		}
 		if !row.Kind.Valid() {
 			return nil, fmt.Errorf("scan analytical people completion: unknown kind %q", row.Kind)
