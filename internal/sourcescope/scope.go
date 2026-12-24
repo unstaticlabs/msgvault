@@ -83,6 +83,13 @@ func WithSourceIDs(ctx context.Context, ids []int64) context.Context {
 	return context.WithValue(ctx, contextKey{}, owned)
 }
 
+// WithoutSourceIDs lifts the source set and keeps the request's cancellation,
+// deadline and other values. It is for authorization checks that must resolve
+// every source before they compare it with what the caller may see.
+func WithoutSourceIDs(ctx context.Context) context.Context {
+	return context.WithValue(ctx, contextKey{}, nil)
+}
+
 // IDs returns an owned copy; nil means no authorization scope was installed.
 func IDs(ctx context.Context) []int64 {
 	ids, _ := ctx.Value(contextKey{}).([]int64)

@@ -388,17 +388,17 @@ func principalSourceScope(ctx context.Context, principal authz.Principal) contex
 
 // scheduleVisibility reports whether the principal sees some, and whether it
 // sees all, of the sources a scheduled account label syncs.
-func (s *Server) scheduleVisibility(principal authz.Principal, label string) (some, all bool, err error) {
+func (s *Server) scheduleVisibility(ctx context.Context, principal authz.Principal, label string) (some, all bool, err error) {
 	if !principal.Scoped() {
 		return true, true, nil
 	}
-	// The unbound store resolves every source behind the label; the request's
+	// The lookup resolves every source behind the label; the request's source
 	// scope would hide the ones the answer is about.
 	cliStore, apiErr := s.cliStore()
 	if apiErr != nil {
 		return false, false, fmt.Errorf("resolve scheduled account: %w", apiErr)
 	}
-	matches, err := cliStore.GetSourcesByIdentifierOrDisplayName(label)
+	matches, err := bindCLIStoreContext(sourcescope.WithoutSourceIDs(ctx), cliStore).GetSourcesByIdentifierOrDisplayName(label)
 	if err != nil {
 		return false, false, fmt.Errorf("resolve scheduled account: %w", err)
 	}
@@ -415,10 +415,10 @@ func (s *Server) scheduleVisibility(principal authz.Principal, label string) (so
 // visibleSchedules keeps the account schedules that sync a source the
 // principal sees. The last error is dropped when the schedule also syncs a
 // hidden source, because its text may describe that one.
-func (s *Server) visibleSchedules(principal authz.Principal, statuses []AccountStatus) ([]AccountStatus, error) {
+func (s *Server) visibleSchedules(ctx context.Context, principal authz.Principal, statuses []AccountStatus) ([]AccountStatus, error) {
 	visible := make([]AccountStatus, 0, len(statuses))
 	for _, status := range statuses {
-		some, all, err := s.scheduleVisibility(principal, status.Email)
+		some, all, err := s.scheduleVisibility(ctx, principal, status.Email)
 		if err != nil {
 			return nil, err
 		}

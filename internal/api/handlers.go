@@ -2219,8 +2219,11 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 
 	// Get schedule info from config
 	for _, acc := range cfgAccounts {
-		visible, _, err := s.scheduleVisibility(principal, acc.Email)
+		visible, _, err := s.scheduleVisibility(r.Context(), principal, acc.Email)
 		if err != nil {
+			if s.writeIfContextError(w, err) {
+				return
+			}
 			s.logger.Error("failed to resolve scheduled source", "error", err)
 			writeError(w, http.StatusInternalServerError, "internal_error", "Failed to list accounts")
 			return
@@ -2290,8 +2293,11 @@ func (s *Server) handleSourceStatus(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "internal_error", "Failed to retrieve source status")
 			return
 		}
-		schedules, err := s.visibleSchedules(principal, s.scheduler.Status())
+		schedules, err := s.visibleSchedules(r.Context(), principal, s.scheduler.Status())
 		if err != nil {
+			if s.writeIfContextError(w, err) {
+				return
+			}
 			s.logger.Error("failed to resolve scheduled source", "error", err)
 			writeError(w, http.StatusInternalServerError, "internal_error", "Failed to retrieve source status")
 			return
@@ -2761,8 +2767,11 @@ func (s *Server) handleSchedulerStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	statuses, err := s.visibleSchedules(s.requestPrincipal(r), s.scheduler.Status())
+	statuses, err := s.visibleSchedules(r.Context(), s.requestPrincipal(r), s.scheduler.Status())
 	if err != nil {
+		if s.writeIfContextError(w, err) {
+			return
+		}
 		s.logger.Error("failed to resolve scheduled source", "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to retrieve scheduler status")
 		return

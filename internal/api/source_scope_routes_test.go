@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,6 +19,7 @@ import (
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/deletion"
 	"go.kenn.io/msgvault/internal/query"
+	"go.kenn.io/msgvault/internal/sourcescope"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/testutil"
 	"go.kenn.io/msgvault/internal/vector"
@@ -290,6 +292,47 @@ func TestScheduleErrorOfAHiddenSourceStaysHidden(t *testing.T) {
 		assert.NotContains(body, "SEENERR", "its error may describe the hidden source: %s", path)
 		_, body = f.get(t, routeScopeAdmin, path)
 		assert.Contains(body, "SEENERR", "administrator: %s", path)
+	}
+}
+
+// cancelingScheduleStore cancels the request during the lookup that spans
+// every source of a schedule, and records whether the lookup noticed.
+type cancelingScheduleStore struct {
+	routeScopeStore
+
+	cancel  context.CancelFunc
+	lookups int
+}
+
+func (s *cancelingScheduleStore) GetSourcesByIdentifierOrDisplayNameContext(ctx context.Context, label string) ([]*store.Source, error) {
+	if !sourcescope.Restricted(ctx) {
+		s.lookups++
+		s.cancel()
+	}
+	return s.routeScopeStore.GetSourcesByIdentifierOrDisplayNameContext(ctx, label)
+}
+
+func TestScheduledSourceLookupStopsWithTheRequest(t *testing.T) {
+	for _, path := range []string{"/api/v1/accounts", "/api/v1/scheduler/status", "/api/v1/sources/status"} {
+		t.Run(path, func(t *testing.T) {
+			assert := assert.New(t)
+			f := newRouteScopeFixture(t)
+			backend, ok := f.srv.store.(routeScopeStore)
+			require.True(t, ok)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			lookup := &cancelingScheduleStore{routeScopeStore: backend, cancel: cancel}
+			f.srv.store = lookup
+
+			request := httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil)
+			request.Header = withKey(routeScopeLimited)
+			response := httptest.NewRecorder()
+			f.srv.Router().ServeHTTP(response, request)
+
+			assert.Equal(1, lookup.lookups, "the first canceled lookup ends the request")
+			assert.NotContains(response.Body.String(), routeSeenAccount)
+			assert.Equal(http.StatusServiceUnavailable, response.Code, "a canceled request is not a server fault")
+		})
 	}
 }
 
