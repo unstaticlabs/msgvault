@@ -704,6 +704,23 @@ unknown extensions, and raw values. Keep new registry elements covered by an
 explicit handling declaration so an upstream addition cannot be silently
 ignored.
 
+## Version numbers in this distribution
+
+The distribution and upstream both give numbers to the archive schema, the
+analytics cache, and the HTTP API. The same number can have a different meaning
+in each line. When you change one of these contracts, or merge upstream:
+
+- Take the highest number of both lines, plus one. For upstream, count the
+  latest release that this distribution contains or that you merge. The numbers
+  on upstream's `main` can still change, and the next integration goes above them.
+- Never use a number again, also when the change that had it was removed.
+- Never open an archive of this distribution with a pure upstream build, also
+  when both use the same number. Archive schema 74 exists in both lines, and an
+  upstream build accepts the number without a check of the content.
+
+The [0.29.0 integration record](https://github.com/unstaticlabs/msgvault/blob/main/docs/internal/2026-12-upstream-0.29-compatibility.md)
+lists the numbers of both lines.
+
 ## API schema version maintenance
 
 When the HTTP API contract changes, bump `APISchemaVersion` in `internal/api/openapi.go`.

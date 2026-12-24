@@ -526,8 +526,9 @@ import (
 // Upstream 5.120.0 adds structured To, Cc, and Bcc recipients to message summaries and details.
 // Upstream 5.121.0 shows field labels and recorded values for person merge review candidates.
 // Upstream 5.122.0 lets Explore entry pages change size between requests and return up to 5,000 rows.
-// 5.124.0 lets draft commands attach archived files by ID and lists the files of a managed draft.
-const APISchemaVersion = "5.124.0"
+// 5.124.0 calculates the relationship calendar ranks from the visible sources.
+// 5.125.0 lets draft commands attach archived files by ID and lists the files of a managed draft.
+const APISchemaVersion = "5.125.0"
 
 // OpenAPIDocument builds the API schema from the same Huma route registration
 // used by the daemon. It binds no socket and needs no database.

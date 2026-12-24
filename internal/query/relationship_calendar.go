@@ -13,6 +13,7 @@ import (
 	"cloud.google.com/go/civil"
 	"go.kenn.io/kit/civiltime"
 	"go.kenn.io/msgvault/internal/identityindex"
+	"go.kenn.io/msgvault/internal/sourcescope"
 )
 
 var (
@@ -148,19 +149,32 @@ func (e *DuckDBEngine) relationshipTemperatureSummary(
 ) (*RelationshipCalendarResponse, time.Time, error) {
 	directory := quoteIdentitySQLPath(e.parquetPath(identityindex.DatasetPeople))
 	var response RelationshipCalendarResponse
-	var effectiveDate time.Time
+	var effectiveAt time.Time
 	var annualJSON string
-	err := e.db.QueryRowContext(ctx, `
+	person := "read_parquet('" + directory + "')\nWHERE canonical_id = ? AND NOT is_owner"
+	err := e.db.QueryRowContext(ctx, "SELECT temperature_effective_at, temperature_score_version FROM "+person,
+		canonicalID).Scan(&effectiveAt, &response.ScoreVersion)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil, time.Time{}, ErrRelationshipPersonNotFound
+	case err != nil:
+		return nil, time.Time{}, fmt.Errorf("read relationship temperature summary: %w", err)
+	}
+	// The published scores compare the people of the whole archive. A limited
+	// caller gets the same calculation over the visible sources.
+	scores := person
+	if sourcescope.Restricted(ctx) {
+		scores = "(" + identityindex.RelationshipTemperatureSummarySQL(
+			relationshipCalendarActivity(ctx), e.meetingGroupsRelation(), effectiveAt) + ")"
+	}
+	err = e.db.QueryRowContext(ctx, `
 		SELECT current_temperature, current_temperature_rank,
 		       current_temperature_population, current_raw_score,
 		       current_sent_signal, current_received_volume,
 		       current_meeting_signal, current_modalities,
-		       temperature_effective_at, temperature_score_version,
 		       CAST(to_json(annual_temperatures) AS VARCHAR),
 		       peak_temperature, peak_year
-		FROM read_parquet('`+directory+`')
-		WHERE canonical_id = ? AND NOT is_owner
-	`, canonicalID).Scan(
+		FROM `+scores, canonicalID).Scan(
 		&response.Current.Temperature,
 		&response.Current.Rank,
 		&response.Current.Population,
@@ -169,16 +183,11 @@ func (e *DuckDBEngine) relationshipTemperatureSummary(
 		&response.Current.Signals.ReceivedVolume,
 		&response.Current.Signals.MeetingSignal,
 		&response.Current.Signals.Modalities,
-		&effectiveDate,
-		&response.ScoreVersion,
 		&annualJSON,
 		&response.PeakTemperature,
 		&response.PeakYear,
 	)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		return nil, time.Time{}, ErrRelationshipPersonNotFound
-	case err != nil:
+	if err != nil {
 		return nil, time.Time{}, fmt.Errorf("read relationship temperature summary: %w", err)
 	}
 	var cached []cachedAnnualTemperature
@@ -199,8 +208,29 @@ func (e *DuckDBEngine) relationshipTemperatureSummary(
 			},
 		}
 	}
-	response.EffectiveDate = effectiveDate.UTC().Format(time.DateOnly)
-	return &response, effectiveDate, nil
+	response.EffectiveDate = effectiveAt.UTC().Format(time.DateOnly)
+	return &response, effectiveAt, nil
+}
+
+// relationshipCalendarActivity is the activity that the caller may count: all
+// of it, or the rows of the visible sources.
+func relationshipCalendarActivity(ctx context.Context) string {
+	if !sourcescope.Restricted(ctx) {
+		return "relationship_activity_expanded"
+	}
+	visible := make([]string, 0)
+	for _, id := range sourcescope.IDs(ctx) {
+		visible = append(visible, strconv.FormatInt(id, 10))
+	}
+	condition := "false"
+	if len(visible) > 0 {
+		condition = "source_id IN (" + strings.Join(visible, ",") + ")"
+	}
+	return "(SELECT * FROM relationship_activity_expanded WHERE " + condition + ")"
+}
+
+func (e *DuckDBEngine) meetingGroupsRelation() string {
+	return "read_parquet('" + quoteIdentitySQLPath(e.parquetPath(identityindex.DatasetMeetingGroups)) + "')"
 }
 
 func (e *DuckDBEngine) relationshipOwnerCanonicalIDs(ctx context.Context) ([]int64, error) {
@@ -251,32 +281,33 @@ func (e *DuckDBEngine) relationshipCalendarDays(
 		canonicalIDs = append(canonicalIDs, strconv.FormatInt(owner, 10))
 	}
 	cutoff := effectiveAt.UTC()
+	countable := relationshipCalendarActivity(ctx)
 	activity := fmt.Sprintf(`(
-		SELECT * FROM relationship_activity_expanded
-		WHERE occurred_year IN (%s)
-		  AND occurred_at >= TIMESTAMP '%s'
-		  AND occurred_at < TIMESTAMP '%s'
-		  AND canonical_id IN (%s)
+		SELECT * FROM %[6]s
+		WHERE occurred_year IN (%[1]s)
+		  AND occurred_at >= TIMESTAMP '%[2]s'
+		  AND occurred_at < TIMESTAMP '%[3]s'
+		  AND canonical_id IN (%[4]s)
 		  AND message_id IN (
-		    SELECT message_id FROM relationship_activity_expanded
-		    WHERE canonical_id = %d AND occurred_year IN (%s)
+		    SELECT message_id FROM %[6]s
+		    WHERE canonical_id = %[5]d AND occurred_year IN (%[1]s)
 		  )
 	)`,
 		strings.Join(years, ","),
 		startUTC.Format("2006-01-02 15:04:05.999999999"),
 		endUTC.Format("2006-01-02 15:04:05.999999999"),
 		strings.Join(canonicalIDs, ","),
-		request.CanonicalID, strings.Join(years, ","),
+		request.CanonicalID, countable,
 	)
 	// The facts SQL names each relation at several places, and DuckDB expands
 	// the activity view at every textual reference. Naming the window and the
 	// transcript rows once as CTEs keeps planning from repeating that work.
 	// Owner meeting evidence reads only transcript rows.
-	facts := identityindex.RelationshipTemperatureFactsSQL("calendar_activity", "calendar_transcripts", "read_parquet('"+quoteIdentitySQLPath(e.parquetPath(identityindex.DatasetMeetingGroups))+"')", cutoff)
+	facts := identityindex.RelationshipTemperatureFactsSQL("calendar_activity", "calendar_transcripts", e.meetingGroupsRelation(), cutoff)
 	rows, err := e.db.QueryContext(ctx, `
 		WITH calendar_activity AS MATERIALIZED `+activity+`,
 		calendar_transcripts AS (
-		  SELECT * FROM relationship_activity_expanded
+		  SELECT * FROM `+countable+`
 		  WHERE message_type = 'meeting_transcript'
 		),
 		relationship_facts AS (

@@ -567,6 +567,9 @@ func translateDaemonRequestError(err error) *toolResult {
 	case "permission_denied", "unsupported_agent_scope", "invalid_meeting_subtitles", "invalid_meeting_format", "context_budget_too_small":
 		// These known public diagnostics explain how the caller can repair the request.
 		message = coded.APIErrorCode() + ": " + daemonErrorMessage(err)
+	case "forbidden":
+		// The role or the visible sources of the caller do not allow the request.
+		message = "forbidden: " + daemonErrorMessage(err)
 	case "unauthorized":
 		message = "unauthorized: Archive authentication failed"
 	case "visual_search_not_ready":

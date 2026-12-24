@@ -19,6 +19,13 @@ number is one above both. For the API versions 5.115.0 to 5.118.0, the
 repository keeps the contract markers of the distribution. A client that needs
 an upstream 5.115 to 5.122 feature must ask for 5.123.0.
 
+The rule for the next number: take the highest number of both lines, plus one,
+and never use a number again. Never open an archive of this distribution at
+schema 74 with a pure upstream build that also uses 74: upstream gave that number
+to different content after `v0.29.0`. The
+[version number rules](../development.md#version-numbers-in-this-distribution)
+apply to all three contracts.
+
 ## Archive migration from schema 73 to 74
 
 The migration adds four indexes. It changes no table and rewrites no row.
@@ -51,21 +58,29 @@ keeps this behaviour for both databases.
 ## Rollback
 
 A binary for schema 73 refuses an archive at schema 74 and changes nothing in
-it. The supported rollback is the backup from before the upgrade, with the
-predecessor image. Restore the analytics cache too, or let the old binary build
-it again.
+it. The normal rollback is to restore the backup from before the upgrade and to
+start the predecessor image. Restore the analytics cache too, or let the old
+binary build it again.
 
-If mail that arrived after the upgrade must stay, there is a second way. Stop
-the daemon, make a copy of the archive, and set the version marker back:
+### Emergency only: set the version marker back
+
+Do not use this way for a normal rollback. It exists for the case where the
+backup can't be restored, and it is valid only for the step from 74 to 73.
+
+**Do not use it if the new build synced a Parcel source.** The new build writes
+Parcel records in version 2, and the old build reads version 1 only. The old
+build then refuses these records. Restore the backup.
+
+If no Parcel source was synced after the upgrade, stop the daemon, make a copy
+of the archive, and set the marker back in the copy, never in the original:
 
 ```sql
 UPDATE archive_metadata SET value = '73' WHERE key = 'schema_version';
 ```
 
-The predecessor binary then opened the made-up archive on SQLite and on
-PostgreSQL, and on SQLite it built its own cache 47 again. The four indexes stay
-and do no harm. This way is valid only for the step from 74 to 73. Try it on a
-copy first.
+The predecessor binary opened such a copy of the made-up archive on SQLite and
+on PostgreSQL, and on SQLite it built its own cache 47 again. That archive had no
+Parcel source. The four indexes stay and do no harm.
 
 ## New read paths and their visibility
 
