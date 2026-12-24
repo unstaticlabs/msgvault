@@ -41,6 +41,10 @@ func (s *Store) CompletePersonProfilesContext(
 	queryUsernameLike := escapeLike(queryUsername)
 	currentEmployment := s.dialect.BoolTrueExpr("e.is_current")
 	scope, args := personScopeClause(ctx, "person_participants.person_id")
+	organization, organizationArgs := organizationScopeClause(ctx, "o.id")
+	for range 3 {
+		args = append(args, organizationArgs...)
+	}
 	rows, err := s.db.QueryContext(ctx, `
 		WITH bindings AS (
 			SELECT person_id, MIN(participant_id) AS participant_id
@@ -82,7 +86,7 @@ func (s *Store) CompletePersonProfilesContext(
 			JOIN bindings b ON b.person_id = p.id
 			JOIN organizations o ON o.id = e.organization_id
 			WHERE `+currentEmployment+`
-			  AND o.merged_into_id IS NULL AND o.retired_at IS NULL
+			  AND o.merged_into_id IS NULL AND o.retired_at IS NULL`+organization+`
 			UNION ALL
 			SELECT b.participant_id, p.display_name, 'title', e.title,
 			       LOWER(e.title_normalized), 'profile'
@@ -92,7 +96,7 @@ func (s *Store) CompletePersonProfilesContext(
 			JOIN organizations o ON o.id = e.organization_id
 			WHERE `+currentEmployment+` AND e.title IS NOT NULL
 			  AND TRIM(e.title) != ''
-			  AND o.merged_into_id IS NULL AND o.retired_at IS NULL
+			  AND o.merged_into_id IS NULL AND o.retired_at IS NULL`+organization+`
 			UNION ALL
 			SELECT b.participant_id, p.display_name, 'role', e.role,
 			       LOWER(TRIM(e.role)), 'profile'
@@ -102,7 +106,7 @@ func (s *Store) CompletePersonProfilesContext(
 			JOIN organizations o ON o.id = e.organization_id
 			WHERE `+currentEmployment+` AND e.role IS NOT NULL
 			  AND TRIM(e.role) != ''
-			  AND o.merged_into_id IS NULL AND o.retired_at IS NULL
+			  AND o.merged_into_id IS NULL AND o.retired_at IS NULL`+organization+`
 		), params AS (
 			SELECT ? AS query_text, ? AS query_text_like,
 			       ? AS query_username, ? AS query_username_like,

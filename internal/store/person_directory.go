@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 
 	"go.kenn.io/msgvault/internal/contactcadence"
 	"go.kenn.io/msgvault/internal/namematch"
+	"go.kenn.io/msgvault/internal/sourcescope"
 )
 
 const (
@@ -340,12 +342,17 @@ func (s *Store) selectDirectoryPeopleTx(ctx context.Context, tx *loggedTx, query
 	return verified, nil
 }
 
-func (s *Store) currentOrganizationMembershipSQL() string {
+// currentOrganizationMembershipSQL matches the current employments at one
+// organization, given by the first argument. It matches none at an organization
+// the request may not see.
+func (s *Store) currentOrganizationMembershipSQL(ctx context.Context, organizationID int64) (string, []any) {
+	scope, args := organizationScopeClause(ctx, "organization.id")
 	return `FROM employments employment
 		JOIN organizations organization ON organization.id = employment.organization_id
 		WHERE employment.organization_id = ?
 		AND ` + s.dialect.BoolTrueExpr("employment.is_current") + `
-		AND organization.retired_at IS NULL AND organization.merged_into_id IS NULL`
+		AND organization.retired_at IS NULL AND organization.merged_into_id IS NULL` + scope,
+		append([]any{organizationID}, args...)
 }
 
 func (s *Store) directoryCandidateProjectionSQL(ctx context.Context, query normalizedDirectoryPeopleQuery) (string, []any) {
@@ -369,8 +376,9 @@ func (s *Store) directoryCandidateProjectionSQL(ctx context.Context, query norma
 		where, filterArgs = append(where, `EXISTS (SELECT 1 FROM directory_person_filters filter WHERE filter.person_id = dp.person_id AND filter.filter_kind = 'organization' AND filter.value_key = ?)`), append(filterArgs, directoryKey(query.organization))
 	}
 	if query.organizationID > 0 {
-		where = append(where, `EXISTS (SELECT 1 `+s.currentOrganizationMembershipSQL()+` AND employment.person_id = dp.person_id)`)
-		filterArgs = append(filterArgs, query.organizationID)
+		membership, membershipArgs := s.currentOrganizationMembershipSQL(ctx, query.organizationID)
+		where = append(where, `EXISTS (SELECT 1 `+membership+` AND employment.person_id = dp.person_id)`)
+		filterArgs = append(filterArgs, membershipArgs...)
 	}
 	filterSQL := "1 = 1"
 	if len(where) > 0 {
@@ -478,6 +486,18 @@ func (s *Store) verifyDirectoryCandidatesTx(ctx context.Context, tx *loggedTx, c
 		if err != nil {
 			return nil, err
 		}
+	}
+	// The organization filter reads names saved for every request. A request
+	// limited to some sources matches the organizations it may see only.
+	if query.organization != "" && len(candidates) > 0 && sourcescope.Restricted(ctx) {
+		if err := s.hydrateDirectoryOrganizationsTx(ctx, tx, candidates); err != nil {
+			return nil, err
+		}
+		candidates = slices.DeleteFunc(candidates, func(candidate directoryPersonCandidate) bool {
+			return !slices.ContainsFunc(candidate.summary.Organizations, func(name string) bool {
+				return normalizeDirectoryText(name) == query.organization
+			})
+		})
 	}
 	if query.address == "" || len(candidates) == 0 {
 		return candidates, nil
@@ -722,11 +742,24 @@ func (s *Store) hydrateDirectoryPeopleTx(ctx context.Context, tx *loggedTx, cand
 		AND person_id IN (`+placeholders+`)`, ids, byID, candidates, true); err != nil {
 		return err
 	}
+	return s.hydrateDirectoryOrganizationsTx(ctx, tx, candidates)
+}
+
+// hydrateDirectoryOrganizationsTx adds the current organizations that the
+// request may see.
+func (s *Store) hydrateDirectoryOrganizationsTx(ctx context.Context, tx *loggedTx, candidates []directoryPersonCandidate) error {
+	args := make([]any, 0, len(candidates))
+	byID := make(map[int64]int, len(candidates))
+	for index := range candidates {
+		args = append(args, candidates[index].summary.ID)
+		byID[candidates[index].summary.ID] = index
+	}
+	scope, scopeArgs := organizationScopeClause(ctx, "organization.id")
 	return hydrateDirectoryValuesTx(ctx, tx, `SELECT employment.person_id, organization.name
 		FROM employments employment JOIN organizations organization ON organization.id = employment.organization_id
 		WHERE `+s.dialect.BoolTrueExpr("employment.is_current")+`
 		  AND organization.merged_into_id IS NULL AND organization.retired_at IS NULL
-		  AND employment.person_id IN (`+placeholders+`)`, ids, byID, candidates, false)
+		  AND employment.person_id IN (`+directoryPlaceholders(len(candidates))+`)`+scope, append(args, scopeArgs...), byID, candidates, false)
 }
 
 func hydrateDirectoryValuesTx(ctx context.Context, tx *loggedTx, query string, args []any, byID map[int64]int, candidates []directoryPersonCandidate, categories bool) error {

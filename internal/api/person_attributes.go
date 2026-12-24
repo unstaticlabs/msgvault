@@ -212,6 +212,11 @@ func (s *Server) handleListPersonAttributes(w http.ResponseWriter, r *http.Reque
 			return
 		}
 	}
+	values, err = keepVisibleAttributes(r.Context(), s, values, func(value store.PersonAttributeValue) store.AttributeValue { return value.Value })
+	if err != nil {
+		s.writeVisibilityError(w, err)
+		return
+	}
 
 	current := make(map[string][]store.PersonAttributeValue, len(definitions))
 	history := make(map[string][]store.PersonAttributeValue, len(definitions))

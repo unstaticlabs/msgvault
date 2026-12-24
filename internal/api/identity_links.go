@@ -18,8 +18,8 @@ import (
 // IdentityLinkStore mutates the participant link graph. Implemented by the
 // serve daemon's store adapter as a direct pass-through to *store.Store.
 type IdentityLinkStore interface {
-	LinkParticipants(a, b int64) (int64, error)
-	UnlinkParticipants(a, b int64) (int64, error)
+	LinkParticipantsContext(ctx context.Context, a, b int64) (int64, error)
+	UnlinkParticipantsContext(ctx context.Context, a, b int64) (int64, error)
 }
 
 // ClusterLookupStore resolves a participant's cluster membership and edges,
@@ -412,11 +412,11 @@ func (s *Server) handleRefreshIdentityCache(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleLinkIdentity(w http.ResponseWriter, r *http.Request) {
-	s.handleIdentityLinkMutation(w, r, IdentityLinkStore.LinkParticipants)
+	s.handleIdentityLinkMutation(w, r, IdentityLinkStore.LinkParticipantsContext)
 }
 
 func (s *Server) handleUnlinkIdentity(w http.ResponseWriter, r *http.Request) {
-	s.handleIdentityLinkMutation(w, r, IdentityLinkStore.UnlinkParticipants)
+	s.handleIdentityLinkMutation(w, r, IdentityLinkStore.UnlinkParticipantsContext)
 }
 
 // handleIdentityLinkMutation is shared by the link and unlink handlers:
@@ -433,7 +433,7 @@ func (s *Server) handleUnlinkIdentity(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleIdentityLinkMutation(
 	w http.ResponseWriter,
 	r *http.Request,
-	mutate func(IdentityLinkStore, int64, int64) (int64, error),
+	mutate func(IdentityLinkStore, context.Context, int64, int64) (int64, error),
 ) {
 	linker, ok := s.store.(IdentityLinkStore)
 	if !ok {
@@ -451,11 +451,11 @@ func (s *Server) handleIdentityLinkMutation(
 		return
 	}
 
-	if !s.requireVisibleRecords(w, r, store.ScopedParticipant, req.ParticipantA, req.ParticipantB) {
-		return
-	}
-	revision, err := mutate(linker, req.ParticipantA, req.ParticipantB)
+	revision, err := mutate(linker, scopedStoreReadContext(r.Context()), req.ParticipantA, req.ParticipantB)
 	switch {
+	case errors.Is(err, store.ErrParticipantNotFound) && principalFromContext(r.Context()).Scoped():
+		writeAPIHTTPError(w, missingRecordError(store.ScopedParticipant))
+		return
 	case errors.Is(err, store.ErrPersonBindingConflict):
 		if s.writePersonMergeRequired(w, r, err) {
 			return

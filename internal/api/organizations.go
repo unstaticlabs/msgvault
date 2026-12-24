@@ -623,6 +623,11 @@ func (s *Server) handleListOrganizationAttributes(w http.ResponseWriter, r *http
 		s.writeOrganizationError(w, err)
 		return
 	}
+	values, err = keepVisibleAttributes(r.Context(), s, values, func(value store.OrganizationAttributeValue) store.AttributeValue { return value.Value })
+	if err != nil {
+		s.writeVisibilityError(w, err)
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, OrganizationAttributesResponse{Values: values})
 }

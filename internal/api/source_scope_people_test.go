@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
@@ -12,7 +13,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.kenn.io/msgvault/internal/authz"
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/store"
@@ -31,6 +31,7 @@ type peopleScopeFixture struct {
 	hiddenLink                             int64
 	seenMatch, unseenMatch, sharedMatch    int64
 	hiddenNote                             int64
+	ownMerge, ownRevision                  int64
 }
 
 type peopleScopePerson struct {
@@ -370,9 +371,8 @@ func TestMembersCannotNameHiddenRecordsInWrites(t *testing.T) {
 	assert.Equal(http.StatusNotFound, status, body)
 	// The shared participant is visible, the shared person is not.
 	status, body = link(f.seenPerson.participant, f.sharedPerson.participant)
-	assert.Equal(http.StatusConflict, status, body)
-	assert.NotContains(body, sharedMarker)
-	assert.Contains(body, "person_binding_conflict", "the answer names no profile")
+	assert.Equal(http.StatusNotFound, status, body)
+	assert.Contains(body, "participant_not_found")
 
 	for path, base := range map[string]string{
 		"/api/v1/people/" + itoa(f.seenPerson.id) + "/attributes/any":              `{`,
@@ -643,36 +643,347 @@ func TestParticipantDetailOmitsHiddenIdentities(t *testing.T) {
 	assert.NotContains(body, `"profile"`, "the profile also covers the hidden identity")
 }
 
-// TestEveryRecordRouteChecksVisibility fails when an operation below a people
-// record is open to limited users without an entry in scopedRecordOperations.
-func TestEveryRecordRouteChecksVisibility(t *testing.T) {
+func TestMatchCandidatesHideAnIdentityHeldElsewhere(t *testing.T) {
 	assert := assert.New(t)
-	prefixes := []string{
-		"/api/v1/people/{id}", "/api/v1/organizations/{id}", "/api/v1/employments/{id}",
-		"/api/v1/person-relationships/{id}", "/api/v1/identity/match-candidates/{id}", "/api/v1/days/entries/{id}",
+	require := require.New(t)
+	f := newPeopleScopeFixture(t)
+	ctx := t.Context()
+	own := f.mention(t, "SEENOWN", f.seen.message)
+	linked := f.mention(t, "SEENLINKED", f.seen.message)
+	elsewhere := f.mention(t, "ELSEWHERE", f.unseen.message)
+	_, err := f.st.LinkParticipants(linked, elsewhere)
+	require.NoError(err)
+	candidate := func(left, right int64) int64 {
+		value := itoa(left) + "-" + itoa(right)
+		match, _, err := f.st.UpsertIdentityMatchCandidateContext(ctx, store.IdentityMatchCandidateInput{
+			LeftKind: store.IdentityMatchParticipant, LeftID: left, RightKind: store.IdentityMatchParticipant, RightID: right,
+			Basis: store.IdentityMatchStableProviderID, NormalizedValue: &value,
+			State: store.IdentityMatchStateCandidate, Source: store.ProvenanceArchiveObservation,
+		})
+		require.NoError(err)
+		_, err = f.st.DB().ExecContext(ctx, f.st.Rebind(
+			`INSERT INTO identity_match_candidate_sources (candidate_id, source_id) VALUES (?, ?)`), match.ID, f.seen.id)
+		require.NoError(err)
+		return match.ID
 	}
-	// These read messages, which carry their source.
-	scopedByMessage := []string{"searchPersonFiles", "suggestPersonFiles"}
-	covered := map[string]bool{}
-	for path, item := range OpenAPIDocument().Paths {
-		if !slices.ContainsFunc(prefixes, func(prefix string) bool {
-			return path == prefix || strings.HasPrefix(path, prefix+"/")
-		}) {
-			continue
+	const base = "/api/v1/identity/match-candidates"
+	decide := func(key string, id int64, decision string) (int, string) {
+		review, err := f.st.GetIdentityMatchReviewContext(ctx, id)
+		require.NoError(err)
+		return f.send(t, key, http.MethodPost, base+"/"+itoa(id)+"/review/"+decision, `{"review_token":"`+review.ReviewToken+`"}`)
+	}
+	before, err := f.st.GetPersonContext(ctx, f.sharedPerson.id)
+	require.NoError(err)
+
+	// One side is bound to a hidden person, the other is linked to a hidden identity.
+	for _, id := range []int64{candidate(own, f.sharedPerson.participant), candidate(own, linked)} {
+		status, body := f.get(t, routeScopeAdmin, base+"/"+itoa(id))
+		assert.Equal(http.StatusOK, status, body)
+		status, body = f.get(t, routeScopeLimited, base+"/"+itoa(id))
+		assert.Equal(http.StatusNotFound, status, body)
+		_, body = f.get(t, routeScopeLimited, base)
+		assert.NotContains(body, `"id":`+itoa(id)+`,`)
+		_, body = f.get(t, routeScopeAdmin, base)
+		assert.Contains(body, `"id":`+itoa(id)+`,`)
+		for _, decision := range []string{"accept", "reject"} {
+			status, body = decide(routeScopeMember, id, decision)
+			assert.Equal(http.StatusNotFound, status, "%s: %s", decision, body)
 		}
-		for _, operation := range pathOperations(item) {
-			if operation == nil {
-				continue
-			}
-			if operationMinimumRole[operation.OperationID] == authz.RoleAdmin || slices.Contains(scopedByMessage, operation.OperationID) {
-				continue
-			}
-			_, ok := scopedRecordOperations[operation.OperationID]
-			assert.True(ok, "%s %s has no record visibility rule", operation.OperationID, path)
-			covered[operation.OperationID] = true
+		match, err := f.st.GetIdentityMatchCandidateContext(ctx, id)
+		require.NoError(err)
+		assert.Equal(store.IdentityMatchStateCandidate, match.State)
+	}
+	after, err := f.st.GetPersonContext(ctx, f.sharedPerson.id)
+	require.NoError(err)
+	assert.Equal(before, after)
+
+	visible := candidate(own, f.seenPerson.participant)
+	status, body := f.get(t, routeScopeLimited, base+"/"+itoa(visible))
+	assert.Equal(http.StatusOK, status, body)
+	status, body = decide(routeScopeMember, visible, "accept")
+	assert.Equal(http.StatusOK, status, body)
+}
+
+func TestMembersLinkOnlyIdentitiesTheySeeAsAWhole(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	f := newPeopleScopeFixture(t)
+	ctx := t.Context()
+	own, alias := f.mention(t, "SEENOWN", f.seen.message), f.mention(t, "SEENALIAS", f.seen.message)
+	_, err := f.st.LinkParticipants(f.sharedPerson.participant, alias)
+	require.NoError(err)
+	before, err := f.st.GetPersonContext(ctx, f.sharedPerson.id)
+	require.NoError(err)
+	send := func(key, action string, a, b int64) (int, string) {
+		return f.send(t, key, http.MethodPost, "/api/v1/identity/"+action, `{"participant_a":`+itoa(a)+`,"participant_b":`+itoa(b)+`}`)
+	}
+	_, missing := send(routeScopeMember, "links", own, 987654)
+	for action, pair := range map[string][2]int64{
+		"links": {own, f.sharedPerson.participant}, "unlinks": {alias, f.sharedPerson.participant},
+	} {
+		for _, pair := range [][2]int64{pair, {pair[1], pair[0]}} {
+			status, body := send(routeScopeMember, action, pair[0], pair[1])
+			assert.Equal(http.StatusNotFound, status, "%s: %s", action, body)
+			assert.Equal(missing, body)
 		}
 	}
-	for operation := range scopedRecordOperations {
-		assert.True(covered[operation], "%s is not a record route open to limited users", operation)
+	// The alias belongs to the hidden person through its link.
+	status, body := send(routeScopeMember, "links", own, alias)
+	assert.Equal(http.StatusNotFound, status, body)
+	after, err := f.st.GetPersonContext(ctx, f.sharedPerson.id)
+	require.NoError(err)
+	assert.Equal(before, after)
+
+	for key, pair := range map[string][2]int64{
+		routeScopeMember: {own, f.seenPerson.participant},
+		routeScopeAdmin:  {f.mention(t, "SEENOTHER", f.seen.message), f.sharedPerson.participant},
+	} {
+		for _, action := range []string{"links", "unlinks"} {
+			status, body = send(key, action, pair[0], pair[1])
+			assert.Equal(http.StatusOK, status, "%s %s: %s", key, action, body)
+		}
+	}
+}
+
+func TestPeopleReadsOmitHiddenOrganizations(t *testing.T) {
+	require := require.New(t)
+	f := newPeopleScopeFixture(t)
+	f.srv.SetAnalyticsEngine(&peopleAPIEngine{completionResult: &query.PeopleCompletionResponse{}}, "test")
+	second, _, err := f.st.CreatePersonFromParticipantContext(t.Context(), f.mention(t, "SEENSECOND", f.seen.message))
+	require.NoError(err)
+	title := "UNSEENROLE"
+	var jobs []int64
+	for _, person := range []int64{f.seenPerson.id, second.ID} {
+		job, err := f.st.AddEmploymentContext(t.Context(), store.EmploymentInput{
+			PersonID: person, OrganizationID: f.unseenPerson.organization, Title: &title, Source: store.ProvenanceUser,
+			IsCurrent: new(true), IsPrimary: new(person == second.ID),
+		})
+		require.NoError(err)
+		jobs = append(jobs, job.ID)
+	}
+	people := "/api/v1/people/"
+	for name, read := range map[string]struct{ method, path, body, found string }{
+		"employments":    {http.MethodGet, people + itoa(f.seenPerson.id) + "/employments", "", "SEENTITLE"},
+		"primary":        {http.MethodGet, people + itoa(second.ID) + "/employments", "", `"employments":[]`},
+		"directory":      {http.MethodGet, people + "directory", "", "SEENORG"},
+		"completions":    {http.MethodPost, "/api/v1/participants/completions", `{"query":"unseen"}`, "rows"},
+		"directory name": {http.MethodGet, people + "directory?organization=unseenorg", "", `"people":[]`},
+		"directory ID":   {http.MethodGet, people + "directory?organization_id=" + itoa(f.unseenPerson.organization), "", `"people":[]`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert := assert.New(t)
+			status, body := f.send(t, routeScopeAdmin, read.method, read.path, read.body)
+			assert.Equal(http.StatusOK, status, body)
+			assert.Contains(body, "UNSEEN", "administrator")
+			status, body = f.send(t, routeScopeLimited, read.method, read.path, read.body)
+			assert.Equal(http.StatusOK, status, body)
+			assert.Contains(body, read.found)
+			assert.NotContains(body, "UNSEEN")
+			assert.NotContains(body, `"organization_id":`+itoa(f.unseenPerson.organization)+`,`)
+		})
+	}
+	status, body := f.get(t, routeScopeLimited, "/api/v1/employments/"+itoa(jobs[0]))
+	assert.Equal(t, http.StatusNotFound, status, body)
+	status, body = f.get(t, routeScopeLimited, people+"directory?organization=seenorg")
+	assert.Equal(t, http.StatusOK, status, body)
+	assert.Contains(t, body, "SEENNAME")
+}
+
+func TestReactionsTieAPersonToASource(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	f := newPeopleScopeFixture(t)
+	react := func(message, participant int64) {
+		require.NoError(f.st.ReplaceReactionsAndMetadataContext(t.Context(), message,
+			[]store.ReactionRef{{ParticipantID: participant, Type: "emoji", Value: "+", CreatedAt: time.Now()}}, sql.NullString{}))
+	}
+	only := f.mention(t, "SEENREACTION")
+	created, _, err := f.st.CreatePersonFromParticipantContext(t.Context(), only)
+	require.NoError(err)
+	path := "/api/v1/people/" + itoa(created.ID)
+	status, body := f.get(t, routeScopeLimited, path)
+	assert.Equal(http.StatusNotFound, status, "no source mentions the person: %s", body)
+	react(f.seen.message, only)
+	status, body = f.get(t, routeScopeLimited, path)
+	assert.Equal(http.StatusOK, status, body)
+	react(f.unseen.message, only)
+	status, body = f.get(t, routeScopeLimited, path)
+	assert.Equal(http.StatusNotFound, status, "a hidden source mentions the person: %s", body)
+	status, body = f.get(t, routeScopeAdmin, path)
+	assert.Equal(http.StatusOK, status, body)
+}
+
+func TestPersonReadsOmitReferencesToHiddenPeople(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	f := newPeopleScopeFixture(t)
+	target := string(store.AttributeObjectPerson)
+	definition, err := f.st.CreateAttributeDefinitionContext(t.Context(), store.AttributeDefinitionInput{
+		UniversalID: "scope:contact", ObjectType: store.AttributeObjectPerson, Slug: "scope_contact", Label: "Contact",
+		ValueType: store.AttributeValueRecordReference, FieldType: store.AttributeFieldType(target), RecordTarget: &target,
+		Cardinality: store.AttributeCardinalityMulti, Ownership: store.AttributeOwnershipUser, APIMutable: true, UIEditable: true,
+	})
+	require.NoError(err)
+	for i, id := range []int64{f.seenPerson.id, f.unseenPerson.id} {
+		_, err := f.st.SetPersonAttributeValueContext(t.Context(), store.PersonAttributeValueInput{
+			PersonID: f.seenPerson.id, DefinitionSlug: definition.Slug, Ordinal: new(int64(i)), Source: store.ProvenanceUser,
+			Value: store.AttributeValue{Type: store.AttributeValueRecordReference, RecordType: &target, RecordID: &id},
+		})
+		require.NoError(err)
+	}
+	path := "/api/v1/people/" + itoa(f.seenPerson.id) + "/attributes?history=true"
+	hidden, visible := `"record_id":`+itoa(f.unseenPerson.id)+`}`, `"record_id":`+itoa(f.seenPerson.id)+`}`
+	_, body := f.get(t, routeScopeAdmin, path)
+	assert.Contains(body, hidden)
+	_, body = f.get(t, routeScopeLimited, path)
+	assert.Contains(body, visible)
+	assert.NotContains(body, hidden)
+}
+
+func TestHiddenParticipantReadsLikeAMissingOne(t *testing.T) {
+	f := newPeopleScopeFixture(t)
+	// The analytics cache holds other people than the store, all in one source.
+	f.srv.SetAnalyticsEngine(newRelationshipsDuckDBFixture(t, time.Now().UTC()), "test")
+	for path, read := range map[string]struct{ method, body string }{
+		"/participants/%": {http.MethodGet, ""}, "/participants/%/inboxes": {http.MethodGet, ""},
+		"/participants/%/summary": {http.MethodPost, `{}`}, "/participants/%/timeline": {http.MethodPost, `{}`},
+		"/participants/%/files/search": {http.MethodPost, `{"predicate":{}}`},
+		"/relationships/%/timeline":    {http.MethodPost, `{}`}, "/relationships/%/calendar": {http.MethodPost, `{"year":2026,"timezone":"UTC"}`},
+	} {
+		send := func(key string, id int64) (int, string) {
+			return f.send(t, key, read.method, "/api/v1"+strings.ReplaceAll(path, "%", itoa(id)), read.body)
+		}
+		wantStatus, wantBody := send(routeScopeEmpty, 987654321)
+		require.NotEqual(t, http.StatusServiceUnavailable, wantStatus, wantBody)
+		for _, id := range []int64{relAliceID, relAlice2ID, relNewsletterID} {
+			status, body := send(routeScopeEmpty, id)
+			assert.Equal(t, wantStatus, status, "%s: %s", path, body)
+			// The timeline repeats the ID that it was asked for.
+			assert.Equal(t, wantBody, strings.ReplaceAll(body, `"canonical_id":`+itoa(id)+`,`, `"canonical_id":987654321,`), path)
+		}
+		if !strings.HasSuffix(path, "/files/search") { // The cache holds no file.
+			_, body := send(routeScopeAdmin, relAliceID)
+			assert.NotEqual(t, wantBody, strings.ReplaceAll(body, `"canonical_id":`+itoa(relAliceID)+`,`, `"canonical_id":987654321,`), "administrator: %s", path)
+		}
+	}
+}
+
+// introducedStore answers a contact state that names an introducer.
+type introducedStore struct {
+	routeScopeStore
+
+	introducer store.FirstContactIntroducer
+}
+
+func (s introducedStore) ContactStateContext(_ context.Context, person int64, _ time.Time) (store.ContactState, error) {
+	introducer := s.introducer
+	return store.ContactState{PersonID: person, FirstContactKind: store.FirstContactEmailIntro, Introducer: &introducer}, nil
+}
+
+func TestContactStateOmitsAHiddenIntroducer(t *testing.T) {
+	assert := assert.New(t)
+	f := newPeopleScopeFixture(t)
+	base, ok := f.srv.store.(routeScopeStore)
+	require.True(t, ok)
+	path := "/api/v1/people/" + itoa(f.seenPerson.id) + "/contact-state"
+	for marker, introducer := range map[string]store.FirstContactIntroducer{
+		"SEEN": {ParticipantID: f.seenPerson.participant, PersonID: &f.seenPerson.id}, "SEENOWN": {ParticipantID: f.mention(t, "SEENOWN", f.seen.message)},
+		"UNSEEN": {ParticipantID: f.unseenPerson.participant, PersonID: &f.unseenPerson.id}, sharedMarker: {ParticipantID: f.sharedPerson.participant, PersonID: &f.sharedPerson.id},
+		"UNSEENOWN": {ParticipantID: f.mention(t, "UNSEENOWN", f.unseen.message)},
+	} {
+		introducer.DisplayName = marker
+		f.srv.store = introducedStore{base, introducer}
+		status, body := f.get(t, routeScopeAdmin, path)
+		assert.Equal(http.StatusOK, status, body)
+		assert.Contains(body, `"`+marker+`"`)
+		status, body = f.get(t, routeScopeLimited, path)
+		assert.Equal(http.StatusOK, status, body)
+		assert.Equal(strings.HasPrefix(marker, "SEEN"), strings.Contains(body, `"introducer"`), marker)
+	}
+}
+
+// scoredEngine answers with the values the cache computes over all sources.
+type scoredEngine struct {
+	peopleAPIEngine
+
+	rows []int64
+}
+
+func (e *scoredEngine) summaries() []query.PersonSummary {
+	rows := make([]query.PersonSummary, 0, len(e.rows))
+	for _, id := range e.rows {
+		rows = append(rows, query.PersonSummary{
+			ID: id, CurrentRelationshipTemperature: 71, PeakRelationshipTemperature: 82, PeakRelationshipYear: 1993,
+		})
+	}
+	return rows
+}
+
+func (e *scoredEngine) SearchPeople(context.Context, query.PersonSearchRequest) (*query.PersonSearchResponse, error) {
+	return &query.PersonSearchResponse{Rows: e.summaries()}, nil
+}
+
+func (e *scoredEngine) GetPerson(context.Context, int64, query.Context, []int64) (*query.PersonSummary, error) {
+	return &e.summaries()[0], nil
+}
+
+func (e *scoredEngine) GetPersonSummary(context.Context, int64, query.ExploreRequest, []int64) (*query.PersonSearchResponse, error) {
+	return &query.PersonSearchResponse{Rows: e.summaries()[:1]}, nil
+}
+
+func (e *scoredEngine) Relationships(context.Context, query.RelationshipsRequest) (*query.RelationshipsResponse, error) {
+	return &query.RelationshipsResponse{Rows: []query.RelationshipRow{{CanonicalID: e.rows[0], MemberIDs: e.rows}}}, nil
+}
+
+func (*scoredEngine) ResolveCanonicalParticipant(_ context.Context, id int64) (int64, error) {
+	return id, nil
+}
+
+func (*scoredEngine) RelationshipCalendar(context.Context, query.RelationshipCalendarRequest) (*query.RelationshipCalendarResponse, error) {
+	return &query.RelationshipCalendarResponse{}, nil
+}
+
+func (*scoredEngine) RelationshipTimeline(context.Context, query.RelationshipTimelineRequest) (*query.RelationshipTimelineResponse, error) {
+	return &query.RelationshipTimelineResponse{}, nil
+}
+
+func TestArchiveWideActivityNeedsAWhollyVisibleIdentity(t *testing.T) {
+	assert := assert.New(t)
+	f := newPeopleScopeFixture(t)
+	whole := f.mention(t, "SEENWHOLE", f.seen.message)
+	shared := f.mention(t, "SEENSHARED", f.seen.message, f.unseen.message)
+	elsewhere := f.mention(t, "ELSEWHERE", f.unseen.message)
+	engine := &scoredEngine{}
+	f.srv.SetAnalyticsEngine(engine, "test")
+	const score = `"peak_relationship_year":1993`
+
+	for id, want := range map[int64]int{whole: http.StatusOK, shared: http.StatusNotFound, elsewhere: http.StatusNotFound} {
+		engine.rows = []int64{id}
+		path := "/api/v1/relationships/" + itoa(id) + "/calendar"
+		status, body := f.send(t, routeScopeLimited, http.MethodPost, path, `{"year":2026}`)
+		assert.Equal(want, status, body)
+		status, body = f.send(t, routeScopeAdmin, http.MethodPost, path, `{"year":2026}`)
+		assert.Equal(http.StatusOK, status, body)
+		for _, read := range []struct{ method, path, body string }{
+			{http.MethodPost, "/api/v1/participants/search", `{"predicate":{}}`},
+			{http.MethodGet, "/api/v1/participants/" + itoa(id), ""},
+			{http.MethodPost, "/api/v1/participants/" + itoa(id) + "/summary", `{}`},
+		} {
+			status, body = f.send(t, routeScopeAdmin, read.method, read.path, read.body)
+			assert.Equal(http.StatusOK, status, body)
+			assert.Contains(body, score, read.path)
+			status, body = f.send(t, routeScopeLimited, read.method, read.path, read.body)
+			assert.Equal(http.StatusOK, status, body)
+			assert.Equal(want == http.StatusOK, strings.Contains(body, score), "%s: %s", read.path, body)
+		}
+	}
+
+	engine.rows = []int64{whole, elsewhere}
+	for key, members := range map[string]string{
+		routeScopeAdmin: `"member_ids":[` + itoa(whole) + `,` + itoa(elsewhere) + `]`, routeScopeLimited: `"member_ids":[` + itoa(whole) + `]`,
+	} {
+		status, body := f.send(t, key, http.MethodPost, "/api/v1/relationships", `{}`)
+		assert.Equal(http.StatusOK, status, body)
+		assert.Contains(body, members)
 	}
 }

@@ -2370,7 +2370,7 @@ var exclusiveLockTables = []string{
 //
 // Before LOCK TABLE, the transaction takes the identity-mutation row lock
 // (the archive_metadata identity-revision row, mirroring
-// lockIdentityMutationTx). Identity mutations acquire that row first and
+// lockIdentityMutationTxContext). Identity mutations acquire that row first and
 // then write person tables BEFORE participants/messages (MergeParticipants
 // repoints person bindings before repointing archive references), the
 // opposite of this list's order — so without the shared row lock, a

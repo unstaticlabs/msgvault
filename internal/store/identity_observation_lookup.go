@@ -108,7 +108,7 @@ func (s *Store) FindObservationsByServiceValueContext(
 // row. The ordering contract in participant_links.go only constrains
 // transactions that do both, so this one simply queues on the table lock and
 // cannot deadlock against a serialized source removal. Do not add
-// lockIdentityMutationTx here. Classification is people-layer metadata: it
+// lockIdentityMutationTxContext here. Classification is people-layer metadata: it
 // changes no cluster, no owner evidence, and no analytics dataset, so it also
 // bumps no revision.
 func (s *Store) ClassifyParticipantIdentifierServiceContext(

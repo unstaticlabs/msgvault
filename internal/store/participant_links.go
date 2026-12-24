@@ -73,14 +73,9 @@ func (s *Store) loadLinkEdgesContext(ctx context.Context) ([]linkEdge, error) {
 	return scanLinkEdges(rows)
 }
 
-// loadLinkEdgesTx reads every participant_links row within tx. Used by
+// loadLinkEdgesTxContext reads every participant_links row within tx. Used by
 // UnlinkParticipants so the cluster split sees a consistent snapshot with the
 // write that follows it.
-func (s *Store) loadLinkEdgesTx(tx *loggedTx) ([]linkEdge, error) {
-	return s.loadLinkEdgesTxContext(context.Background(), tx)
-}
-
-// loadLinkEdgesTxContext is the context-aware form of loadLinkEdgesTx.
 func (s *Store) loadLinkEdgesTxContext(
 	ctx context.Context, tx *loggedTx,
 ) ([]linkEdge, error) {
@@ -222,24 +217,16 @@ func (s *Store) IdentityRevisionContext(ctx context.Context) (int64, error) {
 	return readArchiveMetadataRevisionContext(ctx, s.db, identityRevisionKey, "identity")
 }
 
-// currentIdentityRevisionTx reads the revision inside tx without bumping
+// currentIdentityRevisionTxContext reads the revision inside tx without bumping
 // it, for idempotent Link/Unlink calls that made no change.
-func (s *Store) currentIdentityRevisionTx(tx *loggedTx) (int64, error) {
-	return readIdentityRevision(tx)
-}
-
 func (s *Store) currentIdentityRevisionTxContext(
 	ctx context.Context, tx *loggedTx,
 ) (int64, error) {
 	return readIdentityRevisionContext(ctx, tx)
 }
 
-// bumpIdentityRevision increments the revision inside tx and returns the
+// bumpIdentityRevisionContext increments the revision inside tx and returns the
 // new value, seeding the row with 0 first if it does not exist yet.
-func (s *Store) bumpIdentityRevision(tx *loggedTx) (int64, error) {
-	return s.bumpIdentityRevisionContext(context.Background(), tx)
-}
-
 func (s *Store) bumpIdentityRevisionContext(
 	ctx context.Context,
 	tx *loggedTx,
@@ -259,7 +246,7 @@ func (s *Store) bumpIdentityRevisionContext(
 	return revision, nil
 }
 
-// lockIdentityMutationTx seeds the identity revision row if it does not
+// lockIdentityMutationTxContext seeds the identity revision row if it does not
 // exist yet, then takes a write lock on it. Link/UnlinkParticipants must
 // call this before reading the edge snapshot: without it, two concurrent
 // calls that each connect previously-disjoint clusters (e.g. link(2,3)
@@ -274,16 +261,12 @@ func (s *Store) bumpIdentityRevisionContext(
 //
 // ORDERING CONTRACT (PostgreSQL): any transaction that both writes a table
 // in exclusiveLockTables and touches the identity-revision row (this lock
-// or bumpIdentityRevision) must acquire the row BEFORE its first table
+// or bumpIdentityRevisionContext) must acquire the row BEFORE its first table
 // write. BeginExclusive takes the row and then LOCK TABLE over that list,
 // so the reverse order deadlocks against a serialized source removal.
 // Transactions with a cheap no-op fast path should check it read-only
 // first and take this lock only when they will actually write (see
 // SetParticipantIdentifier and the legacy identity migration).
-func (s *Store) lockIdentityMutationTx(tx *loggedTx) error {
-	return s.lockIdentityMutationTxContext(context.Background(), tx)
-}
-
 func (s *Store) lockIdentityMutationTxContext(
 	ctx context.Context,
 	tx *loggedTx,
@@ -308,14 +291,10 @@ func (s *Store) lockIdentityMutationTxContext(
 	return nil
 }
 
-// verifyParticipantsExistTx returns a clear ErrParticipantNotFound (wrapped)
+// verifyParticipantsExistTxContext returns a clear ErrParticipantNotFound (wrapped)
 // error if either lo or hi is not a participants row, instead of letting the
 // caller hit an opaque foreign key violation from the INSERT (LinkParticipants)
 // or silently no-op on a nonexistent pair (UnlinkParticipants).
-func (s *Store) verifyParticipantsExistTx(tx *loggedTx, lo, hi int64) error {
-	return s.verifyParticipantsExistTxContext(context.Background(), tx, lo, hi)
-}
-
 func (s *Store) verifyParticipantsExistTxContext(
 	ctx context.Context, tx *loggedTx, lo, hi int64,
 ) error {
@@ -343,7 +322,14 @@ func (s *Store) verifyParticipantsExistTxContext(
 // revision), so person membership never drifts behind cluster membership.
 // Returns the identity revision after the call.
 func (s *Store) LinkParticipants(a, b int64) (int64, error) {
-	revision, _, err := s.linkParticipantsContext(context.Background(), a, b)
+	return s.LinkParticipantsContext(context.Background(), a, b)
+}
+
+// LinkParticipantsContext is LinkParticipants for one request. A request
+// limited to some sources gets ErrParticipantNotFound, and changes nothing,
+// when it may not see both identities as a whole.
+func (s *Store) LinkParticipantsContext(ctx context.Context, a, b int64) (int64, error) {
+	revision, _, err := s.linkParticipantsContext(ctx, a, b)
 	return revision, err
 }
 
@@ -418,6 +404,9 @@ func (s *Store) linkParticipantsContextGuardedOwned(
 			confirmMembership = decidedBy != string(AttributeOwnershipSystem)
 		}
 		if err := s.verifyParticipantsExistTxContext(ctx, tx, lo, hi); err != nil {
+			return err
+		}
+		if err := requireVisibleIdentitiesTx(ctx, tx, lo, hi); err != nil {
 			return err
 		}
 		edges, err := s.loadComponentEdgesTxContext(ctx, tx, lo, hi)
@@ -729,17 +718,26 @@ func assignPersonMergeComponentLineage(
 // Idempotent: unlinking a pair with no edge is a no-op that returns the
 // current revision unchanged. Returns the identity revision after the call.
 func (s *Store) UnlinkParticipants(a, b int64) (int64, error) {
+	return s.UnlinkParticipantsContext(context.Background(), a, b)
+}
+
+// UnlinkParticipantsContext is UnlinkParticipants for one request, with the
+// visibility rule of LinkParticipantsContext.
+func (s *Store) UnlinkParticipantsContext(ctx context.Context, a, b int64) (int64, error) {
 	lo, hi := normalizeEdge(a, b)
 
 	var revision int64
-	err := s.withTx(func(tx *loggedTx) error {
-		if err := s.lockIdentityMutationTx(tx); err != nil {
+	err := s.withTxContext(ctx, func(tx *loggedTx) error {
+		if err := s.lockIdentityMutationTxContext(ctx, tx); err != nil {
 			return err
 		}
-		if err := s.verifyParticipantsExistTx(tx, lo, hi); err != nil {
+		if err := s.verifyParticipantsExistTxContext(ctx, tx, lo, hi); err != nil {
 			return err
 		}
-		edges, err := s.loadLinkEdgesTx(tx)
+		if err := requireVisibleIdentitiesTx(ctx, tx, lo, hi); err != nil {
+			return err
+		}
+		edges, err := s.loadLinkEdgesTxContext(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -751,21 +749,21 @@ func (s *Store) UnlinkParticipants(a, b int64) (int64, error) {
 			}
 		}
 		if !found {
-			revision, err = s.currentIdentityRevisionTx(tx)
+			revision, err = s.currentIdentityRevisionTxContext(ctx, tx)
 			return err
 		}
 		affectedMembers := sortedComponentMembers(lo, edges)
 		affectedPeople, err := personIDsForParticipantsTx(
-			context.Background(), tx, affectedMembers)
+			ctx, tx, affectedMembers)
 		if err != nil {
 			return err
 		}
 		trackedPeople, err := s.trackedPersonIDsForParticipantsTx(
-			context.Background(), tx, affectedMembers)
+			ctx, tx, affectedMembers)
 		if err != nil {
 			return err
 		}
-		res, err := tx.Exec(
+		res, err := tx.ExecContext(ctx,
 			`DELETE FROM participant_links WHERE participant_a = ? AND participant_b = ?`,
 			lo, hi)
 		if err != nil {
@@ -776,7 +774,7 @@ func (s *Store) UnlinkParticipants(a, b int64) (int64, error) {
 			return fmt.Errorf("rows affected: %w", err)
 		}
 		if n == 0 {
-			revision, err = s.currentIdentityRevisionTx(tx)
+			revision, err = s.currentIdentityRevisionTxContext(ctx, tx)
 			return err
 		}
 		if err := s.rejectAcceptedIdentityMatchesAcrossUnlinkTx(
@@ -784,15 +782,15 @@ func (s *Store) UnlinkParticipants(a, b int64) (int64, error) {
 		); err != nil {
 			return err
 		}
-		revision, err = s.bumpIdentityRevision(tx)
+		revision, err = s.bumpIdentityRevisionContext(ctx, tx)
 		if err != nil {
 			return err
 		}
-		if err := s.publishPersonIdentityScopeChangesTx(context.Background(), tx, trackedPeople); err != nil {
+		if err := s.publishPersonIdentityScopeChangesTx(ctx, tx, trackedPeople); err != nil {
 			return err
 		}
 		return s.invalidatePersonEnrichmentIdentitiesTx(
-			context.Background(), tx, affectedPeople...)
+			ctx, tx, affectedPeople...)
 	})
 	return revision, err
 }

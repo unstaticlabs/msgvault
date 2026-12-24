@@ -28,13 +28,14 @@ type EmploymentProjection struct {
 func (s *Store) PrimaryCurrentEmploymentContext(
 	ctx context.Context, personID int64,
 ) (EmploymentProjection, bool, error) {
+	scope, args := organizationScopeClause(ctx, "o.id")
 	projection, err := scanEmploymentProjection(s.db.QueryRowContext(ctx, fmt.Sprintf(`
 		SELECT e.person_id, e.id, e.organization_id, o.name,
 		       COALESCE(e.title, ''), COALESCE(e.role, ''), COALESCE(e.department, '')
 		FROM employments e
 		JOIN organizations o ON o.id = e.organization_id
-		WHERE e.person_id = ? AND %s AND %s
-	`, s.dialect.BoolTrueExpr("e.is_primary"), s.dialect.BoolTrueExpr("e.is_current")), personID))
+		WHERE e.person_id = ? AND %s AND %s%s
+	`, s.dialect.BoolTrueExpr("e.is_primary"), s.dialect.BoolTrueExpr("e.is_current"), scope), append([]any{personID}, args...)...))
 	if errors.Is(err, sql.ErrNoRows) {
 		return EmploymentProjection{}, false, nil
 	}

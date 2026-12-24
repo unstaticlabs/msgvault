@@ -120,6 +120,13 @@ func (s *Server) handleMediaSearch(w http.ResponseWriter, r *http.Request) {
 		s.rejectBadParam(w, errors.New("mode must be lexical, semantic, or hybrid"))
 		return
 	}
+	reference := resolver.Reference{Kind: resolver.ReferencePerson, ID: personID}
+	if participantID > 0 {
+		reference = resolver.Reference{Kind: resolver.ReferenceParticipant, ID: participantID}
+	}
+	if !s.requireVisibleReference(r.Context(), w, reference) {
+		return
+	}
 	reader := s.messageRecordings
 	if reader == nil || reader.Client == nil {
 		writeError(w, http.StatusServiceUnavailable, "media_search_unavailable", "Configure Docbank to search transcripts and attachment text")
@@ -128,10 +135,6 @@ func (s *Server) handleMediaSearch(w http.ResponseWriter, r *http.Request) {
 	requestReader := *reader
 	requestReader.VisibleSourceIDs = visibleSources(r.Context(), nil)
 	reader = &requestReader
-	reference := resolver.Reference{Kind: resolver.ReferencePerson, ID: personID}
-	if participantID > 0 {
-		reference = resolver.Reference{Kind: resolver.ReferenceParticipant, ID: participantID}
-	}
 	resolve := func() (*personscope.Scope, error) {
 		if reference.ID == 0 {
 			return nil, nil //nolint:nilnil // No person scope searches the full visible archive.

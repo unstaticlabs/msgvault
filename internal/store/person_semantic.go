@@ -179,7 +179,8 @@ func (s *Store) ResolvePersonSemanticCandidatesContext(
 			}
 			if organizationID > 0 {
 				var member bool
-				if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 `+s.currentOrganizationMembershipSQL()+` AND employment.person_id = ?)`, organizationID, candidate.PersonID).Scan(&member); err != nil {
+				membership, args := s.currentOrganizationMembershipSQL(ctx, organizationID)
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 `+membership+` AND employment.person_id = ?)`, append(args, candidate.PersonID)...).Scan(&member); err != nil {
 					return fmt.Errorf("check organization membership: %w", err)
 				}
 				if !member {
@@ -212,7 +213,8 @@ func (s *Store) ResolvePersonSemanticCandidatesContext(
 // CurrentOrganizationMemberIDsContext returns the saved people with current
 // employment at the active canonical organization.
 func (s *Store) CurrentOrganizationMemberIDsContext(ctx context.Context, organizationID int64) ([]int64, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT person.id FROM persons person WHERE EXISTS (SELECT 1 `+s.currentOrganizationMembershipSQL()+` AND employment.person_id = person.id) ORDER BY person.id`, organizationID)
+	membership, args := s.currentOrganizationMembershipSQL(ctx, organizationID)
+	rows, err := s.db.QueryContext(ctx, `SELECT person.id FROM persons person WHERE EXISTS (SELECT 1 `+membership+` AND employment.person_id = person.id) ORDER BY person.id`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list organization members: %w", err)
 	}

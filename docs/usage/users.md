@@ -34,9 +34,14 @@ It applies to people and to what is derived from them:
   its activity merge everything known about a person, without the source of
   each value, so a person that an invisible source also mentions is *not found*
   as a whole. The same rule covers search, the directory, completions, tiers,
-  messaging routes, relationships and the person network;
+  messaging routes, relationships and the person network, and a request that
+  names a person in its body or its query;
 - an **organization** is hidden when it employs, or employed, a person the user
   cannot see. An organization with no employment on record stays visible;
+- an **identity** is a participant with everything linked to it. A user links or
+  unlinks participants, and accepts a match, only when no invisible source
+  mentions the identity. The activity calendar and the relationship score need
+  the same, because they add up every message of the identity;
 - an **identity match candidate** is visible when every source and both sides
   behind it are visible. A match with an address-book card names no source and
   is hidden;
@@ -50,7 +55,8 @@ It applies to people and to what is derived from them:
 
 These reads record no source and need an administrator: CardDAV connections,
 books, runs, conflicts and publications; the history of person merges; and task
-search in a connected task service.
+search in a connected task service. The web interface leaves these blocks out, or
+says that they are for administrators, when another user signs in.
 
 Some parts of the archive are shared between users on purpose, or are not yet
 partitioned by source:

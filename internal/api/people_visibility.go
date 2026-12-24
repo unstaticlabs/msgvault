@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 
 	"github.com/danielgtaylor/huma/v2"
+	"go.kenn.io/msgvault/internal/personscope/resolver"
+	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/store"
 )
 
@@ -57,6 +60,8 @@ var scopedRecordOperations = map[string]store.ScopedRecord{
 	"getPersonTracking":                  store.ScopedPerson,
 	"setPersonTracking":                  store.ScopedPerson,
 	"explainPersonTier":                  store.ScopedPerson,
+	"searchPersonFiles":                  store.ScopedPerson,
+	"suggestPersonFiles":                 store.ScopedPerson,
 
 	"getEmployment":        store.ScopedEmployment,
 	"patchEmployment":      store.ScopedEmployment,
@@ -84,6 +89,9 @@ var scopedRecordOperations = map[string]store.ScopedRecord{
 	"reviewAcceptIdentityMatchCandidate": store.ScopedMatchCandidate,
 	"reviewRejectIdentityMatchCandidate": store.ScopedMatchCandidate,
 
+	// The activity calendar adds up every message of the whole identity.
+	"getRelationshipCalendar": store.ScopedIdentity,
+
 	"deleteDayEntry": store.ScopedDailyNoteEntry,
 }
 
@@ -102,7 +110,7 @@ func missingRecordError(record store.ScopedRecord) *apiHTTPError {
 		code, message = "organization_not_found", "Organization not found"
 	case store.ScopedMatchCandidate:
 		code, message = "identity_match_not_found", "Identity match candidate not found"
-	case store.ScopedParticipant:
+	case store.ScopedParticipant, store.ScopedIdentity:
 		code, message = "participant_not_found", "Participant not found"
 	case store.ScopedDailyNoteEntry:
 	}
@@ -161,6 +169,68 @@ func (s *Server) requireVisibleAttributeTarget(w http.ResponseWriter, r *http.Re
 		return true
 	}
 	return s.requireVisibleRecords(w, r, store.ScopedPerson, *value.RecordID)
+}
+
+// requireVisibleReference refuses a read limited to a person outside the
+// caller's sources. A participant needs no check: a read limited to one returns
+// messages, and it is empty when the caller sees none of them.
+func (s *Server) requireVisibleReference(ctx context.Context, w http.ResponseWriter, reference resolver.Reference) bool {
+	if reference.Kind != resolver.ReferencePerson || reference.ID <= 0 {
+		return true
+	}
+	if refused := s.recordAccessError(ctx, store.ScopedPerson, reference.ID); refused != nil {
+		writeAPIHTTPError(w, refused)
+		return false
+	}
+	return true
+}
+
+// keepVisibleAttributes drops the values that refer to a person outside the
+// caller's sources.
+func keepVisibleAttributes[T any](ctx context.Context, s *Server, rows []T, value func(T) store.AttributeValue) ([]T, error) {
+	return keepVisible(ctx, s, store.ScopedPerson, rows, func(row T) []int64 {
+		if target := value(row); target.RecordID != nil {
+			return []int64{*target.RecordID}
+		}
+		return nil
+	})
+}
+
+// limitActivityScores clears the scores of the identities that the caller sees
+// in part. The cache computes a score over all messages of an identity.
+func (s *Server) limitActivityScores(ctx context.Context, people []query.PersonSummary) error {
+	ids := make([]int64, 0, len(people))
+	for _, person := range people {
+		ids = append(ids, person.ID)
+	}
+	sees, err := s.visibleRecords(ctx, store.ScopedIdentity, ids)
+	if err != nil {
+		return err
+	}
+	for i := range people {
+		if !sees(people[i].ID) {
+			people[i].CurrentRelationshipTemperature = 0
+			people[i].PeakRelationshipTemperature = 0
+			people[i].PeakRelationshipYear = 0
+		}
+	}
+	return nil
+}
+
+// limitRelationshipMembers keeps the linked participants that the caller sees.
+func (s *Server) limitRelationshipMembers(ctx context.Context, rows []query.RelationshipRow) error {
+	var ids []int64
+	for _, row := range rows {
+		ids = append(ids, row.MemberIDs...)
+	}
+	sees, err := s.visibleRecords(ctx, store.ScopedParticipant, ids)
+	if err != nil {
+		return err
+	}
+	for i := range rows {
+		rows[i].MemberIDs = slices.DeleteFunc(rows[i].MemberIDs, func(id int64) bool { return !sees(id) })
+	}
+	return nil
 }
 
 // authorizeRecord applies scopedRecordOperations to one request. A malformed

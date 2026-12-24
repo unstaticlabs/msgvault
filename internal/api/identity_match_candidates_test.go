@@ -345,7 +345,7 @@ func TestRejectAcceptedSystemIdentityMatchPreservesManualEdgeWithoutBumpingRevis
 	srv, st := newIdentityLinkTestServer(t)
 	candidate, alice, bob := seedMatchCandidate(t, st, store.IdentityMatchStableProviderID)
 
-	_, err := st.LinkParticipants(alice, bob)
+	_, err := st.Store.LinkParticipants(alice, bob)
 	require.NoError(err, "manual link")
 	_, _, err = st.Store.AcceptIdentityMatchCandidateContext(
 		t.Context(), candidate.ID, "system", nil,

@@ -220,6 +220,10 @@ func (s *Server) handleRelationships(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if err := s.limitRelationshipMembers(r.Context(), result.Rows); err != nil {
+		s.writeVisibilityError(w, err)
+		return
+	}
 	response := RelationshipsHTTPResponse{
 		Rows: result.Rows, TotalCount: result.TotalCount,
 		CacheRevision: result.CacheRevision, IdentityRevision: result.IdentityRevision,
@@ -543,6 +547,10 @@ func (s *Server) handleRelationshipTimeline(w http.ResponseWriter, r *http.Reque
 			writeError(w, http.StatusConflict, "cursor_invalidated", "The timeline context changed; restart pagination")
 			return
 		}
+	}
+	if result.TotalCount == 0 && principalFromContext(r.Context()).Scoped() {
+		// Name the identity only next to a message that the caller sees.
+		canonicalID = participantID
 	}
 	response := RelationshipTimelineHTTPResponse{
 		CanonicalID: canonicalID, Rows: result.Rows, TotalCount: result.TotalCount,

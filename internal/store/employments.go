@@ -365,7 +365,13 @@ func (s *Store) queryEmploymentsContext(
 	if filter.CurrentOnly {
 		conditions = append(conditions, current)
 	}
-	query := `SELECT ` + employmentColumns + ` FROM employments WHERE ` + strings.Join(conditions, " AND ") + fmt.Sprintf(` ORDER BY
+	where := strings.Join(conditions, " AND ")
+	if paginated {
+		scope, scopeArgs := organizationScopeClause(ctx, "employments.organization_id")
+		where += scope
+		args = append(args, scopeArgs...)
+	}
+	query := `SELECT ` + employmentColumns + ` FROM employments WHERE ` + where + fmt.Sprintf(` ORDER BY
 		CASE WHEN %s THEN 0 ELSE 1 END, CASE WHEN %s THEN 0 ELSE 1 END,
 		COALESCE(end_year, 9999) DESC, COALESCE(end_month, 12) DESC, COALESCE(end_day, 31) DESC,
 		COALESCE(start_year, 0) DESC, COALESCE(start_month, 1) DESC, COALESCE(start_day, 1) DESC, id`, current, s.dialect.BoolTrueExpr("is_primary"))

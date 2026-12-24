@@ -541,8 +541,8 @@ func (s *scopedAnalyticalEngine) GetDomainSummary(ctx context.Context, domain st
 	return s.people().GetDomainSummary(ctx, domain, s.restrictExplore(explore))
 }
 
-// CompletePeople and the relationship calendar read the shared people graph
-// and its archive-wide rollups, which are shared by design.
+// CompletePeople and RelationshipCalendar read archive-wide rollups, which hold
+// no source. The API answers only for the records that the caller sees.
 func (s *scopedAnalyticalEngine) CompletePeople(ctx context.Context, request PeopleCompletionRequest) (*PeopleCompletionResponse, error) {
 	completer, ok := s.inner.(PeopleCompleter)
 	if !ok {

@@ -453,7 +453,7 @@ func TestMergeParticipantsRefreshesSenderAttribution(t *testing.T) {
 }
 
 // TestLinkParticipants_ConcurrentDisjointClusters covers the race that
-// lockIdentityMutationTx serializes against: two LinkParticipants calls
+// lockIdentityMutationTxContext serializes against: two LinkParticipants calls
 // that each try to connect two already-linked, previously-disjoint
 // clusters (e.g. link(b,c) racing link(a,d) where {a,b} and {c,d} already
 // exist). Without a lock taken before the edge snapshot read, both calls

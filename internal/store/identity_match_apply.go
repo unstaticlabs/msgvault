@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+
+	"go.kenn.io/msgvault/internal/sourcescope"
 )
 
 // ErrIdentityMatchEndpointUnsupported reports that a candidate cannot be
@@ -337,6 +339,16 @@ func (s *Store) applyAcceptedIdentityMatchCandidateContext(
 		if err != nil {
 			return nil, 0, false, err
 		}
+	case errors.Is(err, ErrParticipantNotFound) && sourcescope.Restricted(ctx):
+		// The identities changed after the decision and the request may no
+		// longer see them. Withdraw the decision, or a later import applies it.
+		note := "identity changed before application; review again"
+		if _, decideErr := s.DecideIdentityMatchCandidateContext(
+			sourcescope.WithoutSourceIDs(ctx), current.ID, IdentityMatchStateConflict, decidedBy, &note,
+		); decideErr != nil {
+			return nil, 0, false, errors.Join(err, decideErr)
+		}
+		return nil, 0, false, ErrIdentityMatchNotFound
 	case errors.Is(err, ErrPersonBindingConflict):
 		conflictNote := "accepted match spans two durable person profiles; not applied"
 		if _, decideErr := s.DecideIdentityMatchCandidateContext(

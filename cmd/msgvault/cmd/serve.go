@@ -3920,12 +3920,12 @@ func (a *storeAPIAdapter) MergeConfirmedAccountIdentitySignalsContext(
 	return a.store.MergeConfirmedAccountIdentitySignalsContext(ctx, sourceID, candidates)
 }
 
-func (a *storeAPIAdapter) LinkParticipants(participantA, participantB int64) (int64, error) {
-	return a.store.LinkParticipants(participantA, participantB)
+func (a *storeAPIAdapter) LinkParticipantsContext(ctx context.Context, participantA, participantB int64) (int64, error) {
+	return a.store.LinkParticipantsContext(ctx, participantA, participantB)
 }
 
-func (a *storeAPIAdapter) UnlinkParticipants(participantA, participantB int64) (int64, error) {
-	return a.store.UnlinkParticipants(participantA, participantB)
+func (a *storeAPIAdapter) UnlinkParticipantsContext(ctx context.Context, participantA, participantB int64) (int64, error) {
+	return a.store.UnlinkParticipantsContext(ctx, participantA, participantB)
 }
 
 func (a *storeAPIAdapter) IdentityRevision() (int64, error) {
