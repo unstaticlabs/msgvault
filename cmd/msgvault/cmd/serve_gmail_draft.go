@@ -488,13 +488,13 @@ func (a *storeAPIAdapter) observedGmailDraftAttachmentWrites(
 	for i := range parsed.Attachments {
 		parsed.Attachments[i].Filename = textutil.EnsureUTF8(parsed.Attachments[i].Filename)
 	}
-	isForward := imaplib.IsGeneratedForward(observed.Message.Raw)
+	currentRefs, err := a.store.MessageMIMEAttachmentsContext(ctx, currentMessageID)
+	if err != nil {
+		return nil, false, err
+	}
+	hasFiles := imaplib.IsGeneratedForward(observed.Message.Raw) || len(currentRefs) > 0
 	var retainedRefs []store.AttachmentRef
-	if isForward {
-		currentRefs, err := a.store.MessageMIMEAttachmentsContext(ctx, currentMessageID)
-		if err != nil {
-			return nil, false, err
-		}
+	if hasFiles {
 		for _, ref := range currentRefs {
 			if isStoredAttachmentRef(ref) {
 				retainedRefs = append(retainedRefs, ref)
@@ -509,7 +509,7 @@ func (a *storeAPIAdapter) observedGmailDraftAttachmentWrites(
 		return nil, false, err
 	}
 	existingID, alreadyArchived := existing[observed.Message.ID]
-	if alreadyArchived && !isForward {
+	if alreadyArchived && !hasFiles {
 		return nil, false, nil
 	}
 	if alreadyArchived {
@@ -578,6 +578,7 @@ type gmailDraftLifecycleOutput struct {
 	Receipt                          gmailDraftLifecycleReceipt      `json:"receipt"`
 	Content                          string                          `json:"content,omitempty"`
 	RawMIME                          string                          `json:"raw_mime,omitempty"`
+	Attachments                      []draftAttachmentOutput         `json:"attachments,omitempty"`
 	CandidateContent                 string                          `json:"candidate_content,omitempty"`
 	PendingOperation                 string                          `json:"pending_operation,omitempty"`
 	PendingCode                      string                          `json:"pending_code,omitempty"`
@@ -603,6 +604,9 @@ func (a *storeAPIAdapter) gmailDraftLifecycleOutput(
 	)
 	output.Content = body
 	output.RawMIME = string(raw)
+	if output.Attachments, err = a.draftAttachmentList(ctx, draft.CurrentMessageID); err != nil {
+		return gmailDraftLifecycleOutput{}, err
+	}
 	return output, nil
 }
 
@@ -687,6 +691,7 @@ func emitGmailDraftLifecycleOutput(
 		output.Content = ""
 		output.RawMIME = ""
 		output.CandidateContent = ""
+		output.Attachments = nil
 	}
 	if intent.JSON {
 		data, err := jsonv2.Marshal(output)
@@ -704,6 +709,7 @@ func emitGmailDraftLifecycleOutput(
 		textutil.SanitizeTerminal(formatGmailDraftLifecycleReceipt(output.Receipt)))
 	fmt.Fprintf(&data, "content:\n%s\n",
 		strings.TrimRight(textutil.SanitizeTerminalMultiline(output.Content), "\n"))
+	data.WriteString(draftAttachmentText(output.Attachments))
 	if output.PendingOperation != "" {
 		fmt.Fprintf(&data, "pending operation: %s\n", textutil.SanitizeTerminal(output.PendingOperation))
 	}
@@ -1024,17 +1030,17 @@ func (a *storeAPIAdapter) runCLIGmailDraftLifecycle(
 		}
 		// A generated forward keeps its forwarded parts and may have an
 		// empty note, as the IMAP edit path allows.
-		replacement, buildErr := imaplib.BuildRichIMAPDraftReplacement(currentRaw, intent.Body, intent.BodyHTML, time.Now(), "")
+		// A write checks attachments again under the source lock.
+		preview := intent
+		if !intent.ValidateOnly {
+			preview.Attach, preview.RemoveAttachments = nil, nil
+		}
+		replacement, _, buildErr := a.buildDraftEdit(ctx, preview, grant, source.ID, draft.CurrentMessageID, currentRaw)
 		if buildErr != nil {
 			if intent.ValidateOnly {
-				return draftReplyError("invalid_draft", buildErr)
+				return explainDraftAttachmentRefusal(emit, intent.JSON, buildErr)
 			}
 		} else {
-			if intent.ValidateOnly {
-				if _, err := a.forwardDraftAttachmentWrites(ctx, draft.CurrentMessageID, replacement); err != nil {
-					return draftReplyError("invalid_draft", err)
-				}
-			}
 			lint, done, lintErr := a.gateDraftLint(emailDraftLintInput(draftEditLintKind(replacement.Raw), intent.Body, replacement), intent.draftLintOptions, intent.JSON, emit)
 			if done || lintErr != nil {
 				return lintErr
@@ -1135,6 +1141,17 @@ func (a *storeAPIAdapter) runCLIGmailDraftLifecycle(
 			SourceID: source.ID, GmailDraftID: observed.ID,
 			GmailMessageID: observed.Message.ID, ThreadID: observed.Message.ThreadID,
 		}
+		// Compare with the edit this request asks for before adoption moves the
+		// draft to the observed message.
+		filesMatch := false
+		if recovered && intent.Operation == api.CLIRunDraftEditCommand {
+			currentRaw, readErr := a.store.GetMessageRawContext(evidenceCtx, draft.CurrentMessageID)
+			if readErr != nil {
+				return draftReplyError("draft_read_failed", readErr)
+			}
+			expected, _, buildErr := a.buildDraftEdit(evidenceCtx, intent, grant, source.ID, draft.CurrentMessageID, currentRaw)
+			filesMatch = buildErr == nil && sameDraftFiles(expected.Parsed, parsed)
+		}
 		participants := gmailDraftParticipants(parsed)
 		writes, replaceAttachments, attachmentErr := a.observedGmailDraftAttachmentWrites(
 			evidenceCtx, source.ID, draft.CurrentMessageID, observed, parsed,
@@ -1161,7 +1178,7 @@ func (a *storeAPIAdapter) runCLIGmailDraftLifecycle(
 		if recovered {
 			status = "recovered"
 			replacement, buildErr := imaplib.BuildRichIMAPDraftReplacement(observed.Message.Raw, intent.Body, intent.BodyHTML, time.Now(), "")
-			matched = intent.Operation == api.CLIRunDraftEditCommand && buildErr == nil && replacement.Parsed.BodyText == parsed.BodyText
+			matched = intent.Operation == api.CLIRunDraftEditCommand && filesMatch && buildErr == nil && replacement.Parsed.BodyText == parsed.BodyText
 		}
 		output, outputErr := a.gmailDraftLifecycleOutput(evidenceCtx, adopted, status, &gmailDraftLifecycleObservation{
 			State: "changed", Code: status, GmailDraftID: observed.ID,
@@ -1197,9 +1214,9 @@ func (a *storeAPIAdapter) runCLIGmailDraftLifecycle(
 		if readErr != nil {
 			return draftReplyError("draft_read_failed", readErr)
 		}
-		replacement, buildErr := imaplib.BuildRichIMAPDraftReplacement(currentRaw, intent.Body, intent.BodyHTML, time.Now(), "")
+		replacement, attachmentRefs, buildErr := a.buildDraftEdit(ctx, intent, grant, source.ID, draft.CurrentMessageID, currentRaw)
 		if buildErr != nil {
-			return draftReplyError("invalid_draft", buildErr)
+			return explainDraftAttachmentRefusal(emit, intent.JSON, buildErr)
 		}
 		if pendingEdit {
 			lint, done, lintErr := a.gateDraftLint(emailDraftLintInput(draftEditLintKind(replacement.Raw), intent.Body, replacement), intent.draftLintOptions, intent.JSON, emit)
@@ -1208,7 +1225,7 @@ func (a *storeAPIAdapter) runCLIGmailDraftLifecycle(
 			}
 			intent.lint = lint
 		}
-		return a.runGmailDraftEdit(ctx, intent, draft, source, client, replacement, finish, refresh, emit)
+		return a.runGmailDraftEdit(ctx, intent, draft, source, client, replacement, attachmentRefs, finish, refresh, emit)
 	}
 	return a.runGmailDraftDelete(ctx, intent, draft, client, finish, refresh, emit)
 }
@@ -1220,12 +1237,13 @@ func (a *storeAPIAdapter) runGmailDraftEdit(
 	source *store.Source,
 	client gmail.DraftAPI,
 	replacement imaplib.ReplyDraft,
+	attachmentRefs []store.AttachmentRef,
 	finish func(),
 	refresh func(),
 	emit func(api.CLIRunEvent) error,
 ) error {
-	// An edited forward keeps its attachments, so carry their catalog rows over.
-	writes, err := a.forwardDraftAttachmentWrites(ctx, draft.CurrentMessageID, replacement)
+	// The edited draft keeps its attachments, so carry their catalog rows over.
+	writes, err := a.draftAttachmentWrites(ctx, replacement, attachmentRefs)
 	if err != nil {
 		return draftReplyError("invalid_draft", err)
 	}

@@ -146,14 +146,21 @@ cannot delete or recover them.
 
 | Tool | Command | Parameters |
 |---|---|---|
-| `draft_reply` | `draft-reply` | Required `message_id`, `body`; optional `from`, `all`, `account`, `source_id`, `idempotency_key`. A message keeps one reply draft per destination; see [draft-reply](../cli-reference.md#draft-reply). |
-| `draft_compose` | `draft-compose` | `account`, `source_id`, `from`, `to`, `cc`, `bcc`, `subject`, `body`, `conversation`, `reply_to` |
+| `draft_reply` | `draft-reply` | Required `message_id`, `body`; optional `from`, `all`, `account`, `source_id`, `idempotency_key`, `attach`. A message keeps one reply draft per destination; see [draft-reply](../cli-reference.md#draft-reply). |
+| `draft_compose` | `draft-compose` | `account`, `source_id`, `from`, `to`, `cc`, `bcc`, `subject`, `body`, `attach`, `conversation`, `reply_to` |
 | `draft_forward` | `draft-forward` | Required `message_id`; optional `from`, `to`, `cc`, `bcc`, `account`, `source_id`, `body` |
 | `draft_get` | `draft-get` | `draft_id` or `conversation` |
-| `draft_edit` | `draft-edit` | Required `draft_id`, `revision`, `body`. Optional `body_html` for a rich email alternative. |
+| `draft_edit` | `draft-edit` | Required `draft_id`, `revision`, `body`. Optional `body_html` for a rich email alternative, `attach`, `remove_attachment`. |
 | `draft_delete` | `draft-delete` | Required `draft_id`, `revision` |
 | `draft_recover` | `draft-recover` | Required `draft_id`, `revision`; recovery can finish an interrupted deletion |
 | `draft_send_as` | `draft-send-as` | Required `account`; lists Gmail sender identities |
+
+Pass `attach` and `remove_attachment` as arrays of attachment IDs. `attach`
+names files that are already in the archive, and `remove_attachment` uses the
+IDs that `draft_get` lists; see
+[draft attachments](../cli-reference.md#draft-attachments). A tool result leaves
+out a `raw_mime` or `candidate_content` value above 64 KiB and sets
+`raw_mime_omitted` or `candidate_content_omitted`; the command line returns it.
 
 Pass `to`, `cc`, and `bcc` as arrays of strings. Before editing, deleting, or
 recovering a draft, call `draft_get` to read its current revision. Conversation

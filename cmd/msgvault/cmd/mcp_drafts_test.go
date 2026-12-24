@@ -48,11 +48,16 @@ func mcpDraftTestDaemon(t *testing.T, adapter *storeAPIAdapter, wrap func(http.H
 
 func mcpDraftAgentContext(t *testing.T, server *httptest.Server, sourceID int64, permissions []string) context.Context {
 	t.Helper()
+	return mcpDraftAgentContextForSources(t, server, []int64{sourceID}, permissions)
+}
+
+func mcpDraftAgentContextForSources(t *testing.T, server *httptest.Server, sourceIDs []int64, permissions []string) context.Context {
+	t.Helper()
 	require := require.New(t)
 	owner, err := daemonclient.New(daemonclient.Config{URL: server.URL, APIKey: "owner-test-key", AllowInsecure: true})
 	require.NoError(err)
 	t.Cleanup(func() { _ = owner.Close() })
-	grant, err := owner.IssueAgentToken(t.Context(), "MCP test agent", permissions, []int64{sourceID}, nil, nil, time.Time{})
+	grant, err := owner.IssueAgentToken(t.Context(), "MCP test agent", permissions, sourceIDs, nil, nil, time.Time{})
 	require.NoError(err)
 	tokenFile := filepath.Join(t.TempDir(), "agent.token")
 	require.NoError(os.WriteFile(tokenFile, []byte(grant.Secret+"\n"), 0o600))

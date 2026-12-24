@@ -47,6 +47,7 @@ type draftReplyIntent struct {
 	SourceID       int64
 	SourceIDSet    bool
 	IdempotencyKey string
+	Attach         []int64
 }
 
 // draftReplyTarget is the archived parent message and the granted source
@@ -60,6 +61,8 @@ type draftReplyTarget struct {
 	raw              []byte
 	forward          bool
 	attachmentWrites *[]store.AttachmentWrite
+	// attachmentIDs are the archived attachments the request named.
+	attachmentIDs []int64
 	// idempotencyKey is the draft-reply retry key, empty when none was given.
 	idempotencyKey string
 	grant          *agentgrant.Grant
@@ -116,7 +119,7 @@ func parseDraftReplyArgs(args []string) (draftReplyIntent, error) {
 		}
 		name, value, hasValue := strings.Cut(nameValue, "=")
 		switch name {
-		case draftFromFlag, "body", "account", "source-id", draftIdempotencyKeyFlag:
+		case draftFromFlag, "body", "account", "source-id", draftIdempotencyKeyFlag, draftAttachFlag:
 			if !hasValue {
 				if len(rest) == 0 {
 					return invalidDraftReplyArgs("--%s requires a value", name)
@@ -129,6 +132,12 @@ func parseDraftReplyArgs(args []string) (draftReplyIntent, error) {
 				return invalidDraftReplyArgs("--%s given more than once", name)
 			}
 			switch name {
+			case draftAttachFlag:
+				id, err := parseDraftAttachmentID(name, value)
+				if err != nil {
+					return draftReplyIntent{}, err
+				}
+				intent.Attach = append(intent.Attach, id)
 			case draftIdempotencyKeyFlag:
 				if !validDraftIdempotencyKey(value) {
 					return invalidDraftReplyArgs("--%s must be 1 to %d bytes of printable text", name, maxDraftIdempotencyKeyBytes)
@@ -510,9 +519,15 @@ func (a *storeAPIAdapter) runCLIReplyDraft(
 	if err != nil {
 		return err
 	}
+	return a.withAttachmentLease(ctx, len(intent.Attach) > 0, func(ctx context.Context) error {
+		return a.replyEmailDraft(ctx, intent, req.Grant, emit)
+	})
+}
+
+func (a *storeAPIAdapter) replyEmailDraft(ctx context.Context, intent draftReplyIntent, grant *agentgrant.Grant, emit func(api.CLIRunEvent) error) error {
 	target, from, selfAddresses, err := a.resolveDraftTarget(
 		ctx, &intent.MessageID, intent.Account, intent.SourceID, intent.SourceIDSet,
-		intent.From, req.Grant, true,
+		intent.From, grant, true,
 	)
 	if err != nil {
 		return err
@@ -530,6 +545,9 @@ func (a *storeAPIAdapter) runCLIReplyDraft(
 	messageIDValue, err := validateComposedDraftMetadata(reply)
 	if err != nil {
 		return err
+	}
+	if reply, err = a.attachArchivedFiles(ctx, &target, reply, intent.Attach); err != nil {
+		return explainDraftAttachmentRefusal(emit, intent.JSON, err)
 	}
 	lint, done, err := a.gateDraftLint(emailDraftLintInput("reply", intent.Body, reply), intent.draftLintOptions, intent.JSON, emit)
 	if done || err != nil {

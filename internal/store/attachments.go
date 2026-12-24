@@ -47,6 +47,7 @@ func (s *Store) messageProviderAttachmentsContext(ctx context.Context, messageID
 	}
 	out := make(map[string]AttachmentRef, len(refs))
 	for _, ref := range refs {
+		ref.ID = 0 // a provider sync writes these refs back, and that gives new rows
 		out[ref.SourceAttachmentID] = ref
 	}
 	return out, nil
@@ -85,7 +86,7 @@ func (s *Store) MissingMIMEAttachmentSlotsContext(ctx context.Context, messageID
 
 func (s *Store) messageAttachmentsWhere(ctx context.Context, messageID int64, where string, args ...any) ([]AttachmentRef, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT COALESCE(filename, ''), COALESCE(mime_type, ''), COALESCE(storage_path, ''), COALESCE(content_hash, ''),
+		SELECT id, COALESCE(filename, ''), COALESCE(mime_type, ''), COALESCE(storage_path, ''), COALESCE(content_hash, ''),
 		       COALESCE(size, 0), COALESCE(source_attachment_id, ''),
 		       COALESCE(media_type, ''), COALESCE(width, 0), COALESCE(height, 0), COALESCE(duration_ms, 0),
 		       COALESCE(CAST(attachment_metadata AS TEXT), ''), COALESCE(attachment_role, ''), COALESCE(role_source, ''),
@@ -105,7 +106,7 @@ func (s *Store) messageAttachmentsWhere(ctx context.Context, messageID int64, wh
 		var ref AttachmentRef
 		var size int64
 		if err := rows.Scan(
-			&ref.Filename, &ref.MimeType, &ref.StoragePath, &ref.ContentHash,
+			&ref.ID, &ref.Filename, &ref.MimeType, &ref.StoragePath, &ref.ContentHash,
 			&size, &ref.SourceAttachmentID, &ref.MediaType, &ref.Width,
 			&ref.Height, &ref.DurationMS, &ref.Metadata, &ref.Role, &ref.RoleSource,
 			&ref.SourcePartKey, &ref.ContentID, &ref.State, &ref.SkipReason,
