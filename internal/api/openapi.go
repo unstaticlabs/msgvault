@@ -528,8 +528,11 @@ import (
 // Upstream 5.122.0 lets Explore entry pages change size between requests and return up to 5,000 rows.
 // 5.124.0 calculates the relationship calendar ranks from the visible sources.
 // 5.125.0 lets draft commands attach archived files by ID and lists the files of a managed draft.
-// 5.126.0 lists draft files without a Content-Disposition, which have no attachment ID.
-const APISchemaVersion = "5.126.0"
+// 5.126.0 calculates the relationship temperatures of people lists, searches,
+// participants and summaries from the sources that the caller can see.
+// 5.127.0 lists draft files without a Content-Disposition or a Content-Type,
+// which have no attachment ID.
+const APISchemaVersion = "5.127.0"
 
 // OpenAPIDocument builds the API schema from the same Huma route registration
 // used by the daemon. It binds no socket and needs no database.

@@ -35,13 +35,14 @@ const groupByParticipant = "participant"
 // enforces that for the production engines. It shows no curated person name;
 // NewScopedEngineWithPeople shows those that the archive store admits.
 func NewScopedEngine(inner Engine, visible []int64) Engine {
-	return NewScopedEngineWithPeople(inner, visible, nil)
+	return NewScopedEngineWithPeople(inner, visible, nil, nil)
 }
 
 // NewScopedEngineWithPeople is NewScopedEngine with the rule that decides which
-// people the caller may read in full.
-func NewScopedEngineWithPeople(inner Engine, visible []int64, people PeopleVisibility) Engine {
-	base := &scopedEngine{inner: inner, visiblePeople: people, visible: slices.Clone(visible), set: make(map[int64]struct{}, len(visible))}
+// people the caller may read in full, and the one that groups the transcripts
+// of a meeting. Without the second, each transcript is a meeting of its own.
+func NewScopedEngineWithPeople(inner Engine, visible []int64, people PeopleVisibility, meetings MeetingGrouper) Engine {
+	base := &scopedEngine{inner: inner, visiblePeople: people, meetings: meetings, visible: slices.Clone(visible), set: make(map[int64]struct{}, len(visible))}
 	for _, id := range visible {
 		base.set[id] = struct{}{}
 	}
@@ -69,6 +70,8 @@ type scopedEngine struct {
 	set     map[int64]struct{}
 	// visiblePeople is nil when nothing can decide on curated names.
 	visiblePeople PeopleVisibility
+	// meetings is nil when nothing can decide on the groups of transcripts.
+	meetings MeetingGrouper
 }
 
 func (s *scopedEngine) sees(id int64) bool {
@@ -110,7 +113,8 @@ func (s *scopedEngine) scopeContext(ctx context.Context) context.Context {
 		outer := sourcescope.IDs(ctx)
 		ids = slices.DeleteFunc(ids, func(id int64) bool { return !slices.Contains(outer, id) })
 	}
-	return sourcescope.WithSourceIDs(ctx, ids)
+	ctx = sourcescope.WithSourceIDs(ctx, ids)
+	return context.WithValue(ctx, meetingGrouperKey{}, s.meetings)
 }
 
 func (s *scopedEngine) restrictFilter(filter MessageFilter) MessageFilter {
@@ -549,7 +553,7 @@ func (s *scopedAnalyticalEngine) Explore(ctx context.Context, request ExploreReq
 	if err != nil {
 		return nil, err
 	}
-	return s.explorer().Explore(ctx, request)
+	return s.explorer().Explore(s.scopeContext(ctx), request)
 }
 
 func (s *scopedAnalyticalEngine) ExploreCoverage(ctx context.Context, request ExploreCoverageRequest, visit func(messageIDs []int64) error) (*ExploreCoverageResult, error) {
@@ -558,7 +562,7 @@ func (s *scopedAnalyticalEngine) ExploreCoverage(ctx context.Context, request Ex
 		return nil, err
 	}
 	request.Context = explore.Context
-	return s.explorer().ExploreCoverage(ctx, request, visit)
+	return s.explorer().ExploreCoverage(s.scopeContext(ctx), request, visit)
 }
 
 func (s *scopedAnalyticalEngine) ExploreGroups(ctx context.Context, request ExploreGroupRequest) (*ExploreGroupResponse, error) {
@@ -591,7 +595,7 @@ func (s *scopedAnalyticalEngine) ExploreSelectionStats(ctx context.Context, requ
 		return nil, err
 	}
 	request.Explore = explore
-	return s.explorer().ExploreSelectionStats(ctx, request)
+	return s.explorer().ExploreSelectionStats(s.scopeContext(ctx), request)
 }
 
 func (s *scopedAnalyticalEngine) ExploreFiles(ctx context.Context, request ExploreFilesRequest) (*ExploreFilesResponse, error) {
@@ -600,7 +604,7 @@ func (s *scopedAnalyticalEngine) ExploreFiles(ctx context.Context, request Explo
 		return nil, err
 	}
 	request.Explore = explore
-	return s.explorer().ExploreFiles(ctx, request)
+	return s.explorer().ExploreFiles(s.scopeContext(ctx), request)
 }
 
 func (s *scopedAnalyticalEngine) ExploreMatchCounts(ctx context.Context, request ExploreMatchCountsRequest) (*ExploreMatchCountsResponse, error) {
@@ -609,7 +613,7 @@ func (s *scopedAnalyticalEngine) ExploreMatchCounts(ctx context.Context, request
 		return nil, err
 	}
 	request.Explore = explore
-	return s.explorer().ExploreMatchCounts(ctx, request)
+	return s.explorer().ExploreMatchCounts(s.scopeContext(ctx), request)
 }
 
 // cacheIdentity returns the ID that names a visible participant's identity
@@ -716,11 +720,11 @@ func (s *scopedAnalyticalEngine) SearchDomains(ctx context.Context, request Doma
 		return nil, err
 	}
 	request.Explore = explore
-	return s.people().SearchDomains(ctx, request)
+	return s.people().SearchDomains(s.scopeContext(ctx), request)
 }
 
 func (s *scopedAnalyticalEngine) GetDomain(ctx context.Context, domain string, analyticalContext Context) (*DomainSummary, error) {
-	return s.people().GetDomain(ctx, domain, s.restrictContext(analyticalContext))
+	return s.people().GetDomain(s.scopeContext(ctx), domain, s.restrictContext(analyticalContext))
 }
 
 func (s *scopedAnalyticalEngine) GetDomainSummary(ctx context.Context, domain string, explore ExploreRequest) (*DomainSearchResponse, error) {
@@ -728,7 +732,7 @@ func (s *scopedAnalyticalEngine) GetDomainSummary(ctx context.Context, domain st
 	if err != nil {
 		return nil, err
 	}
-	return s.people().GetDomainSummary(ctx, domain, explore)
+	return s.people().GetDomainSummary(s.scopeContext(ctx), domain, explore)
 }
 
 // CompletePeople searches the names and addresses of the visible participants.
@@ -754,7 +758,7 @@ func (s *scopedAnalyticalEngine) ListPersonInboxes(ctx context.Context, request 
 		return nil, err
 	}
 	request.CanonicalID = canonical
-	response, err := analyzer.ListPersonInboxes(ctx, request)
+	response, err := analyzer.ListPersonInboxes(s.scopeContext(ctx), request)
 	if err != nil || response == nil {
 		return response, err
 	}
@@ -813,7 +817,7 @@ func (s *scopedAnalyticalEngine) RelationshipTimeline(ctx context.Context, reque
 	if err != nil {
 		return nil, err
 	}
-	return s.relationships().RelationshipTimeline(ctx, request)
+	return s.relationships().RelationshipTimeline(s.scopeContext(ctx), request)
 }
 
 // RelationshipCalendar adds up every message of an identity. The API answers
@@ -842,7 +846,7 @@ func (s *scopedAnalyticalEngine) SearchFiles(ctx context.Context, request FileSe
 		return nil, err
 	}
 	request.Explore = explore
-	return searcher.SearchFiles(ctx, request)
+	return searcher.SearchFiles(s.scopeContext(ctx), request)
 }
 
 func (s *scopedAnalyticalEngine) GroupFiles(ctx context.Context, request FileGroupRequest) (*ExploreGroupResponse, error) {
@@ -878,7 +882,7 @@ func (s *scopedEmailWorkEngine) EmailWorkMembers(ctx context.Context, request Em
 	if !ok {
 		return nil, &CacheUnavailableError{Readiness: CacheAbsent}
 	}
-	return reader.EmailWorkMembers(ctx, request)
+	return reader.EmailWorkMembers(s.scopeContext(ctx), request)
 }
 
 // ReadOriginalMessage preserves the native export contract within this user's
@@ -991,7 +995,7 @@ func (s *scopedAnalyticalEngine) ResolveExploreMeetings(ctx context.Context, req
 		return nil, err
 	}
 	request.Explore = explore
-	return resolver.ResolveExploreMeetings(ctx, request, limit)
+	return resolver.ResolveExploreMeetings(s.scopeContext(ctx), request, limit)
 }
 
 // scopedLiveExploreEngine keeps the live entry listing for a scoped caller. The

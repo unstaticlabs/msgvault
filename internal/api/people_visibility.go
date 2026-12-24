@@ -20,6 +20,12 @@ type RecordVisibilityStore interface {
 	VisibleRecordsContext(ctx context.Context, record store.ScopedRecord, ids []int64) (map[int64]bool, error)
 }
 
+// MeetingGroupStore groups the transcripts of a meeting by the choices that the
+// request's source scope admits.
+type MeetingGroupStore interface {
+	MeetingTranscriptGroupsAmongContext(ctx context.Context, messageIDs []int64) (map[int64]int64, error)
+}
+
 var errRecordVisibilityUnavailable = errors.New("record visibility is unavailable")
 
 // scopedRecordOperations names the record each by-ID operation addresses with
@@ -227,27 +233,6 @@ func keepVisibleAttributes[T any](ctx context.Context, s *Server, rows []T, valu
 		}
 		return nil
 	})
-}
-
-// limitActivityScores clears the scores of the identities that the caller sees
-// in part. The cache computes a score over all messages of an identity.
-func (s *Server) limitActivityScores(ctx context.Context, people []query.PersonSummary) error {
-	ids := make([]int64, 0, len(people))
-	for _, person := range people {
-		ids = append(ids, person.ID)
-	}
-	sees, err := s.visibleRecords(ctx, store.ScopedIdentity, ids)
-	if err != nil {
-		return err
-	}
-	for i := range people {
-		if !sees(people[i].ID) {
-			people[i].CurrentRelationshipTemperature = 0
-			people[i].PeakRelationshipTemperature = 0
-			people[i].PeakRelationshipYear = 0
-		}
-	}
-	return nil
 }
 
 // limitRelationshipMembers keeps the linked participants that the caller sees.

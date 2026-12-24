@@ -1019,8 +1019,8 @@ options.
 `draft-get` lists the files of an email draft in `attachments`, with
 `attachment_id`, `filename`, `mime_type`, and `size` in bytes. The `filename` is
 empty when a mail application gave the file no name. A file that the mail
-application did not mark as an attachment has no `attachment_id`: `draft-edit`
-keeps it but cannot remove it. The list can include signature and calendar
+application did not mark as an attachment, or sent without a `Content-Type`, has
+no `attachment_id`: `draft-edit` keeps it but cannot remove it. The list can include signature and calendar
 parts. It can leave out a part with an unknown `Content-Disposition`, and a
 named `text/plain` or `text/html` part without one; the draft still contains
 them.

@@ -223,7 +223,7 @@ func (e *DuckDBEngine) exploreGroups(ctx context.Context, request ExploreGroupRe
 		}
 		args = append(args, limit, request.Page.Offset)
 	}
-	rows, err := e.db.QueryContext(ctx, queryText, args...)
+	rows, err := e.queryVisible(ctx, queryText, args...)
 	if err != nil {
 		return nil, fmt.Errorf("group analytical entries: %w", err)
 	}
@@ -616,7 +616,7 @@ SELECT DISTINCT member_id FROM (
 	WHERE c.canonical_id IN (SELECT canonical_id FROM requested)
 )
 ORDER BY member_id`, e.parquetPath(datasetParticipantClusters), strings.Join(placeholders, ","))
-	rows, err := e.db.QueryContext(ctx, queryText, args...)
+	rows, err := e.queryVisible(ctx, queryText, args...)
 	if err != nil {
 		return nil, fmt.Errorf("expand participant filter clusters: %w", err)
 	}
@@ -730,6 +730,10 @@ SELECT COUNT(*)::BIGINT, COALESCE(SUM(estimated_bytes), 0)::BIGINT,
 		THEN MIN(anchor_message_id) ELSE NULL END
 FROM logical_entries` + selection
 	response := &ExploreSelectionStats{CacheRevision: state.Revision(), SearchProvenance: provenance}
+	queryText, err = e.limitActivitySQL(ctx, queryText)
+	if err != nil {
+		return nil, err
+	}
 	if err := e.db.QueryRowContext(ctx, queryText, args...).Scan(
 		&response.Count, &response.EstimatedBytes, &response.DeletableCount, &response.FileCount,
 		&response.ExportableCount, &response.OpenableCount, &response.RawExportMessageID,
@@ -743,7 +747,7 @@ FROM logical_entries` + selection
 		} else {
 			deletableSelection += " AND deletable"
 		}
-		rows, err := e.db.QueryContext(ctx, logicalPrefix+`)
+		rows, err := e.queryVisible(ctx, logicalPrefix+`)
 SELECT anchor_message_id FROM logical_entries`+deletableSelection+`
 ORDER BY anchor_message_id`, args...)
 		if err != nil {
@@ -826,7 +830,7 @@ SELECT attachment_id, file_key, entry_key, message_id, conversation_id, occurred
 	source_identifier, title, filename, mime_type, size, total_count
 FROM keyed ORDER BY occurred_at DESC, message_id ASC, filename ASC, size ASC, attachment_id ASC LIMIT ? OFFSET ?`
 	args = append(args, limit, request.Page.Offset)
-	rows, err := e.db.QueryContext(ctx, queryText, args...)
+	rows, err := e.queryVisible(ctx, queryText, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list analytical files: %w", err)
 	}
@@ -898,7 +902,7 @@ func (e *DuckDBEngine) ExploreMatchCounts(ctx context.Context, request ExploreMa
 )
 SELECT entry_key, matched_message_count FROM logical_entries
 WHERE entry_key IN (` + strings.Join(placeholders, ",") + `)`
-	rows, err := e.db.QueryContext(ctx, queryText, args...)
+	rows, err := e.queryVisible(ctx, queryText, args...)
 	if err != nil {
 		return nil, fmt.Errorf("count analytical lexical matches: %w", err)
 	}

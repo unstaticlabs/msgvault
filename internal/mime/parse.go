@@ -62,7 +62,8 @@ type Message struct {
 	TextFromHTML    bool `json:"-"` // The MIME parser synthesized BodyText from an HTML-only message.
 	CalendarParts   []CalendarPart
 	Attachments     []Attachment
-	// UndeclaredFiles holds the file parts that have no Content-Disposition.
+	// UndeclaredFiles holds the file parts that have no Content-Disposition or
+	// no Content-Type.
 	// The archive keeps them in the raw message only, without a catalog row.
 	UndeclaredFiles []Attachment
 	Errors          []string // Non-fatal parsing errors

@@ -140,10 +140,6 @@ func (s *Server) handleSearchParticipants(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusConflict, "archive_revision_changed", "The committed analytical cache changed; restart pagination")
 		return
 	}
-	if err := s.limitActivityScores(r.Context(), result.Rows); err != nil {
-		s.writeVisibilityError(w, err)
-		return
-	}
 	response := ParticipantSearchHTTPResponse{Rows: result.Rows, TotalCount: result.TotalCount, CacheRevision: result.CacheRevision,
 		SearchProvenance: result.SearchProvenance, CandidateSnapshotID: prepared.snapshotID}
 	if next := prepared.offset + len(result.Rows); next < int(result.TotalCount) {
@@ -269,12 +265,6 @@ func (s *Server) handleGetParticipant(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "participant_not_found", "Participant cluster not found")
 		return
 	}
-	rows := []query.PersonSummary{*person}
-	if err := s.limitActivityScores(r.Context(), rows); err != nil {
-		s.writeVisibilityError(w, err)
-		return
-	}
-	person = &rows[0]
 	s.attachPersonCluster(person, id, members)
 	if identityStore, ok := s.store.(ParticipantIdentityContextStore); ok {
 		identityIDs := members
@@ -426,10 +416,6 @@ func (s *Server) handleParticipantContextSummary(w http.ResponseWriter, r *http.
 	}
 	if result == nil || len(result.Rows) == 0 {
 		writeError(w, http.StatusNotFound, "participant_not_found", "Participant cluster not found in the active analytical context")
-		return
-	}
-	if err := s.limitActivityScores(r.Context(), result.Rows[:1]); err != nil {
-		s.writeVisibilityError(w, err)
 		return
 	}
 	s.fillParticipantSenderCeiling(r.Context(), &result.Rows[0], id)

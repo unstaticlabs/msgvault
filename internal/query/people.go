@@ -339,10 +339,10 @@ func (e *DuckDBEngine) searchPeopleLegacy(
 	if err != nil {
 		return nil, err
 	}
-	// A curated name and a score describe an identity as a whole.
+	// A curated name describes an identity as a whole.
 	whole := true
+	var identity visibleIdentity
 	if sourcescope.Restricted(ctx) {
-		var identity visibleIdentity
 		if exactID != nil {
 			identities, err := e.visibleIdentities(ctx, []int64{*exactID})
 			if err != nil {
@@ -541,7 +541,7 @@ SELECT person_id, display_label, display_name,
 		FROM person_entries pe WHERE pe.person_id = counted.person_id GROUP BY source_type)) AS VARCHAR), '[]'),
 	first_at, last_at, total_count
 FROM counted ORDER BY ` + order + ` LIMIT ? OFFSET ?`
-	rows, err := e.db.QueryContext(ctx, queryText, args...)
+	rows, err := e.queryVisible(ctx, queryText, args...)
 	if err != nil {
 		return nil, fmt.Errorf("search analytical people: %w", err)
 	}
@@ -559,9 +559,6 @@ FROM counted ORDER BY ` + order + ` LIMIT ? OFFSET ?`
 			return nil, fmt.Errorf("scan analytical person: %w", err)
 		}
 		row.FirstAt, row.LastAt = firstAt.Time, lastAt.Time
-		if !whole {
-			row.CurrentRelationshipTemperature, row.PeakRelationshipTemperature, row.PeakRelationshipYear = 0, 0, 0
-		}
 		if err := json.Unmarshal([]byte(identifiersJSON), &row.Identifiers); err != nil {
 			return nil, fmt.Errorf("decode person identifiers: %w", err)
 		}
@@ -573,6 +570,22 @@ FROM counted ORDER BY ` + order + ` LIMIT ? OFFSET ?`
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate analytical people: %w", err)
+	}
+	if sourcescope.Restricted(ctx) {
+		// The cached scores compare the people of all sources.
+		activity, err := e.visibleActivityFor(ctx)
+		if err != nil {
+			return nil, err
+		}
+		scores, err := e.visibleScoresFor(ctx, activity)
+		if err != nil {
+			return nil, err
+		}
+		score := scores.byPerson[identity.CanonicalID]
+		for i := range response.Rows {
+			row := &response.Rows[i]
+			row.CurrentRelationshipTemperature, row.PeakRelationshipTemperature, row.PeakRelationshipYear = score.Current, score.Peak, score.PeakYear
+		}
 	}
 	return response, nil
 }
@@ -820,7 +833,7 @@ SELECT domain, activity_count,
 		FROM domain_entries de WHERE de.domain = counted.domain GROUP BY source_type)) AS VARCHAR), '[]'),
 	first_at, last_at, total_count
 FROM counted ORDER BY ` + order + ` LIMIT ? OFFSET ?`
-	rows, err := e.db.QueryContext(ctx, queryText, args...)
+	rows, err := e.queryVisible(ctx, queryText, args...)
 	if err != nil {
 		return nil, fmt.Errorf("search analytical domains: %w", err)
 	}

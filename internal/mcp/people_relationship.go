@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
+	"go.kenn.io/msgvault/internal/daemonclient"
 	"go.kenn.io/msgvault/internal/identityindex"
 	"go.kenn.io/msgvault/internal/peoplebrowser"
 	"go.kenn.io/msgvault/internal/query"
@@ -87,7 +88,7 @@ func (h *handlers) getPersonRelationship(
 		if errors.Is(err, peoplebrowser.ErrContactNotFound) {
 			return toolErrorResult("observed contact was not found"), nil
 		}
-		return nil, newInternalError("get person relationship contact", err)
+		return personRelationshipError("get person relationship contact", err)
 	}
 	if contact == nil {
 		return nil, newInternalError("get person relationship contact", errors.New("empty response"))
@@ -110,7 +111,7 @@ func (h *handlers) getPersonRelationship(
 		Timezone:      timezone,
 	})
 	if err != nil {
-		return nil, newInternalError("get person relationship", err)
+		return personRelationshipError("get person relationship", err)
 	}
 	if calendar == nil {
 		return nil, newInternalError("get person relationship", errors.New("empty response"))
@@ -138,4 +139,18 @@ func (h *handlers) getPersonRelationship(
 		}
 	}
 	return jsonResult(response)
+}
+
+// personRelationshipError gives the reasons that the daemon gives: the archive
+// shows no calendar for the contact, or it cannot calculate one now.
+func personRelationshipError(operation string, err error) (*toolResult, error) {
+	if apiErr, ok := errors.AsType[*daemonclient.APIError](err); ok {
+		switch apiErr.Code {
+		case "participant_not_found":
+			return toolErrorResult("participant_not_found: this contact has no relationship calendar"), nil
+		case "analytical_cache_unavailable", "query_resource_exhausted":
+			return toolErrorResult(apiErr.Code + ": " + daemonErrorMessage(err)), nil
+		}
+	}
+	return dependencyError(operation, err)
 }

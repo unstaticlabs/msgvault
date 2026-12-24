@@ -93,7 +93,7 @@ func (e *DuckDBEngine) Explore(ctx context.Context, request ExploreRequest) (*Ex
 			e.parquetPath(datasetParticipantClusters), e.parquetPath(datasetOwnerParticipants), exploreEntryOrder(request, "", "occurred_at"))
 	}
 
-	rows, err := e.db.QueryContext(ctx, withCounterpartLabel(queryText, exploreEntryOrder(request, "page_rows.", "occurred_at")), args...)
+	rows, err := e.queryVisible(ctx, withCounterpartLabel(queryText, exploreEntryOrder(request, "page_rows.", "occurred_at")), args...)
 	if err != nil {
 		return nil, fmt.Errorf("explore analytical entries: %w", err)
 	}
@@ -127,6 +127,10 @@ func (e *DuckDBEngine) Explore(ctx context.Context, request ExploreRequest) (*Ex
 		}
 		if fastPath {
 			countSQL = buildExploreFastCountSQL(conditions, candidateRankExpression)
+		}
+		countSQL, err := e.limitActivitySQL(ctx, countSQL)
+		if err != nil {
+			return nil, err
 		}
 		if err := e.db.QueryRowContext(ctx, countSQL, countArgs...).Scan(&response.TotalCount); err != nil {
 			return nil, fmt.Errorf("count analytical entries beyond page: %w", err)
@@ -191,7 +195,7 @@ func (e *DuckDBEngine) ExploreCoverage(
 	// population (one int64 per eligible message, ~3 MB for 400k messages) and
 	// sort it here so the ascending-batch contract is independent of engine
 	// output order.
-	rows, err := e.db.QueryContext(ctx,
+	rows, err := e.queryVisible(ctx,
 		"SELECT message_id FROM analytical_entries WHERE "+conditions, args...)
 	if err != nil {
 		return nil, fmt.Errorf("resolve analytical coverage context: %w", err)
