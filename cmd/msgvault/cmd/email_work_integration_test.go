@@ -146,7 +146,7 @@ func TestEmailWorkRecoveryThroughAuthenticatedNativeHTTP(t *testing.T) {
 	user, err := st.RecordUserLogin(ctx, store.UserLogin{Issuer: "https://synthetic-idp.example.test", Subject: "synthetic-member", Email: "qa-member@example.test", DisplayName: "[QA] Member", Role: string(authz.RoleMember)})
 	requirements.NoError(err)
 	requirements.NoError(st.SetUserSources(ctx, user.ID, sourceIDs))
-	cfg := &config.Config{Server: config.ServerConfig{APIKey: "synthetic-admin"}, Auth: config.AuthConfig{APIKeys: []config.APIKeyConfig{{Name: "qa-viewer", Key: "synthetic-viewer", Role: string(authz.RoleViewer), User: "qa-member@example.test"}, {Name: "qa-member", Key: "synthetic-member", Role: string(authz.RoleMember), User: "qa-member@example.test"}}}}
+	cfg := &config.Config{Server: config.ServerConfig{APIKey: "synthetic-admin"}, Auth: config.AuthConfig{APIKeys: []config.APIKeyConfig{{Name: "qa-viewer", Key: "synthetic-viewer", Role: string(authz.RoleViewer), User: "qa-member@example.test"}, {Name: "qa-member", Key: "synthetic-member", Role: string(authz.RoleMember), User: "qa-member@example.test"}, {Name: "qa-sidecar", Key: "synthetic-sidecar", Role: string(authz.RoleAdmin), OnBehalfOf: true}}}}
 	daemon := api.NewServerWithOptions(api.ServerOptions{IdentityCacheRefreshWait: time.Minute, Config: cfg, Store: native, SavedViewStore: st, UserStore: st, Engine: engine, Logger: slog.New(slog.DiscardHandler)})
 	defer func() { requirements.NoError(daemon.Shutdown(ctx)) }()
 	post := func(path, key string, body any) *httptest.ResponseRecorder {
@@ -300,8 +300,8 @@ func TestEmailWorkRecoveryThroughAuthenticatedNativeHTTP(t *testing.T) {
 	assertions.Equal(undone.Action, stillUndone.Action, "an old creation retry cannot resurrect undo")
 	// Public MCP -> authenticated TLS daemon -> durable Saved View -> native
 	// curation/publisher/Explore. No service or query result is substituted.
-	call := nativeEmailWorkMCPCaller(t, daemon)
-	const memberKey = "synthetic-mcp-member"
+	call := nativeEmailWorkMCPCaller(t, daemon, cfg)
+	const memberKey = "synthetic-member"
 	created := call(mcp.ToolCreateSavedView, memberKey, map[string]any{"name": "[QA] Related email", "schema_version": 1, "canonical_state": map[string]any{"filters": []any{map[string]any{"field": "source", "operator": "in", "values": []string{strconv.FormatInt(sourceIDs[0], 10), strconv.FormatInt(sourceIDs[1], 10)}}, map[string]any{"field": "row_unit", "operator": "eq", "values": []string{"email_work_item"}}}, "presentation": "table"}})
 	requirements.NotEqual(true, created["isError"], created)
 	definition, ok := created["structuredContent"].(map[string]any)
@@ -313,7 +313,7 @@ func TestEmailWorkRecoveryThroughAuthenticatedNativeHTTP(t *testing.T) {
 	requirements.True(ok, run)
 	assertions.InDelta(2, page["total_count"], 0)
 	previewArgs := map[string]any{"saved_view_id": viewID, "saved_view_revision": viewRevision, "cache_revision": page["cache_revision"], "kind": "link", "message_uids": []string{targets[0].UID, targets[1].UID}}
-	deniedTool := call(mcp.ToolPreviewEmailWorkAction, "synthetic-mcp-viewer", previewArgs)
+	deniedTool := call(mcp.ToolPreviewEmailWorkAction, "synthetic-viewer", previewArgs)
 	assertions.True(deniedTool["rpc_error"] != nil || deniedTool["isError"] == true, "viewer cannot invoke local recovery", deniedTool)
 	reviewed := call(mcp.ToolPreviewEmailWorkAction, memberKey, previewArgs)
 	requirements.NotEqual(true, reviewed["isError"], reviewed)
@@ -407,12 +407,14 @@ func TestEmailWorkRecoveryThroughAuthenticatedNativeHTTP(t *testing.T) {
 	assertions.NotEqual("application/zip", replacedExport.Header().Get("Content-Type"), "no bytes published before identity verification")
 }
 
-func nativeEmailWorkMCPCaller(t *testing.T, daemon *api.Server) func(string, string, map[string]any) map[string]any {
+// The listener reads its named keys from the daemon's own configuration and
+// calls the daemon with an on_behalf_of key, as the documented sidecar does.
+func nativeEmailWorkMCPCaller(t *testing.T, daemon *api.Server, cfg *config.Config) func(string, string, map[string]any) map[string]any {
 	t.Helper()
 	requirements := require.New(t)
 	endpoint := httptest.NewTLSServer(daemon.Router())
 	t.Cleanup(endpoint.Close)
-	client, err := daemonclient.New(daemonclient.Config{URL: endpoint.URL, APIKey: "synthetic-member", HTTPClient: endpoint.Client()})
+	client, err := daemonclient.New(daemonclient.Config{URL: endpoint.URL, APIKey: "synthetic-sidecar", HTTPClient: endpoint.Client()})
 	requirements.NoError(err)
 	ctx, cancel := context.WithCancel(t.Context())
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
@@ -421,7 +423,7 @@ func nativeEmailWorkMCPCaller(t *testing.T, daemon *api.Server) func(string, str
 	requirements.NoError(listener.Close())
 	done := make(chan error, 1)
 	go func() {
-		done <- mcp.ServeHTTPWithOptions(ctx, mcp.ServeOptions{Engine: daemonclient.NewEngineAdapter(client), SavedViews: client}, mcp.HTTPOptions{Addr: addr, AllowWrites: true, APIKey: "synthetic-mcp-admin", Keys: []mcp.NamedKey{{Name: "member", Key: "synthetic-mcp-member", Role: authz.RoleMember}, {Name: "viewer", Key: "synthetic-mcp-viewer", Role: authz.RoleViewer}}})
+		done <- mcp.ServeHTTPWithOptions(ctx, mcp.ServeOptions{Engine: daemonclient.NewEngineAdapter(client), SavedViews: client}, mcp.HTTPOptions{Addr: addr, AllowWrites: true, APIKey: "synthetic-mcp-admin", Keys: mcpNamedKeys(cfg)})
 	}()
 	t.Cleanup(func() { cancel(); requirements.ErrorIs(<-done, context.Canceled) })
 	requirements.Eventually(func() bool {

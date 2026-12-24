@@ -69,7 +69,9 @@ named keys and acting users.
   ```
 
   A non-administrator key without a `user` sees no source, both at the daemon
-  and through `msgvault mcp --http`.
+  and through `msgvault mcp --http`. The MCP listener presents such a key to the
+  daemon as it is, so a key that only the listener's own configuration knows is
+  refused there; configure it at the daemon too.
 - **Services acting for a user.** `msgvault mcp --http` authenticates to
   the daemon with its own key and forwards the signed-in person in the
   `X-Msgvault-On-Behalf-Of` header. The daemon honours that header only from
