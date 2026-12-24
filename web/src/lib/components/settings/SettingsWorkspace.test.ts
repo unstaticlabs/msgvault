@@ -1910,3 +1910,11 @@ it('drops a Telegram chat selection when a reload changes the chat lists', async
   await waitFor(() => expect(screen.queryByRole('button', { name: 'Save changes' })).toBeNull());
   expect(screen.getByRole('radio', { name: 'Only selected chats' })).toHaveProperty('checked', true);
 });
+
+it('does not read contact accounts for a user who is not an administrator', async () => {
+  const requests: string[] = [];
+  const member = fixture(settingsDoc({}), async request => { requests.push(new URL(request.url).pathname); return undefined; });
+  render(SettingsWorkspace, { ...member, category: 'carddav', principal: { kind: 'user', role: 'member' } });
+  expect(await screen.findByText('Only an administrator can see contact accounts')).toBeDefined();
+  expect(requests.filter(path => path.includes('/carddav/'))).toEqual([]);
+});

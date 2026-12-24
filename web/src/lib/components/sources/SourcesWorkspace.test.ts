@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CardDAVConnectionResponse, CardDAVRunResponse, CardDAVStatusResponse } from '../../api/generated/models';
 
 import { createCaptureClient } from '../../telemetry/capture.test-support';
+import { ADMINISTRATOR } from '../../api/administrator';
 import SourcesWorkspace from './SourcesWorkspace.svelte';
 import { openImportStream, resetMailFileImport } from '../../sources/mail-file-import.test-support';
 import { mailFileImport } from '../../sources/mail-file-import.svelte';
@@ -1678,5 +1679,15 @@ it('shows config filter recovery hints for Beeper and non-Beeper sources', async
     expect(within(gcalSync).getByText('Not in allowlist')).toBeDefined();
     expect(within(gcalSync).getByText(/Add it to gcal\.calendars and run 'msgvault daemon restart'/)).toBeDefined();
     expect(within(gcalSync).queryByText('Optional: keep as history')).toBeNull();
+  } finally { view.unmount(); }
+});
+
+it('does not read contact accounts for a user who is not an administrator', async () => {
+  const fetchFn = api([source()], url => url.pathname.endsWith('/carddav/connections') ? Response.json({ error: 'forbidden' }, { status: 403 }) : undefined);
+  const view = render(SourcesWorkspace, { props: { client: createCaptureClient(fetchFn, []) }, context: new Map([[ADMINISTRATOR, () => false]]) });
+  try {
+    expect(await screen.findByRole('row', { name: /Archive/ })).toBeDefined();
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    expect(fetchFn.mock.calls.map(([input]) => new URL((input as Request).url).pathname).filter(path => path.includes('/carddav/'))).toEqual([]);
   } finally { view.unmount(); }
 });

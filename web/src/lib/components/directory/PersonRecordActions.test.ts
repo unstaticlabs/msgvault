@@ -3,6 +3,7 @@ import { emptyProfile } from '../../directory/profile-fixtures.test-support';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { ADMINISTRATOR } from '../../api/administrator';
 import { createAPIClient } from '../../api/client';
 import type { DirectoryReadBundle } from '../../directory/models';
 import { DirectoryProfileController } from '../../directory/profile-controller.svelte';
@@ -275,5 +276,17 @@ describe('PersonRecordActions', () => {
 
     await waitFor(() => expect(screen.queryByRole('dialog', { name: 'History' })).toBeNull());
     expect(document.activeElement).toBe(trigger);
+  });
+
+  it.each([true, false])('offers publication to an administrator only (%s)', async isAdministrator => {
+    const client = createAPIClient(vi.fn<typeof fetch>(async () => Response.json({}, { status: 404 })));
+    const bundle = { person: person(), etags: {}, errors: {} } satisfies DirectoryReadBundle;
+    render(PersonRecordActions, {
+      props: { client, controller: new DirectoryProfileController(client, 7, bundle), personID: 7 },
+      context: new Map([[ADMINISTRATOR, () => isAdministrator]]),
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
+    expect(screen.getByRole('menuitem', { name: 'History' })).toBeDefined();
+    expect(screen.queryByRole('menuitem', { name: 'Publish to address book…' }) !== null).toBe(isAdministrator);
   });
 });

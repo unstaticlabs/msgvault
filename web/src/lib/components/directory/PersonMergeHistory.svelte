@@ -4,6 +4,7 @@
   import { onDestroy, onMount, untrack, type Snippet } from 'svelte';
 
   import { addressText, absorbedCardTitle, mergeAddresses, mergeSentence, type AddressIdentity, type MergedInAddress } from '../../directory/merge-labels';
+  import { administrator } from '../../api/administrator';
   import type { APIClient } from '../../api/client';
   import {
     PersonMergeHistoryController,
@@ -53,7 +54,9 @@
     }
   });
 
-  onMount(() => void controller.loadHistory());
+  // The server gives merges to an administrator only.
+  const isAdministrator = administrator();
+  onMount(() => { if (isAdministrator()) void controller.loadHistory(); });
   onDestroy(() => controller.destroy());
 
   function openMerge(mergeID: number): void {
@@ -167,6 +170,8 @@
       <!-- Merges lead: they change who a profile is, so they sit above field history. -->
       <section class="merges" aria-labelledby="merges-heading">
         <h3 id="merges-heading">Merges</h3>
+        {#if !isAdministrator()}<EmptyLine message="Only an administrator can see merges" />
+        {:else}
         {#if controller.historyError}<InlineNotice message="Couldn't load merge history." actionLabel="Retry" onaction={() => void controller.retryHistory()} details={controller.historyError} />{/if}
         {#if controller.historyLoading && !controller.history.length}<p role="status">Loading merges…</p>{/if}
         {#each controller.history as item (item.merge.id)}
@@ -177,6 +182,7 @@
         {#if !controller.historyLoading && !controller.historyError && !controller.history.length}<EmptyLine message="No merges yet" />{/if}
         <Pager offset={controller.historyOffset} count={controller.history.length} hasNext={controller.hasNextHistoryPage}
           disabled={controller.historyLoading} onprevious={() => void controller.previousHistoryPage()} onnext={() => void controller.nextHistoryPage()} label="Merge history pages" />
+        {/if}
       </section>
       {@render fields?.(openMerge, controller.mergedIn, controller.scopes)}
     </div>

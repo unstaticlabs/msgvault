@@ -3,6 +3,7 @@ import { mergeResult, person } from '../../directory/entity-fixtures.test-suppor
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { ADMINISTRATOR } from '../../api/administrator';
 import { createAPIClient } from '../../api/client';
 import type { PersonMergeDetail as GeneratedPersonMergeDetail } from '../../api/generated/models';
 import PersonMergeHistory from './PersonMergeHistory.svelte';
@@ -399,5 +400,13 @@ describe('PersonMergeHistory', () => {
 
     expect(await screen.findByRole('button', { name: 'Split…' })).toBeDefined();
     expect(screen.getAllByRole('dialog')).toHaveLength(1);
+  });
+
+  it('does not read merges for a user who is not an administrator', async () => {
+    const fetchFn = vi.fn<typeof fetch>();
+    render(PersonMergeHistory, { props: { client: createAPIClient(fetchFn), personID: 7 }, context: new Map([[ADMINISTRATOR, () => false]]) });
+    expect(await screen.findByText('Only an administrator can see merges')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    expect(fetchFn).not.toHaveBeenCalled();
   });
 });
