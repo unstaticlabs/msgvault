@@ -17,6 +17,7 @@ import (
 	"golang.org/x/text/unicode/norm"
 
 	"go.kenn.io/msgvault/internal/jsonexact"
+	"go.kenn.io/msgvault/internal/sourcescope"
 	"go.kenn.io/msgvault/internal/textutil"
 	"go.kenn.io/msgvault/internal/vector"
 )
@@ -149,7 +150,9 @@ func (s *Store) ListPersonSemanticDocumentsContext(
 // Revisions intentionally include rendered organization and relationship
 // counterpart text. Editing either linked record therefore suppresses stale
 // hits for affected people until the scheduled person worker republishes them.
-// Organization membership and revision validation share the same snapshot.
+// Organization membership and revision validation share the same snapshot. A
+// person the request may not see is omitted here, so a ranked search keeps
+// widening until it fills its limit with visible people.
 func (s *Store) ResolvePersonSemanticCandidatesContext(
 	ctx context.Context, candidates []PersonSemanticCandidate, organizationID int64,
 ) ([]Person, error) {
@@ -159,7 +162,21 @@ func (s *Store) ResolvePersonSemanticCandidatesContext(
 		if err != nil {
 			return err
 		}
+		var visible map[int64]bool
+		restricted := sourcescope.Restricted(ctx)
+		if restricted {
+			ids := make([]int64, len(candidates))
+			for i, candidate := range candidates {
+				ids[i] = candidate.PersonID
+			}
+			if visible, err = visibleRecords(ctx, tx, ScopedPerson, ids); err != nil {
+				return err
+			}
+		}
 		for _, candidate := range candidates {
+			if restricted && !visible[candidate.PersonID] {
+				continue
+			}
 			if organizationID > 0 {
 				var member bool
 				if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 `+s.currentOrganizationMembershipSQL()+` AND employment.person_id = ?)`, organizationID, candidate.PersonID).Scan(&member); err != nil {

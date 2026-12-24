@@ -181,6 +181,10 @@ var scopedRecords = map[ScopedRecord]struct {
 // VisibleRecordsContext returns which of the given records the request's
 // source scope admits. A record that does not exist is not visible.
 func (s *Store) VisibleRecordsContext(ctx context.Context, record ScopedRecord, ids []int64) (map[int64]bool, error) {
+	return visibleRecords(ctx, s.db, record, ids)
+}
+
+func visibleRecords(ctx context.Context, q contextRowsQuerier, record ScopedRecord, ids []int64) (map[int64]bool, error) {
 	definition, ok := scopedRecords[record]
 	if !ok {
 		return nil, fmt.Errorf("check record visibility: unknown record %q", record)
@@ -189,15 +193,15 @@ func (s *Store) VisibleRecordsContext(ctx context.Context, record ScopedRecord, 
 	scope, scopeArgs := definition.scope(ctx)
 	for chunk := range slices.Chunk(ids, visibleRecordsChunk) {
 		in, args := messageExportInClause("r.id", chunk)
-		if err := s.collectVisibleRecords(ctx, visible, definition.query+` WHERE `+in+scope, append(args, scopeArgs...)); err != nil {
+		if err := collectVisibleRecords(ctx, q, visible, definition.query+` WHERE `+in+scope, append(args, scopeArgs...)); err != nil {
 			return nil, fmt.Errorf("check %s visibility: %w", record, err)
 		}
 	}
 	return visible, nil
 }
 
-func (s *Store) collectVisibleRecords(ctx context.Context, visible map[int64]bool, query string, args []any) error {
-	rows, err := s.db.QueryContext(ctx, query, args...)
+func collectVisibleRecords(ctx context.Context, q contextRowsQuerier, visible map[int64]bool, query string, args []any) error {
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
