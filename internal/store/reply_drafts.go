@@ -87,29 +87,39 @@ func ReplyDraftIDForKey(sourceID, parentID int64, key string) string {
 }
 
 // ReplyDraftIDWithAttachments extends the ID of a keyed draft with the
-// archived attachments its request named, in any order: a digest of their row
-// IDs and one of files, which has one entry with the content hash and the name
-// of each. The ID then records the request, and later edits of the draft do not
-// change it.
+// archived attachments its request named, in any order: digests of their row
+// IDs, of their content hashes, and of files, which has one entry for each with
+// the content hash, a NUL and the name. The ID then records the request, and
+// later edits of the draft do not change it.
 func ReplyDraftIDWithAttachments(keyedID string, attachmentIDs []int64, files []string) string {
 	if len(attachmentIDs) == 0 {
 		return keyedID
 	}
-	return keyedID + "-" + attachmentIDsDigest(attachmentIDs) + "-" + filesDigest(files)
+	return keyedID + "-" + attachmentIDsDigest(attachmentIDs) + "-" + digest(contentHashes(files)) + "-" + digest(files)
 }
 
 // ReplyDraftHasAttachments reports whether the request that created the keyed
-// draft draftID named the same files. The row IDs decide when files is nil, or
-// when an older version created the draft and recorded the IDs only.
+// draft draftID named the same files: the same content, with the same row IDs
+// or the same names. The row IDs decide when files is nil, or when an older
+// version created the draft and recorded the IDs only.
 func ReplyDraftHasAttachments(draftID, keyedID string, attachmentIDs []int64, files []string) bool {
 	if len(attachmentIDs) == 0 {
 		return draftID == keyedID
 	}
-	ids, recorded, hasFiles := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(draftID, keyedID), "-"), "-")
-	if hasFiles && files != nil {
-		return recorded == filesDigest(files)
+	recorded := strings.Split(strings.TrimPrefix(strings.TrimPrefix(draftID, keyedID), "-"), "-")
+	sameRows := recorded[0] == attachmentIDsDigest(attachmentIDs)
+	if len(recorded) < 3 || files == nil {
+		return sameRows
 	}
-	return ids == attachmentIDsDigest(attachmentIDs)
+	return recorded[1] == digest(contentHashes(files)) && (sameRows || recorded[2] == digest(files))
+}
+
+func contentHashes(files []string) []string {
+	hashes := make([]string, len(files))
+	for i, file := range files {
+		hashes[i], _, _ = strings.Cut(file, "\x00")
+	}
+	return hashes
 }
 
 func attachmentIDsDigest(ids []int64) string {
@@ -120,9 +130,9 @@ func attachmentIDsDigest(ids []int64) string {
 	return hex.EncodeToString(hash.Sum(nil)[:8])
 }
 
-func filesDigest(files []string) string {
+func digest(values []string) string {
 	hash := sha256.New()
-	for _, value := range slices.Sorted(slices.Values(files)) {
+	for _, value := range slices.Sorted(slices.Values(values)) {
 		hash.Write([]byte(value + "\x00"))
 	}
 	return hex.EncodeToString(hash.Sum(nil)[:8])

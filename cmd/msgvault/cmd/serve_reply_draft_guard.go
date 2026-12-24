@@ -34,10 +34,11 @@ func validDraftIdempotencyKey(key string) bool {
 
 // settleKeyedReply answers a request whose idempotency key an earlier request
 // used, without a provider write. The same files replay the earlier draft: the
-// same row IDs even if a file left the archive, or new row IDs whose files have
-// the same content and names. Other files are a conflict. With settled false
-// and no error the key is unused, and the returned ID is the one the new draft
-// takes; it is empty, for a generated ID, when the request has no key.
+// same row IDs even if a file left the archive or has a new name, or new row IDs
+// whose files have the same content and names. Other files are a conflict. With
+// settled false and no error the key is unused, and the returned ID is the one
+// the new draft takes; it is empty, for a generated ID, when the request has no
+// key.
 func (a *storeAPIAdapter) settleKeyedReply(
 	ctx context.Context,
 	target draftReplyTarget,

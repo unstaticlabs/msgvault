@@ -786,7 +786,11 @@ func TestMCPDraftReplayNeedsNoArchivedFile(t *testing.T) {
 		renamed := f.archive(t, f.parentID, "renamed.pdf", "application/pdf", []byte("one"))
 		text := mcpDraftResultText(t, reply(renamed))
 		assert.True(strings.HasPrefix(text, "idempotency_conflict"), "the same bytes with another name: %s", text)
-		_, err := f.store.DB().ExecContext(t.Context(), f.store.Rebind(`DELETE FROM attachments WHERE id = ?`), one)
+		rename := f.store.Rebind(`UPDATE attachments SET filename = ? WHERE id = ?`)
+		_, err := f.store.DB().ExecContext(t.Context(), rename, "repaired.pdf", one)
+		require.NoError(err)
+		replays(one, "the row has a new name")
+		_, err = f.store.DB().ExecContext(t.Context(), f.store.Rebind(`DELETE FROM attachments WHERE id = ?`), one)
 		require.NoError(err)
 		replays(one, "the row is gone")
 

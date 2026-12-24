@@ -242,13 +242,15 @@ func TestReplyDraftIDForKeyNamesOneParentOnOneSource(t *testing.T) {
 func TestReplyDraftHasAttachmentsComparesTheFirstRequest(t *testing.T) {
 	assert := assert.New(t)
 	key := store.ReplyDraftIDForKey(3, 42, "retry-1")
-	id := store.ReplyDraftIDWithAttachments(key, []int64{1, 2}, []string{"aa", "bb"})
-	assert.True(store.ReplyDraftHasAttachments(id, key, []int64{9, 8}, []string{"bb", "aa"}), "same files, new rows")
+	id := store.ReplyDraftIDWithAttachments(key, []int64{1, 2}, []string{"aa\x00a", "bb\x00b"})
+	assert.True(store.ReplyDraftHasAttachments(id, key, []int64{9, 8}, []string{"bb\x00b", "aa\x00a"}), "same files, new rows")
 	assert.True(store.ReplyDraftHasAttachments(id, key, []int64{2, 1}, nil), "same rows, files unknown")
-	assert.False(store.ReplyDraftHasAttachments(id, key, []int64{1, 2}, []string{"aa", "cc"}), "a row ID with another file")
+	assert.True(store.ReplyDraftHasAttachments(id, key, []int64{2, 1}, []string{"aa\x00a", "bb\x00new"}), "same rows, a new name")
+	assert.False(store.ReplyDraftHasAttachments(id, key, []int64{1, 9}, []string{"aa\x00a", "bb\x00new"}), "a new row with a new name")
+	assert.False(store.ReplyDraftHasAttachments(id, key, []int64{1, 2}, []string{"aa\x00a", "cc\x00b"}), "a row ID with another file")
 	assert.False(store.ReplyDraftHasAttachments(id, key, []int64{1}, nil))
 	assert.False(store.ReplyDraftHasAttachments(id, key, nil, nil))
-	idsOnly := id[:strings.LastIndex(id, "-")]
+	idsOnly := id[:len(key)+strings.Index(id[len(key)+1:], "-")+1]
 	assert.True(store.ReplyDraftHasAttachments(idsOnly, key, []int64{2, 1}, []string{"aa", "bb"}), "an older draft ID records the rows only")
 	assert.False(store.ReplyDraftHasAttachments(idsOnly, key, []int64{9, 8}, []string{"aa", "bb"}))
 	assert.True(store.ReplyDraftHasAttachments(key, key, nil, []string{}))

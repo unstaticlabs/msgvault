@@ -464,15 +464,36 @@ func processMalformedOtherParts(parts []*enmime.Part) []Attachment {
 
 // undeclaredFiles converts the parts that enmime could not place and that
 // processMalformedOtherParts does not take. A part without a Content-Type is
-// plain text by default, so it is no file.
+// plain text by default, so it is a file only if its Content-Disposition says so.
 func undeclaredFiles(parts []*enmime.Part) []Attachment {
 	var result []Attachment
 	for _, part := range parts {
-		if part.ContentType != "" && part.ContentType != malformedContentType && len(part.Content) > 0 {
-			result = append(result, makeAttachment(part, false))
+		if part.ContentType == malformedContentType || len(part.Content) == 0 {
+			continue
 		}
+		file := makeAttachment(part, false)
+		if part.ContentType == "" {
+			name, isFile := untypedFileName(part)
+			if !isFile {
+				continue
+			}
+			file.Filename, file.ContentType = name, fallbackContentType
+		}
+		result = append(result, file)
 	}
 	return result
+}
+
+// untypedFileName reads the Content-Disposition of a part without a
+// Content-Type, which enmime leaves unread. The part is a file when it is an
+// attachment or has a file name.
+func untypedFileName(part *enmime.Part) (name string, isFile bool) {
+	value := part.Header.Get("Content-Disposition")
+	if _, params, _, err := parseMediaTypeLenient(value); err == nil {
+		name = decodeHeader(params["filename"])
+	}
+	disposition, _, _ := strings.Cut(value, ";")
+	return name, name != "" || strings.EqualFold(strings.TrimSpace(disposition), "attachment")
 }
 
 // NormalizeListID extracts the complete angle-bracketed token from a List-Id
