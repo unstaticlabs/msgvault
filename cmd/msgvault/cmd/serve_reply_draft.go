@@ -546,6 +546,13 @@ func (a *storeAPIAdapter) replyEmailDraft(ctx context.Context, intent draftReply
 	if err != nil {
 		return err
 	}
+	target.attachmentIDs = intent.Attach
+	if len(intent.Attach) > 0 && !intent.ValidateOnly {
+		// A retry must not depend on files that left the archive.
+		if _, settled, err := a.settleKeyedReply(ctx, target, intent.JSON, emit); settled || err != nil {
+			return err
+		}
+	}
 	if reply, err = a.attachArchivedFiles(ctx, &target, reply, intent.Attach); err != nil {
 		return explainDraftAttachmentRefusal(emit, intent.JSON, err)
 	}

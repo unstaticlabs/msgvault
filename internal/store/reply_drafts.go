@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 )
 
 // ErrReplyDraftNotFound reports that msgvault keeps no draft replying to the parent.
@@ -86,17 +87,44 @@ func ReplyDraftIDForKey(sourceID, parentID int64, key string) string {
 }
 
 // ReplyDraftIDWithAttachments extends the ID of a keyed draft with the
-// archived attachments its request named, in any order. The ID then records
-// the request, and later edits of the draft do not change it.
-func ReplyDraftIDWithAttachments(keyedID string, attachmentIDs []int64) string {
+// archived attachments its request named, in any order: a digest of their row
+// IDs and one of their content hashes. The ID then records the request, and
+// later edits of the draft do not change it.
+func ReplyDraftIDWithAttachments(keyedID string, attachmentIDs []int64, contentHashes []string) string {
 	if len(attachmentIDs) == 0 {
 		return keyedID
 	}
+	return keyedID + "-" + attachmentIDsDigest(attachmentIDs) + "-" + shortDigest(contentHashes)
+}
+
+// ReplyDraftHasAttachments reports whether the request that created the keyed
+// draft draftID named the same files. contentHashes is nil when the archive no
+// longer has a row for every file; the row IDs then decide.
+func ReplyDraftHasAttachments(draftID, keyedID string, attachmentIDs []int64, contentHashes []string) bool {
+	if len(attachmentIDs) == 0 {
+		return draftID == keyedID
+	}
+	ids, contents, hasContents := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(draftID, keyedID), "-"), "-")
+	if hasContents && contentHashes != nil {
+		return contents == shortDigest(contentHashes)
+	}
+	return ids == attachmentIDsDigest(attachmentIDs)
+}
+
+func attachmentIDsDigest(ids []int64) string {
 	hash := sha256.New()
-	for _, id := range slices.Sorted(slices.Values(attachmentIDs)) {
+	for _, id := range slices.Sorted(slices.Values(ids)) {
 		hash.Write([]byte(strconv.FormatInt(id, 10) + "\x00"))
 	}
-	return keyedID + "-" + hex.EncodeToString(hash.Sum(nil)[:8])
+	return hex.EncodeToString(hash.Sum(nil)[:8])
+}
+
+func shortDigest(contentHashes []string) string {
+	hash := sha256.New()
+	for _, value := range slices.Sorted(slices.Values(contentHashes)) {
+		hash.Write([]byte(value + "\x00"))
+	}
+	return hex.EncodeToString(hash.Sum(nil)[:8])
 }
 
 // ReplyDraftForKeyContext returns the draft that a request with this key

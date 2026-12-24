@@ -720,7 +720,9 @@ or a sync recorded that it left its IMAP mailbox, the key returns
 `draft_discarded`; use a new key to draft another reply. Reusing a key with
 another body returns the old draft as `replayed` and ignores the new body.
 Reusing a key with other attachments writes nothing and returns
-`idempotency_conflict` with the ID and revision of the earlier draft.
+`idempotency_conflict` with the ID and revision of the earlier draft. The same
+files replay the draft even if they left the archive or have new IDs since the
+first request.
 
 If the caller disconnects while the provider writes the draft, the daemon still
 finishes the write and records the draft, for up to one minute. The key does not
@@ -1014,7 +1016,10 @@ options.
 - `--json` outputs one JSON result.
 
 `draft-get` lists the files of an email draft in `attachments`, with
-`attachment_id`, `filename`, `mime_type`, and `size` in bytes.
+`attachment_id`, `filename`, `mime_type`, and `size` in bytes. The `filename` is
+empty when a mail application gave the file no name. A file that the mail
+application did not mark as an attachment has no `attachment_id`: `draft-edit`
+keeps it but cannot remove it.
 
 `draft-edit --body` replaces the note in a draft created by `draft-forward` and
 keeps the quoted text and attachments. For an email with plain-text and HTML

@@ -31,18 +31,79 @@ func validDraftIdempotencyKey(key string) bool {
 		strings.IndexFunc(key, func(r rune) bool { return !unicode.IsPrint(r) }) < 0
 }
 
+// settleKeyedReply answers a request whose idempotency key an earlier request
+// used, without a provider write and without a read of the archived files. The
+// same files replay the earlier draft, even if they left the archive or have
+// new row IDs since then. Other files are a conflict. With settled false and
+// no error the key is unused, and the returned ID is the one the new draft
+// takes; it is empty, for a generated ID, when the request has no key.
+func (a *storeAPIAdapter) settleKeyedReply(
+	ctx context.Context,
+	target draftReplyTarget,
+	asJSON bool,
+	emit func(api.CLIRunEvent) error,
+) (string, bool, error) {
+	if target.idempotencyKey == "" {
+		return "", false, nil
+	}
+	hashes, err := a.draftAttachmentHashes(ctx, target)
+	if err != nil {
+		return "", false, err
+	}
+	keyedID := store.ReplyDraftIDForKey(target.source.ID, target.parent.ID, target.idempotencyKey)
+	earlierID, err := a.store.ReplyDraftForKeyContext(ctx, target.source.ID, keyedID)
+	if errors.Is(err, store.ErrReplyDraftNotFound) {
+		return store.ReplyDraftIDWithAttachments(keyedID, target.attachmentIDs, hashes), false, nil
+	}
+	if err != nil {
+		return "", false, draftReplyError("draft_read_failed", err)
+	}
+	show, gone, err := a.loadReplyDraft(ctx, target.source, earlierID, target.grant)
+	switch {
+	case err != nil:
+		return "", false, draftReplyError("draft_read_failed", err)
+	case show != nil && !store.ReplyDraftHasAttachments(earlierID, keyedID, target.attachmentIDs, hashes):
+		_ = show(emit, cliStreamStderr, draftStatusKeyConflict, asJSON)
+		return "", false, draftReplyError(draftStatusKeyConflict, errors.New("an earlier request used this idempotency key with other attachments"))
+	case gone:
+		if show != nil {
+			_ = show(emit, cliStreamStderr, "draft_discarded", asJSON)
+		}
+		return "", false, draftReplyError("draft_discarded", errors.New("the draft created under this idempotency key was deleted or left its mailbox"))
+	case show == nil:
+		return "", false, errReplyDraftExists()
+	}
+	if err := show(emit, cliStreamStdout, draftReplyStatusReplayed, asJSON); err != nil {
+		return "", false, draftReplyError("output_failed", err)
+	}
+	return "", true, nil
+}
+
+// draftAttachmentHashes returns the content hashes of the files a request
+// names, or nil when the caller cannot look up every one of them.
+func (a *storeAPIAdapter) draftAttachmentHashes(ctx context.Context, target draftReplyTarget) ([]string, error) {
+	hashes := make([]string, len(target.attachmentIDs))
+	for i, id := range target.attachmentIDs {
+		attachment, err := a.findDraftAttachment(ctx, id, target.grant, target.source.ID)
+		if _, refused := errors.AsType[*draftAttachmentRefusedError](err); refused || err == nil && attachment.ContentHash == "" {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		hashes[i] = strings.ToLower(attachment.ContentHash)
+	}
+	return hashes, nil
+}
+
 // reserveReplyDraft keeps a parent message to one managed reply draft on each
-// destination source. It runs under the source's execution lock, which every
-// draft write and sync on that source holds, so two requests cannot both pass
-// it and reach the provider.
+// source. The caller holds the source's sync execution lock, so two requests
+// cannot both find the message free.
 //
-// A retry that repeats an earlier request's key receives the draft that
-// request created, which settles the request without a provider write.
-// A request that repeats the key with other attachments gets a conflict.
-// Otherwise an existing reply draft refuses the request with draft_exists. A
-// delegated caller that draft-get would refuse receives only the error code.
-// The returned ID is the one the new draft takes; it is empty, for a
-// generated ID, when the request has no key.
+// A retry that repeats an earlier request's key is settled first. Otherwise an
+// existing reply draft refuses the request with draft_exists. A delegated
+// caller that draft-get would refuse receives only the error code. The
+// returned ID is the one of settleKeyedReply.
 func (a *storeAPIAdapter) reserveReplyDraft(
 	ctx context.Context,
 	target draftReplyTarget,
@@ -52,39 +113,9 @@ func (a *storeAPIAdapter) reserveReplyDraft(
 	if target.parent == nil || target.forward {
 		return "", false, nil
 	}
-	var draftID string
-	if target.idempotencyKey != "" {
-		keyedID := store.ReplyDraftIDForKey(target.source.ID, target.parent.ID, target.idempotencyKey)
-		draftID = store.ReplyDraftIDWithAttachments(keyedID, target.attachmentIDs)
-		earlierID, err := a.store.ReplyDraftForKeyContext(ctx, target.source.ID, keyedID)
-		if errors.Is(err, store.ErrReplyDraftNotFound) {
-			earlierID, err = draftID, nil
-		}
-		if err != nil {
-			return "", false, draftReplyError("draft_read_failed", err)
-		}
-		show, gone, err := a.loadReplyDraft(ctx, target.source, earlierID, target.grant)
-		switch {
-		case err == nil && show != nil && earlierID != draftID:
-			_ = show(emit, cliStreamStderr, draftStatusKeyConflict, asJSON)
-			return "", false, draftReplyError(draftStatusKeyConflict, errors.New("an earlier request used this idempotency key with other attachments"))
-		case errors.Is(err, store.ErrReplyDraftNotFound):
-			// No earlier request used this key.
-		case err != nil:
-			return "", false, draftReplyError("draft_read_failed", err)
-		case gone:
-			if show != nil {
-				_ = show(emit, cliStreamStderr, "draft_discarded", asJSON)
-			}
-			return "", false, draftReplyError("draft_discarded", errors.New("the draft created under this idempotency key was deleted or left its mailbox"))
-		case show == nil:
-			return "", false, errReplyDraftExists()
-		default:
-			if err := show(emit, cliStreamStdout, draftReplyStatusReplayed, asJSON); err != nil {
-				return "", false, draftReplyError("output_failed", err)
-			}
-			return "", true, nil
-		}
+	draftID, settled, err := a.settleKeyedReply(ctx, target, asJSON, emit)
+	if settled || err != nil {
+		return "", settled, err
 	}
 	existingID, err := a.store.LiveReplyDraftIDContext(ctx, target.source.ID, target.parent.ID)
 	if errors.Is(err, store.ErrReplyDraftNotFound) {

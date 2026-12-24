@@ -604,7 +604,7 @@ func (a *storeAPIAdapter) gmailDraftLifecycleOutput(
 	)
 	output.Content = body
 	output.RawMIME = string(raw)
-	if output.Attachments, err = a.draftAttachmentList(ctx, draft.CurrentMessageID); err != nil {
+	if output.Attachments, err = a.draftAttachmentList(ctx, draft.CurrentMessageID, raw); err != nil {
 		return gmailDraftLifecycleOutput{}, err
 	}
 	return output, nil

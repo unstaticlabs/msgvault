@@ -758,3 +758,107 @@ func TestDraftAttachFlagsRefuseOtherDrafts(t *testing.T) {
 	_, err = parseDraftLifecycleArgs([]string{"draft-delete", "draft-1", "--revision", "1", "--remove-attachment", "1"})
 	require.ErrorContains(err, "invalid_args")
 }
+
+func TestMCPDraftReplayNeedsNoArchivedFile(t *testing.T) {
+	forEachDraftProvider(t, func(t *testing.T, f attachDraftFixture) {
+		t.Helper()
+		assert, require := assert.New(t), require.New(t)
+		one := f.archive(t, f.parentID, "one.pdf", "application/pdf", []byte("one"))
+		two := f.archive(t, f.parentID, "two.pdf", "application/pdf", []byte("two"))
+		session := f.ownerSession(t)
+		reply := func(id int64) *sdkmcp.CallToolResult {
+			args := f.replyArgs(id)
+			args["idempotency_key"] = "k"
+			return callDraftTool(t, session, mcpserver.ToolDraftReply, args)
+		}
+		created := draftToolSuccess(t, reply(one))
+		replays := func(id int64, reason string) {
+			replayed := draftToolSuccess(t, reply(id))
+			assert.Equal("replayed", replayed.Status, reason)
+			assert.Equal(created.DraftID, replayed.DraftID, reason)
+		}
+
+		require.NoError(os.Remove(f.blobPath([]byte("one"))))
+		replays(one, "the file is gone")
+		again := f.archive(t, f.parentID, "again.pdf", "application/pdf", []byte("one"))
+		require.NotEqual(one, again)
+		replays(again, "the same file has a new row")
+		_, err := f.store.DB().ExecContext(t.Context(), f.store.Rebind(`DELETE FROM attachments WHERE id = ?`), one)
+		require.NoError(err)
+		replays(one, "the row is gone")
+
+		require.NoError(os.Remove(f.blobPath([]byte("two"))))
+		for _, id := range []int64{two, 999999} {
+			text := mcpDraftResultText(t, reply(id))
+			assert.True(strings.HasPrefix(text, "idempotency_conflict"), text)
+		}
+		assert.Len(f.providerDrafts(t), 1)
+	})
+}
+
+func TestMCPDraftAttachKeepsLongNames(t *testing.T) {
+	forEachDraftProvider(t, func(t *testing.T, f attachDraftFixture) {
+		t.Helper()
+		assert := assert.New(t)
+		name := strings.Repeat("報告書", 80) + ".pdf"
+		id := f.archive(t, f.parentID, name, "application/pdf", []byte("long"))
+		session := f.ownerSession(t)
+		draft := draftToolSuccess(t, callDraftTool(t, session, mcpserver.ToolDraftCompose, f.composeArgs(id)))
+		for _, step := range []string{"composed", "edited"} {
+			assert.Equal(map[string]string{name: "long"}, f.providerFiles(t), step)
+			for line := range bytes.SplitSeq(f.providerDrafts(t)[0], []byte("\r\n")) {
+				assert.LessOrEqual(len(line), 998, step)
+			}
+			if step == "composed" {
+				edited := draftToolSuccess(t, callDraftTool(t, session, mcpserver.ToolDraftEdit, map[string]any{"draft_id": draft.DraftID, "revision": 1, "body": "edited"}))
+				assert.NotZero(edited.attachment(t, name))
+			}
+		}
+	})
+}
+
+func TestMCPDraftAttachEmailWithLFLineEnds(t *testing.T) {
+	forEachDraftProvider(t, func(t *testing.T, f attachDraftFixture) {
+		t.Helper()
+		email := "Subject: inner\n\ninner text\n"
+		id := f.archive(t, f.parentID, "mail.eml", "message/rfc822", []byte(email))
+		session := f.ownerSession(t)
+		draft := draftToolSuccess(t, callDraftTool(t, session, mcpserver.ToolDraftCompose, f.composeArgs(id)))
+		assert.Equal(t, map[string]string{"mail.eml": email}, f.providerFiles(t))
+		got := draftToolSuccess(t, callDraftTool(t, session, mcpserver.ToolDraftGet, map[string]any{"draft_id": draft.DraftID}))
+		require.Len(t, got.Attachments, 1)
+		assert.Equal(t, "application/octet-stream", got.Attachments[0].MimeType)
+	})
+}
+
+func TestMCPDraftGetListsFilesWithoutName(t *testing.T) {
+	assert, require := assert.New(t), require.New(t)
+	f := newAttachDraftFixture(t, sourceTypeGmail)
+	session := f.ownerSession(t)
+	draft := draftToolSuccess(t, callDraftTool(t, session, mcpserver.ToolDraftCompose, f.composeArgs()))
+	raw := []byte("From: owner@example.test\r\nTo: to@example.test\r\nSubject: Files\r\nMessage-ID: <app@example.test>\r\nMIME-Version: 1.0\r\n" +
+		"Content-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\nContent-Type: text/plain\r\n\r\napp text\r\n" +
+		"--m\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment\r\nContent-Transfer-Encoding: base64\r\n\r\nb25l\r\n" +
+		"--m\r\nContent-Type: image/png\r\nContent-Transfer-Encoding: base64\r\n\r\nZm91cg==\r\n--m--\r\n")
+	for id := range f.gmail.drafts {
+		f.gmail.put(id, raw, "memory-thread")
+	}
+	edit := map[string]any{"draft_id": draft.DraftID, "revision": 1, "body": "mine"}
+	require.True(callDraftTool(t, session, mcpserver.ToolDraftEdit, edit).IsError)
+	check := func(reason string) {
+		got := draftToolSuccess(t, callDraftTool(t, session, mcpserver.ToolDraftGet, map[string]any{"draft_id": draft.DraftID}))
+		require.Len(got.Attachments, 2, reason)
+		pdf, png := got.Attachments[0], got.Attachments[1]
+		assert.Empty(pdf.Filename)
+		assert.NotZero(pdf.ID)
+		assert.Equal("application/pdf", pdf.MimeType)
+		assert.Empty(png.Filename)
+		assert.Zero(png.ID, "the archive has no row for this part")
+		assert.Equal("image/png", png.MimeType)
+		assert.Equal(int64(4), png.Size)
+	}
+	check("adopted")
+	edit["revision"] = 2
+	draftToolSuccess(t, callDraftTool(t, session, mcpserver.ToolDraftEdit, edit))
+	check("edited")
+}

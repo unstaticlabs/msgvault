@@ -294,7 +294,7 @@ func (a *storeAPIAdapter) draftLifecycleOutput(
 	output := draftLifecycleMetadata(draft, status, providerObservation, observation)
 	output.Content = body
 	output.RawMIME = string(raw)
-	if output.Attachments, err = a.draftAttachmentList(ctx, draft.CurrentMessageID); err != nil {
+	if output.Attachments, err = a.draftAttachmentList(ctx, draft.CurrentMessageID, raw); err != nil {
 		return draftLifecycleOutput{}, err
 	}
 	if draft.Pending != nil {

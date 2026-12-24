@@ -62,6 +62,9 @@ type Message struct {
 	TextFromHTML    bool `json:"-"` // The MIME parser synthesized BodyText from an HTML-only message.
 	CalendarParts   []CalendarPart
 	Attachments     []Attachment
+	// UndeclaredFiles holds the file parts that have no Content-Disposition.
+	// The archive keeps them in the raw message only, without a catalog row.
+	UndeclaredFiles []Attachment
 	Errors          []string // Non-fatal parsing errors
 	Incomplete      bool     // The parser reports that some message content was lost.
 }
@@ -180,6 +183,7 @@ func parse(raw []byte, inspect func(*enmime.Part)) (*Message, error) {
 	// enmime can list one inline octet-stream part in both categories.
 	// Preserve physical occurrences so parsed evidence matches keyed storage.
 	msg.Attachments = DistinctAttachments(msg.Attachments)
+	msg.UndeclaredFiles = undeclaredFiles(env.OtherParts)
 
 	msg.CalendarParts = calendarParts(root)
 
@@ -454,6 +458,18 @@ func processMalformedOtherParts(parts []*enmime.Part) []Attachment {
 			continue
 		}
 		result = append(result, makeAttachment(part, part.ContentID != ""))
+	}
+	return result
+}
+
+// undeclaredFiles converts the parts that enmime could not place and that
+// processMalformedOtherParts does not take.
+func undeclaredFiles(parts []*enmime.Part) []Attachment {
+	var result []Attachment
+	for _, part := range parts {
+		if part.ContentType != malformedContentType && len(part.Content) > 0 {
+			result = append(result, makeAttachment(part, false))
+		}
 	}
 	return result
 }

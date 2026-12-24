@@ -102,7 +102,7 @@ func EditDraftAttachments(draft ReplyDraft, remove []string, add []ForwardAttach
 }
 
 func copyMIMEPart(writer *multipart.Writer, header textproto.MIMEHeader, content io.Reader) error {
-	created, err := writer.CreatePart(header)
+	created, err := createPart(writer, header)
 	if err != nil {
 		return fmt.Errorf("create draft part: %w", err)
 	}

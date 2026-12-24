@@ -216,7 +216,7 @@ func (a *storeAPIAdapter) readDraftAttachment(ctx context.Context, attachment qu
 
 // draftAttachmentPart describes an archived file as an ordinary attachment. A
 // type that would change the bytes on the way, such as text in a legacy
-// charset, becomes a plain binary type.
+// charset or an email with bare LF line ends, becomes a plain binary type.
 func draftAttachmentPart(attachment query.AttachmentInfo, content []byte) imaplib.ForwardAttachment {
 	name := attachment.Filename
 	name = strings.TrimSpace(name[strings.LastIndexAny(name, `/\`)+1:])
@@ -227,7 +227,11 @@ func draftAttachmentPart(attachment query.AttachmentInfo, content []byte) imapli
 	if err != nil || strings.HasPrefix(mediaType, "multipart/") || strings.HasPrefix(mediaType, "text/") && !utf8.Valid(content) {
 		mediaType = "application/octet-stream"
 	}
-	return imaplib.ForwardAttachment{Filename: name, ContentType: mediaType, Disposition: "attachment", Content: content}
+	part := imaplib.ForwardAttachment{Filename: name, ContentType: mediaType, Disposition: "attachment", Content: content}
+	if mediaType == "message/rfc822" && imaplib.ValidateForwardAttachment(part) != nil {
+		part.ContentType = "application/octet-stream"
+	}
+	return part
 }
 
 // attachArchivedFiles adds the archived attachments in ids to a new draft
@@ -248,7 +252,7 @@ func (a *storeAPIAdapter) attachArchivedFiles(ctx context.Context, target *draft
 	if err != nil {
 		return draft, draftReplyError("unrepresentable_attachment", err)
 	}
-	target.attachmentWrites, target.attachmentIDs = &writes, ids
+	target.attachmentWrites = &writes
 	return draft, nil
 }
 
@@ -422,15 +426,16 @@ func (a *storeAPIAdapter) checkPublishedDraftFiles(ctx context.Context, intent d
 }
 
 // draftAttachmentOutput is one file of a managed draft. The ID is the one
-// draft-edit removes; it changes with each revision.
+// draft-edit removes; it changes with each revision. A file without one is in
+// the message only, so draft-edit keeps it but cannot remove it.
 type draftAttachmentOutput struct {
-	ID       int64  `json:"attachment_id"`
+	ID       int64  `json:"attachment_id,omitzero"`
 	Filename string `json:"filename"`
 	MimeType string `json:"mime_type"`
 	Size     int64  `json:"size"`
 }
 
-func (a *storeAPIAdapter) draftAttachmentList(ctx context.Context, messageID int64) ([]draftAttachmentOutput, error) {
+func (a *storeAPIAdapter) draftAttachmentList(ctx context.Context, messageID int64, raw []byte) ([]draftAttachmentOutput, error) {
 	refs, err := a.store.MessageMIMEAttachmentsContext(ctx, messageID)
 	if err != nil {
 		return nil, fmt.Errorf("list managed draft attachments: %w", err)
@@ -438,6 +443,13 @@ func (a *storeAPIAdapter) draftAttachmentList(ctx context.Context, messageID int
 	var files []draftAttachmentOutput
 	for _, ref := range refs {
 		files = append(files, draftAttachmentOutput{ID: ref.ID, Filename: ref.Filename, MimeType: ref.MimeType, Size: int64(ref.Size)})
+	}
+	parsed, err := msgmime.Parse(raw)
+	if err != nil {
+		return files, nil //nolint:nilerr // the archive rows stay readable without the raw message
+	}
+	for _, part := range parsed.UndeclaredFiles {
+		files = append(files, draftAttachmentOutput{Filename: textutil.EnsureUTF8(part.Filename), MimeType: part.ContentType, Size: int64(part.Size)})
 	}
 	return files, nil
 }
@@ -449,7 +461,14 @@ func draftAttachmentText(files []draftAttachmentOutput) string {
 	var text strings.Builder
 	text.WriteString("attachments:\n")
 	for _, file := range files {
-		fmt.Fprintf(&text, "  %d %s (%s, %d bytes)\n", file.ID, textutil.SanitizeTerminal(file.Filename), textutil.SanitizeTerminal(file.MimeType), file.Size)
+		id, name := "-", "(no name)"
+		if file.ID != 0 {
+			id = strconv.FormatInt(file.ID, 10)
+		}
+		if file.Filename != "" {
+			name = textutil.SanitizeTerminal(file.Filename)
+		}
+		fmt.Fprintf(&text, "  %s %s (%s, %d bytes)\n", id, name, textutil.SanitizeTerminal(file.MimeType), file.Size)
 	}
 	return text.String()
 }
