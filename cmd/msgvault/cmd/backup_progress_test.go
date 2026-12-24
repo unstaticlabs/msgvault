@@ -27,6 +27,14 @@ func newTestBackupProgressRenderer(t *testing.T, out io.Writer, mode progressOut
 	return r
 }
 
+// readBackupProgressOutput orders assertions before later ticker writes as well
+// as after earlier writes. synctest.Wait only provides the latter ordering.
+func readBackupProgressOutput(r *backupProgressRenderer, buf *bytes.Buffer) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return buf.String()
+}
+
 func withZeroBackupProgressTick(t *testing.T) {
 	t.Helper()
 	old := backupProgressTickInterval
@@ -365,5 +373,98 @@ func TestBackupProgressRenderer_IdleTickerRepaintsThrottledEvent(t *testing.T) {
 		out = buf.String()
 		r.mu.Unlock()
 		require.Contains(out, "1/2", "idle ticker must repaint the throttled event's counts")
+	})
+}
+
+func TestBackupProgressRenderer_PlainHeartbeatAndCompletion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var buf bytes.Buffer
+		r := newBackupProgressRenderer(&buf, progressModePlain)
+		defer func() { r.finish(); synctest.Wait() }()
+		r.handle(backup.ProgressEvent{Stage: backup.ProgressStageVerify, Done: 1, Total: 2, BytesDone: 1024})
+		r.handle(backup.ProgressEvent{Stage: backup.ProgressStageVerify, Done: 2, Total: 2, BytesDone: 2048})
+		synctest.Sleep(29 * time.Second)
+		synctest.Wait()
+		require.NotContains(t, readBackupProgressOutput(r, &buf), "heartbeat")
+		synctest.Sleep(time.Second)
+		synctest.Wait()
+		lines := strings.Split(strings.TrimSpace(readBackupProgressOutput(r, &buf)), "\n")
+		require.Len(t, lines, 2)
+		heartbeat := lines[1]
+		require.Contains(t, heartbeat, "verify: heartbeat")
+		require.Contains(t, heartbeat, "last reported 2/2")
+		require.Contains(t, heartbeat, "2.0K")
+		require.Contains(t, heartbeat, "30s")
+		require.NotContains(t, heartbeat, "%")
+		require.NotContains(t, heartbeat, "/s")
+		r.handle(backup.ProgressEvent{Stage: backup.ProgressStageVerify, Done: 3, Total: 4})
+		require.Contains(t, readBackupProgressOutput(r, &buf), "verify: 3/4", "heartbeat must not throttle a fresh report")
+		before := readBackupProgressOutput(r, &buf)
+		synctest.Sleep(29 * time.Second)
+		synctest.Wait()
+		require.Equal(t, before, readBackupProgressOutput(r, &buf))
+		synctest.Sleep(time.Second)
+		synctest.Wait()
+		require.Contains(t, readBackupProgressOutput(r, &buf), "heartbeat, last reported 3/4 1m0s")
+		r.handle(backup.ProgressEvent{Stage: backup.ProgressStageVerify, Done: 4, Total: 4, Final: true})
+		before = readBackupProgressOutput(r, &buf)
+		synctest.Sleep(35 * time.Second)
+		synctest.Wait()
+		require.Equal(t, before, readBackupProgressOutput(r, &buf), "final must stop heartbeats")
+		r.handle(backup.ProgressEvent{Stage: backup.ProgressStageIntegrityCheck, Total: 1})
+		synctest.Sleep(30 * time.Second)
+		synctest.Wait()
+		require.Contains(t, readBackupProgressOutput(r, &buf), "SQLite check: heartbeat, in progress 30s")
+		require.NotContains(t, readBackupProgressOutput(r, &buf), "SQLite check: 0/1")
+		r.finish()
+		before = readBackupProgressOutput(r, &buf)
+		synctest.Sleep(35 * time.Second)
+		synctest.Wait()
+		require.Equal(t, before, readBackupProgressOutput(r, &buf), "finish must stop heartbeats")
+	})
+}
+
+func TestBackupProgressRenderer_TTYIdleCadence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var buf bytes.Buffer
+		r := newBackupProgressRenderer(&buf, progressModeTTY)
+		defer func() { r.finish(); synctest.Wait() }()
+		r.handle(backup.ProgressEvent{Stage: backup.ProgressStageIntegrityCheck, Total: 1})
+		synctest.Sleep(2 * time.Second)
+		synctest.Wait()
+		require.Contains(t, readBackupProgressOutput(r, &buf), "in progress 2s")
+		synctest.Sleep(time.Second)
+		synctest.Wait()
+		require.Contains(t, readBackupProgressOutput(r, &buf), "in progress 3s")
+	})
+}
+
+func TestBackupProgressRenderer_IntegrityIndeterminateTTY(t *testing.T) {
+	var buf bytes.Buffer
+	r := newTestBackupProgressRenderer(t, &buf, progressModeTTY)
+	r.handle(backup.ProgressEvent{Stage: backup.ProgressStageIntegrityCheck, Total: 1})
+	require.Contains(t, buf.String(), "in progress")
+	require.NotContains(t, buf.String(), "%")
+	r.handle(backup.ProgressEvent{Stage: backup.ProgressStageIntegrityCheck, Done: 1, Total: 1, Final: true})
+	require.Contains(t, buf.String(), "100%")
+}
+
+func TestBackupVerifyProgressBeforeFirstEvent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var buf bytes.Buffer
+		r := newBackupVerifyProgressRenderer(&buf)
+		defer func() { r.finish(); synctest.Wait() }()
+		require.Contains(t, readBackupProgressOutput(r, &buf), "verify: in progress")
+		synctest.Sleep(30 * time.Second)
+		synctest.Wait()
+		require.Contains(t, readBackupProgressOutput(r, &buf), "verify: heartbeat, in progress 30s")
+		require.NotContains(t, readBackupProgressOutput(r, &buf), "last reported")
+		r.handle(backup.ProgressEvent{Stage: backup.ProgressStageVerify, Done: 1, Total: 2})
+		require.Contains(t, readBackupProgressOutput(r, &buf), "verify: 1/2", "the first measurement must render immediately")
+		var immediate bytes.Buffer
+		r2 := newBackupVerifyProgressRenderer(&immediate)
+		defer func() { r2.finish(); synctest.Wait() }()
+		r2.handle(backup.ProgressEvent{Stage: backup.ProgressStageVerify, Done: 1, Total: 2})
+		require.Contains(t, readBackupProgressOutput(r2, &immediate), "verify: 1/2", "initial status must not throttle a measurement")
 	})
 }

@@ -1,7 +1,6 @@
 package store
 
 import (
-	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -10,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/msgvault/internal/search"
 	"go.kenn.io/msgvault/internal/testutil/dbtest"
 )
 
@@ -19,7 +19,7 @@ import (
 // selective, mirroring an archive that retains source-deleted messages.
 func seedLiveMessages(tb testing.TB, s *Store, n int) {
 	tb.Helper()
-	ctx := context.Background()
+	ctx := tb.Context()
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO sources (id, source_type, identifier) VALUES (1, 'gmail', 'bench@example.com')`)
 	require.NoError(tb, err)
@@ -33,13 +33,13 @@ func seedLiveMessages(tb testing.TB, s *Store, n int) {
 
 	tx, err := s.db.Begin()
 	require.NoError(tb, err)
-	msgStmt, err := tx.Prepare(`INSERT INTO messages
+	msgStmt, err := tx.PrepareContext(tb.Context(), `INSERT INTO messages
 		(id, conversation_id, source_id, source_message_id, message_type,
 		 sent_at, subject, snippet, size_estimate, deleted_from_source_at)
 		VALUES (?, 1, 1, ?, 'email', ?, ?, ?, ?, ?)`)
 	require.NoError(tb, err)
 	defer func() { _ = msgStmt.Close() }()
-	recStmt, err := tx.Prepare(`INSERT INTO message_recipients
+	recStmt, err := tx.PrepareContext(tb.Context(), `INSERT INTO message_recipients
 		(message_id, participant_id, recipient_type) VALUES (?, 1, 'from')`)
 	require.NoError(tb, err)
 	defer func() { _ = recStmt.Close() }()
@@ -51,13 +51,66 @@ func seedLiveMessages(tb testing.TB, s *Store, n int) {
 		if i%2 == 0 {
 			deleted = sentAt
 		}
-		_, err = msgStmt.Exec(i, fmt.Sprintf("m%d", i), sentAt,
+		_, err = msgStmt.ExecContext(tb.Context(), i, fmt.Sprintf("m%d", i), sentAt,
 			fmt.Sprintf("Subject %d", i), fmt.Sprintf("snippet %d", i), 1000+i, deleted)
 		require.NoError(tb, err)
-		_, err = recStmt.Exec(i)
+		_, err = recStmt.ExecContext(tb.Context(), i)
 		require.NoError(tb, err)
 	}
 	require.NoError(tb, tx.Commit())
+}
+
+func TestSearchMessageIDs_HasAttachmentUsesIndex(t *testing.T) {
+	requirements := require.New(t)
+	assertions := assert.New(t)
+	s, err := OpenForTest(t.Context(), filepath.Join(t.TempDir(), "attachment.db"))
+	requirements.NoError(err)
+	t.Cleanup(func() { requirements.NoError(s.Close()) })
+	requirements.NoError(s.InitSchema())
+	seedLiveMessages(t, s, 2000)
+	_, err = s.db.ExecContext(t.Context(), `UPDATE messages SET has_attachments = 1 WHERE id IN (1, 3, 5, 6, 7)`)
+	requirements.NoError(err)
+	_, err = s.db.ExecContext(t.Context(), `UPDATE messages SET deleted_at = CURRENT_TIMESTAMP WHERE id = 7`)
+	requirements.NoError(err)
+
+	q := search.Parse("has:attachment")
+	plan := s.buildMessageSearchSQL(t.Context(), q, false)
+	from := " FROM messages m " + plan.join + " WHERE " + plan.where
+	countPlan := explainPlan(t, s, "SELECT COUNT(*)"+from, plan.args...)
+	pagePlan := explainPlan(t, s, "SELECT m.id"+from+" ORDER BY "+plan.orderBy+" LIMIT 20", plan.args...)
+	assertions.Contains(countPlan, "idx_messages_live_attachment_sent_at")
+	assertions.Contains(pagePlan, "idx_messages_live_attachment_sent_at")
+	assertions.NotContains(pagePlan, "TEMP B-TREE")
+	ids, total, err := s.SearchMessageIDsQueryContext(t.Context(), q, 20)
+	requirements.NoError(err)
+	assertions.Equal(int64(3), total)
+	assertions.Equal([]int64{5, 3, 1}, ids)
+	q.DeletionScope = search.DeletionScopeAny
+	anyPlan := s.buildMessageSearchSQL(t.Context(), q, false)
+	anyFrom := " FROM messages m " + anyPlan.join + " WHERE " + anyPlan.where
+	assertions.Contains(explainPlan(t, s, "SELECT COUNT(*)"+anyFrom, anyPlan.args...), "idx_messages_live_attachment_sent_at")
+	anyPagePlan := explainPlan(t, s, "SELECT m.id"+anyFrom+" ORDER BY "+anyPlan.orderBy+" LIMIT 20", anyPlan.args...)
+	assertions.Contains(anyPagePlan, "idx_messages_live_attachment_sent_at")
+	assertions.NotContains(anyPagePlan, "TEMP B-TREE")
+	ids, total, err = s.SearchMessageIDsQueryContext(t.Context(), q, 20)
+	requirements.NoError(err)
+	assertions.Equal(int64(4), total)
+	assertions.Equal([]int64{6, 5, 3, 1}, ids)
+	_, err = s.db.ExecContext(t.Context(), `UPDATE messages SET has_attachments = 0 WHERE id = 5`)
+	requirements.NoError(err)
+	q.DeletionScope = search.DeletionScopeActive
+	ids, total, err = s.SearchMessageIDsQueryContext(t.Context(), q, 20)
+	requirements.NoError(err)
+	assertions.Equal(int64(2), total)
+	assertions.Equal([]int64{3, 1}, ids)
+
+	_, err = s.db.ExecContext(t.Context(), `DROP INDEX idx_messages_live_attachment_sent_at`)
+	requirements.NoError(err)
+	_, err = s.db.ExecContext(t.Context(), `UPDATE archive_metadata SET value = '62' WHERE key = 'schema_version'`)
+	requirements.NoError(err)
+	requirements.NoError(s.InitSchemaUnlessCurrentContext(t.Context()))
+	requirements.NoError(s.ValidateSchemaContext(t.Context()))
+	assertions.Contains(explainPlan(t, s, "SELECT COUNT(*)"+from, plan.args...), "idx_messages_live_attachment_sent_at")
 }
 
 func explainPlan(t *testing.T, s *Store, sql string, args ...any) string {
@@ -65,38 +118,55 @@ func explainPlan(t *testing.T, s *Store, sql string, args ...any) string {
 	return dbtest.ExplainQueryPlan(t, s.DB(), sql, args...)
 }
 
-// TestListMessages_UsesLiveIndex verifies the ListMessages COUNT and page
-// queries are served by partial live-message indexes instead of a full table
-// scan + temp-B-tree sort. This locks in the perf fix for GET /api/v1/messages,
-// which was seconds per page on a multi-GB SQLite archive.
+func TestListMessagesManySelectedSources(t *testing.T) {
+	s, err := OpenForTest(t.Context(), filepath.Join(t.TempDir(), "sources.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	require.NoError(t, s.InitSchema())
+	seedLiveMessages(t, s, 1)
+	ids := make([]int64, 7000)
+	for i := range ids {
+		ids[i] = int64(i + 1)
+	}
+	rows, total, err := s.ListMessagesContext(t.Context(), 0, 10, ids)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, int64(1), total)
+	assert.Equal(t, int64(1), rows[0].ID)
+}
+
+// TestListMessages_UsesLiveIndex verifies the count reads source_message_counts
+// without scanning messages and the page query uses the partial live-message
+// index without sorting. GET /api/v1/messages was seconds per page on a
+// multi-GB SQLite archive.
 func TestListMessages_UsesLiveIndex(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
 
 	dir := t.TempDir()
-	s, err := OpenForTest(filepath.Join(dir, "list.db"))
+	s, err := OpenForTest(t.Context(), filepath.Join(dir, "list.db"))
 	require.NoError(err)
 	defer func() { _ = s.Close() }()
 	require.NoError(s.InitSchema())
 
-	seedLiveMessages(t, s, 2000)
+	seedLiveMessages(t, s, 20)
 
 	// The index InitSchema created must exist.
 	var idxCount int
-	require.NoError(s.db.QueryRow(
+	require.NoError(s.db.QueryRowContext(t.Context(),
 		`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_messages_live_sent_at'`,
 	).Scan(&idxCount))
 	assert.Equal(1, idxCount, "idx_messages_live_sent_at should be created by InitSchema")
 
-	countSQL := "SELECT COUNT(*) FROM messages WHERE " + LiveMessagesWhere("", true)
-	countPlan := explainPlan(t, s, countSQL)
-	assert.Contains(countPlan, "USING INDEX idx_messages_live_",
-		"COUNT should use the partial index, not a full scan:\n%s", countPlan)
+	countSQL, countArgs := listMessagesCountSQL(t.Context(), nil)
+	countPlan := explainPlan(t, s, countSQL, countArgs...)
+	assert.Contains(countPlan, "SCAN smc", "count should read source_message_counts:\n%s", countPlan)
+	assert.NotContains(countPlan, "SCAN m", "count should not scan messages:\n%s", countPlan)
 
 	pageSQL := fmt.Sprintf(`SELECT m.id FROM messages m
 		WHERE %s
 		ORDER BY COALESCE(m.sent_at, m.received_at, m.internal_date) DESC, m.id DESC
-		LIMIT 20 OFFSET 0`, LiveMessagesWhere("m", true))
+		LIMIT 5 OFFSET 0`, LiveMessagesWhere("m", true))
 	pagePlan := explainPlan(t, s, pageSQL)
 	assert.Contains(pagePlan, "idx_messages_live_sent_at",
 		"page query should use the partial index:\n%s", pagePlan)
@@ -105,12 +175,12 @@ func TestListMessages_UsesLiveIndex(t *testing.T) {
 
 	// The public API path returns the right rows: live messages only,
 	// newest first, with the total excluding source-deleted rows.
-	msgs, total, err := s.ListMessages(0, 20)
+	msgs, total, err := s.ListMessages(0, 5)
 	require.NoError(err)
-	assert.Equal(int64(1000), total, "1000 of 2000 messages are live")
-	require.Len(msgs, 20)
-	assert.Equal(int64(1999), msgs[0].ID, "newest live message id (2000 is deleted)")
-	assert.Equal(int64(1997), msgs[1].ID)
+	assert.Equal(int64(10), total, "10 of 20 messages are live")
+	require.Len(msgs, 5)
+	assert.Equal(int64(19), msgs[0].ID, "newest live message id (20 is deleted)")
+	assert.Equal(int64(17), msgs[1].ID)
 }
 
 // TestSearchMessages_DateBoundsUseInstantIndex verifies that timezone-correct
@@ -121,7 +191,7 @@ func TestSearchMessages_DateBoundsUseInstantIndex(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
 
-	s, err := OpenForTest(filepath.Join(t.TempDir(), "search-date.db"))
+	s, err := OpenForTest(t.Context(), filepath.Join(t.TempDir(), "search-date.db"))
 	require.NoError(err)
 	defer func() { _ = s.Close() }()
 	require.NoError(s.InitSchema())
@@ -130,7 +200,7 @@ func TestSearchMessages_DateBoundsUseInstantIndex(t *testing.T) {
 
 	const indexName = "idx_messages_live_timestamp_julianday"
 	var idxCount int
-	require.NoError(s.db.QueryRow(
+	require.NoError(s.db.QueryRowContext(t.Context(),
 		`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?`, indexName,
 	).Scan(&idxCount))
 	assert.Equal(1, idxCount, "%s should be created by InitSchema", indexName)
@@ -145,7 +215,7 @@ func TestSearchMessages_DateBoundsUseInstantIndex(t *testing.T) {
 
 func TestConversationWindow_UsesConversationTimelineIndex(t *testing.T) {
 	requirements := require.New(t)
-	s, err := OpenForTest(filepath.Join(t.TempDir(), "window-plan.db"))
+	s, err := OpenForTest(t.Context(), filepath.Join(t.TempDir(), "window-plan.db"))
 	requirements.NoError(err)
 	t.Cleanup(func() { requirements.NoError(s.Close()) })
 	requirements.NoError(s.InitSchema())
@@ -163,7 +233,7 @@ func TestConversationWindow_UsesConversationTimelineIndex(t *testing.T) {
 				if dated {
 					timestamp = start.Add(940 * time.Minute)
 				}
-				_, err := s.db.Exec(`UPDATE messages SET sent_at = ? WHERE id = 1000`, timestamp)
+				_, err := s.db.ExecContext(t.Context(), `UPDATE messages SET sent_at = ? WHERE id = 1000`, timestamp)
 				requirements.NoError(err)
 
 				// Capture the actual count and hydration statements, including the

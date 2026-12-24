@@ -442,7 +442,7 @@ func TestOpenAPISchemaVersionSavedViewRun(t *testing.T) {
 		"the Saved View schema publishes the store vocabulary")
 	sort := schemas["SavedViewSort"]
 	requirements.NotNil(sort)
-	assertions.Equal([]any{"desc"}, sort.Properties["direction"].Enum)
+	assertions.Equal([]any{"desc", "asc"}, sort.Properties["direction"].Enum)
 }
 
 func TestSearchTimingFieldsUseAdditiveSchemaVersion(t *testing.T) {
@@ -562,6 +562,9 @@ func TestPersonFactOpenAPIOperationsContainNoReviewMutation(t *testing.T) {
 		},
 		"/api/v1/people/{id}/fact-decisions": {
 			http.MethodGet: "listPersonFactDecisions",
+		},
+		"/api/v1/people/{id}/fact-summary": {
+			http.MethodGet: "getPersonFactSummary",
 		},
 		"/api/v1/people/{id}/fact-pins": {
 			http.MethodGet: "listPersonFactPins",
@@ -1314,7 +1317,11 @@ func TestOpenAPIBinaryRoutesDocumentJSONErrors(t *testing.T) {
 		},
 		"/api/v1/cli/attachment": {
 			operationID: "getCLIAttachment",
-			statuses:    []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusNotFound, http.StatusInternalServerError, http.StatusServiceUnavailable},
+			statuses:    []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError, http.StatusServiceUnavailable},
+		},
+		"/api/v1/attachments/{hash}/content": {
+			operationID: "getAttachmentContent",
+			statuses:    []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError, http.StatusServiceUnavailable},
 		},
 		"/api/v1/messages/{id}/inline": {
 			operationID: "getMessageInlinePart",
@@ -1417,6 +1424,7 @@ func TestOpenAPIDocumentsAllExplorationOperations(t *testing.T) {
 		"ExploreFilterDimensionSource", "ExploreFilterDimensionParticipant", "ExploreFilterDimensionDomain", "ExploreFilterDimensionMessageType",
 		"ExploreFilterDimensionKind", "ExploreFilterDimensionMailingList", "ExploreFilterDimensionAfter", "ExploreFilterDimensionBefore",
 		"ExploreFilterDimensionDeletion", "ExploreFilterDimensionIdentity", "ExploreFilterDimensionAccount",
+		"ExploreFilterDimensionInboxState", "ExploreFilterDimensionReadState",
 	}, clientFilter.Properties["dimension"].Extensions["x-enum-names"])
 	for schemaName, properties := range map[string][]string{
 		"DirectoryPeopleResponse":    {"people"},
@@ -1455,7 +1463,7 @@ func TestOpenAPIDirectoryLastContactParametersAreTyped(t *testing.T) {
 	requirements.Contains(parameters, "sort")
 	assertions.Equal("date-time", parameters["last_contact_after"].Schema.Format)
 	assertions.Equal("date-time", parameters["last_contact_before"].Schema.Format)
-	assertions.ElementsMatch([]any{"name", "last_contact_desc", "last_contact_asc"}, parameters["sort"].Schema.Enum)
+	assertions.ElementsMatch([]any{"name", "last_contact_desc", "last_contact_asc", "most_overdue", "next_due"}, parameters["sort"].Schema.Enum)
 }
 
 func TestOpenAPICardDAVConflictArraysAreRequiredAndNonNull(t *testing.T) {
@@ -1546,9 +1554,7 @@ func TestOpenAPIClientOperationCounterUnitNamesCannotCollideWithExistingExports(
 	assertions.Equal([]any{
 		"OperationPublicCounterUnitAttachments",
 		"OperationPublicCounterUnitBooks",
-		"OperationPublicCounterUnitChunks",
 		"OperationPublicCounterUnitContacts",
-		"OperationPublicCounterUnitDocuments",
 		"OperationPublicCounterUnitMessages",
 		"OperationPublicCounterUnitPeople",
 		"OperationPublicCounterUnitWrites",
@@ -1696,6 +1702,19 @@ func TestOpenAPIContactCandidateAllowsEmptySavedDisplayName(t *testing.T) {
 	assertions.Contains(candidate.Required, "display_name")
 	assertions.Equal(false, displayName.Extensions["x-omitempty"])
 	assertions.Equal(map[string]any{"validate": "omitempty"}, displayName.Extensions["x-oapi-codegen-extra-tags"])
+}
+
+func TestOpenAPIPersonBriefEnrollmentAllowsEmptyActor(t *testing.T) {
+	t.Parallel()
+	requirements := require.New(t)
+	assertions := assert.New(t)
+	enrollment := openAPIClientDocument().Components.Schemas.Map()["PersonBriefEnrollment"]
+	requirements.NotNil(enrollment)
+	actor := enrollment.Properties["actor"]
+	requirements.NotNil(actor)
+	assertions.Contains(enrollment.Required, "actor")
+	assertions.Equal(false, actor.Extensions["x-omitempty"])
+	assertions.Equal(map[string]any{"validate": "omitempty"}, actor.Extensions["x-oapi-codegen-extra-tags"])
 }
 
 func TestOpenAPIPersonMergeSnapshotUsesLosslessGoType(t *testing.T) {
@@ -1973,7 +1992,7 @@ func TestOpenAPIOperationEnumsAndNonNullCollections(t *testing.T) {
 			"state":   operationStateValues(),
 			"trigger": {"manual", "scheduled"},
 			"related_status": {
-				"listSourceStatus", "getDocumentIndexStatus", "getDocumentVectorStatus",
+				"listSourceStatus",
 				"getVisualAttachmentStatus", "getCardDAVStatus",
 			},
 			"supported_actions": {"carddav_sync", "visual_build", "visual_resume"},
@@ -1987,7 +2006,7 @@ func TestOpenAPIOperationEnumsAndNonNullCollections(t *testing.T) {
 			"lane":                 operationLaneValues(),
 			"history_availability": {"available", "unavailable"},
 			"related_status": {
-				"listSourceStatus", "getDocumentIndexStatus", "getDocumentVectorStatus",
+				"listSourceStatus",
 				"getVisualAttachmentStatus", "getCardDAVStatus",
 			},
 			"supported_actions": {"carddav_sync", "visual_build", "visual_resume"},
@@ -2246,13 +2265,14 @@ func TestOpenAPIClientArtifactUpToDate(t *testing.T) {
 		_, err := os.ReadFile(filepath.Join("..", "..", "tools", "oapi-codegen", name))
 		requirements.NoError(err)
 	}
-	cmd := exec.Command("go", "build", "-modfile=../../tools/oapi-codegen/go.mod", "-o", generator,
+	cmd := exec.CommandContext(t.Context(), "go", "build", "-modfile=../../tools/oapi-codegen/go.mod", "-o", generator,
 		"github.com/doordash-oss/oapi-codegen-dd/v3/cmd/oapi-codegen")
 	cmd.Env = append(os.Environ(), "GOWORK=off")
 	out, err := cmd.CombinedOutput()
 	requirements.NoError(err, "build client generator:\n%s", out)
 
-	cmd = exec.Command(
+	cmd = exec.CommandContext(
+		t.Context(),
 		generator,
 		"-config",
 		"config.yaml",
@@ -2268,7 +2288,7 @@ func TestOpenAPIClientArtifactUpToDate(t *testing.T) {
 		_, err := os.ReadDir(filepath.Join(fixer, name))
 		requirements.NoError(err)
 	}
-	cmd = exec.Command("go", "run", fixer, filepath.Join(tmpGenerated, "types.go"), filepath.Join(tmpGenerated, "client.go"))
+	cmd = exec.CommandContext(t.Context(), "go", "run", fixer, filepath.Join(tmpGenerated, "types.go"), filepath.Join(tmpGenerated, "client.go"))
 	out, err = cmd.CombinedOutput()
 	requirements.NoError(err, "apply generated-client validator fixup:\n%s", out)
 
@@ -2376,8 +2396,6 @@ func TestInboxArchiveSchemaVersion(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
 
-	assert.Equal("3.45.0", APISchemaVersion)
-
 	document := OpenAPIDocument()
 	authorize := document.Paths["/api/v1/inbox-archive/authorize"]
 	require.NotNil(authorize, "authorize route must be published")
@@ -2388,20 +2406,15 @@ func TestInboxArchiveSchemaVersion(t *testing.T) {
 	assert.NotNil(execute.Post)
 }
 
-func TestDeletionSubsetSchemaVersion(t *testing.T) {
-	assert.Equal(t, "3.45.0", APISchemaVersion)
-}
-
-func TestOperationsWorkspaceSchemaVersion(t *testing.T) {
-	for _, doc := range []*huma.OpenAPI{OpenAPIDocument(), openAPIClientDocument()} {
-		assert.Equal(t, "3.45.0", doc.Info.Version)
+func TestPersonFactDecisionOutcomeOpenAPIEnum(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	for _, document := range []*huma.OpenAPI{OpenAPIDocument(), openAPIClientDocument()} {
+		schema := document.Components.Schemas.Map()["PersonFactDecision"]
+		require.NotNil(schema)
+		outcome := schema.Properties["outcome"]
+		require.NotNil(outcome)
+		assert.ElementsMatch([]any{"saved", "value-retired", "current-value-kept", "pinned-value-kept", "too-close-to-choose", "not-used"}, outcome.Enum)
+		assert.True(outcome.Nullable)
 	}
-}
-
-func TestAnalyticsCacheReadinessUsesAdditiveSchemaVersion(t *testing.T) {
-	assert.Equal(t, "3.45.0", APISchemaVersion)
-}
-
-func TestPersonFilesUseAdditiveSchemaVersion(t *testing.T) {
-	assert.Equal(t, "3.45.0", APISchemaVersion)
 }

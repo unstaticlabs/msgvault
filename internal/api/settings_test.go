@@ -2,6 +2,9 @@ package api
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,12 +21,101 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/kit/daemon"
 	"go.kenn.io/msgvault/internal/carddav"
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/providercredentials"
 	"go.kenn.io/msgvault/internal/store"
+	"go.kenn.io/msgvault/internal/taskclient"
 	"go.kenn.io/msgvault/internal/testutil"
+	"go.kenn.io/msgvault/internal/vector"
 )
+
+type sharedProviderController struct{ provider string }
+
+func (c sharedProviderController) Inspect(context.Context) (LocalEmbeddingsStatus, error) {
+	return LocalEmbeddingsStatus{Provider: c.provider}, nil
+}
+
+func (sharedProviderController) Enable(context.Context, func(LocalEmbeddingsStatus)) error {
+	return nil
+}
+
+func TestSettingsSharedSearch(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, config, provider string
+		shared                 bool
+	}{
+		{"shared", "", "server", true},
+		{"built-in shared", "", "builtin", true},
+		{"own provider", "[vector.embeddings]\nendpoint = 'https://example.test/v1'\nmodel = 'model'\n", "builtin", false},
+		{"running custom provider after config removal", "", "configured", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := newSettingsTestServer(t, tc.config)
+			srv.SetVectorFeatures(nil, nil, nil, vector.Config{Enabled: true, Embeddings: vector.EmbeddingsConfig{Endpoint: "https://shared.example.test/v1", Model: "shared-model"}})
+			srv.SetLocalEmbeddings(sharedProviderController{provider: tc.provider})
+			resp := performSettingsRequest(t, srv, http.MethodGet, settingsPath, nil, "", "")
+			require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+			var body SettingsResponse
+			require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &body))
+			settings := settingsByKey(body.Settings)
+			for _, key := range []string{"vector.enabled", "vector.embeddings.model", "vector.embeddings.dimension"} {
+				assert.Equal(t, tc.shared, settings[key].Inherited, key)
+			}
+			if tc.shared {
+				require.NotNil(t, settings["vector.enabled"].Value.Boolean)
+				assert.True(t, *settings["vector.enabled"].Value.Boolean)
+				require.NotNil(t, settings["vector.embeddings.endpoint"].Value.String)
+				assert.Equal(t, "https://shared.example.test/v1", *settings["vector.embeddings.endpoint"].Value.String)
+				require.NotNil(t, settings["vector.embeddings.model"].Value.String)
+				assert.Equal(t, "shared-model", *settings["vector.embeddings.model"].Value.String)
+			}
+			if tc.provider == "configured" {
+				resp = patchSettings(t, srv, `{"updates":[{"key":"vector.embeddings.model","value":{"string":"new-model"}}]}`)
+				assert.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+			}
+		})
+	}
+}
+
+func TestSettingsSharedSearchRejectsStaleUpdates(t *testing.T) {
+	t.Parallel()
+	srv, _ := newSettingsTestServer(t, "")
+	get := performSettingsRequest(t, srv, http.MethodGet, settingsPath, nil, "", "")
+	require.Equal(t, http.StatusOK, get.Code)
+	srv.SetVectorFeatures(nil, nil, nil, vector.Config{Enabled: true})
+	srv.SetLocalEmbeddings(sharedProviderController{provider: "server"})
+	for _, body := range []string{
+		`{"updates":[{"key":"vector.enabled","value":{"boolean":true}}]}`,
+		`{"updates":[{"key":"vector.embeddings.model","value":{"string":"draft"}}]}`,
+		`{"updates":[{"key":"web.theme","value":{"string":"dark"}},{"key":"vector.embeddings.endpoint","value":{"string":"https://example.test"}}]}`,
+	} {
+		resp := performSettingsRequest(t, srv, http.MethodPatch, settingsPath, []byte(body), get.Header().Get("ETag"), "")
+		assert.Equal(t, http.StatusPreconditionFailed, resp.Code, resp.Body.String())
+		assert.Contains(t, resp.Body.String(), "settings_conflict")
+	}
+	resp := performSettingsRequest(t, srv, http.MethodPatch, settingsPath, []byte(`{"updates":[{"key":"web.theme","value":{"string":"dark"}},{"key":"vector.embeddings.timeout","value":{"string":"45s"}},{"key":"vector.embeddings.max_retries","value":{"integer":3}},{"key":"vector.embeddings.batch_size","value":{"integer":16}}]}`), get.Header().Get("ETag"), "")
+	assert.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+}
+
+func TestSettingsMissingEmbeddingFields(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, config, updates, message string }{
+		{"endpoint", "", `{"updates":[{"key":"vector.enabled","value":{"boolean":true}}]}`, "Text embedding endpoint is required."},
+		{"model", "", `{"updates":[{"key":"vector.enabled","value":{"boolean":true}},{"key":"vector.embeddings.endpoint","value":{"string":"https://example.test/v1"}}]}`, "Text embedding model is required."},
+		{"clear endpoint", "[vector]\nenabled = true\n[vector.embeddings]\nendpoint = 'https://example.test/v1'\nmodel = 'custom'\ndimension = 384\n", `{"updates":[{"key":"vector.embeddings.endpoint","value":{"string":""}}]}`, "Text embedding endpoint is required."},
+		{"clear model", "[vector]\nenabled = true\n[vector.embeddings]\nendpoint = 'https://example.test/v1'\nmodel = 'custom'\ndimension = 384\n", `{"updates":[{"key":"vector.embeddings.model","value":{"string":""}}]}`, "Text embedding model is required."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := newSettingsTestServer(t, tc.config)
+			resp := patchSettings(t, srv, tc.updates)
+			assert.Equal(t, http.StatusUnprocessableEntity, resp.Code, resp.Body.String())
+			assert.Contains(t, resp.Body.String(), tc.message)
+		})
+	}
+}
 
 func TestGetSettingsUsesAllowlistETagAndSecretStates(t *testing.T) {
 	t.Parallel()
@@ -54,7 +146,7 @@ func TestGetSettingsUsesAllowlistETagAndSecretStates(t *testing.T) {
 	requirements.NotNil(byKey["vector.embeddings.api_format"].Value)
 	requirements.NotNil(byKey["vector.embeddings.api_format"].Value.String)
 	assertions.Equal("openai", *byKey["vector.embeddings.api_format"].Value.String)
-	assertions.Equal([]string{"openai", "voyage-contextual"}, byKey["vector.embeddings.api_format"].Options)
+	assertions.Equal([]string{"openai", "kit", "voyage-contextual"}, byKey["vector.embeddings.api_format"].Options)
 	requirements.NotNil(byKey["vector.embeddings.document_prefix"].Value)
 	requirements.NotNil(byKey["vector.embeddings.document_prefix"].Value.String)
 	assertions.Equal("search_document: ", *byKey["vector.embeddings.document_prefix"].Value.String)
@@ -70,7 +162,8 @@ func TestGetSettingsUsesAllowlistETagAndSecretStates(t *testing.T) {
 	assertions.NotNil(byKey["server.trusted_proxies"].Value.Strings)
 	assertions.NotContains(byKey, "unsupported.private_value")
 	for _, setting := range body.Settings {
-		wantRestartRequired := !strings.HasPrefix(setting.Key, "web.") && setting.Key != "carddav.password"
+		wantRestartRequired := !strings.HasPrefix(setting.Key, "web.") && setting.Key != "carddav.password" &&
+			setting.Key != "deletion.remote_enabled"
 		assertions.Equal(wantRestartRequired, setting.RestartRequired, setting.Key)
 		wantReadOnly := strings.HasPrefix(setting.Key, "server.bind_addr") ||
 			setting.Key == "server.api_port" ||
@@ -116,7 +209,7 @@ func TestGetSettingsIsSelfDescribingAndIncludesSafeCatalog(t *testing.T) {
 		byKey[key] = setting
 	}
 	for _, key := range []string{
-		"sync.rate_limit_qps",
+		"sync.rate_limit_qps", "sync.archive_remote_images",
 		"log.enabled", "log.level", "log.sql_slow_ms", "log.sql_trace",
 		"analytics.min_rebuild_interval", "analytics.builder_memory_limit",
 		"analytics.builder_threads", "analytics.builder_temp_limit",
@@ -127,6 +220,7 @@ func TestGetSettingsIsSelfDescribingAndIncludesSafeCatalog(t *testing.T) {
 		"beeper.media", "beeper.media_scope", "beeper.media_max_participants", "beeper.max_media_mb",
 		"slack.enabled", "slack.schedule", "slack.channels", "slack.exclude_channels",
 		"slack.dms", "slack.group_dms",
+		"telegram.enabled", "telegram.schedule", "telegram.chats", "telegram.exclude_chats", "telegram.channels",
 		"inline.enabled", "inline.schedule", "inline.media", "inline.media_scope", "inline.media_max_participants", "inline.max_media_mb",
 		"slack.media", "slack.media_scope", "slack.media_max_participants", "slack.max_media_mb",
 		"discord.media", "discord.media_scope", "discord.media_max_participants", "discord.max_media_mb",
@@ -382,6 +476,11 @@ func TestPatchSettingsPersistsSafeScalarAndAttachmentPolicies(t *testing.T) {
 		{"key": "slack.media_scope", "value": map[string]any{"string": "none"}},
 		{"key": "slack.media_max_participants", "value": map[string]any{"integer": 0}},
 		{"key": "slack.max_media_mb", "value": map[string]any{"integer": 90}},
+		{"key": "telegram.enabled", "value": map[string]any{"boolean": true}},
+		{"key": "telegram.schedule", "value": map[string]any{"string": "*/30 * * * *"}},
+		{"key": "telegram.chats", "value": map[string]any{"strings": []string{"user123", "chat456"}}},
+		{"key": "telegram.exclude_chats", "value": map[string]any{"strings": []string{"channel789"}}},
+		{"key": "telegram.channels", "value": map[string]any{"boolean": true}},
 		{"key": "inline.enabled", "value": map[string]any{"boolean": true}},
 		{"key": "inline.schedule", "value": map[string]any{"string": "*/15 * * * *"}},
 		{"key": "inline.media", "value": map[string]any{"boolean": false}},
@@ -426,6 +525,11 @@ func TestPatchSettingsPersistsSafeScalarAndAttachmentPolicies(t *testing.T) {
 	assertions.Equal("direct", loaded.Beeper.MediaScope)
 	assertions.Equal(5, loaded.Beeper.MediaMaxParticipants)
 	assertions.Equal(80, loaded.Beeper.MaxMediaMB)
+	assertions.True(loaded.Telegram.Enabled)
+	assertions.Equal("*/30 * * * *", loaded.Telegram.Schedule)
+	assertions.Equal([]string{"user123", "chat456"}, loaded.Telegram.Chats)
+	assertions.Equal([]string{"channel789"}, loaded.Telegram.ExcludeChats)
+	assertions.True(loaded.Telegram.Channels)
 	assertions.Equal("none", loaded.Slack.MediaScope)
 	assertions.Equal(90, loaded.Slack.MaxMediaMB)
 	assertions.True(loaded.Inline.Enabled)
@@ -1008,6 +1112,36 @@ include_video = true
 	assertions.NotContains(resp.Body.String(), "synthetic-key-value")
 }
 
+func TestSettingsVisualProviders(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ provider, endpoint, model string }{
+		{"kit", "https://embed.example.com/v1", "custom-model"},
+		{"vertex", "https://us-central1-aiplatform.googleapis.com/v1/projects/test/locations/us-central1/publishers/google/models", "gemini-embedding-2"},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			t.Parallel()
+			srv, _ := newSettingsTestServer(t, "")
+			get := performSettingsRequest(t, srv, http.MethodGet, settingsPath, nil, "", "")
+			require.Equal(t, http.StatusOK, get.Code, get.Body.String())
+			var body SettingsResponse
+			require.NoError(t, json.Unmarshal(get.Body.Bytes(), &body))
+			settings := settingsByKey(body.Settings)
+			assert.Equal(t, []string{"builtin", "voyage", "kit", "vertex"}, settings["vector.multimodal.provider"].Options)
+			assert.Empty(t, settings["vector.multimodal.model"].Options)
+			payload := fmt.Sprintf(`{"updates":[{"key":"vector.multimodal.enabled","value":{"boolean":true}},{"key":"vector.multimodal.provider","value":{"string":%q}},{"key":"vector.multimodal.endpoint","value":{"string":%q}},{"key":"vector.multimodal.model","value":{"string":%q}}]}`, tc.provider, tc.endpoint, tc.model)
+			patched := patchSettings(t, srv, payload)
+			require.Equal(t, http.StatusOK, patched.Code, patched.Body.String())
+			get = performSettingsRequest(t, srv, http.MethodGet, settingsPath, nil, "", "")
+			require.Equal(t, http.StatusOK, get.Code, get.Body.String())
+			require.NoError(t, json.Unmarshal(get.Body.Bytes(), &body))
+			settings = settingsByKey(body.Settings)
+			assert.True(t, *settings["vector.multimodal.enabled"].Value.Boolean)
+			assert.Equal(t, tc.provider, *settings["vector.multimodal.provider"].Value.String)
+			assert.Equal(t, tc.model, *settings["vector.multimodal.model"].Value.String)
+		})
+	}
+}
+
 func TestPatchSettingsRequiresMatchingETag(t *testing.T) {
 	t.Parallel()
 	assertions := assert.New(t)
@@ -1177,6 +1311,91 @@ func TestPatchSettingsKataConfig(t *testing.T) {
 			assert.True(body.PendingRestart)
 			assert.NotContains(resp.Body.String(), "kata-secret")
 			assert.NotContains(resp.Body.String(), "task-secret")
+		})
+	}
+}
+
+func TestPatchSettingsGrantsRemoteDeletionConsentWithoutRestart(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+	srv, path := newSettingsTestServer(t, "")
+
+	resp := patchSettings(t, srv, `{"updates":[{"key":"deletion.remote_enabled","value":{"boolean":true}}]}`)
+	require.Equal(http.StatusOK, resp.Code, resp.Body.String())
+	cfg, err := config.Load(path, "")
+	require.NoError(err)
+	assert.True(cfg.Deletion.RemoteEnabled)
+	var body SettingsResponse
+	require.NoError(json.Unmarshal(resp.Body.Bytes(), &body))
+	assert.False(body.PendingRestart, "the CLI reads deletion consent on each command")
+	setting, ok := settingsByKey(body.Settings)["deletion.remote_enabled"]
+	require.True(ok)
+	require.NotNil(setting.Value)
+	require.NotNil(setting.Value.Boolean)
+	assert.True(*setting.Value.Boolean)
+	assert.Equal(settingsGroupDeletion, setting.Group)
+}
+
+func TestPrivateNetworkSettings(t *testing.T) {
+	for _, replacement := range []bool{false, true} {
+		t.Run(strconv.FormatBool(replacement), func(t *testing.T) {
+			assertions := assert.New(t)
+			requirements := require.New(t)
+			srv, path := newSettingsTestServer(t, "[integrations.kata]\nendpoint = 'https://kata.example.test'\napi_key = 'old-key'\n")
+			get := performSettingsRequest(t, srv, http.MethodGet, settingsPath, nil, "", "")
+			var initial SettingsResponse
+			requirements.NoError(json.Unmarshal(get.Body.Bytes(), &initial))
+			setting, ok := settingsByKey(initial.Settings)["integrations.kata.trust_private_network"]
+			requirements.True(ok)
+			requirements.NotNil(setting.Value)
+			requirements.NotNil(setting.Value.Boolean)
+			assertions.False(*setting.Value.Boolean)
+			updates := `{"key":"integrations.kata.endpoint","value":{"string":"http://kata:7777"}},` +
+				`{"key":"integrations.kata.trust_private_network","value":{"boolean":true}}`
+			if replacement {
+				updates += `,{"key":"integrations.kata.api_key","secret":{"action":"set","value":"new-key"}}`
+			}
+			resp := patchSettings(t, srv, `{"updates":[`+updates+`]}`)
+			requirements.Equal(http.StatusOK, resp.Code, resp.Body.String())
+			cfg, err := config.Load(path, "")
+			requirements.NoError(err)
+			assertions.True(cfg.Integrations.Kata.TrustPrivateNetwork)
+			assertions.Equal("http://kata:7777", cfg.Integrations.Kata.Endpoint)
+			if replacement {
+				assertions.Equal("new-key", cfg.Integrations.Kata.APIKey)
+			} else {
+				assertions.Empty(cfg.Integrations.Kata.APIKey)
+			}
+			assertions.False(cfg.Integrations.Docbank.TrustPrivateNetwork)
+			var saved SettingsResponse
+			requirements.NoError(json.Unmarshal(resp.Body.Bytes(), &saved))
+			assertions.True(saved.PendingRestart)
+		})
+	}
+}
+
+func TestPrivateNetworkSettingsDisableIsAtomic(t *testing.T) {
+	for _, endpoint := range []string{"http://kata:7777", "https://kata.example.test"} {
+		t.Run(endpoint, func(t *testing.T) {
+			assertions := assert.New(t)
+			requirements := require.New(t)
+			srv, path := newSettingsTestServer(t, fmt.Sprintf("[integrations.kata]\nendpoint = %q\ntrust_private_network = true\napi_key = 'saved-key'\n", endpoint))
+			before, err := os.ReadFile(path)
+			requirements.NoError(err)
+			resp := patchSettings(t, srv, `{"updates":[{"key":"integrations.kata.trust_private_network","value":{"boolean":false}}]}`)
+			if strings.HasPrefix(endpoint, "http:") {
+				requirements.Equal(http.StatusUnprocessableEntity, resp.Code, resp.Body.String())
+				after, err := os.ReadFile(path)
+				requirements.NoError(err)
+				assertions.Equal(string(before), string(after))
+			} else {
+				requirements.Equal(http.StatusOK, resp.Code, resp.Body.String())
+				cfg, err := config.Load(path, "")
+				requirements.NoError(err)
+				assertions.False(cfg.Integrations.Kata.TrustPrivateNetwork)
+				assertions.Equal("saved-key", cfg.Integrations.Kata.APIKey)
+			}
 		})
 	}
 }
@@ -1484,7 +1703,7 @@ func TestSettingsOpenAPIContract(t *testing.T) {
 	setting := doc.Components.Schemas.Map()["Setting"]
 	requirements.NotNil(setting)
 	assertions.ElementsMatch([]any{
-		"browser", "server", "archive", "search", "sources", "attachments", "enrichment", "integrations",
+		"browser", "server", "archive", "search", "sources", "attachments", "enrichment", "deletion", "integrations",
 		"sync", "logging", "activity", "backup",
 	}, setting.Properties["group"].Enum)
 	for _, group := range settingsGroups {
@@ -1521,7 +1740,7 @@ func performSettingsRequest(
 	apiKey string,
 ) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest(method, path, bytes.NewReader(body))
+	req := httptest.NewRequestWithContext(t.Context(), method, path, bytes.NewReader(body))
 	req.RemoteAddr = "127.0.0.1:12345"
 	if len(body) > 0 {
 		req.Header.Set("Content-Type", "application/json")
@@ -1938,6 +2157,7 @@ func TestPutPersonEnrichmentProviderRequiresValidKindEvenWhenDisabled(t *testing
 			"/api/v1/settings/person-enrichment/providers/new-provider", body, get.Header().Get("ETag"), "")
 		assertions.Equal(http.StatusUnprocessableEntity, rejected.Code, rejected.Body.String())
 		assertions.Contains(rejected.Body.String(), "validation_failed")
+		assertions.Equal("application/json", rejected.Header().Get("Content-Type"))
 	}
 	written, err := os.ReadFile(path)
 	requirements.NoError(err)
@@ -2218,4 +2438,63 @@ func TestSettingsLocalEmbeddingsRejectsProviderCredentials(t *testing.T) {
 	require.NoError(err)
 	assert.False(loaded.Vector.Embeddings.LocalOnly)
 	assert.Equal("http://127.0.0.1:11434/v1", loaded.Vector.Embeddings.Endpoint)
+}
+
+func TestSettingsPatchPreservesConversationPolicy(t *testing.T) {
+	requirements := require.New(t)
+	assertions := assert.New(t)
+
+	for _, body := range []string{"", "[beeper]\nmax_participants=0\n[slack]\nmax_participants=17\n[discord]\nmax_participants=25\n[teams]\nmax_participants=31\n[conversation_policy]\nactivity_window_days=13\n[[conversation_policy.overrides]]\nsource_type='slack'\nsource_identifier='T_EXAMPLE:U_EXAMPLE'\nconversation_id='room'\ntier='cold'\n"} {
+		srv, path := newSettingsTestServer(t, body)
+		before, err := config.Load(path, "")
+		requirements.NoError(err)
+		get := performSettingsRequest(t, srv, http.MethodGet, settingsPath, nil, "", "")
+		requirements.Equal(http.StatusOK, get.Code, get.Body.String())
+		resp := patchSettings(t, srv, `{"updates":[{"key":"beeper.media_max_participants","value":{"integer":12}},{"key":"web.theme","value":{"string":"dark"}}]}`)
+		requirements.Equal(http.StatusOK, resp.Code, resp.Body.String())
+		after, err := config.Load(path, "")
+		requirements.NoError(err)
+		assertions.Equal(before.ConversationPolicySettings(), after.ConversationPolicySettings())
+		if body == "" {
+			assertions.Zero(after.Beeper.MaxParticipants)
+			assertions.Equal(180, after.ConversationPolicy.ActivityWindowDays)
+		}
+	}
+}
+
+func TestPatchSettingsLocalKata(t *testing.T) {
+	for _, tc := range []struct {
+		name, config, patch string
+		available           bool
+		wantStatus          int
+	}{
+		{"unavailable", "", `{"updates":[{"key":"integrations.kata.enabled","value":{"boolean":true}}]}`, false, http.StatusUnprocessableEntity},
+		{"available", "", `{"updates":[{"key":"integrations.kata.enabled","value":{"boolean":true}}]}`, true, http.StatusOK},
+		{"unrelated change", "[integrations.kata]\nenabled = true\n", `{"updates":[{"key":"web.theme","value":{"string":"dark"}}]}`, false, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.available && runtime.GOOS == "windows" {
+				t.Skip("local discovery is unavailable on Windows")
+			}
+			home := t.TempDir()
+			t.Setenv("KATA_HOME", home)
+			t.Setenv("KATA_DSN", "")
+			t.Setenv("KATA_DB", "")
+			if tc.available {
+				fake := httptest.NewServer(daemon.NewPingHandler(daemon.PingHandlerOptions{Service: "kata"}))
+				t.Cleanup(fake.Close)
+				hash := sha256.Sum256([]byte(filepath.Join(home, "kata.db")))
+				dir := filepath.Join(home, "runtime", hex.EncodeToString(hash[:6]))
+				record := daemon.NewRuntimeRecord("kata", "", daemon.Endpoint{Network: "tcp", Address: strings.TrimPrefix(fake.URL, "http://")})
+				_, err := (daemon.RuntimeStore{Dir: dir}).Write(record)
+				require.NoError(t, err)
+			}
+			srv, _ := newSettingsTestServer(t, tc.config)
+			resp := patchSettings(t, srv, tc.patch)
+			require.Equal(t, tc.wantStatus, resp.Code, resp.Body.String())
+			if tc.wantStatus == http.StatusUnprocessableEntity {
+				assert.Contains(t, resp.Body.String(), taskclient.LocalKataMessage())
+			}
+		})
+	}
 }

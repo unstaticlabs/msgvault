@@ -1,7 +1,8 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
+  import { MediaQuery } from 'svelte/reactivity';
   import XIcon from '@lucide/svelte/icons/x';
-  import { Button, Checkbox, Chip, IconButton, SelectDropdown } from '@kenn-io/kit-ui';
+  import { Button, Checkbox, Chip, IconButton, MEDIA, SelectDropdown } from '@kenn-io/kit-ui';
 
   import type { APIClient } from '../../api/client';
   import type { ExploreFilter, ExploreGroupDimension, ExploreSearchMode, ExploreURLState } from '../../explore/models';
@@ -9,9 +10,11 @@
   import { groupingOptions, isGroupingDimension } from '../../grouping/catalog';
   import AccountFilter from './AccountFilter.svelte';
   import { isEmailWork, withEmailWork, withHandlingState, HANDLING_LABELS } from '../../explore/email-work';
+  import MailboxStateFilter from './MailboxStateFilter.svelte';
   import IdentityFilter from './IdentityFilter.svelte';
- import { filterCaption, mailboxFilterOptions, mailboxFilterValue, withMailboxFilter } from '../../explore/mailbox-state';
+ import { filterCaption } from '../../explore/mailbox-state';
   import FilterMenu from './FilterMenu.svelte';
+  import ViewMenu from './ViewMenu.svelte';
 
   interface ExtraChip {
     key: string;
@@ -33,6 +36,7 @@
     lockedFilter = undefined,
     filterExtra = undefined,
     extraControls = undefined,
+    extraActive = false,
     query,
     searchMode,
     filters,
@@ -44,6 +48,7 @@
     onAddGroup,
     onRemoveGroup,
     onClearFilters,
+    onClearExtra = undefined,
     onFiltersChange,
     onRemoveQuery = undefined,
     onRemoveFilter = undefined,
@@ -54,6 +59,7 @@
     lockedFilter?: ExploreFilter;
     filterExtra?: Snippet;
     extraControls?: Snippet;
+    extraActive?: boolean;
     query: string;
     searchMode: ExploreSearchMode;
     filters: ExploreFilter[];
@@ -65,6 +71,7 @@
     onAddGroup: (dimension: ExploreGroupDimension) => void;
     onRemoveGroup: (index: number) => void;
     onClearFilters: () => void;
+    onClearExtra?: () => void;
     onFiltersChange: (filters: ExploreFilter[]) => void;
     onRemoveQuery?: () => void;
     onRemoveFilter?: (index: number) => void;
@@ -75,6 +82,8 @@
   const handlingValues = $derived(filters.find((filter) => filter.dimension === 'handling_state')?.values ?? []);
   const handlingValue = $derived(handlingValues.length === 0 ? '' : handlingValues.length === 1 ? handlingValues[0] : handlingValues.length === 2 && handlingValues.includes('actionable') && handlingValues.includes('unknown') ? 'needs_attention' : 'multiple');
   const handlingOptions = $derived([{value: '', label: 'All handling states'}, ...Object.entries(HANDLING_LABELS).map(([value, label]) => ({value, label})), {value: 'needs_attention', label: 'Actionable or unknown'}, ...(handlingValue === 'multiple' ? [{value: 'multiple', label: 'Multiple handling states', disabled: true}] : [])]);
+  const compact = new MediaQuery(MEDIA.compact);
+  const extraInPopover = $derived(compact.current && Boolean(extraControls));
   const groupOptions = $derived(groupingOptions({ excluded: groupingChain, includeUnavailable: true }));
   const canGroup = $derived(groupOptions.some((option) => !option.disabled));
   // The triggers carry their own names (no kit `title`), so the visible text says what each control is.
@@ -89,6 +98,7 @@
   ]);
   const presentationOptions = [
     { value: 'table', label: 'Table', triggerLabel: 'Show as: Table' },
+    { value: 'conversations', label: 'Conversations', triggerLabel: 'Show as: Conversations' },
     { value: 'timeline', label: 'Timeline', triggerLabel: 'Show as: Timeline' },
     { value: 'files', label: 'Files', triggerLabel: 'Show as: Files' }
   ];
@@ -103,39 +113,45 @@
   function selectGrouping(value: string): void {
     if (isGroupingDimension(value)) onAddGroup(value);
   }
+
+  function selectPresentation(value: string): void {
+    onPresentationChange?.(value as ExploreURLState['presentation']);
+  }
+
+  function selectSort(value: string): void {
+    sort?.onchange?.(value);
+  }
 </script>
 
-{#snippet mailboxFilters()}
-      <div class="mailbox-filters">
-        <SelectDropdown title="Inbox" value={mailboxFilterValue(filters, 'inbox_state')}
-          options={mailboxFilterOptions(filters, 'inbox_state')}
-          onchange={(value) => onFiltersChange(withMailboxFilter(filters, 'inbox_state', value))} />
-        <SelectDropdown title="Read status" value={mailboxFilterValue(filters, 'read_state')}
-          options={mailboxFilterOptions(filters, 'read_state')}
-          onchange={(value) => onFiltersChange(withMailboxFilter(filters, 'read_state', value))} />
-      </div>
-      {#if isEmailWork(filters)}<p class="mailbox-note">Related email is grouped within the selected accounts. Handling uses reply evidence and local confirmations; read and Inbox status remain separate.</p>{/if}
-      <p class="mailbox-note">Mailbox status reflects saved provider data. Sync to refresh it. Unknown status stays separate.</p>
-{/snippet}
-
-{#snippet messageFilterExtra()}
-  {@render mailboxFilters()}
+{#snippet popoverExtra()}
   {@render filterExtra?.()}
+  <div class="popover-extra">
+    {@render extraControls?.()}
+  </div>
 {/snippet}
 
-<section class="context-bar" aria-label="Active analytical context">
+{#snippet emailWorkControls()}
+  <Checkbox checked={isEmailWork(filters)} label="Group related email"
+    onchange={(enabled) => onFiltersChange(withEmailWork(filters, enabled))} />
+  {#if isEmailWork(filters)}
+    <SelectDropdown title="Handling" value={handlingValue} options={handlingOptions}
+      onchange={(value) => onFiltersChange(value === 'needs_attention' ? [...withHandlingState(filters, ''), {dimension: 'handling_state', values: ['actionable', 'unknown']}] : withHandlingState(filters, value))} />
+  {/if}
+{/snippet}
+
+{#snippet messagesFilterExtra()}
+  {@render emailWorkControls()}
+  {#if extraInPopover}{@render popoverExtra()}{:else}{@render filterExtra?.()}{/if}
+{/snippet}
+
+<section class="context-bar" aria-label="Active analytical context" data-toolbar>
+  <!-- L7: groups of 28 controls, 8 apart inside a group and 16 between groups; a group wraps whole. -->
   <div class="context-controls">
-    <Checkbox checked={isEmailWork(filters)} label="Group related email"
-      onchange={(enabled) => onFiltersChange(withEmailWork(filters, enabled))} />
-    {#if isEmailWork(filters)}
-      <SelectDropdown title="Handling" value={handlingValue} options={handlingOptions}
-        onchange={(value) => onFiltersChange(value === 'needs_attention' ? [...withHandlingState(filters, ''), {dimension: 'handling_state', values: ['actionable', 'unknown']}] : withHandlingState(filters, value))} />
-    {/if}
+    <div class="context-group">
     {#if messages}
-      <FilterMenu {client} {filters} {lockedFilter} onChange={onFiltersChange} onClear={onClearFilters} extra={messageFilterExtra} />
+      <FilterMenu {client} {filters} {lockedFilter} extraActive={extraInPopover && extraActive} onChange={onFiltersChange} onClear={() => { onClearFilters(); if (extraInPopover) onClearExtra?.(); }} extra={messagesFilterExtra} />
     {:else}
     <Button
-      size="sm"
       surface={filtersOpen || filters.length > 0 ? 'soft' : 'outline'}
       label="Filters"
       ariaLabel="Filters"
@@ -143,11 +159,18 @@
       onclick={() => { filtersOpen = !filtersOpen; }}
     />
     {/if}
+    </div>
+    {#if compact.current && !lockedFilter}
+    <div class="context-group">
+      <ViewMenu {presentation} {presentationOptions} {groupOptions} {sort} {sortOptions} {selectPresentation} {selectGrouping} {selectSort} />
+    </div>
+    {:else if !lockedFilter || sort}
+    <div class="context-group view-group">
     {#if !lockedFilter}
     <SelectDropdown
       value={presentation}
       options={presentationOptions}
-      onchange={(value) => onPresentationChange?.(value as ExploreURLState['presentation'])}
+      onchange={selectPresentation}
     />
     <div class="group-picker" data-group-picker>
       <SelectDropdown
@@ -163,11 +186,13 @@
         <SelectDropdown
           value={sort.value}
           options={sortOptions}
-          onchange={(value) => sort.onchange?.(value)}
+          onchange={selectSort}
         />
       </div>
     {/if}
-    {@render extraControls?.()}
+    </div>
+    {/if}
+    {#if extraControls && !extraInPopover}<div class="context-group">{@render extraControls()}</div>{/if}
     <span class="context-count" aria-live="polite" data-mono>{countLabel}</span>
   </div>
 
@@ -184,7 +209,7 @@
       {/if}
       {#each filters as filter, index (`${filter.dimension}:${filter.values.join('\u0000')}`)}
         <Chip size="sm" uppercase={false} class="chip chip--filter" title={`${filterDimensionLabel(filter.dimension)}: ${filter.values.map((value) => filterValueLabel(filter.dimension, value)).join(', ')}`}>
-          {#if ['inbox_state', 'read_state', 'row_unit', 'handling_state'].includes(filter.dimension)}{filterCaption(filter)}{:else}{filterDimensionLabel(filter.dimension)}: {filter.values.map((value) => filterValueLabel(filter.dimension, value)).join(', ')}{/if}
+          <span class="chip-label">{#if ['row_unit', 'handling_state'].includes(filter.dimension)}{filterCaption(filter)}{:else}{filterDimensionLabel(filter.dimension)}: {filter.values.map((value) => filterValueLabel(filter.dimension, value)).join(', ')}{/if}</span>
           {#snippet trailing()}
             <IconButton
               size="sm"
@@ -225,41 +250,91 @@
           <span>No filters applied.</span>
         {:else}
           <span>{filters.length} active {filters.length === 1 ? 'filter' : 'filters'}</span>
-          <Button size="sm" surface="outline" label="Clear filters" onclick={onClearFilters} />
+          <Button surface="outline" label="Clear filters" onclick={onClearFilters} />
         {/if}
       </div>
+      {@render emailWorkControls()}
+      <MailboxStateFilter {filters} onChange={onFiltersChange} />
       <AccountFilter {client} {filters} onChange={onFiltersChange} />
-      {@render mailboxFilters()}
+      {#if isEmailWork(filters)}<p class="mailbox-note">Related email is grouped within the selected accounts. Handling uses reply evidence and local confirmations; provider read and Inbox status remain separate.</p>{/if}
       <IdentityFilter {client} {filters} onChange={onFiltersChange} />
     </div>
   {/if}
 </section>
 
 <style>
+  /* A boxed toolbar: chips 8 under the controls. */
   .context-bar {
     position: relative;
     display: flex;
     min-width: 0;
     flex-direction: column;
-    gap: var(--space-2);
+    gap: var(--space-group);
     padding: var(--pane-pad-y) var(--pane-pad-x);
     border: 1px solid var(--border-default);
     border-radius: var(--radius-md);
     background: var(--bg-surface);
-    font-size: var(--font-size-xs);
+    font-size: var(--type-meta-size);
+    line-height: var(--type-meta-line);
   }
 
-  .context-controls,
+  .context-controls {
+    display: flex;
+    min-width: 0;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-group) var(--space-pane);
+  }
+
+  .context-group {
+    display: flex;
+    min-width: 0;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: var(--space-group);
+  }
+
   .context-chips {
     display: flex;
     min-width: 0;
     flex-wrap: wrap;
     align-items: center;
-    gap: var(--space-2);
+    gap: var(--space-group);
   }
 
   .group-picker {
     width: 172px;
+  }
+
+  /* On a phone ViewMenu replaces the view group except in a scoped view, where the sort picker fills the rest of the Filter line. */
+  @media (max-width: 640px) {
+    .view-group {
+      flex: 1 1 0;
+    }
+
+    .view-group > :global(*) {
+      flex: 1 1 0;
+      min-width: 0;
+    }
+
+    .view-group :global(.kit-select-dropdown) {
+      min-width: 0;
+    }
+  }
+
+  .popover-extra {
+    min-width: 0;
+    overflow-wrap: anywhere;
+
+    :global(.file-controls > label:has(.kit-search-input, input[type="file"])) {
+      display: grid;
+      width: 100%;
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    :global(.file-controls > label > .kit-search-input) {
+      width: 100%;
+    }
   }
 
   .context-chips :global(.chip) {
@@ -277,6 +352,10 @@
     background: color-mix(in srgb, var(--accent-teal) 8%, var(--bg-surface));
   }
 
+  .chip-label { min-width: 0; overflow-wrap: anywhere; }
+  .context-chips :global(.chip) { max-width: 100%; white-space: normal; }
+  .context-chips :global(button) { flex-shrink: 0; }
+
   .context-count {
     margin-left: auto;
     color: var(--text-muted);
@@ -286,15 +365,15 @@
   .filter-panel {
     position: absolute;
     z-index: var(--z-popover);
-    top: calc(100% + var(--space-2));
+    top: calc(100% + var(--space-tight));
     left: 0;
     display: flex;
     min-width: min(320px, calc(100vw - 2 * var(--space-4)));
     max-width: calc(100vw - 2 * var(--space-4));
     align-items: stretch;
     flex-direction: column;
-    gap: var(--space-4);
-    padding: var(--space-4);
+    gap: var(--space-group);
+    padding: var(--space-box);
     border: 1px solid var(--border-default);
     border-radius: var(--radius-md);
     background: var(--bg-surface);
@@ -302,11 +381,6 @@
     box-shadow: var(--shadow-md);
   }
 
-  .mailbox-filters {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-2);
-  }
   .mailbox-note {
     max-width: 40ch;
     margin: 0;
@@ -317,6 +391,12 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: var(--space-4);
+    gap: var(--space-group);
+  }
+
+  @media (max-width: 640px) {
+    .context-count {
+      margin-left: 0;
+    }
   }
 </style>

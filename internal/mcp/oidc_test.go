@@ -38,7 +38,7 @@ func TestProtectedResourceMetadata(t *testing.T) {
 
 	for _, path := range []string{"/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"} {
 		recorder := httptest.NewRecorder()
-		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+		handler.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
 		require.Equal(http.StatusOK, recorder.Code, path)
 		assert.Equal("*", recorder.Header().Get("Access-Control-Allow-Origin"))
 		var document map[string]any
@@ -49,7 +49,7 @@ func TestProtectedResourceMetadata(t *testing.T) {
 	}
 
 	unauthenticated := httptest.NewRecorder()
-	handler.ServeHTTP(unauthenticated, httptest.NewRequest(http.MethodPost, "/mcp", nil))
+	handler.ServeHTTP(unauthenticated, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/mcp", nil))
 	assert.Equal(http.StatusUnauthorized, unauthenticated.Code)
 	assert.Equal(`Bearer resource_metadata="https://vault-mcp.example/.well-known/oauth-protected-resource/mcp", scope="openid profile email groups msgvault:read msgvault:write"`,
 		unauthenticated.Header().Get("WWW-Authenticate"))
@@ -57,10 +57,10 @@ func TestProtectedResourceMetadata(t *testing.T) {
 	// Without a provider the listener keeps the bare challenge and no metadata.
 	plain := newMCPHTTPServer(ServeOptions{Engine: &querytest.MockEngine{}}, HTTPOptions{APIKey: "admin-secret-value"}).Handler
 	recorder := httptest.NewRecorder()
-	plain.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/mcp", nil))
+	plain.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/mcp", nil))
 	assert.Equal("Bearer", recorder.Header().Get("WWW-Authenticate"))
 	recorder = httptest.NewRecorder()
-	plain.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/.well-known/oauth-protected-resource", nil))
+	plain.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/.well-known/oauth-protected-resource", nil))
 	assert.Equal(http.StatusNotFound, recorder.Code)
 }
 
@@ -102,7 +102,7 @@ func TestAccessTokensGateToolsByRoleAndScope(t *testing.T) {
 	assert.Equal(http.StatusUnauthorized, status)
 
 	recorder := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/mcp", nil)
 	req.Header.Set("Authorization", "Bearer "+mint("admin", mcpTestResource))
 	handler.ServeHTTP(recorder, req)
 	assert.Equal(http.StatusForbidden, recorder.Code, "a valid token without the read scope is forbidden, not unauthenticated")

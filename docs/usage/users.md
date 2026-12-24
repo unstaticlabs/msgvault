@@ -12,25 +12,46 @@ to them, and a user with no bound source sees no messages at all.
 ## What is scoped and what is shared
 
 Visibility applies to everything derived from messages: search in every
-mode, Explore, aggregates, message and conversation detail, files by
-message, the text views, statistics, document search, visual search, source
-status, and the MCP tools. A message from an invisible source is *not found*.
+mode, Explore, aggregates, message and conversation detail, files and
+attachment bytes, the text views, statistics, document search, visual search,
+source status, and the MCP tools. A message or file from an invisible source
+is *not found*.
 
-Some parts of the archive are shared between users on purpose, because they
-are not partitioned by source:
+It also applies to what names or counts a source:
+
+- account lists, the sync schedule, confirmed identities and collections list
+  only visible sources; a collection with no visible source is not listed, and
+  the last error of a schedule that also syncs an invisible source is left out;
+- statistics add up visible sources only, without the archive-wide database
+  size, vector totals or analytics cache totals;
+- import jobs, and deletion batches bound to one source, follow that source; a
+  user with limited sources does not see a batch that names no source.
+
+Some parts of the archive are shared between users on purpose, or are not yet
+partitioned by source:
 
 - the people graph — people, organizations, relationships, and their
-  archive-wide activity rollups;
+  archive-wide activity rollups. This includes the evidence behind person
+  facts, which **can quote messages** from a source the user cannot see, and
+  identity match candidates;
 - attachment blobs, which are content-addressed and deduplicated across
-  sources (an attachment is reachable by its hash);
+  sources: a user reads a blob when any visible source holds it;
 - Saved Views, which are definitions, not results — running one applies the
   caller's visibility;
+- operational information: operation history (sync and indexing runs with
+  their counters and error codes), attachment indexing progress, address-book
+  sync connections, the settings page (including configured account lists),
+  and task search in a connected task service;
 - `POST /api/v1/query`, which stays administrator-only because arbitrary SQL
   cannot be confined.
 
 The text views (`/api/v1/text/*`) filter to one source at a time: a user who
 sees several sources passes `source_id`; a user who sees one gets it by
 default.
+
+Visibility is enforced by a daemon that requires credentials. A daemon without
+`[server].api_key` treats every local request as the administrator and ignores
+named keys and acting users.
 
 ## Where users come from
 
@@ -47,7 +68,10 @@ default.
   user = "alice@example.com"   # the key sees Alice's sources
   ```
 
-  A non-administrator key without a `user` sees no source.
+  A non-administrator key without a `user` sees no source, both at the daemon
+  and through `msgvault mcp --http`. The MCP listener presents such a key to the
+  daemon as it is, so a key that only the listener's own configuration knows is
+  refused there; configure it at the daemon too.
 - **Services acting for a user.** `msgvault mcp --http` authenticates to
   the daemon with its own key and forwards the signed-in person in the
   `X-Msgvault-On-Behalf-Of` header. The daemon honours that header only from

@@ -23,6 +23,8 @@ func securityPolicyFor(class toolSecurityClass, opts ServeOptions) securityPolic
 		return securityPolicy{"mailbox_write", "--allow-mailbox-writes", opts.AllowMailboxWrites && opts.InboxArchiver != nil}
 	case toolSecurityProfileWrite:
 		return securityPolicy{"profile_write", "--allow-profile-writes", opts.AllowProfileWrites}
+	case toolSecurityDeliveryPolicyWrite:
+		return securityPolicy{"delivery_policy_write", "--allow-delivery-policy-writes", opts.AllowDeliveryPolicyWrites}
 	case toolSecurityIdentityDecision:
 		return securityPolicy{"identity_decision", "--allow-identity-decisions", opts.AllowIdentityDecisions}
 	case toolSecurityIdentityScoring:
@@ -61,8 +63,11 @@ type ToolSummary struct {
 
 func summarizeTool(definition toolDefinition) ToolSummary {
 	permission := "owner-only"
-	if required, ok := agentReadToolPermission(definition.name); ok {
+	if required, ok := agentToolPermission(definition.name); ok {
 		permission = string(required)
+	}
+	if definition.name == ToolSearchTools {
+		permission = "metadata-only"
 	}
 	return ToolSummary{
 		Name: definition.name, Description: definition.description,
@@ -76,8 +81,13 @@ func summarizeTool(definition toolDefinition) ToolSummary {
 // tools available to a particular connection and credential.
 func ToolSummaries() []ToolSummary {
 	definitions := operationDefinitions(catalogCapabilities{kataDocbank: true})
+	definitions = append(definitions, stableToolDiscoveryDefinition)
 	definitions = append(definitions, stableIdentityScoringDefinitions...)
-	summaries := make([]ToolSummary, 0, len(definitions))
+	summaries := make([]ToolSummary, 0, len(definitions)+1)
+	summaries = append(summaries, ToolSummary{
+		Name: ToolSkills, Description: bundledSkills().Tool().Description,
+		Security: "read", GrantPermission: "guidance-only",
+	})
 	for _, definition := range definitions {
 		summaries = append(summaries, summarizeTool(definition))
 	}
@@ -98,8 +108,31 @@ func ToolSummaries() []ToolSummary {
 			case OperationFamilyRecords:
 				summary.Security = securityPolicyFor(toolSecurityProfileWrite, ServeOptions{}).name
 				summary.Flag = securityFlag(toolSecurityProfileWrite)
+			case OperationFamilyPersonMerges:
+				summary.Security = securityPolicyFor(toolSecurityPersonMerge, ServeOptions{}).name
+				summary.Flag = securityFlag(toolSecurityPersonMerge)
+			case OperationFamilyRelationshipRecords:
+				summary.Security, summary.Flag = "relationship_write", "--allow-relationship-writes"
 			case OperationFamilySources:
 				summary.Security, summary.Flag = "source_write", "--allow-source-writes"
+			case OperationFamilySweep:
+				summary.Security, summary.Flag = "sweep_write", "--allow-sweep-writes"
+			case OperationFamilyImports:
+				summary.Security, summary.Flag = "import_write", "--allow-import-writes"
+			case OperationFamilyAttributes:
+				summary.Security, summary.Flag = "attribute_write", "--allow-attribute-writes"
+			case OperationFamilyBriefs:
+				summary.Security, summary.Flag = "brief_write", "--allow-brief-writes"
+			case OperationFamilyPersonFacts:
+				summary.Security, summary.Flag = "person_fact_write", "--allow-person-fact-writes"
+			case OperationFamilyLoops:
+				summary.Security, summary.Flag = "loop_write", "--allow-loop-writes"
+			case OperationFamilyEnrichmentSettings:
+				summary.Security, summary.Flag = "enrichment_settings_write", "--allow-enrichment-settings-writes"
+			case OperationFamilyCardDAV:
+				summary.Security, summary.Flag = "carddav_write", "--allow-carddav-writes"
+			case OperationFamilyCurated:
+				summary.Security, summary.Flag = "curated_write", "--allow-curated-writes"
 			}
 		}
 		summaries = append(summaries, summary)

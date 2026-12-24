@@ -2,6 +2,7 @@ package daemonclient
 
 import (
 	"bytes"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -20,26 +21,59 @@ import (
 )
 
 type apiErrorBody struct {
-	Error   string `json:"error"`
-	Message string `json:"message"`
+	Details jsontext.Value `json:"details,omitempty"`
+	Error   string         `json:"error"`
+	Message string         `json:"message"`
 }
 
 // APIError preserves the daemon's non-CLI HTTP status, stable machine code,
 // and sanitized message. Error retains the historical client-facing text.
 type APIError struct {
+	RetryAfter time.Duration
+	Details    jsontext.Value
+	cli        bool
 	Status     int
 	Code       string
 	Message    string
-	RetryAfter time.Duration
 }
 
 func (e *APIError) Error() string {
+	if e.cli {
+		return e.Message
+	}
 	return fmt.Sprintf("API error (%d): %s", e.Status, e.Message)
 }
 
 // APIErrorCode returns the daemon's stable machine-readable error code.
 func (e *APIError) APIErrorCode() string {
 	return e.Code
+}
+
+// SearchPhaseDiagnostics carries bounded, privacy-safe phase timings and
+// cancellation provenance returned by daemon vector/similar search errors.
+type SearchPhaseDiagnostics struct {
+	Phase              string `json:"phase"`
+	Accelerator        string `json:"accelerator,omitempty"`
+	CancellationOrigin string `json:"cancellation_origin,omitempty"`
+	TookMS             int64  `json:"took_ms"`
+	QueryEmbeddingMS   int64  `json:"query_embedding_ms,omitzero"`
+	SeedLookupMS       int64  `json:"seed_lookup_ms,omitzero"`
+	RetrievalMS        int64  `json:"retrieval_ms,omitzero"`
+	HydrationMS        int64  `json:"hydration_ms,omitzero"`
+}
+
+// DecodeSearchPhaseDiagnostics extracts privacy-safe search timing details
+// from a daemon APIError, if present.
+func DecodeSearchPhaseDiagnostics(err error) (SearchPhaseDiagnostics, bool) {
+	apiErr, ok := errors.AsType[*APIError](err)
+	if !ok || len(apiErr.Details) == 0 {
+		return SearchPhaseDiagnostics{}, false
+	}
+	var diag SearchPhaseDiagnostics
+	if json.Unmarshal(apiErr.Details, &diag) != nil || diag.Phase == "" {
+		return SearchPhaseDiagnostics{}, false
+	}
+	return diag, true
 }
 
 // Unwrap maps only the daemon's documented vector-state codes to their domain
@@ -63,12 +97,42 @@ func (e *APIError) Unwrap() error {
 
 // CLIRunError marks a decoded daemon CLI refusal or stream error event.
 type CLIRunError struct {
-	err error
+	code string
+	err  error
 }
 
 func (e *CLIRunError) Error() string { return e.err.Error() }
 
 func (e *CLIRunError) Unwrap() error { return e.err }
+
+// APIErrorCode returns the daemon error code carried by a wrapped APIError or
+// a recognized fixed error code streamed by an in-process daemon command.
+func (e *CLIRunError) APIErrorCode() string {
+	if e.code != "" {
+		return e.code
+	}
+	if apiErr, ok := errors.AsType[*APIError](e.err); ok {
+		return apiErr.Code
+	}
+	return ""
+}
+
+// recognizedStreamErrorCode extracts fixed machine codes emitted by in-process
+// daemon CLI handlers (such as draft operations) while leaving arbitrary error
+// prose unclassified.
+func recognizedStreamErrorCode(raw string) string {
+	switch raw {
+	case "invalid_args", "from_ambiguous",
+		"invalid_from", "invalid_source", "invalid_parent", "invalid_mailbox",
+		"message_not_found", "draft_not_found", "source_not_found",
+		"draft_disabled",
+		"revision_mismatch", "draft_exists", "draft_conflict",
+		"not_permitted", "permission_denied", "insufficient_scope":
+		return raw
+	default:
+		return ""
+	}
+}
 
 // operationInProgressCode is the daemon's error code for "the operation gate
 // is held by other work"; clients wait and retry instead of failing.
@@ -81,7 +145,12 @@ type OperationInProgressError struct {
 }
 
 func (e *OperationInProgressError) Error() string {
-	return e.Message
+	return "daemon busy: " + e.Message
+}
+
+// APIErrorCode returns the daemon's stable machine-readable busy code.
+func (e *OperationInProgressError) APIErrorCode() string {
+	return operationInProgressCode
 }
 
 func operationInProgressFromBody(body []byte) error {
@@ -115,16 +184,20 @@ func handleErrorBody(status int, body []byte) error {
 		return err
 	}
 	message, code, _ := apiErrorMessage(body)
-	return &APIError{Status: status, Code: code, Message: message}
+	var decoded apiErrorBody
+	_ = json.Unmarshal(body, &decoded)
+	return &APIError{Status: status, Code: code, Message: message, Details: decoded.Details}
 }
 
 func handleCLIErrorBody(status int, body []byte) error {
 	if err := operationInProgressFromBody(body); err != nil {
 		return err
 	}
-	message, _, decoded := apiErrorMessage(body)
+	message, code, decoded := apiErrorMessage(body)
 	if decoded {
-		return errors.New(message)
+		var detail apiErrorBody
+		_ = json.Unmarshal(body, &detail)
+		return &APIError{Status: status, Code: code, Message: message, Details: detail.Details, cli: true}
 	}
 
 	return fmt.Errorf("API error (%d): %s", status, message)
@@ -244,6 +317,18 @@ func generatedResponse[R any](
 	}
 	waiter := &operationBusyWaiter{c: c}
 	ctx := c.requestContext()
+	retryOpts := []backoff.RetryOption{
+		backoff.WithBackOff(backoff.NewConstantBackOff(operationBusyRetryDelay)),
+		backoff.WithNotify(waiter.notify),
+	}
+	switch {
+	case c.busyWaitLimit < 0:
+		retryOpts = append(retryOpts, backoff.WithMaxTries(1), backoff.WithMaxElapsedTime(0))
+	case c.busyWaitLimit > 0:
+		retryOpts = append(retryOpts, backoff.WithMaxTries(0), backoff.WithMaxElapsedTime(c.busyWaitLimit))
+	default:
+		retryOpts = append(retryOpts, backoff.WithMaxTries(0), backoff.WithMaxElapsedTime(operationBusyWaitLimit))
+	}
 	resp, err := backoff.Retry(ctx, func() (R, error) {
 		resp, err := request(client)
 		checkErr := checkResponse(resp, err)
@@ -257,8 +342,7 @@ func generatedResponse[R any](
 			return zero, backoff.Permanent(checkErr)
 		}
 		return zero, checkErr
-	}, backoff.WithBackOff(backoff.NewConstantBackOff(operationBusyRetryDelay)),
-		backoff.WithMaxTries(0), backoff.WithMaxElapsedTime(0), backoff.WithNotify(waiter.notify))
+	}, retryOpts...)
 	if err == nil {
 		return resp, nil
 	}

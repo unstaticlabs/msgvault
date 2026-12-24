@@ -3,6 +3,7 @@ package carddav
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -40,6 +41,10 @@ type Client struct {
 	allowPrivateOrigin bool // test seam for local httptest servers
 	trustedOrigin      *url.URL
 	trustedAddresses   []netip.Addr
+	strictDiscovery    bool
+	redactResponseBody bool
+	respectRetryAfter  bool
+	tlsConfig          *tls.Config // test seam for synthetic local TLS certificates; production uses system roots
 }
 
 // NewClient creates a client with the task-wide default time and byte limits
@@ -129,6 +134,15 @@ func (c *Client) Do(ctx context.Context, request Request) (*Response, error) {
 				digestResponses++
 			}
 			response, status, err = c.doPinned(operationCtx, target, pinned, request, authorization, &operationBytes)
+			if err == nil && response != nil && c.respectRetryAfter && request.Method == "PROPFIND" {
+				delay, _ := httpretry.ParseRetryAfter(response.Header.Get("Retry-After"), time.Hour, time.Now())
+				if delay > 0 {
+					// iCloud discovery must stop before a redirect, Digest
+					// challenge or fallback can hide the server's pause.
+					response.transferredBytes = operationBytes
+					return response, &StatusError{StatusCode: status, RetryAfter: delay}
+				}
+			}
 			if err != nil || status != http.StatusUnauthorized || c.bearerToken != nil || (c.username == "" && c.password == "") {
 				break
 			}
@@ -157,14 +171,18 @@ func (c *Client) Do(ctx context.Context, request Request) (*Response, error) {
 			}
 			location := response.Header.Get("Location")
 			next, parseErr := target.Parse(location)
-			if location == "" || parseErr != nil || !sameOrigin(c.origin, next) {
+			if location == "" || parseErr != nil || !netguard.SameOrigin(c.origin, next) {
 				return response, fmt.Errorf("redirect target: %w", ErrUnsafeRedirect)
 			}
 			target = next
 			continue
 		}
 		if status >= http.StatusBadRequest {
-			logRequestFailure(operationCtx, request.Method, status, response.Body)
+			body := response.Body
+			if c.redactResponseBody {
+				body = nil
+			}
+			logRequestFailure(operationCtx, request.Method, status, body)
 			retryDelay, _ := httpretry.ParseRetryAfter(response.Header.Get("Retry-After"), time.Hour, time.Now())
 			return response, &StatusError{
 				StatusCode:   status,
@@ -232,14 +250,14 @@ func davErrorPrecondition(body []byte) string {
 }
 
 func (c *Client) validateTarget(ctx context.Context, target *url.URL) ([]netip.AddrPort, error) {
-	if !validHTTPURL(target) || !sameOrigin(c.origin, target) {
+	if !validHTTPURL(target) || !netguard.SameOrigin(c.origin, target) {
 		return nil, fmt.Errorf("DAV URL: %w", ErrUnsafeTarget)
 	}
 	port, err := netguard.TargetPort(target)
 	if err != nil {
 		return nil, fmt.Errorf("DAV URL port: %w", ErrUnsafeTarget)
 	}
-	if c.trustedOrigin != nil && sameOrigin(c.trustedOrigin, target) {
+	if c.trustedOrigin != nil && netguard.SameOrigin(c.trustedOrigin, target) {
 		pinned := make([]netip.AddrPort, 0, len(c.trustedAddresses))
 		for _, addr := range c.trustedAddresses {
 			pinned = append(pinned, netip.AddrPortFrom(addr, port))
@@ -279,6 +297,7 @@ func (c *Client) doPinned(ctx context.Context, target *url.URL, pinned []netip.A
 	requestCtx, cancelRequest := context.WithTimeout(ctx, c.requestTimeout)
 	defer cancelRequest()
 	transport := &http.Transport{
+		TLSClientConfig: c.tlsConfig,
 		DialContext: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
 			var failures []error
 			for index, address := range pinned {
@@ -394,11 +413,11 @@ func (c *Client) readResponseBody(reader io.Reader, operationBytes *int64) ([]by
 // leave the credential origin or collection. It reuses the request target
 // validation path so literal and resolved destinations remain denylisted.
 func (c *Client) ValidateChildHref(ctx context.Context, collection *url.URL, href string) (*url.URL, error) {
-	if collection == nil || !validHTTPURL(collection) || href == "" || !sameOrigin(c.origin, collection) {
+	if collection == nil || !validHTTPURL(collection) || href == "" || !netguard.SameOrigin(c.origin, collection) {
 		return nil, ErrUnsafeHref
 	}
 	resolved, err := collection.Parse(href)
-	if err != nil || resolved.User != nil || resolved.Fragment != "" || !sameOrigin(c.origin, resolved) {
+	if err != nil || resolved.User != nil || resolved.Fragment != "" || !netguard.SameOrigin(c.origin, resolved) {
 		return nil, ErrUnsafeHref
 	}
 	basePath := path.Clean(collection.Path)
@@ -423,15 +442,6 @@ func originURL(target *url.URL) *url.URL {
 	clone := *target
 	clone.Path, clone.RawPath, clone.RawQuery, clone.Fragment = "", "", "", ""
 	return &clone
-}
-
-func sameOrigin(left, right *url.URL) bool {
-	if left == nil || right == nil {
-		return false
-	}
-	return strings.EqualFold(left.Scheme, right.Scheme) &&
-		strings.EqualFold(left.Hostname(), right.Hostname()) &&
-		netguard.EffectivePort(left) == netguard.EffectivePort(right)
 }
 
 func isRedirect(status int) bool {

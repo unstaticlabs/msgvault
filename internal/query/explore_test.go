@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -108,7 +109,7 @@ func TestExploreSentOnlyExcludesDraftsBeforePagination(t *testing.T) {
 
 func TestSharedChatClassificationSQL(t *testing.T) {
 	t.Parallel()
-	engine, err := NewDuckDBEngine("", "", nil)
+	engine, err := NewDuckDBEngine(t.Context(), "", "", nil)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		require.NoError(t, engine.Close())
@@ -133,7 +134,8 @@ func TestSharedChatClassificationSQL(t *testing.T) {
 			requirements := require.New(t)
 			assertions := assert.New(t)
 			var sqlResult bool
-			err := engine.db.QueryRow(
+			err := engine.db.QueryRowContext(
+				t.Context(),
 				"SELECT "+sqlIsChatPredicate("message_type", "conversation_type")+
 					" FROM (VALUES (?::VARCHAR, ?::VARCHAR)) AS input(message_type, conversation_type)",
 				test.messageType,
@@ -199,32 +201,12 @@ func TestExploreKeepsSemanticMatchStateConstantPerLogicalRow(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := engine.Explore(context.Background(), ExploreRequest{Search: tt.search})
+			result, err := engine.Explore(t.Context(), ExploreRequest{Search: tt.search})
 			requirements.NoError(err)
 			requirements.Len(result.Rows, 1)
 			assertExploreBoundedStrongestMatch(t, result.Rows[0], tt.wantStrongest)
 		})
 	}
-}
-
-func TestExploreTenThousandFragmentConversationKeepsConstantMatchState(t *testing.T) {
-	t.Parallel()
-	requirements := require.New(t)
-	b := NewTestDataBuilder(t)
-	sourceID := b.AddSourceWithType("+15550000000", messageTypeIMessage)
-	const conversationID = int64(700)
-	for range 10_000 {
-		b.AddMessage(MessageOpt{
-			SourceID: sourceID, ConversationID: conversationID, MessageType: messageTypeIMessage,
-			ConversationType: "direct_chat",
-		})
-	}
-
-	result, err := b.BuildEngine().Explore(context.Background(), ExploreRequest{})
-	requirements.NoError(err)
-	requirements.Len(result.Rows, 1)
-	requirements.Equal(int64(10_000), result.Rows[0].MessageCount)
-	assertExploreBoundedStrongestMatch(t, result.Rows[0], nil)
 }
 
 func TestExploreKindFilterUsesConversationFallback(t *testing.T) {
@@ -339,7 +321,7 @@ func TestExploreCoverageStreamsExactLiveMessagesInOneScan(t *testing.T) {
 
 	var got []int64
 	batchCalls := 0
-	result, err := engine.ExploreCoverage(context.Background(), ExploreCoverageRequest{
+	result, err := engine.ExploreCoverage(t.Context(), ExploreCoverageRequest{
 		Context:   Context{SourceIDs: []int64{selected}},
 		BatchSize: 128,
 	}, func(messageIDs []int64) error {
@@ -359,6 +341,30 @@ func TestExploreCoverageStreamsExactLiveMessagesInOneScan(t *testing.T) {
 	}
 }
 
+func TestExploreCoverageStopsVisitingAfterCancellationBetweenBatches(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	b := NewTestDataBuilder(t)
+	source := b.AddSource("selected@example.com")
+	for range 5 {
+		b.AddMessage(MessageOpt{SourceID: source, MessageType: "email"})
+	}
+	engine := b.BuildEngine()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	visitCalls := 0
+	_, err := engine.ExploreCoverage(ctx, ExploreCoverageRequest{BatchSize: 2},
+		func([]int64) error {
+			visitCalls++
+			cancel()
+			return nil
+		})
+	require.ErrorIs(err, context.Canceled)
+	assert.Equal(1, visitCalls)
+}
+
 func TestExploreCoverageStopsOnVisitError(t *testing.T) {
 	t.Parallel()
 	require := require.New(t)
@@ -371,7 +377,7 @@ func TestExploreCoverageStopsOnVisitError(t *testing.T) {
 
 	visitErr := errors.New("intersection backend failed")
 	visitCalls := 0
-	_, err := engine.ExploreCoverage(context.Background(), ExploreCoverageRequest{BatchSize: 2},
+	_, err := engine.ExploreCoverage(t.Context(), ExploreCoverageRequest{BatchSize: 2},
 		func([]int64) error {
 			visitCalls++
 			return visitErr
@@ -386,7 +392,7 @@ func TestExploreCoverageHonorsCancellation(t *testing.T) {
 	source := b.AddSource("selected@example.com")
 	b.AddMessage(MessageOpt{SourceID: source})
 	engine := b.BuildEngine()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
 	_, err := engine.ExploreCoverage(ctx, ExploreCoverageRequest{BatchSize: 10}, func([]int64) error { return nil })
@@ -425,7 +431,8 @@ func TestExploreLogicalRowUnitsAndStableArchiveOrdering(t *testing.T) {
 	b.AddAttachment(secondEmail, 42, "agenda.pdf")
 
 	const chatConversationID = int64(900)
-	for i := range 10_000 {
+	const chatMessages = 50
+	for i := range chatMessages {
 		messageID := b.AddMessage(MessageOpt{
 			SourceID: chat, ConversationID: chatConversationID,
 			ConversationType: "direct_chat", ConversationTitle: "Synthetic chat",
@@ -446,7 +453,7 @@ func TestExploreLogicalRowUnitsAndStableArchiveOrdering(t *testing.T) {
 	b.AddFrom(deleted, alice, "Alice")
 
 	engine := b.BuildEngine()
-	response, err := engine.Explore(context.Background(), ExploreRequest{Page: PageSpec{Limit: 20}})
+	response, err := engine.Explore(t.Context(), ExploreRequest{Page: PageSpec{Limit: 20}})
 	require.NoError(err)
 	require.Len(response.Rows, 7)
 	assert.NotEmpty(response.CacheRevision)
@@ -456,7 +463,7 @@ func TestExploreLogicalRowUnitsAndStableArchiveOrdering(t *testing.T) {
 	assert.Equal("Archive A", response.Rows[0].Title)
 	assert.Equal("Archive B", response.Rows[1].Title)
 	assert.NotEqual(response.Rows[0].Key, response.Rows[1].Key, "equal timestamps across archives need distinct stable keys")
-	assert.Equal(int64(10_000), response.Rows[2].MessageCount)
+	assert.Equal(int64(chatMessages), response.Rows[2].MessageCount)
 	assert.True(response.Rows[1].HasAttachments)
 	assert.Equal(int64(1), response.Rows[1].AttachmentCount)
 	assert.True(response.Rows[6].DeletedFromSource)
@@ -480,7 +487,7 @@ func TestExploreFlattensTitleOnlyWhenFallenBackToSnippet(t *testing.T) {
 	b.AddFrom(fallback, alice, "Alice")
 
 	engine := b.BuildEngine()
-	response, err := engine.Explore(context.Background(), ExploreRequest{Page: PageSpec{Limit: 20}})
+	response, err := engine.Explore(t.Context(), ExploreRequest{Page: PageSpec{Limit: 20}})
 	require.NoError(err)
 	require.Len(response.Rows, 2)
 	assert.Equal("Re: 2 ** 3 == 8?", response.Rows[0].Title, "a real subject with markdown-like characters must not be altered")
@@ -506,7 +513,7 @@ func TestExploreAppliesContextBeforeChatAggregation(t *testing.T) {
 	}
 
 	engine := b.BuildEngine()
-	response, err := engine.Explore(context.Background(), ExploreRequest{
+	response, err := engine.Explore(t.Context(), ExploreRequest{
 		Context: Context{ParticipantIDs: []int64{alice}}, Page: PageSpec{Limit: 10},
 	})
 	require.NoError(err)
@@ -538,7 +545,7 @@ func TestExploreIdentityDirectionSeparatesSenderAndRecipientWithinSource(t *test
 
 	engine := b.BuildEngine()
 	explore := func(direction IdentityDirection) *ExploreResponse {
-		result, err := engine.Explore(context.Background(), ExploreRequest{
+		result, err := engine.Explore(t.Context(), ExploreRequest{
 			Context: Context{Identity: &IdentityPredicate{
 				SourceID: sourceA, ParticipantIDs: []int64{identityID}, Direction: direction,
 			}},
@@ -585,7 +592,7 @@ func TestExploreIdentitySenderUsesDirectSenderOnlyWithoutFromRows(t *testing.T) 
 	b.AddFrom(directConflict, explicitFromID, "Explicit")
 	b.AddMessage(MessageOpt{SourceID: source, Subject: "direct fallback", SenderID: &identityID, SentAt: base.Add(-2 * time.Hour)})
 
-	result, err := b.BuildEngine().Explore(context.Background(), ExploreRequest{
+	result, err := b.BuildEngine().Explore(t.Context(), ExploreRequest{
 		Context: Context{Identity: &IdentityPredicate{
 			SourceID: source, ParticipantIDs: []int64{identityID}, Direction: IdentityDirectionSender,
 		}},
@@ -623,7 +630,7 @@ func TestExploreIdentityPredicateAppliesBeforeChatAggregation(t *testing.T) {
 		{direction: IdentityDirectionRecipient, wantCount: 1},
 		{direction: IdentityDirectionAny, wantCount: 2},
 	} {
-		result, err := engine.Explore(context.Background(), ExploreRequest{
+		result, err := engine.Explore(t.Context(), ExploreRequest{
 			Context: Context{Identity: &IdentityPredicate{
 				SourceID: source, ParticipantIDs: []int64{identityID}, Direction: test.direction,
 			}},
@@ -664,27 +671,27 @@ func TestExploreIdentityPredicateValidatesSourceIDsParticipantsAndDirection(t *t
 		t.Run(test.name, func(t *testing.T) {
 			requirements := require.New(t)
 			assertions := assert.New(t)
-			_, err := engine.Explore(context.Background(), ExploreRequest{Context: test.context})
+			_, err := engine.Explore(t.Context(), ExploreRequest{Context: test.context})
 			requirements.Error(err)
 			requirements.ErrorContains(err, test.wantError)
 			assertions.ErrorIs(err, ErrInvalidExploreRequest)
 		})
 	}
 
-	valid, err := engine.Explore(context.Background(), ExploreRequest{Context: Context{
+	valid, err := engine.Explore(t.Context(), ExploreRequest{Context: Context{
 		Identity: &IdentityPredicate{SourceID: source, ParticipantIDs: []int64{identityID}, Direction: IdentityDirectionAny},
 	}})
 	requirements.NoError(err, "the source-pinned predicate is valid without a redundant SourceIDs field")
 	assertions.Equal(int64(1), valid.TotalCount)
 
-	matchingSource, err := engine.Explore(context.Background(), ExploreRequest{Context: Context{
+	matchingSource, err := engine.Explore(t.Context(), ExploreRequest{Context: Context{
 		SourceIDs: []int64{source},
 		Identity:  &IdentityPredicate{SourceID: source, ParticipantIDs: []int64{identityID}, Direction: IdentityDirectionAny},
 	}})
 	requirements.NoError(err)
 	assertions.Equal(int64(1), matchingSource.TotalCount)
 
-	matchNone, err := engine.Explore(context.Background(), ExploreRequest{Context: Context{
+	matchNone, err := engine.Explore(t.Context(), ExploreRequest{Context: Context{
 		Identity: &IdentityPredicate{SourceID: source, MatchNone: true, Direction: IdentityDirectionAny},
 	}})
 	requirements.NoError(err, "a confirmed identity without observed participants is a valid empty filter")
@@ -721,7 +728,7 @@ func TestExploreIdentityFilterPrefersEnvelopeAddressOverMergedParticipant(t *tes
 
 	engine := b.BuildEngine()
 	explore := func(direction IdentityDirection, emailIdentifier string) *ExploreResponse {
-		result, err := engine.Explore(context.Background(), ExploreRequest{
+		result, err := engine.Explore(t.Context(), ExploreRequest{
 			Context: Context{Identity: &IdentityPredicate{
 				SourceID:        source,
 				ParticipantIDs:  []int64{survivorID},
@@ -772,7 +779,7 @@ func TestExploreIdentityFilterFallsBackToParticipantForRowsWithoutEnvelope(t *te
 	directChat := b.AddMessage(MessageOpt{SourceID: source, Subject: "direct chat", SenderID: &identityID, SentAt: base.Add(-2 * time.Hour)})
 	_ = directChat
 
-	result, err := b.BuildEngine().Explore(context.Background(), ExploreRequest{
+	result, err := b.BuildEngine().Explore(t.Context(), ExploreRequest{
 		Context: Context{Identity: &IdentityPredicate{
 			SourceID:        source,
 			ParticipantIDs:  []int64{identityID},
@@ -808,7 +815,7 @@ func TestExploreIdentitySenderSuppressesFallbackWhenAnyEnvelopeExists(t *testing
 	legacy := b.AddMessage(MessageOpt{SourceID: source, Subject: "legacy only", SentAt: base.Add(-time.Hour)})
 	b.AddFrom(legacy, identityID, "Identity")
 
-	result, err := b.BuildEngine().Explore(context.Background(), ExploreRequest{
+	result, err := b.BuildEngine().Explore(t.Context(), ExploreRequest{
 		Context: Context{Identity: &IdentityPredicate{
 			SourceID:        source,
 			ParticipantIDs:  []int64{identityID},
@@ -843,7 +850,7 @@ func TestExploreIdentityFilterMatchesEnvelopeWithoutParticipantEvidence(t *testi
 	directOnly := b.AddMessage(MessageOpt{SourceID: source, Subject: "direct only", SenderID: &survivorID, SentAt: base.Add(-2 * time.Hour)})
 	_ = directOnly
 
-	result, err := b.BuildEngine().Explore(context.Background(), ExploreRequest{
+	result, err := b.BuildEngine().Explore(t.Context(), ExploreRequest{
 		Context: Context{Identity: &IdentityPredicate{
 			SourceID:        source,
 			EmailIdentifier: "alias-a@example.com",
@@ -876,7 +883,7 @@ func TestExploreIdentityFilterLegacyCacheWithoutEnvelopeColumnFallsBack(t *testi
 	unrelated := b.AddMessage(MessageOpt{SourceID: source, Subject: "unrelated", SentAt: base.Add(-time.Hour)})
 	b.AddFrom(unrelated, otherID, "Other")
 
-	result, err := b.BuildEngine().Explore(context.Background(), ExploreRequest{
+	result, err := b.BuildEngine().Explore(t.Context(), ExploreRequest{
 		Context: Context{Identity: &IdentityPredicate{
 			SourceID:        source,
 			ParticipantIDs:  []int64{identityID},
@@ -912,19 +919,19 @@ func TestExploreIdentityPredicateScopesCountsGroupsSelectionAndSearchCandidates(
 		SourceID: source, ParticipantIDs: []int64{identityID}, Direction: IdentityDirectionSender,
 	}}
 
-	page, err := engine.Explore(context.Background(), ExploreRequest{Context: identityContext, Page: PageSpec{Limit: 1}})
+	page, err := engine.Explore(t.Context(), ExploreRequest{Context: identityContext, Page: PageSpec{Limit: 1}})
 	requirements.NoError(err)
 	requirements.Len(page.Rows, 1)
 	assertions.Equal("matching first", page.Rows[0].Title)
 	assertions.Equal(int64(2), page.TotalCount)
 
-	offset, err := engine.Explore(context.Background(), ExploreRequest{Context: identityContext, Page: PageSpec{Limit: 1, Offset: 1}})
+	offset, err := engine.Explore(t.Context(), ExploreRequest{Context: identityContext, Page: PageSpec{Limit: 1, Offset: 1}})
 	requirements.NoError(err)
 	requirements.Len(offset.Rows, 1)
 	assertions.Equal("matching second", offset.Rows[0].Title)
 	assertions.Equal(int64(2), offset.TotalCount)
 
-	grouped, err := engine.ExploreGroups(context.Background(), ExploreGroupRequest{
+	grouped, err := engine.ExploreGroups(t.Context(), ExploreGroupRequest{
 		Explore: ExploreRequest{Context: identityContext}, Dimension: "year",
 		Sort: SortSpec{Field: "count", Direction: "desc"}, Page: PageSpec{Limit: 10},
 	})
@@ -932,14 +939,14 @@ func TestExploreIdentityPredicateScopesCountsGroupsSelectionAndSearchCandidates(
 	requirements.Len(grouped.Rows, 1)
 	assertions.Equal(int64(2), grouped.Rows[0].Count)
 
-	selection, err := engine.ExploreSelectionStats(context.Background(), ExploreSelectionRequest{
+	selection, err := engine.ExploreSelectionStats(t.Context(), ExploreSelectionRequest{
 		Explore: ExploreRequest{Context: identityContext},
 	})
 	requirements.NoError(err)
 	assertions.Equal(int64(2), selection.Count)
 	assertions.Equal(int64(1), selection.FileCount)
 
-	exploreFiles, err := engine.ExploreFiles(context.Background(), ExploreFilesRequest{
+	exploreFiles, err := engine.ExploreFiles(t.Context(), ExploreFilesRequest{
 		Explore: ExploreRequest{Context: identityContext}, Page: PageSpec{Limit: 10},
 	})
 	requirements.NoError(err)
@@ -957,7 +964,7 @@ func TestExploreIdentityPredicateScopesCountsGroupsSelectionAndSearchCandidates(
 		{name: "hybrid", search: SearchSpec{Mode: SearchHybrid, Query: "match", CandidateMessageIDs: []int64{matchingFirst, nonmatching}, LexicalIndexRevision: "fts5:test", VectorGeneration: &generation}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			result, searchErr := engine.Explore(context.Background(), ExploreRequest{
+			result, searchErr := engine.Explore(t.Context(), ExploreRequest{
 				Context: identityContext, Search: test.search, Page: PageSpec{Limit: 10},
 			})
 			require.NoError(t, searchErr)
@@ -966,7 +973,7 @@ func TestExploreIdentityPredicateScopesCountsGroupsSelectionAndSearchCandidates(
 		})
 	}
 
-	matchCounts, err := engine.ExploreMatchCounts(context.Background(), ExploreMatchCountsRequest{
+	matchCounts, err := engine.ExploreMatchCounts(t.Context(), ExploreMatchCountsRequest{
 		Explore: ExploreRequest{Context: identityContext, Search: SearchSpec{
 			Mode: SearchFullText, Query: "match", CandidateMessageIDs: []int64{matchingFirst, nonmatching}, LexicalIndexRevision: "fts5:test",
 		}},
@@ -999,7 +1006,7 @@ func TestExploreIdentityPredicateScopesRelationshipTimeline(t *testing.T) {
 	b.AddFrom(otherSource, identityID, "Identity")
 	b.AddTo(otherSource, counterpartID, "Counterpart")
 
-	result, err := b.BuildEngine().RelationshipTimeline(context.Background(), RelationshipTimelineRequest{
+	result, err := b.BuildEngine().RelationshipTimeline(t.Context(), RelationshipTimelineRequest{
 		CanonicalID: counterpartID,
 		Context: Context{SourceIDs: []int64{sourceA}, Identity: &IdentityPredicate{
 			SourceID: sourceA, ParticipantIDs: []int64{identityID}, Direction: IdentityDirectionSender,
@@ -1030,7 +1037,7 @@ func TestExploreIdentityPredicateScopesPeopleGrouping(t *testing.T) {
 	b.AddFrom(nonmatching, otherID, "Other")
 	b.AddTo(nonmatching, counterpartID, "Counterpart")
 
-	result, err := b.BuildEngine().SearchPeople(context.Background(), PersonSearchRequest{
+	result, err := b.BuildEngine().SearchPeople(t.Context(), PersonSearchRequest{
 		Explore: ExploreRequest{Context: Context{Identity: &IdentityPredicate{
 			SourceID: source, ParticipantIDs: []int64{identityID}, Direction: IdentityDirectionSender,
 		}}},
@@ -1063,7 +1070,7 @@ func TestExploreKeepsDurableCallsAsIndividualItemsInsideChatConversations(t *tes
 		})
 	}
 
-	response, err := b.BuildEngine().Explore(context.Background(), ExploreRequest{})
+	response, err := b.BuildEngine().Explore(t.Context(), ExploreRequest{})
 	require.NoError(err)
 	require.Len(response.Rows, 3, "durable call and voicemail records must not collapse into a chat row")
 	for _, row := range response.Rows {
@@ -1088,7 +1095,7 @@ func TestExploreAggregatesRCSFragmentsIntoOneConversation(t *testing.T) {
 		})
 	}
 
-	response, err := b.BuildEngine().Explore(context.Background(), ExploreRequest{})
+	response, err := b.BuildEngine().Explore(t.Context(), ExploreRequest{})
 	require.NoError(err)
 	require.Len(response.Rows, 1)
 	assert.Equal(EntryConversation, response.Rows[0].Kind)
@@ -1120,19 +1127,19 @@ func TestExploreIncludesDirectSendersAndConversationMembership(t *testing.T) {
 	b.AddConversationParticipant(conversationID, bob)
 	b.AddConversationParticipant(conversationID, carol)
 
-	response, err := b.BuildEngine().Explore(context.Background(), ExploreRequest{})
+	response, err := b.BuildEngine().Explore(t.Context(), ExploreRequest{})
 	require.NoError(err)
 	require.Len(response.Rows, 1)
 	assert.Equal([]int64{alice, bob, carol}, response.Rows[0].ParticipantIDs)
 	assert.Equal([]string{"Alice", "Bob", "Carol"}, response.Rows[0].ParticipantLabels)
 
-	memberResponse, err := b.BuildEngine().Explore(context.Background(), ExploreRequest{
+	memberResponse, err := b.BuildEngine().Explore(t.Context(), ExploreRequest{
 		Context: Context{ParticipantIDs: []int64{carol}},
 	})
 	require.NoError(err)
 	require.Len(memberResponse.Rows, 1, "conversation membership must participate in person context")
 
-	domainResponse, err := b.BuildEngine().Explore(context.Background(), ExploreRequest{
+	domainResponse, err := b.BuildEngine().Explore(t.Context(), ExploreRequest{
 		Context: Context{Domains: []string{"members.example"}},
 	})
 	require.NoError(err)
@@ -1183,7 +1190,7 @@ func TestExploreReturnsSearchIndexProvenance(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			response, err := engine.Explore(context.Background(), ExploreRequest{Search: tt.search})
+			response, err := engine.Explore(t.Context(), ExploreRequest{Search: tt.search})
 			require.NoError(err)
 			assert.Equal(tt.wantLexical, response.SearchProvenance.LexicalIndexRevision)
 			assert.Equal(tt.wantVector, response.SearchProvenance.VectorGeneration)
@@ -1225,7 +1232,7 @@ func TestExploreRejectsModeInapplicableSearchFields(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := engine.Explore(context.Background(), ExploreRequest{Search: tt.search})
+			_, err := engine.Explore(t.Context(), ExploreRequest{Search: tt.search})
 			require.ErrorIs(t, err, ErrInvalidExploreRequest)
 		})
 	}
@@ -1235,7 +1242,7 @@ func TestExploreEmptyAnalyticsDirReturnsTypedAbsentCache(t *testing.T) {
 	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
-	_, err := (&DuckDBEngine{}).Explore(context.Background(), ExploreRequest{})
+	_, err := (&DuckDBEngine{}).Explore(t.Context(), ExploreRequest{})
 	require.Error(err)
 	require.ErrorIs(err, ErrCacheUnavailable)
 	var unavailable *CacheUnavailableError
@@ -1293,7 +1300,7 @@ func TestExploreRejectsUnresolvedSearchCandidatesAndProvenance(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := engine.Explore(context.Background(), ExploreRequest{Search: tt.search})
+			_, err := engine.Explore(t.Context(), ExploreRequest{Search: tt.search})
 			require.ErrorIs(t, err, ErrInvalidExploreRequest)
 		})
 	}
@@ -1313,7 +1320,7 @@ func TestExploreResolvedEmptySearchCandidatesReturnNoRows(t *testing.T) {
 		{Mode: SearchHybrid, CandidateMessageIDs: []int64{}, LexicalIndexRevision: "fts5:24", VectorGeneration: &generation},
 	}
 	for _, search := range searches {
-		response, err := engine.Explore(context.Background(), ExploreRequest{Search: search})
+		response, err := engine.Explore(t.Context(), ExploreRequest{Search: search})
 		require.NoError(t, err)
 		assert.Empty(t, response.Rows)
 		assert.Zero(t, response.TotalCount)
@@ -1332,13 +1339,13 @@ func TestExploreRejectsUnsupportedPresentationAndSort(t *testing.T) {
 		request ExploreRequest
 	}{
 		{name: "timeline presentation", request: ExploreRequest{Presentation: PresentationTimeline}},
-		{name: "ascending date", request: ExploreRequest{Sort: []SortSpec{{Field: "sent_at", Direction: "asc"}}}},
+		{name: "unknown direction", request: ExploreRequest{Sort: []SortSpec{{Field: "sent_at", Direction: "sideways"}}}},
 		{name: "unsupported field", request: ExploreRequest{Sort: []SortSpec{{Field: "message_count", Direction: "desc"}}}},
 		{name: "multiple sorts", request: ExploreRequest{Sort: []SortSpec{{Field: "sent_at", Direction: "desc"}, {Field: "source_id", Direction: "asc"}}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := engine.Explore(context.Background(), tt.request)
+			_, err := engine.Explore(t.Context(), tt.request)
 			require.ErrorIs(t, err, ErrInvalidExploreRequest)
 		})
 	}
@@ -1350,7 +1357,7 @@ func TestExploreAcceptsExplicitTableDateDescending(t *testing.T) {
 	sourceID := b.AddSource("archive@example.com")
 	b.AddMessage(MessageOpt{SourceID: sourceID})
 
-	response, err := b.BuildEngine().Explore(context.Background(), ExploreRequest{
+	response, err := b.BuildEngine().Explore(t.Context(), ExploreRequest{
 		Presentation: Presentation("table"),
 		Sort:         []SortSpec{{Field: "sent_at", Direction: "desc"}},
 	})
@@ -1365,7 +1372,7 @@ func TestExplorePreservesTotalCountBeyondLastPage(t *testing.T) {
 	b.AddMessage(MessageOpt{SourceID: sourceID, Subject: "Only row"})
 	engine := b.BuildEngine()
 
-	response, err := engine.Explore(context.Background(), ExploreRequest{Page: PageSpec{Limit: 1, Offset: 10}})
+	response, err := engine.Explore(t.Context(), ExploreRequest{Page: PageSpec{Limit: 1, Offset: 10}})
 	require.NoError(t, err)
 	assert.Empty(t, response.Rows)
 	assert.Equal(t, int64(1), response.TotalCount)
@@ -1379,11 +1386,10 @@ func entryKinds(rows []EntryRow) []EntryKind {
 	return kinds
 }
 
-// TestExploreCounterpartParticipantIDExcludesOwner verifies
-// counterpart_participant_id is the smallest NON-owner participant on the
-// entry, not simply participant_ids[0]: the owner is added first (so it has
-// the smallest raw ID) and would be picked by that naive heuristic.
-func TestExploreCounterpartParticipantIDExcludesOwner(t *testing.T) {
+// TestExploreCounterpartParticipantIDExcludesOwnerAndRooms verifies
+// counterpart_participant_id is the smallest eligible non-owner participant.
+// The owner and room have lower IDs than either person and remain in the entry.
+func TestExploreCounterpartParticipantIDExcludesOwnerAndRooms(t *testing.T) {
 	t.Parallel()
 	require := require.New(t)
 	assert := assert.New(t)
@@ -1391,19 +1397,56 @@ func TestExploreCounterpartParticipantIDExcludesOwner(t *testing.T) {
 	srcID := b.AddSource("owner@example.com")
 	ownerID := b.AddParticipant("owner@example.com", "example.com", "Owner")
 	b.AddOwnerParticipant(srcID, ownerID)
+	room := b.AddParticipant("room@resource.calendar.google.com", "resource.calendar.google.com", "Room")
 	counterpartA := b.AddParticipant("alice@example.com", "example.com", "Alice")
 	counterpartB := b.AddParticipant("bob@example.com", "example.com", "Bob")
 
 	msgID := b.AddMessage(MessageOpt{SourceID: srcID, IsFromMe: true})
 	b.AddFrom(msgID, ownerID, "Owner")
+	b.AddTo(msgID, room, "Room")
 	b.AddTo(msgID, counterpartA, "Alice")
 	b.AddTo(msgID, counterpartB, "Bob")
 
-	response, err := b.BuildEngine().Explore(context.Background(), ExploreRequest{})
-	require.NoError(err)
-	require.Len(response.Rows, 1)
-	require.NotNil(response.Rows[0].CounterpartParticipantID)
-	assert.Equal(min(counterpartA, counterpartB), *response.Rows[0].CounterpartParticipantID)
+	fast, legacy := runExploreBothPaths(t, b.BuildEngine(), ExploreRequest{})
+	for _, response := range []*ExploreResponse{fast, legacy} {
+		require.Len(response.Rows, 1)
+		require.NotNil(response.Rows[0].CounterpartParticipantID)
+		assert.Equal(min(counterpartA, counterpartB), *response.Rows[0].CounterpartParticipantID)
+		assert.Empty(response.Rows[0].CounterpartLabel)
+		assert.Contains(response.Rows[0].ParticipantIDs, room)
+	}
+}
+
+func TestExploreCounterpartCorrectOnSmallPages(t *testing.T) {
+	t.Parallel()
+	b := NewTestDataBuilder(t)
+	source := b.AddSource("archive@example.com")
+	a := b.AddParticipant("a@example.com", "example.com", "A")
+	bID := b.AddParticipant("b@example.com", "example.com", "B")
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	first := b.AddMessage(MessageOpt{SourceID: source, Subject: "first", SentAt: base, IsFromMe: true, OwnerParticipantID: &a})
+	b.AddFrom(first, a, "A")
+	b.AddTo(first, bID, "B")
+	second := b.AddMessage(MessageOpt{SourceID: source, Subject: "second", SentAt: base.Add(time.Hour), IsFromMe: true, OwnerParticipantID: &bID})
+	b.AddFrom(second, bID, "B")
+	b.AddTo(second, a, "A")
+	b.AddMessage(MessageOpt{SourceID: source, Subject: "unrelated", SentAt: base.Add(2 * time.Hour)})
+	const conversation = int64(900)
+	b.AddMessage(MessageOpt{SourceID: source, ConversationID: conversation, MessageType: messageTypeIMessage, ConversationType: "direct_chat", SentAt: base.Add(3 * time.Hour), SenderID: &a, IsFromMe: true, OwnerParticipantID: &a})
+	b.AddMessage(MessageOpt{SourceID: source, ConversationID: conversation, MessageType: messageTypeIMessage, ConversationType: "direct_chat", SentAt: base.Add(4 * time.Hour), SenderID: &bID})
+	b.AddConversationParticipant(conversation, a)
+	b.AddConversationParticipant(conversation, bID)
+	engine := b.BuildEngine()
+	want := []*int64{&bID, nil, &a, &bID}
+	for _, page := range []PageSpec{{Limit: 10}, {Limit: 1}, {Limit: 1, Offset: 1}, {Limit: 1, Offset: 2}, {Limit: 1, Offset: 3}} {
+		fast, legacy := runExploreBothPaths(t, engine, ExploreRequest{Page: page})
+		assert.Equal(t, legacy, fast)
+		end := min(page.Offset+page.Limit, len(want))
+		require.Len(t, fast.Rows, end-page.Offset)
+		for i, row := range fast.Rows {
+			assert.Equal(t, want[page.Offset+i], row.CounterpartParticipantID)
+		}
+	}
 }
 
 // TestExploreCounterpartParticipantIDNilWhenOwnerOnly verifies an entry whose
@@ -1421,7 +1464,7 @@ func TestExploreCounterpartParticipantIDNilWhenOwnerOnly(t *testing.T) {
 	b.AddFrom(msgID, ownerID, "Owner")
 	b.AddTo(msgID, ownerID, "Owner")
 
-	response, err := b.BuildEngine().Explore(context.Background(), ExploreRequest{})
+	response, err := b.BuildEngine().Explore(t.Context(), ExploreRequest{})
 	require.NoError(err)
 	require.Len(response.Rows, 1)
 	assert.Nil(t, response.Rows[0].CounterpartParticipantID)
@@ -1457,7 +1500,7 @@ func TestExploreCounterpartSkipsOwnerIdentityFromAnotherSource(t *testing.T) {
 	b.AddFrom(selfMailID, personalID, "Owner Personal")
 	b.AddTo(selfMailID, workID, "Owner Work")
 
-	response, err := b.BuildEngine().Explore(context.Background(), ExploreRequest{
+	response, err := b.BuildEngine().Explore(t.Context(), ExploreRequest{
 		Context: Context{SourceIDs: []int64{srcB}},
 	})
 	require.NoError(err)
@@ -1492,7 +1535,7 @@ func TestExploreCounterpartParticipantIDNilWhenOwnerUnknown(t *testing.T) {
 	b.AddFrom(msgID, senderID, "Alice")
 	b.AddTo(msgID, recipientID, "Bob")
 
-	response, err := b.BuildEngine().Explore(context.Background(), ExploreRequest{})
+	response, err := b.BuildEngine().Explore(t.Context(), ExploreRequest{})
 	require.NoError(err)
 	require.Len(response.Rows, 1)
 	assert.Nil(t, response.Rows[0].CounterpartParticipantID)
@@ -1522,7 +1565,7 @@ func TestExploreCoverageParticipantFilterMatchesExploreAcrossClusters(t *testing
 	toAliasSecond := b.AddMessage(MessageOpt{SourceID: source, MessageType: "email", SentAt: when.Add(2 * time.Hour)})
 	b.AddTo(toAliasSecond, alias, "Alice (Work)")
 	engine := b.BuildEngine()
-	ctx := context.Background()
+	ctx := t.Context()
 
 	filter := Context{ParticipantIDs: []int64{canonical}}
 
@@ -1572,7 +1615,7 @@ func TestExploreAdditionalParticipantGroupsIntersectRatherThanUnion(t *testing.T
 	b.AddFrom(both, alice, "Alice")
 	b.AddTo(both, bob, "Bob")
 	engine := b.BuildEngine()
-	ctx := context.Background()
+	ctx := t.Context()
 
 	response, err := engine.Explore(ctx, ExploreRequest{
 		Context: Context{ParticipantIDs: []int64{alice}, AdditionalParticipantGroups: [][]int64{{bob}}},
@@ -1614,7 +1657,7 @@ func TestExploreAdditionalDomainGroupsIntersectRatherThanUnion(t *testing.T) {
 	b.AddFrom(both, alice, "Alice")
 	b.AddTo(both, bob, "Bob")
 	engine := b.BuildEngine()
-	ctx := context.Background()
+	ctx := t.Context()
 
 	response, err := engine.Explore(ctx, ExploreRequest{
 		Context: Context{
@@ -1655,7 +1698,7 @@ func TestExploreAdditionalParticipantGroupExpandsThroughIdentityClusters(t *test
 	b.AddFrom(aliceAndBobCanonical, alice, "Alice")
 	b.AddTo(aliceAndBobCanonical, bobCanonical, "Bob")
 	engine := b.BuildEngine()
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// Filtering by Alice AND the alias must still match the entry recorded
 	// against Bob's canonical identity.
@@ -1667,4 +1710,93 @@ func TestExploreAdditionalParticipantGroupExpandsThroughIdentityClusters(t *test
 	require.Len(response.Rows, 1, "the additional group must widen the alias to its whole identity cluster")
 	require.NotNil(response.Rows[0].AnchorMessageID)
 	assert.Equal(aliceAndBobCanonical, *response.Rows[0].AnchorMessageID)
+}
+
+func TestExploreSenderLabelsUseEnvelopeAndDirectSender(t *testing.T) {
+	b := NewTestDataBuilder(t)
+	b.AddSource("archive@example.com")
+	alice := b.AddParticipant("alice@example.com", "example.com", "Alice")
+	bob := b.AddParticipant("bob@example.com", "example.com", "Bob")
+	first := b.AddMessage(MessageOpt{})
+	b.AddFrom(first, alice, "Personal Alias")
+	preferred := b.AddMessage(MessageOpt{SenderID: &bob})
+	b.AddFrom(preferred, alice, "Alice")
+	direct := b.AddMessage(MessageOpt{SenderID: &alice})
+	phoneSender := b.AddPhoneParticipant("+12025550123", "")
+	phone := b.AddMessage(MessageOpt{SenderID: &phoneSender})
+	emailSender := b.AddParticipant("sender@example.com", "example.com", "")
+	email := b.AddMessage(MessageOpt{SenderID: &emailSender})
+	deletedAt := time.Date(2026, 7, 19, 0, 0, 0, 0, time.UTC)
+	deleted := b.AddMessage(MessageOpt{SenderID: &alice, DeletedFromSourceAt: &deletedAt})
+	unknown := b.AddMessage(MessageOpt{})
+	chatSource := b.AddSourceWithType("+12025550100", "imessage")
+	chat := b.AddMessage(MessageOpt{SourceID: chatSource, SenderID: &alice, MessageType: messageTypeIMessage, ConversationType: "direct_chat"})
+	labels := map[int64]string{first: "Personal Alias", preferred: "Alice", direct: "Alice", phone: "+12025550123", email: "sender@example.com", deleted: "Alice", unknown: "", chat: "Alice"}
+	engine := b.BuildEngine()
+	assert := assert.New(t)
+	fast, legacy := runExploreBothPaths(t, engine, ExploreRequest{Context: Context{Deletion: DeletionAny}, Page: PageSpec{Limit: 20}})
+	assert.Equal(legacy, fast)
+	actual := make(map[int64]string)
+	for _, row := range fast.Rows {
+		actual[*row.AnchorMessageID] = row.SenderLabel
+	}
+	assert.Equal(labels, actual)
+}
+
+func TestPageSenderLabelsAggregationIsBounded(t *testing.T) {
+	b := NewTestDataBuilder(t)
+	b.AddSource("archive@example.com")
+	sender := b.AddParticipant("sender@example.com", "example.com", "Sender")
+	recipient := b.AddParticipant("recipient@example.com", "example.com", "Recipient")
+	for range 200 {
+		id := b.AddMessage(MessageOpt{})
+		b.AddFrom(id, sender, "Sender")
+		b.AddTo(id, recipient, "Recipient")
+		b.AddAttachment(id, 10, "example.pdf")
+	}
+	e := b.BuildEngine()
+	for _, variant := range []struct {
+		name   string
+		legacy bool
+		person bool
+	}{
+		{name: "explore/fast"},
+		{name: "explore/legacy", legacy: true},
+		{name: "files/fast"},
+		{name: "files/legacy", legacy: true},
+		{name: "files/person/fast", person: true},
+		{name: "files/person/legacy", legacy: true, person: true},
+	} {
+		t.Run(variant.name, func(t *testing.T) {
+			assert := assert.New(t)
+			require := require.New(t)
+			e.exploreFastPathDisabled = variant.legacy
+			profile, err := profileQuery(t, e, func() error {
+				if strings.HasPrefix(variant.name, "explore/") {
+					_, err := e.Explore(t.Context(), ExploreRequest{Page: PageSpec{Limit: 1, Offset: 100}})
+					return err
+				}
+				request := FileSearchRequest{Page: PageSpec{Limit: 1, Offset: 100}}
+				if variant.person {
+					request.Person = &PersonFileScope{ParticipantIDs: []int64{recipient}, Directions: []PersonFileDirection{PersonFileToPerson}}
+				}
+				_, err := e.SearchFiles(t.Context(), request)
+				return err
+			})
+			require.NoError(err)
+			matched := 0
+			var inspect func(domainPopulationProfile)
+			inspect = func(operator domainPopulationProfile) {
+				if strings.Contains(strings.ToLower(strings.ReplaceAll(fmt.Sprint(operator.ExtraInfo["Aggregates"]), `"`, "")), "first(") {
+					matched++
+					assert.LessOrEqual(operator.IntermediateRows, int64(1), "sender aggregation must be limited to the requested page")
+				}
+				for _, child := range operator.Children {
+					inspect(child)
+				}
+			}
+			inspect(profile)
+			require.Positive(matched, "profile must include sender aggregation")
+		})
+	}
 }

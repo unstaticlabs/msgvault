@@ -23,21 +23,65 @@ function detail(overrides: Partial<ArchiveMessageDetail> = {}): ArchiveMessageDe
 }
 
 describe('MessageCard', () => {
-  it('collapses to one line of sender, snippet, and date that expands on click', async () => {
+  it('collapses to one line of sender, recipients, body, and date that expands on click', async () => {
     const onToggle = vi.fn();
     render(MessageCard, {
       props: { message: detail(), expanded: false, onToggle }
     });
 
-    const collapsed = screen.getByRole('button', {
-      name: 'Expand message 42 from Alice Example <alice@example.com>'
-    });
-    expect(collapsed.textContent).toContain('Alice Example');
-    expect(collapsed.textContent).toContain('Plan preview');
+    const collapsed = screen.getByRole('button', { expanded: false });
+    expect(collapsed.hasAttribute('aria-label')).toBe(false);
+    expect(collapsed.querySelector('.collapsed-sender')?.textContent).toBe('Alice Example');
+    expect(collapsed.querySelector('.collapsed-recipients')?.textContent).toBe('to bob@example.com');
     expect(collapsed.getAttribute('aria-expanded')).toBe('false');
 
     await fireEvent.click(collapsed);
     expect(onToggle).toHaveBeenCalledWith(42);
+  });
+
+  it('links each imported linked message under the header, beside the meeting link', () => {
+    render(MessageCard, { message: detail({ relatedMessageId: 5, linkedMessageIds: [8, 9] }), expanded: true });
+    const links = screen.getAllByRole('link');
+    expect(links.map((link) => [link.textContent?.trim(), link.getAttribute('href')])).toEqual([
+      ['Open meeting', '/messages/5'],
+      ['Linked message 8', '/messages/8'],
+      ['Linked message 9', '/messages/9']
+    ]);
+  });
+
+  it('folds a mail quote below the new words', () => {
+    const body = 'Friday works for me.\n\nOn Mon, 2 Nov 2026, Bob <bob@example.com> wrote:\n> When can you meet?';
+    const { container } = render(MessageCard, {
+      props: { message: detail({ snippet: '', body, bodyHtml: '', messageType: 'email' }), expanded: true }
+    });
+    const pre = container.querySelectorAll('pre');
+    expect(pre[0]?.textContent).toBe('Friday works for me.');
+    expect(container.querySelector('details')?.textContent).toContain('When can you meet?');
+  });
+
+  it('uses the body, stored snippet, or subject for the collapsed preview', () => {
+    const cases = [
+      { body: 'Friday works.\nOn Mon, Bob wrote:\n> Old history', snippet: 'Friday works. On Mon, Bob wrote: > Old history', bodyHtml: '', expected: 'Friday works.' },
+      { body: '', snippet: '> old words', bodyHtml: '', expected: 'Quarterly plan' },
+      { body: '<p>Newsletter content</p><img src="https://example.com/image.png">', bodyHtml: '<p>Newsletter content</p><img src="/api/v1/files/1/content">', snippet: 'Newsletter content', expected: 'Newsletter content' }
+    ];
+    for (const { body, bodyHtml, snippet, expected } of cases) {
+      const { container, unmount } = render(MessageCard, { message: detail({ messageType: 'email', body, bodyHtml, snippet }), expanded: false });
+      expect(container.querySelector('.collapsed-snippet')?.textContent).toBe(expected);
+      unmount();
+    }
+  });
+
+  it('keeps non-address angle brackets in mail sender and recipient names', () => {
+    const { container } = render(MessageCard, { message: detail({ messageType: 'email', sender: 'Sales <Europe>', recipients: ['Ana <ana@example.com>'] }), expanded: false });
+    expect(container.querySelector('.collapsed-sender')?.textContent).toBe('Sales <Europe>');
+    expect(container.querySelector('.collapsed-recipients')?.textContent).toBe('to Ana');
+  });
+
+  it('names a collapsed chat card without stripping its sender', () => {
+    const chat = render(MessageCard, { message: detail({ messageType: 'slack', sender: 'Alice <alice@example.com>' }), expanded: false });
+    expect(chat.getByRole('button', { expanded: false }).getAttribute('aria-label')).toBe('Expand message 42 from Alice <alice@example.com>');
+    expect(chat.container.querySelector('.collapsed-sender')?.textContent).toBe('Alice <alice@example.com>');
   });
 
   it('renders the expanded header directly: sender, recipients, date, subject, then the body', async () => {
@@ -257,6 +301,26 @@ describe('MessageCard', () => {
     const request = fetchFn.mock.calls.find(([input]) => new URL((input as Request).url).pathname.endsWith('/recordings'))![0] as Request;
     expect(new URL(request.url).pathname).toBe('/api/v1/messages/42/recordings');
   });
+
+  it('offers related copies on email only', () => {
+    const fetchFn = vi.fn<typeof fetch>(async () => Response.json({}));
+    const client = createAPIClient(fetchFn);
+    const related = () => screen.queryByRole('button', { name: 'Related copies' });
+
+    const first = render(MessageCard, { props: { message: detail(), expanded: true, client } });
+    expect(related(), 'a message with no type is an email').not.toBeNull();
+    first.unmount();
+    const second = render(MessageCard, { props: { message: detail({ messageType: 'email' }), expanded: true, client } });
+    expect(related()).not.toBeNull();
+    second.unmount();
+    for (const messageType of ['meeting_transcript', 'chat']) {
+      const other = render(MessageCard, { props: { message: detail({ messageType }), expanded: true, client } });
+      expect(related(), messageType).toBeNull();
+      other.unmount();
+    }
+    render(MessageCard, { props: { message: detail(), expanded: true } });
+    expect(related(), 'no client, no panel').toBeNull();
+  });
 });
 
 it.each([{ state: 'ready', shown: true }, { state: 'disabled', shown: false }])('offers the Kata task flow when $state', async ({ state, shown }) => {
@@ -283,16 +347,18 @@ it.each([{ state: 'ready', shown: true }, { state: 'disabled', shown: false }])(
   readiness.dispose();
 });
 
-it('refreshes links after a Kata comment fails after saving evidence', async () => {
+it('refreshes links on close after a Kata comment fails after saving evidence', async () => {
   let saved = false;
+  const initialLookups = new Set<string>();
   const issue = { uid: 'issue-uid', ref: 'abcd', qualified_ref: 'example#abcd', project: 'example', title: 'Follow up', status: 'open', revision: '1' };
   const reference = { version: 1, kind: 'message', archive_uid: 'archive-example', message_id: 42, source_type: 'email', source_identifier: 'archive@example.com', source_message_id: 'message-example', message: { body_sha256: 'a'.repeat(64), start_rune: 0, end_rune: 15 } };
   const client = createAPIClient(async (input) => {
     const request = input as Request;
     const path = new URL(request.url).pathname;
     if (path.endsWith('/status')) return Response.json({ state: 'ready', project: 'example' });
-    if (path.endsWith('/messages/42/tasks')) return Response.json({ state: 'ready', complete: true, tasks: saved ? [{ id: 'task-1', title: 'Linked task' }] : [], outbound_metadata: taskOutboundMetadata });
-    if (path.endsWith('/kata/issues')) return Response.json({ issues: saved ? [issue] : [], truncated: false });
+    if (path.endsWith('/messages/42/tasks')) { initialLookups.add('tasks'); return Response.json({ state: 'ready', complete: true, tasks: saved ? [{ id: 'task-1', title: 'Linked task' }] : [], outbound_metadata: taskOutboundMetadata }); }
+    if (path.endsWith('/kata/open-issues')) return Response.json({ issues: [issue], truncated: false });
+    if (path.endsWith('/kata/issues')) { initialLookups.add('kata'); return Response.json({ issues: saved ? [issue] : [], truncated: false }); }
     if (path.endsWith('/evidence/prepare')) return Response.json({ evidence: [{ id: 'evidence-1', passage: 'passage-1', reference, excerpt: 'Opening passage', display: { containing_title: 'Synthetic message' }, content_trust: 'untrusted' }] });
     if (path.endsWith('/issues/example%23abcd/evidence') && request.method === 'POST') {
       saved = true;
@@ -304,19 +370,21 @@ it('refreshes links after a Kata comment fails after saving evidence', async () 
   const readiness = new KataReadiness(client);
   const view = render(MessageCard, { props: { message: detail({ messageType: 'email' }), expanded: true, client }, context: new Map([[kataReadinessKey, readiness]]) });
   try {
-    await screen.findByText('No linked tasks.');
-    await screen.findByText('No linked Kata issues.');
+    await waitFor(() => {
+      expect(initialLookups.size).toBe(2);
+      expect(screen.queryByText('Loading linked tasks…')).toBeNull();
+      expect(screen.queryByText('Loading linked Kata issues…')).toBeNull();
+    });
     await fireEvent.click(screen.getByRole('button', { name: /^More actions for .+ on / }));
     await fireEvent.click(screen.getByRole('menuitem', { name: 'Add to task…' }));
-    await chooseSelectOption(await screen.findByRole('combobox', { name: /^Provider:/ }), 'Kata');
-    await fireEvent.click(screen.getByRole('button', { name: 'Add quote to Kata…' }));
+    await fireEvent.click(await screen.findByRole('radio', { name: 'Kata' }));
     await screen.findByText('Opening passage');
-    await chooseSelectOption(screen.getByRole('combobox', { name: /^Action:/ }), 'Add to existing issue');
-    await fireEvent.input(screen.getByLabelText('Kata issue ref'), { target: { value: 'example#abcd' } });
-    await fireEvent.click(screen.getByRole('button', { name: 'Add evidence' }));
+    await fireEvent.click(screen.getByRole('radio', { name: 'Existing' }));
+    await fireEvent.click(await screen.findByRole('radio', { name: 'Follow up · example#abcd' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Add quote' }));
     await screen.findByText('Comment failed');
-    await fireEvent.click(screen.getByText('Close').closest('button')!);
-    expect(await screen.findByText('example#abcd: Follow up · open')).toBeDefined();
+    await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(await screen.findByText('Follow up')).toBeDefined();
     expect(await screen.findByText('Linked task')).toBeDefined();
   } finally { view.unmount(); readiness.dispose(); }
 });

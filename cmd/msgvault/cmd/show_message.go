@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-	"go.kenn.io/msgvault/internal/daemonclient"
 	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/textutil"
@@ -44,6 +43,7 @@ Only ">" quoting and English "On ... wrote:" headers are recognized; Outlook
 "Original Message" blocks and other languages stay as written.
 --strip-quoted also cleans body_text in JSON; the archived body and body_html
 are unchanged. --body-only and --json cannot be combined.
+Text output shows [attachment] at inline iMessage attachment markers; JSON keeps the markers.
 
 Examples:
   msgvault show-message 12345
@@ -52,7 +52,7 @@ Examples:
 	RunE: func(cmd *cobra.Command, args []string) error {
 		id, err := resolveMessageIDArg(args[0])
 		if err != nil {
-			return err
+			return validationErr(cmd, err)
 		}
 		return showHTTPMessage(cmd, id)
 	},
@@ -78,7 +78,7 @@ func resolveMessageIDArg(raw string) (string, error) {
 }
 
 func showHTTPMessage(cmd *cobra.Command, idStr string) (result error) {
-	s, _, err := OpenHTTPStore(cmd.Context(), daemonclient.AgentReadMinAPISchemaVersion)
+	s, _, err := OpenHTTPStore(cmd.Context())
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}
@@ -87,13 +87,13 @@ func showHTTPMessage(cmd *cobra.Command, idStr string) (result error) {
 
 	msg, err := s.GetCLIMessage(cmd.Context(), idStr)
 	if errors.Is(err, store.ErrMessageNotFound) {
-		return fmt.Errorf("message not found: %s", idStr)
+		return notFoundMessageErr(idStr)
 	}
 	if err != nil {
 		return fmt.Errorf("get message: %w", err)
 	}
 	if msg == nil {
-		return fmt.Errorf("message not found: %s", idStr)
+		return notFoundMessageErr(idStr)
 	}
 
 	if showMessageJSON {
@@ -120,6 +120,9 @@ func outputMessageText(w io.Writer, msg *query.MessageDetail) error {
 	_, _ = fmt.Fprintf(output, "Message ID: %d (Gmail: %s)\n", msg.ID, msg.SourceMessageID)
 	if msg.RelatedMessageID != nil {
 		_, _ = fmt.Fprintf(output, "Related message: %d (show-message %d)\n", *msg.RelatedMessageID, *msg.RelatedMessageID)
+	}
+	for _, id := range msg.LinkedMessageIDs {
+		_, _ = fmt.Fprintf(output, "Linked message: %d (show-message %d)\n", id, id)
 	}
 	_, _ = fmt.Fprintln(output, "───────────────────────────────────────────────────────────────────────────────")
 
@@ -254,8 +257,21 @@ func messageJSONValue(msg *query.MessageDetail) map[string]any {
 	if msg.SenderAuth != nil {
 		output["sender_auth"] = msg.SenderAuth
 	}
+	if len(msg.ImportedRecords) != 0 {
+		output["imported_records"] = msg.ImportedRecords
+	}
+	if msg.SenderClass != "" {
+		output["sender_class"] = msg.SenderClass
+		output["sender_class_basis"] = msg.SenderClassBasis
+	}
+	if msg.SenderRelationship != "" {
+		output["sender_relationship"] = msg.SenderRelationship
+	}
 	if msg.RelatedMessageID != nil {
 		output["related_message_id"] = *msg.RelatedMessageID
+	}
+	if len(msg.LinkedMessageIDs) > 0 {
+		output["linked_message_ids"] = msg.LinkedMessageIDs
 	}
 	if msg.WebURL != "" {
 		output["web_url"] = msg.WebURL

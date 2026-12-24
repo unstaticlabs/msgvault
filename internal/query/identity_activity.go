@@ -40,11 +40,10 @@ func identityRequestIsSourceOnly(request ExploreRequest) bool {
 	return identityRequestIsUnfiltered(request)
 }
 
-// sentIdentityConditions filters before logical grouping so drafts cannot
-// become chat anchors or change identity counts. Explore keeps the full set.
+// sentIdentityConditions excludes drafts and email invitations before grouping.
 func sentIdentityConditions(conditions string) string {
 	return conditions + ` AND NOT EXISTS (
-		SELECT 1 FROM relationship_unsent_messages a
+		SELECT 1 FROM relationship_activity_exclusions a
 		WHERE a.message_id = analytical_entries.message_id
 	)`
 }
@@ -89,7 +88,7 @@ func (e *DuckDBEngine) buildIdentityLogicalSQL(
 	if err != nil {
 		return "", nil, nil, err
 	}
-	conditions, args := buildExploreConditions(request)
+	conditions, args := e.exploreConditions(request)
 	conditions, err = e.sentIdentityConditions(conditions)
 	if err != nil {
 		return "", nil, nil, err
@@ -191,7 +190,7 @@ func (e *DuckDBEngine) buildIdentityDomainLogicalSQL(
 	if err != nil {
 		return "", nil, nil, err
 	}
-	conditions, args := buildExploreConditions(request)
+	conditions, args := e.exploreConditions(request)
 	conditions, err = e.sentIdentityConditions(conditions)
 	if err != nil {
 		return "", nil, nil, err
@@ -275,7 +274,11 @@ FROM relationship_activity_expanded f
 WHERE ` + leading + ` AND ` + conditions + `
 GROUP BY f.message_id
 LIMIT ?`
-	args = append(args, MaxExploreCandidateMessageIDs+1)
+	maxCandidates := MaxExploreCandidateMessageIDs
+	if e.maxExploreCandidateMessageIDs > 0 {
+		maxCandidates = e.maxExploreCandidateMessageIDs
+	}
+	args = append(args, maxCandidates+1)
 
 	rows, err := e.db.QueryContext(ctx, queryText, args...)
 	if err != nil {
@@ -293,7 +296,7 @@ LIMIT ?`
 	if err := rows.Err(); err != nil {
 		return request, fmt.Errorf("iterate identity fact candidates: %w", err)
 	}
-	if len(messageIDs) > MaxExploreCandidateMessageIDs {
+	if len(messageIDs) > maxCandidates {
 		return request, nil
 	}
 
@@ -344,12 +347,15 @@ func buildIdentityFactConditions(request ExploreRequest) (string, []any) {
 		conditions = append(conditions, "("+strings.Join(parts, " OR ")+")")
 	}
 	appendIntGroup(request.Context.SourceIDs, "f.source_id = ?")
+	mailboxConditions, mailboxArgs := mailboxStateConditions(request.Context, "f.message_id")
+	conditions = append(conditions, mailboxConditions...)
+	args = append(args, mailboxArgs...)
 	if scopeConditions, scopeArgs := search.AccountScopeConditions(request.Context.AccountScopes, "account_m"); len(scopeConditions) > 0 {
 		conditions = append(conditions, "f.message_id IN (SELECT account_m.id FROM messages account_m WHERE "+
 			strings.Join(scopeConditions, " AND ")+")")
 		args = append(args, scopeArgs...)
 	}
-	if identityCondition, identityArgs := buildIdentityPredicateCondition(request.Context.Identity, "identity_entry."); identityCondition != "" {
+	if identityCondition, identityArgs := buildIdentityPredicateCondition(request.Context.Identity, "identity_entry.", func(column string) string { return "LOWER(" + column + ")" }, "envelope_address"); identityCondition != "" {
 		conditions = append(conditions, `(EXISTS (
 			SELECT 1 FROM analytical_entries identity_entry
 			WHERE identity_entry.message_id = f.message_id
@@ -483,13 +489,8 @@ func (e *DuckDBEngine) searchPeople(
 	if identityRequestIsUnfiltered(request.Explore) {
 		queryText = e.unfilteredPeopleSQL(candidates, order)
 		args = append(args, candidateArgs...)
-	} else if identityRequestIsSourceOnly(request.Explore) &&
-		!e.sourceRollupFastPathDisabled {
-		queryText = e.sourceFilteredPeopleSQL(
-			candidates,
-			order,
-			len(request.Explore.Context.SourceIDs),
-		)
+	} else if identityRequestIsSourceOnly(request.Explore) && !e.sourceRollupFastPathDisabled {
+		queryText = e.sourceFilteredPeopleSQL(candidates, order, len(request.Explore.Context.SourceIDs))
 		args = append(args, candidateArgs...)
 		for _, sourceID := range request.Explore.Context.SourceIDs {
 			args = append(args, sourceID)
@@ -575,18 +576,18 @@ func (e *DuckDBEngine) identityPeopleCandidatesSQL(
 		`, nil
 	}
 	return `
-		SELECT d.*, d.canonical_id AS person_id, matched.match_rank
-		FROM read_parquet('` + directory + `') d
-		CROSS JOIN LATERAL (
-			SELECT min(CASE
-				WHEN searched.value = lower(?) THEN 0
-				WHEN starts_with(searched.value, lower(?)) THEN 1
-				ELSE 2
-			END)::INTEGER AS match_rank
-			FROM unnest(d.search_values) AS searched(value)
-			WHERE contains(searched.value, lower(?))
+		SELECT * FROM (
+			SELECT d.*, d.canonical_id AS person_id,
+			       list_min(list_transform(
+			           list_filter(d.search_values, lambda value: contains(value, lower(?))),
+			           lambda value: CASE
+			               WHEN value = lower(?) THEN 0
+			               WHEN starts_with(value, lower(?)) THEN 1
+			               ELSE 2
+			           END))::INTEGER AS match_rank
+			FROM read_parquet('` + directory + `') d
 		) matched
-		WHERE matched.match_rank IS NOT NULL
+		WHERE match_rank IS NOT NULL
 	`, []any{searchText, searchText, searchText}
 }
 
@@ -606,9 +607,7 @@ func (e *DuckDBEngine) unfilteredPeopleSQL(
 ` + e.peoplePageSelectSQL()
 }
 
-func (e *DuckDBEngine) filteredPeopleSQL(
-	logicalSQL, order string,
-) string {
+func (e *DuckDBEngine) filteredPeopleSQL(logicalSQL, order string) string {
 	// person_stats is the ONLY reference to the per-(entry, person) rows,
 	// and it reads person_flags rather than logical_people: a second
 	// reference would make DuckDB materialize the full row set — hundreds
@@ -623,16 +622,17 @@ func (e *DuckDBEngine) filteredPeopleSQL(
 person_stats AS (
 	SELECT p.canonical_id, p.source_type,
 	       count(*)::BIGINT AS source_count,
-	       count(*) FILTER (WHERE p.message_type = 'meeting_transcript')::BIGINT AS meeting_count,
+	       coalesce(list(DISTINCT coalesce(g.group_id, p.entry_num)) FILTER (WHERE p.message_type = 'meeting_transcript'), []::BIGINT[]) AS meeting_groups,
 	       coalesce(sum(p.attachment_count), 0)::BIGINT AS file_count,
 	       min(p.occurred_at)::TIMESTAMP AS first_at,
 	       max(p.occurred_at)::TIMESTAMP AS last_at
 	FROM person_flags p
+	LEFT JOIN read_parquet('` + quoteIdentitySQLPath(e.parquetPath(identityindex.DatasetMeetingGroups)) + `') g ON g.message_id = p.entry_num
 	GROUP BY p.canonical_id, p.source_type
 ), person_totals AS (
 	SELECT canonical_id,
 	       sum(source_count)::BIGINT AS activity_count,
-	       sum(meeting_count)::BIGINT AS meeting_count,
+	       len(list_distinct(flatten(list(meeting_groups))))::BIGINT AS meeting_count,
 	       sum(file_count)::BIGINT AS file_count,
 	       min(first_at)::TIMESTAMP AS first_at,
 	       max(last_at)::TIMESTAMP AS last_at
@@ -674,7 +674,7 @@ func (e *DuckDBEngine) sourceFilteredPeopleSQL(
 	SELECT c.canonical_id,
 	       item.source_type,
 	       item.activity_count,
-	       item.meeting_count,
+	       item.meeting_groups,
 	       item.file_count,
 	       item.first_at,
 	       item.last_at
@@ -684,7 +684,7 @@ func (e *DuckDBEngine) sourceFilteredPeopleSQL(
 ), person_totals AS (
 	SELECT canonical_id,
 	       sum(activity_count)::BIGINT AS activity_count,
-	       sum(meeting_count)::BIGINT AS meeting_count,
+	       len(list_distinct(flatten(list(meeting_groups))))::BIGINT AS meeting_count,
 	       sum(file_count)::BIGINT AS file_count,
 	       min(first_at)::TIMESTAMP AS first_at,
 	       max(last_at)::TIMESTAMP AS last_at
@@ -734,7 +734,7 @@ SELECT p.person_id,
        coalesce((
 	       SELECT raw.display_name
 	       FROM read_parquet('` + participants + `') raw
-	       WHERE raw.id = p.person_id
+	       WHERE try_cast(raw.id AS BIGINT) = p.person_id
        ), '') AS display_name,
        p.partial_label,
        coalesce(CAST((
@@ -744,10 +744,10 @@ SELECT p.person_id,
 		       display_value := pi.display_value,
 		       is_primary := pi.is_primary,
 		       provenance := 'participant_identifiers',
-		       participant_id := pi.participant_id
+		       participant_id := try_cast(pi.participant_id AS BIGINT)
 	       ) ORDER BY pi.is_primary DESC, pi.identifier_type, pi.identifier_value))
 	       FROM read_parquet('` + identifiers + `') pi
-	       WHERE list_contains(p.member_ids, pi.participant_id)
+	       WHERE list_contains(p.member_ids, try_cast(pi.participant_id AS BIGINT))
        ) AS VARCHAR), '[]') AS identifiers,
 	       p.activity_count,
 	       p.meeting_count,
@@ -831,30 +831,31 @@ func (e *DuckDBEngine) searchDomains(
 		SearchProvenance: provenance,
 	}
 	for rows.Next() {
-		var row DomainSummary
-		var sourceCountsJSON string
-		if err := rows.Scan(
-			&row.Domain,
-			&row.ActivityCount,
-			&row.PersonCount,
-			&row.FileCount,
-			&sourceCountsJSON,
-			&row.FirstAt,
-			&row.LastAt,
-			&response.TotalCount,
-		); err != nil {
-			return nil, fmt.Errorf("scan indexed domain: %w", err)
+		row, total, err := scanIndexedDomain(rows, state.Revision())
+		if err != nil {
+			return nil, err
 		}
-		if err := json.Unmarshal([]byte(sourceCountsJSON), &row.SourceCounts); err != nil {
-			return nil, fmt.Errorf("decode indexed domain source counts: %w", err)
-		}
-		row.CacheRevision = state.Revision()
+		response.TotalCount = total
 		response.Rows = append(response.Rows, row)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate indexed domains: %w", err)
 	}
 	return response, nil
+}
+
+func scanIndexedDomain(scanner interface{ Scan(dest ...any) error }, revision string) (DomainSummary, int64, error) {
+	var row DomainSummary
+	var sourceCountsJSON string
+	var total int64
+	if err := scanner.Scan(&row.Domain, &row.ActivityCount, &row.PersonCount, &row.FileCount, &sourceCountsJSON, &row.FirstAt, &row.LastAt, &total); err != nil {
+		return row, 0, fmt.Errorf("scan indexed domain: %w", err)
+	}
+	if err := json.Unmarshal([]byte(sourceCountsJSON), &row.SourceCounts); err != nil {
+		return row, 0, fmt.Errorf("decode indexed domain source counts: %w", err)
+	}
+	row.CacheRevision = revision
+	return row, total, nil
 }
 
 func identityDomainWhere(searchText string) (string, []any) {

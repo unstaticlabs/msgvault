@@ -2,10 +2,8 @@ package gcal
 
 import (
 	"context"
-	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -46,7 +44,7 @@ func TestClient_ListCalendars(t *testing.T) {
 
 	assert := assert.New(t)
 	require := require.New(t)
-	page, err := testClient(t, srv).ListCalendars(context.Background(), "")
+	page, err := testClient(t, srv).ListCalendars(t.Context(), "")
 	require.NoError(err)
 	require.Len(page.Items, 3)
 	assert.Equal("primary", page.Items[0].ID)
@@ -102,7 +100,7 @@ func TestClient_ListEvents_PaginationAndSyncToken(t *testing.T) {
 	defer srv.Close()
 
 	c := testClient(t, srv)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	assert := assert.New(t)
 	require := require.New(t)
@@ -166,7 +164,7 @@ func TestClient_ListEvents_IncrementalParams(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	page, err := testClient(t, srv).ListEvents(context.Background(), "primary", EventsListParams{
+	page, err := testClient(t, srv).ListEvents(t.Context(), "primary", EventsListParams{
 		SyncToken: "PRIOR_TOKEN", SingleEvents: false, ShowDeleted: true,
 		// These must be dropped because SyncToken is set.
 		TimeMin: "2024-01-01T00:00:00Z", TimeMax: "2024-12-31T00:00:00Z",
@@ -182,7 +180,7 @@ func TestClient_ListEvents_Gone410(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, err := testClient(t, srv).ListEvents(context.Background(), "primary", EventsListParams{SyncToken: "STALE"})
+	_, err := testClient(t, srv).ListEvents(t.Context(), "primary", EventsListParams{SyncToken: "STALE"})
 	var gone *GoneError
 	require.ErrorAs(t, err, &gone, "expected *GoneError, got %v", err)
 }
@@ -194,127 +192,92 @@ func TestClient_GetEvent_NotFound404(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, err := testClient(t, srv).GetEvent(context.Background(), "primary", "missing")
+	_, err := testClient(t, srv).GetEvent(t.Context(), "primary", "missing")
 	var nf *NotFoundError
 	require.ErrorAs(t, err, &nf, "expected *NotFoundError, got %v", err)
 }
 
-type calendarTestRoundTrip func(*http.Request) (*http.Response, error)
+type calendarTransport func(http.ResponseWriter, *http.Request)
 
-func (f calendarTestRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) {
-	return f(r)
+func (f calendarTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	f(w, req)
+	return w.Result(), nil
 }
 
-func TestClient_WaitsForCalendarReadQuota(t *testing.T) {
+func TestClient_ReadQuotaPause(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		status     int
 		retryAfter string
-		wait       time.Duration
+		pause      time.Duration
 	}{
-		{name: "429 delay seconds", status: http.StatusTooManyRequests, retryAfter: "45", wait: 45 * time.Second},
-		{name: "429 HTTP date", status: http.StatusTooManyRequests, retryAfter: "http-date", wait: 90 * time.Second},
-		{name: "429 no header", status: http.StatusTooManyRequests, wait: 30 * time.Second},
-		{name: "429 invalid header", status: http.StatusTooManyRequests, retryAfter: "invalid", wait: 30 * time.Second},
-		{name: "429 short header retains minimum", status: http.StatusTooManyRequests, retryAfter: "1", wait: 30 * time.Second},
-		{name: "quota 403 no header", status: http.StatusForbidden, wait: time.Minute},
+		{"missing", 429, "", 30 * time.Second},
+		{"invalid", 429, "invalid", 30 * time.Second},
+		{"short", 429, "5", 30 * time.Second},
+		{"seconds", 429, "90", 90 * time.Second},
+		{"quota", 403, "", time.Minute},
+		{"date", 403, "date", 2 * time.Minute},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				start := time.Now()
-				retryAfter := tc.retryAfter
-				if retryAfter == "http-date" {
-					retryAfter = start.Add(tc.wait).UTC().Format(http.TimeFormat)
-				}
-
 				calls := 0
-				client := NewClient(nil, WithBaseURL("http://calendar.example.test"), WithHTTPClient(&http.Client{
-					Transport: calendarTestRoundTrip(func(*http.Request) (*http.Response, error) {
-						calls++
-						if calls == 1 {
-							header := http.Header{}
-							if retryAfter != "" {
-								header.Set("Retry-After", retryAfter)
-							}
-							return &http.Response{StatusCode: tc.status, Header: header, Body: io.NopCloser(strings.NewReader(
-								`{"error":{"errors":[{"reason":"rateLimitExceeded"}]}}`))}, nil
+				client := NewClient(nil, WithHTTPClient(&http.Client{Transport: calendarTransport(func(w http.ResponseWriter, _ *http.Request) {
+					calls++
+					if calls == 1 {
+						header := tc.retryAfter
+						if header == "date" {
+							header = start.Add(tc.pause).UTC().Format(http.TimeFormat)
 						}
-						assert.GreaterOrEqual(t, time.Since(start), tc.wait)
-						return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(
-							`{"items":[],"nextSyncToken":"OK"}`))}, nil
-					}),
-				}))
+						w.Header().Set("Retry-After", header)
+						w.WriteHeader(tc.status)
+						_, _ = w.Write([]byte(`{"error":{"errors":[{"reason":"rateLimitExceeded"}]}}`))
+						return
+					}
+					_, _ = w.Write([]byte(`{"items":[],"nextSyncToken":"OK"}`))
+				})}))
 				page, err := client.ListEvents(t.Context(), "primary", EventsListParams{})
 				require.NoError(t, err)
 				assert.Equal(t, "OK", page.NextSyncToken)
 				assert.Equal(t, 2, calls)
+				// The drained bucket also needs to refill one token after the pause.
+				assert.GreaterOrEqual(t, time.Since(start), tc.pause)
+				assert.Less(t, time.Since(start), tc.pause+time.Second)
 			})
 		})
 	}
 }
 
-func TestClient_DeadlineStopsCalendarQuotaWait(t *testing.T) {
+func TestClient_ReadQuotaBudget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		require := require.New(t)
-		assert := assert.New(t)
 		calls := 0
-		client := NewClient(nil, WithBaseURL("http://calendar.example.test"), WithHTTPClient(&http.Client{
-			Transport: calendarTestRoundTrip(func(*http.Request) (*http.Response, error) {
-				calls++
-				header := http.Header{}
-				header.Set("Retry-After", "45")
-				return &http.Response{StatusCode: http.StatusTooManyRequests, Header: header, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
-			}),
-		}))
+		client := NewClient(nil, WithHTTPClient(&http.Client{Transport: calendarTransport(func(w http.ResponseWriter, _ *http.Request) {
+			calls++
+			w.Header().Set("Retry-After", "1800")
+			w.WriteHeader(http.StatusTooManyRequests)
+		})}))
 		start := time.Now()
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		_, err := client.ListEvents(t.Context(), "primary", EventsListParams{})
+		require.ErrorIs(t, err, ErrRateLimited)
+		assert.Zero(t, time.Since(start))
+
+		// The oversized response still throttles other reads. The caller's
+		// earlier deadline wins, and even an unbounded caller has a finite wait.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		_, err := client.ListCalendars(ctx, "")
-		require.ErrorIs(err, context.DeadlineExceeded)
-		assert.Equal(5*time.Second, time.Since(start))
-		assert.Equal(1, calls, "the same logical read must not retry before the caller's deadline")
-
-		ctx, cancelFurtherRead := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancelFurtherRead()
-		_, err = client.ListCalendars(ctx, "")
-		require.ErrorIs(err, context.DeadlineExceeded)
-		assert.Equal(1, calls, "the client must keep the quota pause for new logical reads")
+		_, err = client.ListEvents(ctx, "primary", EventsListParams{})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, time.Second, time.Since(start))
+		start = time.Now()
+		_, err = client.ListEvents(t.Context(), "primary", EventsListParams{})
+		require.ErrorIs(t, err, ErrRateLimited)
+		assert.Equal(t, httpretry.ProviderMaxRetryAfter, time.Since(start))
+		assert.Equal(t, 1, calls)
 	})
 }
 
-func TestClient_OversizedRetryAfterBoundsReadsAndKeepsThrottle(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		require := require.New(t)
-		calls := 0
-		client := NewClient(nil, WithBaseURL("http://calendar.example.test"), WithHTTPClient(&http.Client{
-			Transport: calendarTestRoundTrip(func(*http.Request) (*http.Response, error) {
-				calls++
-				header := http.Header{}
-				header.Set("Retry-After", "86400")
-				return &http.Response{StatusCode: http.StatusTooManyRequests, Header: header, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
-			}),
-		}))
-
-		ctx := t.Context()
-		_, hasDeadline := ctx.Deadline()
-		require.False(hasDeadline, "use the same unbounded caller path as the CLI")
-		start := time.Now()
-		_, err := client.ListCalendars(ctx, "")
-		require.ErrorIs(err, ErrRateLimited)
-		require.Zero(time.Since(start), "an oversized provider delay must fail without waiting")
-		require.Equal(1, calls)
-
-		for index := 1; index <= 2; index++ {
-			_, err := client.ListCalendars(ctx, "")
-			require.ErrorIs(err, ErrRateLimited)
-			require.Equal(1, calls, "later reads must not shorten the recorded provider throttle")
-			require.Equal(time.Duration(index)*httpretry.ProviderMaxRetryAfter, time.Since(start))
-			require.NoError(ctx.Err(), "the logical read limit must not cancel its caller")
-		}
-	})
-}
-
-func TestClient_PermissionForbiddenIsTerminal(t *testing.T) {
+func TestClient_PermissionForbiddenTerminal(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		calls.Add(1)
@@ -323,7 +286,7 @@ func TestClient_PermissionForbiddenIsTerminal(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, err := testClient(t, srv).ListEvents(context.Background(), "primary", EventsListParams{})
+	_, err := testClient(t, srv).ListEvents(t.Context(), "primary", EventsListParams{})
 	require.Error(t, err)
 	assert.Equal(t, int32(1), calls.Load(), "permission error must not retry")
 }
@@ -335,7 +298,7 @@ func TestClient_ContextCancelled(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel() // already cancelled
 
 	_, err := testClient(t, srv).ListCalendars(ctx, "")

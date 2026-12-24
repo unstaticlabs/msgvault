@@ -13,10 +13,6 @@ import (
 	"go.kenn.io/msgvault/pkg/client/generated"
 )
 
-// originalMessageMinAPISchemaVersion is the first daemon API schema that
-// serves /api/v1/cli/message/original and /api/v1/cli/message/thread.
-const originalMessageMinAPISchemaVersion = "2.33.0"
-
 var _ query.OriginalMessageReader = (*Engine)(nil)
 
 // ReadOriginalMessage fetches a message's original MIME and provenance.
@@ -26,9 +22,6 @@ func (e *Engine) ReadOriginalMessage(ctx context.Context, ref query.MessageRef, 
 	}
 	if (ref.ID == 0) == (ref.SourceMessageID == "") {
 		return nil, query.ErrInvalidMessageRef
-	}
-	if err := e.requireOriginalMessageCapability(ctx); err != nil {
-		return nil, err
 	}
 	resp, err := APIResponse(e.store, func(client *apiclient.Client) (*generated.GetCLIMessageOriginalResp, error) {
 		return client.GetCLIMessageOriginalWithResponse(ctx, &generated.GetCLIMessageOriginalRequestOptions{
@@ -56,9 +49,6 @@ func (e *Engine) ListThread(ctx context.Context, q query.ThreadQuery) (*query.Th
 	if q.All {
 		q.Limit, q.Offset = 0, 0
 	}
-	if err := e.requireOriginalMessageCapability(ctx); err != nil {
-		return nil, err
-	}
 	resp, err := APIResponse(e.store, func(client *apiclient.Client) (*generated.GetCLIMessageThreadResp, error) {
 		return client.GetCLIMessageThreadWithResponse(ctx, &generated.GetCLIMessageThreadRequestOptions{
 			Query: &generated.GetCLIMessageThreadQuery{
@@ -78,24 +68,6 @@ func (e *Engine) ListThread(ctx context.Context, q query.ThreadQuery) (*query.Th
 	return threadPageFromGenerated(resp.JSON200), nil
 }
 
-func (e *Engine) requireOriginalMessageCapability(ctx context.Context) error {
-	e.originalCapabilityMu.Lock()
-	defer e.originalCapabilityMu.Unlock()
-	if e.originalCapabilityOK {
-		return nil
-	}
-	supported, err := e.store.SupportsAPISchemaVersion(ctx, originalMessageMinAPISchemaVersion)
-	if err != nil {
-		return fmt.Errorf("check daemon original-message capability: %w", err)
-	}
-	if !supported {
-		return fmt.Errorf("original message export needs daemon API schema %s or newer: %w: %w",
-			originalMessageMinAPISchemaVersion, ErrNotSupported, query.ErrOriginalExportUnsupported)
-	}
-	e.originalCapabilityOK = true
-	return nil
-}
-
 // originalExportError maps the routes' stable error codes back to the
 // query package's sentinels so callers branch the same way locally and
 // through the daemon.
@@ -106,19 +78,19 @@ func originalExportError(err error) error {
 	}
 	switch apiErr.Code {
 	case "invalid_request":
-		return &originalMessageError{message: apiErr.Message, cause: query.ErrInvalidMessageRef}
+		return &originalMessageError{message: apiErr.Message, apiErr: apiErr, cause: query.ErrInvalidMessageRef}
 	case apiErrorCodeMessageNotFound:
-		return &originalMessageError{message: apiErr.Message, cause: store.ErrMessageNotFound}
+		return &originalMessageError{message: apiErr.Message, apiErr: apiErr, cause: store.ErrMessageNotFound}
 	case "thread_not_found":
-		return &originalMessageError{message: apiErr.Message, cause: query.ErrThreadNotFound}
+		return &originalMessageError{message: apiErr.Message, apiErr: apiErr, cause: query.ErrThreadNotFound}
 	case "original_message_too_large":
-		return &originalMessageError{message: apiErr.Message, cause: query.ErrOriginalMessageTooLarge}
+		return &originalMessageError{message: apiErr.Message, apiErr: apiErr, cause: query.ErrOriginalMessageTooLarge}
 	case "original_mime_unavailable":
-		return &originalMessageError{message: apiErr.Message, cause: query.ErrOriginalMIMEUnavailable}
+		return &originalMessageError{message: apiErr.Message, apiErr: apiErr, cause: query.ErrOriginalMIMEUnavailable}
 	case "original_export_unavailable":
-		return &originalMessageError{message: apiErr.Message, cause: query.ErrOriginalExportUnsupported}
+		return &originalMessageError{message: apiErr.Message, apiErr: apiErr, cause: query.ErrOriginalExportUnsupported}
 	case "message_ambiguous":
-		return &originalMessageError{message: apiErr.Message, cause: query.ErrAmbiguousReference}
+		return &originalMessageError{message: apiErr.Message, apiErr: apiErr, cause: query.ErrAmbiguousReference}
 	}
 	return err
 }
@@ -128,10 +100,11 @@ func originalExportError(err error) error {
 type originalMessageError struct {
 	message string
 	cause   error
+	apiErr  *APIError
 }
 
-func (e *originalMessageError) Error() string { return e.message }
-func (e *originalMessageError) Unwrap() error { return e.cause }
+func (e *originalMessageError) Error() string   { return e.message }
+func (e *originalMessageError) Unwrap() []error { return []error{e.cause, e.apiErr} }
 
 func messageRecordFromGenerated(record generated.MessageRecord) query.MessageRecord {
 	return query.MessageRecord{

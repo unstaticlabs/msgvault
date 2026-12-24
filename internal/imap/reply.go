@@ -12,12 +12,21 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/emersion/go-message/charset"
+
 	msgmime "go.kenn.io/msgvault/internal/mime"
 	"go.kenn.io/msgvault/internal/store"
 )
 
 // ErrReplyRecipientRequired means a simple reply has no unique external target.
 var ErrReplyRecipientRequired = errors.New("cannot determine a single reply recipient. Please choose recipients explicitly. Use reply-all only to include everyone visible")
+
+// parentAddressParser decodes RFC 2047 display names in legacy charsets such
+// as windows-1252 or CP850, which net/mail rejects by default, so replies
+// accept the same senders the archive parser reads.
+var parentAddressParser = mail.AddressParser{
+	WordDecoder: &stdmime.WordDecoder{CharsetReader: charset.Reader},
+}
 
 // ReplyDraft is the composed RFC822 message and its parsed representation.
 type ReplyDraft struct {
@@ -132,7 +141,7 @@ func replyRecipients(header mail.Header, from *mail.Address, options ReplyOption
 	if replyTo == "" {
 		replyTo = header.Get("From")
 	}
-	primary, parseErr := mail.ParseAddressList(replyTo)
+	primary, parseErr := parentAddressParser.ParseList(replyTo)
 	if parseErr != nil || len(primary) == 0 {
 		return nil, nil, errors.New("parent has invalid From or Reply-To")
 	}
@@ -520,7 +529,7 @@ func parseDraftHeaderAddresses(header mail.Header, name string, required bool) (
 		}
 		return nil, nil
 	}
-	addresses, err := mail.ParseAddressList(strings.Join(values, ", "))
+	addresses, err := parentAddressParser.ParseList(strings.Join(values, ", "))
 	if err != nil {
 		return nil, fmt.Errorf("invalid draft %s header: %w", name, err)
 	}

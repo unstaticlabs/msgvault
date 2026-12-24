@@ -20,10 +20,16 @@ func classifyParticipantIdentifier(
 	switch {
 	case kind == "imessage":
 		classification.ServiceSlug = "imessage"
+	case kind == "reddit":
+		classification.ServiceSlug = "reddit"
 	case kind == "telegram":
 		classification.ServiceSlug = "telegram"
+	case kind == "line":
+		classification.ServiceSlug = "line"
 	case kind == "whatsapp":
 		classification.ServiceSlug = "whatsapp"
+	case kind == "signal" || kind == "signal_aci" || kind == "signal_pni":
+		classification.ServiceSlug = "signal"
 	case kind == "matrix":
 		classification.ServiceSlug = "matrix"
 		if separator := strings.Index(value, ":"); separator > 0 && separator+1 < len(value) {
@@ -51,6 +57,14 @@ func classifyParticipantIdentifier(
 		classification.ServiceSlug = "slack"
 		if separator := strings.Index(value, ":"); separator > 0 {
 			classification.ScopeKind = new("workspace")
+			classification.ScopeValue = new(value[:separator])
+		} else {
+			return participantIdentifierClassification{}, false
+		}
+	case kind == "irc":
+		classification.ServiceSlug = "irc"
+		if separator := strings.Index(value, ":"); separator > 0 {
+			classification.ScopeKind = new("network")
 			classification.ScopeValue = new(value[:separator])
 		} else {
 			return participantIdentifierClassification{}, false

@@ -87,20 +87,22 @@ func TestPolicyAppliesEffectiveSettings(t *testing.T) {
 		TempDirectory:        tempDir,
 		MaxTempDirectorySize: "2GB",
 	}
-	db, err := Open(context.Background(), policy)
+	db, err := Open(t.Context(), policy)
 	require.NoError(err)
 	t.Cleanup(func() {
 		require.NoError(db.Close())
 	})
 
-	require.NoError(db.Ping())
+	require.NoError(db.PingContext(t.Context()))
 	assert.DirExists(tempDir)
 	var threads, asyncThreads int
-	var preserveOrder bool
+	var preserveOrder, backgroundThreads bool
 	var spillDir string
-	require.NoError(db.QueryRow(`SELECT current_setting('threads'), current_setting('async_threads'),
-		current_setting('preserve_insertion_order'), current_setting('temp_directory')`).
-		Scan(&threads, &asyncThreads, &preserveOrder, &spillDir))
+	require.NoError(db.QueryRowContext(t.Context(), `SELECT current_setting('threads'), current_setting('async_threads'),
+		current_setting('preserve_insertion_order'), current_setting('temp_directory'),
+		current_setting('allocator_background_threads')`).
+		Scan(&threads, &asyncThreads, &preserveOrder, &spillDir, &backgroundThreads))
+	assert.True(backgroundThreads, "idle connections must release freed memory")
 	assert.Equal(policy.Threads, threads)
 	assert.Equal(policy.Threads, asyncThreads)
 	assert.False(preserveOrder, "exports must be able to stream unordered results")
@@ -128,7 +130,7 @@ func TestPolicyRejectsIncompleteOrUnsafeSettings(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			policy := valid
 			test.mutate(&policy)
-			db, err := Open(context.Background(), policy)
+			db, err := Open(t.Context(), policy)
 			if db != nil {
 				require.NoError(t, db.Close())
 			}

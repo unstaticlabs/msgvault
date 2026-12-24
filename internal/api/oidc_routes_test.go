@@ -41,7 +41,7 @@ func newOIDCTestServer(t *testing.T, idp *oidctest.Server, userStore UserStore) 
 		Logger:    testLogger(),
 	})
 	t.Cleanup(func() {
-		require.NoError(t, srv.Shutdown(context.Background()))
+		require.NoError(t, srv.Shutdown(context.WithoutCancel(t.Context())))
 	})
 	return srv
 }
@@ -66,7 +66,9 @@ func browserLogin(t *testing.T, srv *Server, idp *oidctest.Server, subject strin
 
 	idp.SignInAs(subject)
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.Get(start.Header().Get("Location"))
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, start.Header().Get("Location"), nil)
+	require.NoError(err)
+	resp, err := client.Do(request)
 	require.NoError(err)
 	_ = resp.Body.Close()
 	require.Equal(http.StatusFound, resp.StatusCode)
@@ -162,7 +164,7 @@ func TestOIDCBrowserLoginRefusals(t *testing.T) {
 	assert.NotContains(callback.Body.String(), "<script>")
 
 	plain := NewServer(&config.Config{Server: config.ServerConfig{APIKey: testSessionAPIKey}}, nil, nil, testLogger())
-	t.Cleanup(func() { _ = plain.Shutdown(context.Background()) })
+	t.Cleanup(func() { _ = plain.Shutdown(context.WithoutCancel(t.Context())) })
 	assert.Equal(http.StatusNotFound, performSessionRequest(t, plain, http.MethodGet, sessionOIDCStartPath, nil, nil, true).Code)
 	assert.Nil(decodeSessionStatus(t, performSessionRequest(t, plain, http.MethodGet, sessionPath, nil, nil, true)).OIDC)
 }

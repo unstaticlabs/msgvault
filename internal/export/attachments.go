@@ -13,6 +13,8 @@ import (
 	"strings"
 	"syscall"
 
+	"golang.org/x/text/cases"
+
 	"go.kenn.io/msgvault/internal/fileutil"
 
 	"go.kenn.io/msgvault/internal/query"
@@ -41,8 +43,11 @@ func ValidateContentHash(hash string) error {
 
 // ExportStats contains structured results of an attachment export operation.
 type ExportStats struct {
-	Count      int
-	Size       int64
+	Count int
+	Size  int64
+	// Skipped counts links and invalid content hashes, which no ZIP export
+	// can hold; each also has an entry in Errors.
+	Skipped    int
 	Errors     []string
 	ZipPath    string
 	WriteError bool // true if a write error occurred and the zip was removed
@@ -57,10 +62,12 @@ func Attachments(zipFilename, attachmentsDir string, attachments []query.Attachm
 	return AttachmentsWithOpener(zipFilename, attachments, looseOpener(attachmentsDir))
 }
 
-// AttachmentsWithOpener exports the given attachments into a zip file using
-// the supplied opener for attachment bytes.
+// AttachmentsWithOpener exports the given attachments into a new zip file
+// using the supplied opener for attachment bytes. It never replaces an
+// existing file: a taken zipFilename gets a numbered suffix, and ZipPath
+// reports the name used.
 func AttachmentsWithOpener(zipFilename string, attachments []query.AttachmentInfo, open AttachmentOpener) ExportStats {
-	zipFile, err := os.Create(zipFilename)
+	zipFile, zipFilename, err := CreateExclusiveFile(zipFilename, 0o600)
 	if err != nil {
 		return ExportStats{Errors: []string{fmt.Sprintf("failed to create zip file: %v", err)}}
 	}
@@ -73,10 +80,12 @@ func AttachmentsWithOpener(zipFilename string, attachments []query.AttachmentInf
 	usedNames := make(map[string]int)
 	for _, att := range attachments {
 		if att.URL != "" {
+			stats.Skipped++
 			stats.Errors = append(stats.Errors, fmt.Sprintf("%s: URL-backed attachment is available at %s", att.Filename, att.URL))
 			continue
 		}
 		if err := ValidateContentHash(att.ContentHash); err != nil {
+			stats.Skipped++
 			stats.Errors = append(stats.Errors, fmt.Sprintf("%s: %v", att.Filename, err))
 			continue
 		}
@@ -183,17 +192,27 @@ func resolveUniqueFilename(original, contentHash string, usedNames map[string]in
 		filename = contentHash
 	}
 
-	baseKey := filename
-	if count, exists := usedNames[baseKey]; exists {
-		ext := filepath.Ext(filename)
-		base := filename[:len(filename)-len(ext)]
-		filename = fmt.Sprintf("%s_%d%s", base, count+1, ext)
-		usedNames[baseKey] = count + 1
-	} else {
-		usedNames[baseKey] = 1
+	// Key by case-folded name so entries that differ only in case do not
+	// replace each other when extracted on a case-insensitive volume.
+	// cases.Caser is not safe for concurrent use, so keep it local.
+	fold := cases.Fold()
+	baseKey := fold.String(filename)
+	count := usedNames[baseKey]
+	for {
+		candidate := filename
+		if count > 0 {
+			ext := filepath.Ext(filename)
+			base := filename[:len(filename)-len(ext)]
+			candidate = fmt.Sprintf("%s_%d%s", base, count+1, ext)
+		}
+		key := fold.String(candidate)
+		if _, exists := usedNames[key]; !exists {
+			usedNames[key] = 1
+			usedNames[baseKey] = count + 1
+			return candidate
+		}
+		count++
 	}
-
-	return filename
 }
 
 // SanitizeFilename removes or replaces characters that are invalid in filenames.
@@ -235,8 +254,11 @@ type ExportedFile struct {
 
 // DirExportResult contains the results of exporting attachments to a directory.
 type DirExportResult struct {
-	Files  []ExportedFile
-	Errors []string
+	Files []ExportedFile
+	// Skipped counts links and invalid content hashes, which no export can
+	// write; each also has an entry in Errors.
+	Skipped int
+	Errors  []string
 }
 
 // TotalSize returns the sum of all exported file sizes.
@@ -256,10 +278,12 @@ func AttachmentsToDirWithOpener(outputDir string, attachments []query.Attachment
 
 	for _, att := range attachments {
 		if att.URL != "" {
+			result.Skipped++
 			result.Errors = append(result.Errors, fmt.Sprintf("%s: URL-backed attachment is available at %s", att.Filename, att.URL))
 			continue
 		}
 		if err := ValidateContentHash(att.ContentHash); err != nil {
+			result.Skipped++
 			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", att.Filename, err))
 			continue
 		}

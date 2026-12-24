@@ -35,8 +35,8 @@ const (
 	auditPageSize = 100
 )
 
-// RepairAuditResult identifies a corruption candidate or a row whose raw MIME
-// could not be audited. Coherent rows are omitted from the stream.
+// RepairAuditResult identifies a mismatch or an inconclusive field comparison.
+// Rows whose fields all match are omitted from the stream.
 type RepairAuditResult struct {
 	InternalID      int64                 `json:"internal_id"`
 	SourceID        int64                 `json:"source_id"`
@@ -47,8 +47,8 @@ type RepairAuditResult struct {
 }
 
 // AuditGmailMessages strictly parses stored Gmail raw MIME and emits only
-// mismatches plus wholly inconclusive rows. sourceID zero audits every Gmail
-// source. The store reader and this comparison path perform no writes.
+// mismatches and rows with any inconclusive comparison. sourceID zero audits
+// every Gmail source. The store reader and this comparison path perform no writes.
 func (s *Syncer) AuditGmailMessages(
 	ctx context.Context, sourceID int64, emit func(RepairAuditResult) error,
 ) error {
@@ -141,6 +141,10 @@ func auditGmailEvidence(evidence store.GmailAuditEvidence) (RepairAuditResult, b
 	}
 	parsed.OmitNULIdentities()
 	result.Fields[AuditFieldRawMIME] = AuditMatch
+	if parsed.Incomplete {
+		result.Fields[AuditFieldRawMIME] = AuditInconclusive
+		result.Error = "stored raw MIME parsing is incomplete"
+	}
 	result.Fields[AuditFieldRFC822MessageID] = compareOptionalString(
 		evidence.RFC822MessageID.Valid, evidence.RFC822MessageID.String, parsed.MessageID,
 	)
@@ -197,7 +201,7 @@ func auditGmailEvidence(evidence store.GmailAuditEvidence) (RepairAuditResult, b
 	parsedHashes := make([]string, 0, len(parsed.Attachments))
 	parsedKeys := make([]string, 0, len(parsed.Attachments))
 	parsedPairs := make([][2]string, 0, len(parsed.Attachments))
-	for _, attachment := range parsed.Attachments {
+	for _, attachment := range auditExpectedMIMEAttachments(parsed.Attachments, evidence.Attachments) {
 		if attachment.ContentHash == "" {
 			hashesComplete = false
 		} else {
@@ -231,23 +235,62 @@ func auditGmailEvidence(evidence store.GmailAuditEvidence) (RepairAuditResult, b
 		result.Fields[AuditFieldAttachmentPartKeys] = AuditInconclusive
 	}
 
-	matched := false
+	inconclusive := false
 	for _, state := range result.Fields {
 		if state == AuditMismatch {
 			result.Status = AuditMismatch
 			return result, true
 		}
-		matched = matched || state == AuditMatch
+		inconclusive = inconclusive || state == AuditInconclusive
 	}
-	if !matched {
+	if inconclusive {
 		result.Status = AuditInconclusive
 		return result, true
 	}
 	return result, false
 }
 
+// Ordinary sync and retained-MIME repair omit empty parts; authoritative repair
+// may store them. A stored part key (or unkeyed legacy hash) claims an empty
+// occurrence even if its other metadata is missing or wrong. Never filter stored
+// rows: extra or conflicting evidence must still be compared.
+func auditExpectedMIMEAttachments(parsed []mime.Attachment, stored []store.GmailAuditAttachment) []mime.Attachment {
+	available := make(map[[2]string]int, len(stored))
+	for _, attachment := range stored {
+		var key [2]string
+		if attachment.SourcePartKey.Valid && attachment.SourcePartKey.String != "" {
+			key[0] = attachment.SourcePartKey.String
+		} else if attachment.ContentHash.Valid {
+			key[1] = strings.ToLower(attachment.ContentHash.String)
+		} else {
+			continue
+		}
+		available[key]++
+	}
+	expected := make([]mime.Attachment, 0, len(parsed))
+	for _, attachment := range parsed {
+		if len(attachment.Content) == 0 && !attachment.IsApplePlaceholder && attachment.PartKey != "" {
+			key := [2]string{attachment.PartKey, ""}
+			if available[key] == 0 {
+				key = [2]string{"", strings.ToLower(attachment.ContentHash)}
+			}
+			if available[key] == 0 {
+				continue
+			}
+			available[key]--
+		}
+		expected = append(expected, attachment)
+	}
+	return expected
+}
+
 func compareOptionalString(storedValid bool, stored, parsed string) AuditState {
 	if !storedValid {
+		// Ingest stores empty optional projections as NULL. Only a nonempty
+		// parsed value establishes that there is something to compare.
+		if parsed == "" {
+			return AuditMatch
+		}
 		return AuditInconclusive
 	}
 	if stored == parsed {

@@ -3,6 +3,7 @@ package cmd
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -17,9 +18,13 @@ var createSubsetCmd = &cobra.Command{
 	Long: `Create a new msgvault database containing a subset of the
 most recent messages. Useful for testing, demos, or sharing.
 
-The destination directory will contain a complete msgvault.db with
-all referenced data (conversations, participants, labels, etc.)
-and can be used directly:
+The destination directory will contain a database-only msgvault.db with
+the copied records and attachment metadata. Referenced attachment and
+thumbnail files remain in the source home; the command reports how many
+distinct files were omitted.
+Use a full backup or the original home when the recipient needs the
+attachment bytes.
+The database can be used directly:
 
   MSGVAULT_HOME=/path/to/subset msgvault tui`,
 	RunE: runCreateSubset,
@@ -55,7 +60,7 @@ func init() {
 	)
 	createSubsetCmd.Flags().BoolVar(
 		&subsetIncludeProfiles, "include-profiles", false,
-		"copy structured profile values, history, media, contact observations, relationships, employment history with referenced organizations (their profiles, contacts, and media), and provenance; may expose sensitive personal data",
+		"copy profile details, history, media, contacts, relationships, jobs, linked organizations and their profiles, contacts, and media, and where each value came from; may expose sensitive personal data",
 	)
 	createSubsetCmd.Flags().BoolVar(
 		&subsetIncludeVCardResources, "include-vcard-resources", false,
@@ -99,7 +104,7 @@ func runCreateSubset(cmd *cobra.Command, args []string) error {
 		)
 	}
 
-	release, err := acquireDirectSQLiteWriteLock(cfg, state)
+	release, err := acquireDirectSQLiteWriteLock(cmd.Context(), cfg, state)
 	if err != nil {
 		return err
 	}
@@ -119,7 +124,7 @@ func runCreateSubset(cmd *cobra.Command, args []string) error {
 	}
 	if subsetIncludeProfiles {
 		fmt.Fprintln(os.Stderr,
-			"WARNING: --include-profiles copies every included person's current and historical structured profile values, media, contact observations, relationships, and provenance metadata, plus their employment history and the referenced organizations' profiles, contacts, and media.")
+			"WARNING: --include-profiles copies each person's profile details, history, media, contacts, relationships, jobs, and linked organizations' profiles, contacts, and media. It also copies where values came from.")
 	}
 	if subsetIncludeVCardResources {
 		warning := "WARNING: --include-vcard-resources copies every included person's complete native vCard bodies and retired-UID aliases. A body is copied whole and stays opaque, so it may carry custom properties and RELATED entries naming people outside the subset."
@@ -131,7 +136,7 @@ func runCreateSubset(cmd *cobra.Command, args []string) error {
 		fmt.Fprintln(os.Stderr, warning)
 	}
 
-	result, err := store.CopySubsetWithOptions(srcDBPath, dstDir, subsetRows,
+	result, err := store.CopySubsetWithOptions(cmd.Context(), srcDBPath, dstDir, subsetRows,
 		store.CopySubsetOptions{
 			IncludeIdentity:       subsetIncludeIdentity,
 			IncludeAttributes:     subsetIncludeAttributes,
@@ -158,6 +163,7 @@ func runCreateSubset(cmd *cobra.Command, args []string) error {
 		fmt.Printf("Merge packets: %d copied, %d omitted\n",
 			result.PersonMergePackets, result.OmittedPersonMergePackets)
 	}
+	writeAttachmentOmissionSummary(os.Stdout, os.Stderr, result.OmittedAttachmentFiles)
 	fmt.Printf("Database size: %s\n", formatSize(result.DBSize))
 
 	if int64(subsetRows) > result.Messages {
@@ -172,4 +178,15 @@ func runCreateSubset(cmd *cobra.Command, args []string) error {
 	)
 
 	return nil
+}
+
+func writeAttachmentOmissionSummary(stdout, stderr io.Writer, count int64) {
+	if count <= 0 {
+		return
+	}
+	_, _ = fmt.Fprintf(stdout, "Attachment files omitted: %d\n", count)
+	_, _ = fmt.Fprintf(stderr,
+		"WARNING: %d attachment file(s), including thumbnails, referenced by the subset were not copied. The attachment rows were copied, but `msgvault export attachments` may fail for missing files until they are supplied.\n",
+		count,
+	)
 }

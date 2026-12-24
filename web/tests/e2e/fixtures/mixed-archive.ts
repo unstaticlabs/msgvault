@@ -1,3 +1,4 @@
+import { addressFixture } from '../../../src/lib/directory/merge-fixtures.test-support';
 import { person, merge } from '../../../src/lib/directory/person-fixtures.test-support';
 import { stubOperationStatus } from '../../kit-ui';
 import { execFileSync } from 'node:child_process';
@@ -63,20 +64,6 @@ type MixedArchiveFixture = {
   firstPage: ExploreHTTPResponse;
 };
 
-export type CapturedTrackingRequest = {
-  method: 'GET' | 'PUT';
-  path: string;
-  includeSensitive?: boolean;
-  tracked?: boolean;
-};
-
-
-type InstalledMixedArchive = MixedArchiveFixture & {
-  trackingRequests: CapturedTrackingRequest[];
-  failNextTrackingMutation: () => void;
-  failNextTrackingRead: () => void;
-};
-
 let fixturePromise: Promise<MixedArchiveFixture> | undefined;
 
 export function loadMixedArchive(): Promise<MixedArchiveFixture> {
@@ -107,25 +94,28 @@ export function loadMixedArchive(): Promise<MixedArchiveFixture> {
   return fixturePromise;
 }
 
-export async function installMixedArchive(page: Page): Promise<InstalledMixedArchive> {
+export async function installMixedArchive(page: Page): Promise<MixedArchiveFixture> {
   const fixture = await loadMixedArchive();
-  const trackingRequests: CapturedTrackingRequest[] = [];
   let tracked = false;
   let trackedAt: string | null = null;
-  let trackingMutationFailure = false;
-  let trackingReadFailure = false;
   await page.route('**/api/session', sessionRoute);
   await page.route('**/api/v1/settings', (route) =>
     route.fulfill({
       json: {
+        groups: [{ id: 'browser', label: 'Browser' }],
         settings: [
-          { key: 'web.theme', value: { string: 'light' } },
-          { key: 'web.density', value: { string: 'compact' } },
+          { key: 'web.theme', group: 'browser', kind: 'string', label: 'Theme', value: { string: 'light' }, options: ['system', 'light', 'dark'], restart_required: false },
+          { key: 'web.density', group: 'browser', kind: 'string', label: 'Density', value: { string: 'compact' }, options: ['compact', 'comfortable'], restart_required: false },
         ],
+        person_enrichment_providers: [],
         pending_restart: false,
       },
     }),
   );
+  await page.route('**/api/v1/settings/people-inference', (route) => route.fulfill({
+    headers: { ETag: '"people-inference"' },
+    json: { profiles: [], configured_enabled: false, running_enabled: false, pending_restart: false },
+  }));
   await page.route('**/api/v1/explore', (route) => route.fulfill({ json: fixture.firstPage }));
   await page.route('**/api/v1/explore/groups', (route) =>
     route.fulfill({
@@ -285,17 +275,6 @@ export async function installMixedArchive(page: Page): Promise<InstalledMixedArc
   await page.route('**/api/v1/people/42/tracking', async (route) => {
     const request = route.request();
     if (request.method() === 'GET') {
-      trackingRequests.push({ method: 'GET', path: '/api/v1/people/42/tracking' });
-      if (trackingReadFailure) {
-        trackingReadFailure = false;
-        return route.fulfill({
-          status: 503,
-          json: {
-            error: 'tracking_unavailable',
-            message: 'forbidden-private-credential',
-          },
-        });
-      }
       return route.fulfill({ json: { person_id: 42, tracked, tracked_at: trackedAt } });
     }
     if (request.method() === 'PUT') {
@@ -303,71 +282,13 @@ export async function installMixedArchive(page: Page): Promise<InstalledMixedArc
       if (!body || typeof body.tracked !== 'boolean' || Object.keys(body).length !== 1) {
         return route.fulfill({ status: 400, json: { error: 'bad_request', message: 'Invalid synthetic body.' } });
       }
-      trackingRequests.push({ method: 'PUT', path: '/api/v1/people/42/tracking', tracked: body.tracked });
       tracked = body.tracked;
       trackedAt = tracked ? FIXTURE_TIME : null;
-      if (trackingMutationFailure) {
-        trackingMutationFailure = false;
-        return route.fulfill({
-          status: 503,
-          json: {
-            error: 'tracking_unavailable',
-            message: 'forbidden-private-credential',
-          },
-        });
-      }
       return route.fulfill({ json: { person_id: 42, tracked, tracked_at: trackedAt } });
     }
     return route.fulfill({
       status: 405,
       json: { error: 'method_not_allowed', message: 'Unsupported synthetic method.' },
-    });
-  });
-  await page.route('**/api/v1/person-fact-targets*', (route) => {
-    const url = new URL(route.request().url());
-    const includeSensitive = url.searchParams.get('include_sensitive') === 'true';
-    trackingRequests.push({
-      method: 'GET',
-      path: '/api/v1/person-fact-targets',
-      includeSensitive,
-    });
-    const common = {
-      kind: 'attribute',
-      revision: 'forbidden-target-revision',
-      value_type: 'text',
-      cardinality: 'single',
-      choices: null,
-      fields: null,
-      href: 'https://forbidden.example.test/profile',
-      credential: 'forbidden-private-credential',
-    };
-    return route.fulfill({
-      json: {
-        version: 'v1',
-        fingerprint: 'forbidden-catalog-fingerprint',
-        targets: [
-          {
-            ...common,
-            key: 'forbidden-target-key',
-            slug: 'timezone',
-            universal_id: 'forbidden-universal-id',
-            description: 'Time zone',
-            sensitive: false,
-          },
-          ...(includeSensitive
-            ? [
-                {
-                  ...common,
-                  key: 'forbidden-sensitive-target-key',
-                  slug: 'private-note',
-                  universal_id: 'forbidden-sensitive-universal-id',
-                  description: 'Private note',
-                  sensitive: true,
-                },
-              ]
-            : []),
-        ],
-      },
     });
   });
   await page.route('**/api/v1/people/42/profile', (route) =>
@@ -603,19 +524,8 @@ export async function installMixedArchive(page: Page): Promise<InstalledMixedArc
   await page.route('**/api/v1/cli/accounts', (route) => route.fulfill({ json: { accounts: [] } }));
   await page.route('**/api/v1/sources/status', (route) => route.fulfill({ json: { sources: [] } }));
   await page.route('**/api/v1/deletions', (route) => route.fulfill({ json: { manifests: [] } }));
-  return {
-    ...fixture,
-    trackingRequests,
-    failNextTrackingMutation(): void {
-      trackingMutationFailure = true;
-    },
-    failNextTrackingRead(): void {
-      trackingReadFailure = true;
-    },
-  };
+  return fixture;
 }
-
-type IdentityMatchCandidate = IdentityMatchCandidate;
 
 export type CapturedReviewRequest = {
   method: string;
@@ -625,27 +535,6 @@ export type CapturedReviewRequest = {
   headers: Record<string, string>;
 };
 
-export const FACT_LEDGER_FORBIDDEN_MARKERS = [
-  'forbidden-target-key',
-  'forbidden-target-revision',
-  'forbidden-catalog-fingerprint',
-  'forbidden-evidence-key',
-  'forbidden-content-sha',
-  'forbidden-source-ref',
-  'forbidden-source-url',
-  'forbidden-source-version',
-  'forbidden-subject-ref',
-  'forbidden-claim-key',
-  'forbidden-program-id',
-  'forbidden-program-version',
-  'forbidden-program-fingerprint',
-  'forbidden-value-fingerprint',
-  'forbidden-decision-key',
-  'forbidden-competing-claim-key',
-  'forbidden-pin-actor',
-  'forbidden-private-error',
-  'forbidden-extension-field',
-] as const;
 
 const FACT_TARGET_REVISION = `sha256:${'d'.repeat(64)}`;
 
@@ -810,7 +699,7 @@ export async function installDirectoryReviewArchive(page: Page) {
   });
 
   await page.route(
-    /\/api\/v1\/people\/42\/fact-(?:evidence(?:-status-events)?|claims|decisions|pins)(?:\?.*)?$/,
+    /\/api\/v1\/people\/42\/fact-(?:evidence(?:-status-events)?|claims|decisions|pins|summary)(?:\?.*)?$/,
     (route) => {
       const request = route.request();
       const captured = capture(request);
@@ -834,6 +723,7 @@ export async function installDirectoryReviewArchive(page: Page) {
             ],
           },
         });
+      if (path.endsWith('/fact-summary')) return route.fulfill({ json: { claimed_fields: 1, latest_claim_at: '2026-01-03T12:00:00Z', has_values: false, has_fact_history: true } });
       if (path.endsWith('/fact-evidence'))
         return route.fulfill({
           json: {
@@ -841,11 +731,11 @@ export async function installDirectoryReviewArchive(page: Page) {
               {
                 id: 51,
                 evidence_key: 'forbidden-evidence-key',
-                authority: 'First party',
-                directness: 'Direct',
-                identity_score: 94,
-                source_class: 'Message',
-                event_time: '2026-01-01T12:00:00Z',
+                authority: 'ordinary',
+                directness: 'direct-other',
+                identity_score: 950,
+                source_class: 'archive',
+                event_time: '2025-01-01T12:00:00Z',
                 recorded_time: '2026-01-02T12:00:00Z',
                 created_at: '2026-01-03T12:00:00Z',
                 supported: true,
@@ -882,13 +772,15 @@ export async function installDirectoryReviewArchive(page: Page) {
                 generation_id: 72,
                 evidence_ids: [51],
                 target,
-                submitted_value: 'Allowed synthetic sensitive value.',
-                normalized_value: 'Allowed normalized sensitive value.',
-                relation: 'equals',
-                origin: 'observed',
+                submitted_value: '"Allowed synthetic sensitive value."',
+                normalized_value: '"Allowed normalized sensitive value."',
+                kind: 'fact',
+                status: 'stale',
+                relation: 'support',
+                origin: 'extraction',
                 valid_from: '2026-01-01T00:00:00Z',
                 valid_until: null,
-                confidence: { reported_score: 87 },
+                confidence: { reported_score: 900 },
                 created_at: '2026-01-03T12:00:00Z',
                 program_id: 'forbidden-program-id',
                 program_version: 'forbidden-program-version',
@@ -907,19 +799,21 @@ export async function installDirectoryReviewArchive(page: Page) {
                 id: 81,
                 decision_key: 'forbidden-decision-key',
                 claim_key: 'forbidden-claim-key',
+                claim_value: '"Allowed synthetic sensitive value."',
                 competing_claim_key: 'forbidden-competing-claim-key',
                 resolution_id: 82,
-                action: 'project',
-                reason: 'Highest score',
-                projection: { kind: 'attribute', row_id: 83 },
+                action: 'retained',
+                outcome: 'not-used', target, resolver_version: 'person-fact-resolver-v1',
+                score_maxima: { authority: 300, confidence: 100, corroboration: 150, directness: 400, freshness: 100, source_class: 500, total: 1550 },
+                reason: 'below-threshold',
                 score: {
-                  authority: 1,
-                  confidence: 2,
-                  corroboration: 3,
-                  directness: 4,
-                  freshness: 5,
-                  source_class: 6,
-                  total: 21,
+                  authority: 100,
+                  confidence: 90,
+                  corroboration: 0,
+                  directness: 200,
+                  freshness: 20,
+                  source_class: 300,
+                  total: 710,
                 },
                 created_at: '2026-01-03T12:00:00Z',
                 extension: 'forbidden-extension-field',
@@ -1221,13 +1115,24 @@ function reviewMerge(): PersonMerge {
   return { ...merge(person(7, 5)), created_at: '2026-01-03T12:00:00Z' };
 }
 
+function reviewIdentifier(participant_id: number) {
+  return { participant_id, type: 'email', value: `person${participant_id}@example.org`, normalized_value: `person${participant_id}@example.org`, display_value: '', service_slug: 'email', service_label: 'Email', scope_kind: '', scope_value: '' };
+}
+
+/** The review merge's participants. */
+function reviewParticipants(splitCompleted: boolean): PersonMergeDetail['participants'] {
+  return [
+    { merge_id: 41, participant_id: 901, origin_side: 'absorbed', ...(splitCompleted ? { split_id: 55 } : {}) },
+    { merge_id: 41, participant_id: 701, origin_side: 'survivor' },
+    { merge_id: 41, participant_id: 702, origin_side: 'survivor' },
+  ];
+}
+
 function reviewMergeDetail(splitCompleted = false): PersonMergeDetail {
   return {
     merge: reviewMerge(),
-    participants: [
-      { merge_id: 41, participant_id: 901, origin_side: 'absorbed', ...(splitCompleted ? { split_id: 55 } : {}) },
-      { merge_id: 41, participant_id: 701, origin_side: 'survivor' },
-    ],
+    labels: { ...reviewMergeSummary(splitCompleted).labels, participants: undefined },
+    participants: reviewParticipants(splitCompleted),
     rows: [
       {
         merge_id: 41,
@@ -1249,7 +1154,16 @@ function reviewMergeDetail(splitCompleted = false): PersonMergeDetail {
 function reviewMergeSummary(splitCompleted = false): PersonMergeSummary {
   return {
     merge: reviewMerge(),
-    participant_count: 2,
+    labels: {
+      profiles: [{ id: 7, display_name: 'Synthetic One', participant_ids: [701, 702] }, { id: 9, display_name: 'Synthetic Two', participant_ids: [901] }],
+      participants: reviewParticipants(splitCompleted),
+      participant_ids: [701, 702, 901], absorbed_address_count: 2, incomplete: false,
+      addresses: [701, 702, 901].flatMap(id => [
+        addressFixture(id, 'email', reviewIdentifier(id).value),
+        ...(id === 901 ? [addressFixture(id, 'phone', '+1 (202) 555-0123', { normalized_value: '+12025550123' })] : []),
+      ]),
+    },
+    participant_count: 3,
     pending_candidate_count: 0,
     row_action_counts: { copied: 1 },
     row_count: 1,
@@ -1267,7 +1181,7 @@ function reviewSplit(): PersonSplit {
     source_revision_before: 5,
     source_revision_after: 6,
     exact_reversal: false,
-    actor: 'web',
+    actor: 'user',
     created_at: '2026-01-04T12:00:00Z',
   };
 }

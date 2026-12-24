@@ -46,17 +46,14 @@ func civilTime(t time.Time) time.Time {
 	return time.Date(year, month, day, hour, minute, second, t.Nanosecond(), time.UTC)
 }
 
-// forwardZoneBounds preserves native offset intervals while ensuring their
-// nonzero end advances a forward scan. Go's POSIX time-zone extension can
-// report a synthetic 365-day year end during the final day of a leap year,
-// leaving end at or before the queried instant. Split that stale interval at
-// the next UTC year boundary, where ZoneBounds resumes the next year's rules.
-func forwardZoneBounds(instant time.Time) (start, end time.Time) {
-	start, end = instant.ZoneBounds()
-	if !end.IsZero() && !end.After(instant) {
-		end = time.Date(instant.UTC().Year()+1, time.January, 1, 0, 0, 0, 0, time.UTC).In(instant.Location())
+// zoneEnd corrects the leap-year end returned by Go's extended zone rules.
+// See https://github.com/golang/go/issues/81583.
+func zoneEnd(t time.Time) time.Time {
+	_, end := t.ZoneBounds()
+	if !end.IsZero() && !end.After(t) {
+		return time.Date(t.UTC().Year()+1, time.January, 1, 0, 0, 0, 0, time.UTC)
 	}
-	return start, end
+	return end
 }
 
 // civilHorizon includes wall times before a backward offset transition even
@@ -87,10 +84,10 @@ func firstLocalWallTime(anchor time.Time, loc *time.Location) (time.Time, bool) 
 	for cursor := searchStart; cursor < searchEnd; {
 		instant := time.Unix(cursor, 0).In(loc)
 		_, offset := instant.Zone()
-		_, zoneEnd := forwardZoneBounds(instant)
+		end := zoneEnd(instant)
 		intervalEnd := searchEnd
-		if !zoneEnd.IsZero() && zoneEnd.Unix() < intervalEnd {
-			intervalEnd = zoneEnd.Unix()
+		if !end.IsZero() && end.Unix() < intervalEnd {
+			intervalEnd = end.Unix()
 		}
 		if intervalEnd <= cursor {
 			return time.Time{}, false

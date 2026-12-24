@@ -1,5 +1,6 @@
 import { appShortcuts, initShortcuts } from '@kenn-io/kit-ui';
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
+import { createRawSnippet } from 'svelte';
 import { describe, expect, it, vi } from 'vitest';
 
 import { view } from './fixtures.test-support';
@@ -30,6 +31,13 @@ function renderSidebar(overrides: Record<string, unknown> = {}) {
 const primary = () => within(screen.getByRole('navigation', { name: 'Primary' }));
 
 describe('AppSidebar', () => {
+  it('calls log out', async () => {
+    const onLogout = vi.fn();
+    renderSidebar({ onLogout });
+    await fireEvent.click(screen.getByRole('button', { name: 'Log out' }));
+    expect(onLogout).toHaveBeenCalledOnce();
+  });
+
   it.each([4, 500])('shows a waiting badge of %s', duplicateCount => {
     renderSidebar({ duplicateCount });
     expect(primary().getByRole('button', { name: duplicateCount === 500 ? 'People 500+' : 'People 4' }).textContent).toContain(duplicateCount === 500 ? '500+' : '4');
@@ -41,7 +49,7 @@ describe('AppSidebar', () => {
       primary()
         .getAllByRole('button')
         .map((b) => b.getAttribute('aria-label')),
-    ).toEqual(['Messages', 'People', 'Files', 'Saved views', 'Sources']);
+    ).toEqual(['Messages', 'Timeline', 'People', 'Files', 'Saved views', 'Sources']);
     expect(primary().getByRole('button', { name: 'Messages' }).getAttribute('aria-current')).toBe('page');
     expect(primary().getByRole('button', { name: 'Files' }).hasAttribute('aria-current')).toBe(false);
   });
@@ -61,6 +69,16 @@ describe('AppSidebar', () => {
     expect(onOpenView).toHaveBeenCalledWith(budget);
   });
 
+  it('shows a corner control in place of the wordmark, except in the icon rail', async () => {
+    const corner = createRawSnippet(() => ({ render: () => '<button type="button">Corner control</button>' }));
+    const { rerender } = renderSidebar({ corner });
+    expect(screen.getByRole('button', { name: 'Corner control' })).toBeTruthy();
+    expect(screen.queryByText('msgvault')).toBeNull();
+
+    await rerender({ collapsed: true });
+    expect(screen.queryByRole('button', { name: 'Corner control' })).toBeNull();
+  });
+
   it('keeps full accessible names in the icon rail and hides saved views', () => {
     renderSidebar({ collapsed: true, views: [view(1, 'Budget threads')] });
     expect(screen.getByRole('button', { name: 'Settings' })).toBeTruthy();
@@ -76,12 +94,14 @@ describe('AppSidebar', () => {
         { id: 'r', name: 'CardDAV sync', state: 'running', detail: '', target: { kind: 'status', authority: 'getCardDAVStatus' } },
       ],
       health: 'failed',
+      archiveUpgradePending: true,
       loaded: true,
       refresh: vi.fn(),
     } as unknown as JobsStore;
     renderSidebar({ jobs: store, onOpenJob });
     await fireEvent.click(screen.getByRole('button', { name: /Sync status: Needs attention/ }));
     expect(store.refresh).toHaveBeenCalled();
+    expect(screen.getByText(/Saved results may be out of date/)).toBeTruthy();
     expect(screen.getByRole('menuitem', { name: /Work Gmail/ }).textContent).toContain('Gmail sign-in expired');
     expect(screen.getByRole('menuitem', { name: /CardDAV sync/ }).textContent).toContain('Running');
     await fireEvent.click(screen.getByRole('menuitem', { name: /Work Gmail/ }));
@@ -130,23 +150,23 @@ it('shows a saved-view read error above the last rows and offers Retry', async (
   expect(onRetryViews).toHaveBeenCalledOnce();
 });
 
-it('shows neutral Loading before the first job status fetch', () => {
-  renderSidebar({ jobs: { ...jobs, loaded: false, health: 'unavailable' } });
-  expect(screen.getByRole('button', { name: 'Sync status: Loading' })).toBeTruthy();
+it.each([['unavailable', 'Loading'], ['running', 'Running']])('shows %s health before the first job status fetch as %s', (health, label) => {
+  renderSidebar({ jobs: { ...jobs, loaded: false, health } });
+  expect(screen.getByRole('button', { name: `Sync status: ${label}` })).toBeTruthy();
 });
 
 it('Sync status typeahead keeps page shortcuts suspended', async () => {
   const detachShortcuts = initShortcuts();
   const pageShortcut = vi.fn();
-  const unregister = appShortcuts.register('d', pageShortcut);
+  const unregister = appShortcuts.register('v', pageShortcut);
   const rendered = renderSidebar({ jobs: { ...jobs, health: 'running', items: [
-    { id: 'document', name: 'Document extraction', state: 'running', detail: '', target: { kind: 'status', authority: 'getDocumentIndexStatus' } },
+    { id: 'visual', name: 'Visual embedding', state: 'running', detail: '', target: { kind: 'status', authority: 'getVisualAttachmentStatus' } },
   ] } });
   try {
     await fireEvent.click(screen.getByRole('button', { name: 'Sync status: Running' }));
     const first = (await screen.findAllByRole('menuitem'))[0]!;
     first.focus();
-    await fireEvent.keyDown(first, { key: 'd' });
+    await fireEvent.keyDown(first, { key: 'v' });
     expect(pageShortcut).not.toHaveBeenCalled();
     expect(screen.getByRole('menu').contains(document.activeElement)).toBe(true);
   } finally {

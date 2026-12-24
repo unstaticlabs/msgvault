@@ -7,7 +7,7 @@
 
 <script lang="ts">
   import { appShortcuts, ROOT_SCOPE } from '@kenn-io/kit-ui';
-  import { onDestroy, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import type { APIClient } from '../../api/client';
   import type { TimelineScope } from '../../explore/api';
   import { ExploreLoader, type MessagesTable } from '../../explore/loader.svelte';
@@ -24,14 +24,15 @@
     { client: APIClient; identityScope: TimelineScope; target: string; predicate: ExplorePredicate; period?: { after: string; before: string } | null;
       onOpenPerson?: (id: number) => void; onOpenMeeting?: (meeting: MeetingRef) => void;
       onMessagesTableChange?: (table: MessagesTable | undefined) => void;
-      onOpenFiles: () => void; onFiltersChange: (filters: ExploreFilter[]) => void; onClearPeriod: () => void; onOpenSettings?: () => void } = $props();
+      onOpenFiles: () => void; onFiltersChange: (filters: ExploreFilter[]) => void; onClearPeriod: () => void; onOpenSettings?: (category?: string) => void } = $props();
   const scope: ExploreFilter = untrack(() => identityScope.kind === 'person'
     ? { dimension: 'participant', values: [String(identityScope.id)] }
     : { dimension: 'domain', values: [identityScope.domain] });
   const exploreState = new ExploreState(null);
   let resultsWidth = $state(0);
+  let readingTitle = $state('');
   $effect(() => {
-    onMessagesTableChange?.({ state: exploreState, loader, openRow: (row) => navigate({ selectedRow: row.key }), get resultsWidth() { return resultsWidth; } });
+    onMessagesTableChange?.({ state: exploreState, loader, openRow: (row) => navigate({ selectedRow: row.key }), get resultsWidth() { return resultsWidth; }, get readingTitle() { return readingTitle; } });
     return () => onMessagesTableChange?.(undefined);
   });
   let restoredRow = $state<string | null>(null);
@@ -86,10 +87,10 @@
     event.preventDefault();
     event.stopPropagation();
   }
-  function closeReadingPane(): void { navigate({ selectedRow: null }); focusGrid(); }
+  async function closeReadingPane(): Promise<void> { navigate({ selectedRow: null }); await tick(); focusGrid(); }
   function focusGrid(): void { root?.querySelector<HTMLElement>('[role="grid"]')?.focus(); }
   function navigate(patch: Partial<ExploreURLState>): void {
-    if (patch.workspace === 'settings') { onOpenSettings?.(); return; }
+    if (patch.workspace === 'settings') { onOpenSettings?.(patch.settingsCategory); return; }
     if (patch.workspace === 'files') { onOpenFiles(); return; }
     if (patch.filters) { onClearPeriod(); onFiltersChange(patch.filters); }
     exploreState.commitNavigation(patch);
@@ -106,7 +107,7 @@
 
 <svelte:window onpopstate={() => restore(relationshipReaderHistory(popped, 'relationships', target))} onkeydowncapture={escape} />
 <div class="messages" bind:this={root}>
-  <EverythingWorkspace {client} {meetingContext} bind:resultsWidth scope={scope} conversationStart={conversationBounds?.start} conversationEnd={conversationBounds?.end} {exploreState} {loader} {session} {selection} enabled
+  <EverythingWorkspace {client} {meetingContext} bind:resultsWidth bind:readingTitle scope={scope} conversationStart={conversationBounds?.start} conversationEnd={conversationBounds?.end} {exploreState} {loader} {session} {selection} enabled
     readingTargetKey={exploreState.current.selectedRow} conversationAnchorId={exploreState.current.conversationAnchor ? Number(exploreState.current.conversationAnchor) : undefined}
     sortNotice={notice} searchInput={undefined} selectionPreflight={undefined} meetingSelection={undefined}
     exportSelection={() => undefined} commitNavigation={navigate}

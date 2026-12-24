@@ -1,4 +1,5 @@
 ---
+last_edited: 2026-11-06
 title: PostgreSQL Backend
 description: Run msgvault on PostgreSQL with native full-text search and optional pgvector semantic search.
 ---
@@ -183,12 +184,32 @@ Not implemented:
 
 ## Operational Notes
 
+Serialized source removal fences writes to every table reachable through an
+`ON DELETE CASCADE` chain, including recording references, source-merge
+evidence, visual publications and claims, and loop evidence. Reads remain
+available. Recording reconciliation, visual publication transactions,
+loop-evidence creation, and the shared message-write helper take the
+`sync_runs` maintenance gate before child writes and parent foreign-key
+checks. This includes unscoped attachment metadata updates. Maintenance locks
+attachments before visual publications so in-flight attachment invalidation
+triggers can finish. Source merges take the identity-revision row lock before
+writing archive rows, matching source removal. Keep these lock orders
+when adding writers; adding a table to the maintenance lock list alone can
+create a deadlock. The PostgreSQL catalog regression checks the full cascade
+chain whenever the schema changes.
+
 If you expose `serve` or MCP beyond localhost, use a dedicated PostgreSQL role
 with the minimum privileges needed for that process. msgvault's read-only mode
 uses a per-session `default_transaction_read_only` setting, which is a useful
 guardrail but not a replacement for database role permissions.
 
-pgvector HNSW indexes are per dimension. Retiring a pgvector generation deletes
+For message embeddings up to 2,000 dimensions, msgvault creates an HNSW
+index per dimension. At 2,001 to 16,000 dimensions, including 4,096, it
+stores the full vectors and computes cosine distance over matching rows
+without an HNSW index. Searches can take longer on large archives. People
+search always ranks matching vectors exactly.
+
+Retiring a pgvector generation deletes
 that generation's embedding rows so old vectors do not consume search candidate
 budget for the active generation. Frequent full rebuilds can create dead tuples,
 so monitor autovacuum on the embedding tables and run maintenance when needed.

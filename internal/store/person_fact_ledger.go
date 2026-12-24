@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"go.kenn.io/msgvault/internal/personfacts"
@@ -230,6 +231,9 @@ func (s *Store) insertPersonFactEvidenceTx(
 	if computedKey != evidenceKey || input.PersonID != personID {
 		return personfacts.Evidence{}, errors.New("prepared person fact evidence failed integrity verification")
 	}
+	if err := s.checkCitedMessageTx(ctx, tx, input); err != nil {
+		return personfacts.Evidence{}, err
+	}
 	var insertedID int64
 	err = tx.QueryRowContext(ctx, `
 		INSERT INTO person_fact_evidence
@@ -420,12 +424,12 @@ func (s *Store) insertPersonFactDecisionTx(
 	var insertedID int64
 	err = tx.QueryRowContext(ctx, `
 		INSERT INTO person_fact_decisions
-			(person_id, resolution_id, claim_id, decision_key, action, reason, score_json,
+			(person_id, resolution_id, claim_id, decision_key, action, reason, outcome, score_json,
 			 competing_claim_id, projection_kind, projection_row_id, resolved_organization_id)
-		VALUES (?, ?, ?, ?, ?, ?, `+s.dialect.JSONBindExpr()+`, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, `+s.dialect.JSONBindExpr()+`, ?, ?, ?, ?)
 		ON CONFLICT DO NOTHING
 		RETURNING id`,
-		personID, resolutionID, claimID, decisionKey, decision.Action, decision.Reason,
+		personID, resolutionID, claimID, decisionKey, decision.Action, decision.Reason, decision.Outcome,
 		string(scoreJSON), competingClaimID, projectionKind, projectionRowID,
 		resolvedOrganizationID,
 	).Scan(&insertedID)
@@ -486,6 +490,31 @@ func (s *Store) loadPersonFactGenerationTx(
 	}, nil
 }
 
+// PersonFactSummaryContext reads the claim and stored-value summary from one snapshot.
+func (s *Store) PersonFactSummaryContext(ctx context.Context, personID int64) (personfacts.FactSummary, error) {
+	var summary personfacts.FactSummary
+	err := s.withReadSnapshotContext(ctx, func(tx *loggedTx) error {
+		var latest nullableTimestamp
+		err := tx.QueryRowContext(ctx, `SELECT
+			(SELECT COUNT(*) FROM (SELECT target_kind, target_key FROM person_fact_claims WHERE person_id = ? GROUP BY target_kind, target_key) fields),
+			(SELECT MAX(created_at) FROM person_fact_claims WHERE person_id = ?),
+			(EXISTS(SELECT 1 FROM person_attribute_values WHERE person_id = ? AND active_until IS NULL AND superseded_at IS NULL)
+			 OR EXISTS(SELECT 1 FROM employments WHERE person_id = ?)),
+			(EXISTS(SELECT 1 FROM person_fact_claims WHERE person_id = ?)
+			 OR EXISTS(SELECT 1 FROM person_fact_evidence WHERE person_id = ?)
+			 OR EXISTS(SELECT 1 FROM person_fact_pin_events WHERE person_id = ?))`, personID, personID, personID, personID, personID, personID, personID).Scan(&summary.ClaimedFields, &latest, &summary.HasValues, &summary.HasFactHistory)
+		if err != nil {
+			return fmt.Errorf("load person fact summary: %w", err)
+		}
+		if latest.Valid {
+			value := latest.Time.UTC()
+			summary.LatestClaimAt = &value
+		}
+		return nil
+	})
+	return summary, err
+}
+
 // ListPersonFactEvidenceContext returns a bounded newest-first evidence page
 // with effective support hydrated from the latest immutable status event.
 func (s *Store) ListPersonFactEvidenceContext(
@@ -497,11 +526,22 @@ func (s *Store) ListPersonFactEvidenceContext(
 	if err != nil {
 		return nil, err
 	}
+	filter.Limit, filter.Offset = limit, offset
 	evidence := make([]personfacts.Evidence, 0)
 	err = s.withReadSnapshotContext(ctx, func(tx *loggedTx) error {
-		evidence, err = s.queryPersonFactEvidenceTx(ctx, tx, personID,
-			personfacts.EvidenceFilter{Target: filter.Target, Limit: limit, Offset: offset})
+		var visible []personfacts.TargetDescriptor
+		if filter.VisibleOnly {
+			catalog, err := s.buildPersonFactCatalogContext(ctx, tx, false)
+			if err != nil {
+				return err
+			}
+			visible = append([]personfacts.TargetDescriptor{}, catalog.Targets...)
+		}
+		evidence, err = s.queryPersonFactEvidenceTx(ctx, tx, personID, visible, filter)
 		if err != nil {
+			return err
+		}
+		if err := s.redactDeletedMessageEvidence(ctx, tx.callerTransaction(), tx.evidenceErasePending, evidence); err != nil {
 			return err
 		}
 		return s.hydratePersonFactEvidenceStatusTx(ctx, tx, evidence)
@@ -547,7 +587,10 @@ func (s *Store) ListPersonFactClaimsContext(
 	claims := make([]personfacts.Claim, 0)
 	err = s.withReadSnapshotContext(ctx, func(tx *loggedTx) error {
 		claims, err = s.listPersonFactClaimsTx(ctx, tx, personID, filter, "", nil, limit, offset)
-		return err
+		if err != nil {
+			return err
+		}
+		return s.hydratePersonFactFreshnessTx(ctx, tx, claims, time.Now())
 	})
 	if err != nil {
 		return nil, err
@@ -580,11 +623,16 @@ func (s *Store) queryPersonFactEvidenceTx(
 	ctx context.Context,
 	tx *loggedTx,
 	personID int64,
+	visible []personfacts.TargetDescriptor,
 	filter personfacts.EvidenceFilter,
 ) ([]personfacts.Evidence, error) {
 	query := `SELECT ` + personFactEvidenceColumns + `
 		FROM person_fact_evidence e WHERE e.person_id = ?`
 	args := []any{personID}
+	if filter.EvidenceID != 0 {
+		query += ` AND e.id = ?`
+		args = append(args, filter.EvidenceID)
+	}
 	if filter.Target != nil {
 		query += ` AND EXISTS (
 			SELECT 1 FROM person_fact_claim_evidence ce
@@ -592,6 +640,20 @@ func (s *Store) queryPersonFactEvidenceTx(
 			WHERE ce.evidence_id = e.id AND c.person_id = e.person_id
 			  AND c.target_kind = ? AND c.target_key = ? AND c.target_revision = ?)`
 		args = append(args, filter.Target.Kind, filter.Target.Key, filter.Target.Revision)
+	}
+	if visible != nil {
+		query += ` AND NOT EXISTS (
+			SELECT 1 FROM person_fact_claim_evidence ce2
+			JOIN person_fact_claims c2 ON c2.id = ce2.claim_id
+			WHERE ce2.evidence_id = e.id`
+		// An empty visible set excludes all linked evidence.
+		if len(visible) > 0 {
+			query += ` AND (c2.target_kind, c2.target_key) NOT IN (VALUES ` + strings.TrimSuffix(strings.Repeat("(?,?),", len(visible)), ",") + `)`
+			for _, target := range visible {
+				args = append(args, string(target.Kind), target.Key)
+			}
+		}
+		query += `)`
 	}
 	query += ` ORDER BY e.id DESC LIMIT ? OFFSET ?`
 	args = append(args, filter.Limit, filter.Offset)
@@ -641,6 +703,9 @@ func (s *Store) listPersonFactGenerationEvidenceTx(
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate person fact generation evidence: %w", err)
 	}
+	if err := s.redactDeletedMessageEvidence(ctx, tx.callerTransaction(), tx.evidenceErasePending, evidence); err != nil {
+		return nil, err
+	}
 	return evidence, nil
 }
 
@@ -651,6 +716,12 @@ func (s *Store) hydratePersonFactEvidenceStatusTx(
 ) error {
 	for index := range evidence {
 		evidence[index].Supported = true
+		eligible, err := s.personFactConversationEligibleTx(ctx, tx, evidence[index].Input)
+		if err != nil {
+			return err
+		}
+		evidence[index].PolicyExcluded = !eligible
+		evidence[index].Supported = eligible
 		row := tx.QueryRowContext(ctx, `
 			SELECT latest.id, latest.person_id, latest.generation_id, latest.evidence_id,
 			       latest.evidence_key, latest.source_version, latest.supported,
@@ -668,7 +739,7 @@ func (s *Store) hydratePersonFactEvidenceStatusTx(
 		if err != nil {
 			return fmt.Errorf("hydrate latest person fact evidence status: %w", err)
 		}
-		evidence[index].Supported = event.Supported
+		evidence[index].Supported = event.Supported && !evidence[index].PolicyExcluded
 		evidence[index].LatestStatus = &event
 	}
 	return nil
@@ -792,6 +863,10 @@ func (s *Store) listPersonFactDecisionsTx(
 		LEFT JOIN person_fact_claims competing ON competing.id = d.competing_claim_id
 		WHERE d.person_id = ?`
 	args := []any{personID}
+	if filter.ClaimKey != "" {
+		query += ` AND c.claim_key = ?`
+		args = append(args, filter.ClaimKey)
+	}
 	if filter.Target != nil {
 		query += ` AND r.target_kind = ? AND r.target_key = ? AND r.target_revision = ?`
 		args = append(args, filter.Target.Kind, filter.Target.Key, filter.Target.Revision)
@@ -921,23 +996,34 @@ func scanPersonFactStatusEvent(row scanner) (personfacts.EvidenceStatusEvent, er
 }
 
 const personFactDecisionColumns = `d.id, d.person_id, d.resolution_id, d.decision_key,
-	COALESCE(c.claim_key, ''), d.action, d.reason, CAST(d.score_json AS TEXT),
+	COALESCE(c.claim_key, ''), COALESCE(CAST(c.submitted_value_json AS TEXT), ''),
+	d.action, d.reason, d.outcome, r.target_kind, r.target_key, r.target_revision, r.resolver_version, CAST(d.score_json AS TEXT),
 	COALESCE(competing.claim_key, ''), d.projection_kind, d.projection_row_id, d.created_at`
 
 func scanPersonFactDecision(row scanner) (personfacts.Decision, error) {
 	var decision personfacts.Decision
 	var scoreJSON string
+	var outcome sql.NullString
 	var projectionKind sql.NullString
 	var projectionRowID sql.NullInt64
 	var createdAt personFactTimestamp
 	err := row.Scan(
 		&decision.ID, &decision.PersonID, &decision.ResolutionID, &decision.DecisionKey,
-		&decision.ClaimKey, &decision.Action, &decision.Reason, &scoreJSON,
+		&decision.ClaimKey, &decision.ClaimValue, &decision.Action, &decision.Reason, &outcome,
+		&decision.Target.Kind, &decision.Target.Key, &decision.Target.Revision, &decision.ResolverVersion, &scoreJSON,
 		&decision.CompetingClaimKey, &projectionKind, &projectionRowID, &createdAt,
 	)
 	if err != nil {
 		return personfacts.Decision{}, err
 	}
+	value, known, err := personFactStoredOutcome(outcome)
+	if err != nil {
+		return personfacts.Decision{}, err
+	}
+	if known {
+		decision.Outcome = &value
+	}
+	decision.ScoreMaxima = personfacts.ScoreMaxima(decision.ResolverVersion)
 	if err := json.Unmarshal([]byte(scoreJSON), &decision.Score); err != nil {
 		return personfacts.Decision{}, fmt.Errorf("decode score: %w", err)
 	}
@@ -946,6 +1032,20 @@ func scanPersonFactDecision(row scanner) (personfacts.Decision, error) {
 	}
 	decision.CreatedAt = createdAt.Time
 	return decision, nil
+}
+
+func personFactStoredOutcome(outcome sql.NullString) (personfacts.DecisionOutcome, bool, error) {
+	if !outcome.Valid {
+		return "", false, nil
+	}
+	value := personfacts.DecisionOutcome(outcome.String)
+	switch value {
+	case personfacts.OutcomeSaved, personfacts.OutcomeValueRetired, personfacts.OutcomeCurrentValueKept,
+		personfacts.OutcomePinnedValueKept, personfacts.OutcomeTooCloseToChoose, personfacts.OutcomeNotUsed:
+		return value, true, nil
+	default:
+		return "", false, fmt.Errorf("unknown fact decision outcome %q", outcome.String)
+	}
 }
 
 func (s *Store) loadPersonFactGenerationRowTx(
@@ -1119,6 +1219,7 @@ func (s *Store) hydratePersonFactResolutionTx(
 	rows, err := tx.QueryContext(ctx, `
 		SELECT `+personFactDecisionColumns+`
 		FROM person_fact_decisions d
+		JOIN person_fact_resolutions r ON r.id = d.resolution_id
 		LEFT JOIN person_fact_claims c ON c.id = d.claim_id
 		LEFT JOIN person_fact_claims competing ON competing.id = d.competing_claim_id
 		WHERE d.resolution_id = ?
@@ -1161,6 +1262,7 @@ func loadPersonFactDecisionByKeyTx(
 	decision, err := scanPersonFactDecision(tx.QueryRowContext(ctx, `
 		SELECT `+personFactDecisionColumns+`
 		FROM person_fact_decisions d
+		JOIN person_fact_resolutions r ON r.id = d.resolution_id
 		LEFT JOIN person_fact_claims c ON c.id = d.claim_id
 		LEFT JOIN person_fact_claims competing ON competing.id = d.competing_claim_id
 		WHERE d.person_id = ? AND d.decision_key = ?`, personID, decisionKey))
@@ -1261,6 +1363,7 @@ func personFactDecisionMatches(left, right personfacts.Decision) bool {
 	return left.PersonID == right.PersonID && left.ResolutionID == right.ResolutionID &&
 		left.DecisionKey == right.DecisionKey && left.ClaimKey == right.ClaimKey &&
 		left.Action == right.Action && left.Reason == right.Reason &&
+		(left.Outcome == nil || reflect.DeepEqual(left.Outcome, right.Outcome)) &&
 		left.Score == right.Score && left.CompetingClaimKey == right.CompetingClaimKey &&
 		reflect.DeepEqual(left.Projection, right.Projection)
 }
@@ -1356,4 +1459,120 @@ func (value *personFactTimestamp) Scan(source any) error {
 	}
 	value.Time = scanned.Time.UTC()
 	return nil
+}
+
+// hydratePersonFactFreshnessTx groups supported evidence only for the bounded
+// claim page. Status precedence and conversation eligibility match
+// hydratePersonFactEvidenceStatusTx.
+func (s *Store) hydratePersonFactFreshnessTx(ctx context.Context, tx *loggedTx, claims []personfacts.Claim, now time.Time) error {
+	if len(claims) == 0 {
+		return nil
+	}
+	args := []any{now.UTC()}
+	for i := range claims {
+		args = append(args, claims[i].ID)
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT ce.claim_id, e.source_class, e.source_ref, e.event_time
+ FROM person_fact_claim_evidence ce
+ JOIN person_fact_evidence e ON e.id = ce.evidence_id
+ WHERE e.event_time <= ? AND ce.claim_id IN (`+placeholders(len(claims))+`) AND COALESCE((
+  SELECT status.supported FROM person_fact_evidence_status_events status
+  JOIN person_fact_generations generation ON generation.id = status.generation_id
+  WHERE status.person_id = e.person_id AND status.evidence_key = e.evidence_key
+   AND status.source_version = e.source_version
+  ORDER BY generation.resolved_at DESC, status.id DESC LIMIT 1
+ ), TRUE) = TRUE`, args...)
+	if err != nil {
+		return fmt.Errorf("load claim freshness: %w", err)
+	}
+	type candidate struct {
+		claimID   int64
+		input     personfacts.EvidenceInput
+		eventTime time.Time
+	}
+	candidates := make([]candidate, 0, len(claims))
+	for rows.Next() {
+		var row candidate
+		var timestamp personFactTimestamp
+		if err := rows.Scan(&row.claimID, &row.input.SourceClass, &row.input.SourceRef, &timestamp); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan claim freshness: %w", err)
+		}
+		row.eventTime = timestamp.Time
+		candidates = append(candidates, row)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate claim freshness: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close claim freshness rows: %w", err)
+	}
+	type eligibilityKey struct {
+		sourceClass personfacts.EvidenceSourceClass
+		sourceRef   string
+	}
+	eligibility := make(map[eligibilityKey]bool, len(candidates))
+	latest := make(map[int64]time.Time, len(claims))
+	for _, row := range candidates {
+		if existing, ok := latest[row.claimID]; ok && !row.eventTime.After(existing) {
+			continue
+		}
+		key := eligibilityKey{sourceClass: row.input.SourceClass, sourceRef: row.input.SourceRef}
+		eligible, cached := eligibility[key]
+		if !cached {
+			eligible, err = s.personFactConversationEligibleTx(ctx, tx, row.input)
+			if err != nil {
+				return fmt.Errorf("check claim freshness evidence eligibility: %w", err)
+			}
+			eligibility[key] = eligible
+		}
+		if !eligible {
+			continue
+		}
+		latest[row.claimID] = row.eventTime
+	}
+	for i := range claims {
+		var timestamp *time.Time
+		if value, ok := latest[claims[i].ID]; ok {
+			timestamp = &value
+		}
+		claims[i].Freshness = describePersonFactFreshness(claims[i].Target, claims[i].ValidUntil, timestamp, now)
+	}
+	return nil
+}
+
+// describePersonFactFreshness uses the newest currently supported evidence, not the date
+// of extraction. Expiry takes precedence, including at the exact boundary.
+func describePersonFactFreshness(target personfacts.TargetRef, validUntil, latestSupported *time.Time, now time.Time) personfacts.Freshness {
+	kind := personfacts.KindFact
+	days := 365
+	switch {
+	case target.Kind == personfacts.TargetAttribute && seededPreference(target.Key):
+		kind, days = personfacts.KindPreference, 90
+	case validUntil != nil && target.Kind != personfacts.TargetEmployment:
+		kind, days = personfacts.KindEvent, 7
+	}
+	result := personfacts.Freshness{Kind: kind, Status: personfacts.StatusStale, LatestSupportedAt: latestSupported}
+	if validUntil != nil && !now.Before(*validUntil) {
+		result.Status = personfacts.StatusExpired
+	} else if latestSupported != nil && now.Before(latestSupported.Add(time.Duration(days)*24*time.Hour)) {
+		result.Status = personfacts.StatusFresh
+	}
+	return result
+}
+
+// These IDs belong to the shipped preference categories. Names, slugs and
+// revisions can change without reclassifying historical claims.
+func seededPreference(key string) bool {
+	switch key {
+	case AttributeUniversalIDPrimaryChannel, AttributeUniversalIDContactFrequency,
+		AttributeUniversalIDAskMeAbout,            // ask_me_about
+		AttributeUniversalIDInterestsFunNow,       // interests_fun_now
+		AttributeUniversalIDInterestsFunGrowingUp, // interests_fun_growing_up
+		AttributeUniversalIDFavoritesFood,         // favorites_food
+		AttributeUniversalIDFavoritesPlace:        // favorites_place
+		return true
+	}
+	return false
 }

@@ -20,6 +20,7 @@ const (
 var (
 	ErrCardDAVPublicationNotFound = errors.New("CardDAV publication not found")
 	ErrCardDAVPublicationPending  = errors.New("CardDAV publication mutation is pending")
+	ErrCardDAVPublicationChanged  = errors.New("CardDAV publication changed since it was read")
 	ErrCardDAVPublicationMismatch = errors.New("CardDAV canonical resource does not match publication intent")
 	ErrCardDAVResourceAmbiguous   = errors.New("multiple CardDAV resources are mapped to this person")
 	ErrCardDAVNoWriteTarget       = errors.New("CardDAV write target is unavailable")
@@ -46,6 +47,9 @@ type CardDAVPublicationPlan struct {
 	OutgoingBody             []byte
 	OutgoingSemanticHash     string
 	LocalHash                string
+	// ExpectedAddressBookID, when nonzero, refuses the plan unless both the
+	// person's publication and the plan's write-target book are that book.
+	ExpectedAddressBookID int64
 }
 
 type CardDAVPublication struct {
@@ -73,6 +77,12 @@ type CardDAVPublication struct {
 	RecoveryOnly              bool
 	Noop                      bool
 	ResolutionConflictID      int64
+	// ExpectedConflictReviewRevision, when set, is the conflict revision an
+	// owner approved; recovery refuses any other. It is never stored.
+	ExpectedConflictReviewRevision *int64
+	// ExpectedAddressBookID, when nonzero, is the book an owner approved
+	// unpublishing from; recovery refuses any other. It is never stored.
+	ExpectedAddressBookID int64
 }
 
 // CardDAVPublicationStateSource contains only the safe fields needed to derive
@@ -167,6 +177,10 @@ func (s *Store) prepareCardDAVPublicationTx(ctx context.Context, tx *loggedTx, p
 			}
 			return fmt.Errorf("lock CardDAV publication book: %w", err)
 		}
+		if err := s.lockIdentityMutationTxContext(ctx, tx); err != nil {
+			return err
+		}
+
 		if s.cardDAVReviewPersonLockHook != nil {
 			s.cardDAVReviewPersonLockHook()
 		}
@@ -194,6 +208,10 @@ func (s *Store) prepareCardDAVPublicationTx(ctx context.Context, tx *loggedTx, p
 		if err != nil && !errors.Is(err, ErrCardDAVPublicationNotFound) {
 			return err
 		}
+		if plan.ExpectedAddressBookID != 0 && (err != nil ||
+			current.AddressBookID != plan.ExpectedAddressBookID || plan.AddressBookID != plan.ExpectedAddressBookID) {
+			return ErrCardDAVPublicationChanged
+		}
 		if err == nil && current.PendingOperation != "" {
 			if review != nil {
 				return ErrCardDAVReviewStale
@@ -210,32 +228,22 @@ func (s *Store) prepareCardDAVPublicationTx(ctx context.Context, tx *loggedTx, p
 		if err != nil && !errors.Is(err, ErrCardDAVResourceNotFound) {
 			return err
 		}
-		if plan.SourceFence != nil {
+		if plan.SourceFence != nil || review != nil {
 			source, err := s.loadCardDAVPublicationReviewSourceTx(ctx, tx, plan.PersonID)
 			if err != nil {
 				return err
 			}
-			currentFence := CardDAVCurrentReviewFence(source, plan.OutgoingBody, plan.Href)
-			if source.Conflict != nil || CardDAVReviewToken(currentFence) != CardDAVReviewToken(*plan.SourceFence) {
+			token := CardDAVReviewToken(CardDAVCurrentReviewFence(source, plan.OutgoingBody, plan.Href))
+			if plan.SourceFence != nil && (source.Conflict != nil || token != CardDAVReviewToken(*plan.SourceFence)) {
 				return ErrCardDAVStalePlan
+			}
+			if review != nil && (source.Conflict != nil || token != review.ApprovalToken ||
+				CardDAVReviewToken(review.Fence) != review.ApprovalToken ||
+				review.Fence.PersonFingerprint != plan.LocalHash || review.Fence.Kind != CardDAVReviewCurrent) {
+				return ErrCardDAVReviewStale
 			}
 		}
 		if review != nil {
-			source, err := s.loadCardDAVPublicationReviewSourceTx(ctx, tx, plan.PersonID)
-			if err != nil {
-				return err
-			}
-			if source.Conflict != nil {
-				return ErrCardDAVReviewStale
-			}
-			fence := CardDAVCurrentReviewFence(source, plan.OutgoingBody, plan.Href)
-			if CardDAVReviewToken(fence) != review.ApprovalToken || CardDAVReviewToken(review.Fence) != review.ApprovalToken ||
-				review.Fence.PersonFingerprint != plan.LocalHash {
-				return ErrCardDAVReviewStale
-			}
-			if review.Fence.Kind != CardDAVReviewCurrent {
-				return ErrCardDAVReviewStale
-			}
 			if err := s.approveCardDAVInferenceTx(ctx, tx, inference, generation, plan.AddressBookID); err != nil {
 				return err
 			}
@@ -454,8 +462,11 @@ func (s *Store) GetCardDAVPublicationStateSourceContext(
 	return source, err
 }
 
+// RefreshCardDAVPublicationFenceContext refuses with
+// ErrCardDAVPublicationChanged, before any change, when expectedAddressBookID
+// is nonzero and the pending publication is in another book.
 func (s *Store) RefreshCardDAVPublicationFenceContext(
-	ctx context.Context, personID int64,
+	ctx context.Context, personID, expectedAddressBookID int64,
 ) (*CardDAVPublication, error) {
 	identity, err := s.GetCardDAVPublicationContext(ctx, personID)
 	if err != nil {
@@ -466,6 +477,9 @@ func (s *Store) RefreshCardDAVPublicationFenceContext(
 		current, err := s.lockCardDAVPublicationOperationTx(ctx, tx, personID, identity.AddressBookID)
 		if err != nil {
 			return err
+		}
+		if expectedAddressBookID != 0 && current.AddressBookID != expectedAddressBookID {
+			return ErrCardDAVPublicationChanged
 		}
 		if current.PendingOperation == "" {
 			return ErrCardDAVPublicationNotFound
@@ -662,7 +676,13 @@ func (s *Store) CommitCardDAVPublicationContext(
 			if _, err = tx.ExecContext(ctx, `DELETE FROM carddav_publications WHERE person_id = ?`, current.PersonID); err != nil {
 				return err
 			}
-			return s.resolvePublicationConflictAuditTx(ctx, tx, pending)
+			if err := s.resolvePublicationConflictAuditTx(ctx, tx, pending); err != nil {
+				return err
+			}
+			if pending.ResolutionConflictID == 0 {
+				return s.cleanupCardDAVParticipantBindingsTx(ctx, tx)
+			}
+			return nil
 		}
 		if input.Tombstone || input.Remote.Href != current.Href || input.Remote.SemanticHash != current.OutgoingSemanticHash ||
 			len(input.Remote.RemoteBody) == 0 || input.Remote.RemoteETag == "" {
@@ -762,7 +782,13 @@ func (s *Store) CommitCardDAVPublicationContext(
 		if affected, _ := result.RowsAffected(); affected != 1 {
 			return ErrCardDAVStalePlan
 		}
-		return s.resolvePublicationConflictAuditTx(ctx, tx, pending)
+		if err := s.resolvePublicationConflictAuditTx(ctx, tx, pending); err != nil {
+			return err
+		}
+		if pending.ResolutionConflictID == 0 {
+			return s.cleanupCardDAVParticipantBindingsTx(ctx, tx)
+		}
+		return nil
 	})
 }
 
@@ -784,7 +810,7 @@ func (s *Store) resolvePublicationConflictAuditTx(
 			return err
 		}
 	}
-	_, err := resolveCardDAVConflictAuditTx(ctx, tx, s.dialect,
+	_, err := s.resolveCardDAVConflictAuditTx(ctx, tx, s.dialect,
 		pending.ResolutionConflictID, CardDAVResolutionKeepLocal)
 	return err
 }
@@ -820,6 +846,16 @@ func (s *Store) rollbackCardDAVPublicationContext(
 		if current.MutationRevision != pending.MutationRevision || current.PendingOperation != pending.PendingOperation {
 			return ErrCardDAVStalePlan
 		}
+		if current.PendingOperation == CardDAVMutationCreate && current.PreviousMappingRevision > 0 {
+			resource, err := s.findCardDAVResourceTx(ctx, tx, current.AddressBookID, current.Href)
+			if err != nil {
+				return err
+			}
+			if err := s.rollbackCardDAVCreateFenceTx(ctx, tx, current, resource, pending.ResolutionConflictID); err != nil {
+				return err
+			}
+		}
+
 		if current.PendingOperation != CardDAVMutationCreate {
 			result, err := tx.ExecContext(ctx, `UPDATE carddav_resources SET
 				mapping_revision = ?, updated_at = `+s.dialect.Now()+`

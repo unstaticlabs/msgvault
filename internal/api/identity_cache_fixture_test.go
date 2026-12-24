@@ -1,7 +1,6 @@
 package api
 
 import (
-	"context"
 	"database/sql"
 	"fmt"
 	"os"
@@ -16,6 +15,14 @@ import (
 
 type identityCacheFixtureOptions struct {
 	unsentMessages string
+	meetingGroups  string
+}
+
+func identityFixtureProjection(dataset string) string {
+	if dataset == "message_recipients" {
+		return "*, NULL::VARCHAR AS email_address, false AS is_relayed"
+	}
+	return "*"
 }
 
 // ensureIdentityCacheFixtureDatasets keeps hand-built API fixtures compatible
@@ -32,10 +39,15 @@ func ensureIdentityCacheFixtureDatasets(
 ) {
 	tb.Helper()
 	ensureEmailWorkCacheFixtureDatasets(tb, db, analyticsDir)
+	mailboxDir := filepath.Join(analyticsDir, "mailbox_state")
+	require.NoError(tb, os.MkdirAll(mailboxDir, 0o755))
+	_, mailboxErr := db.ExecContext(tb.Context(), "COPY (SELECT 0::BIGINT AS message_id,'unknown' AS inbox_state,'unknown' AS read_state WHERE FALSE) TO '"+filepath.ToSlash(filepath.Join(mailboxDir, "state.parquet"))+"' (FORMAT PARQUET)")
+	require.NoError(tb, mailboxErr)
+
 	personDisplayNamesDir := filepath.Join(analyticsDir, "person_display_names")
 	require.NoError(tb, os.MkdirAll(personDisplayNamesDir, 0o755), "create person_display_names fixture directory")
 	personDisplayNamesPath := filepath.ToSlash(filepath.Join(personDisplayNamesDir, "person_display_names.parquet"))
-	_, err := db.Exec(fmt.Sprintf(
+	_, err := db.ExecContext(tb.Context(), fmt.Sprintf(
 		"COPY (SELECT 0::BIGINT AS participant_id, 0::BIGINT AS person_id, ''::VARCHAR AS display_name WHERE false) TO '%s' (FORMAT PARQUET)",
 		personDisplayNamesPath,
 	))
@@ -45,8 +57,9 @@ func ensureIdentityCacheFixtureDatasets(
 		StagedBaseRoot: analyticsDir,
 		OutputRoot:     analyticsDir,
 		UnsentMessages: options.unsentMessages,
+		MeetingGroups:  options.meetingGroups,
 	}
-	_, err = identityindex.Build(context.Background(), db, buildOptions)
+	_, err = identityindex.Build(tb.Context(), db, buildOptions)
 	require.NoError(tb, err, "derive identity fixture datasets")
 }
 
@@ -64,7 +77,7 @@ func ensureEmailWorkCacheFixtureDatasets(tb testing.TB, db *sql.DB, analyticsDir
 			continue
 		}
 		require.NoError(tb, os.MkdirAll(filepath.Dir(path), 0o755))
-		_, err := db.Exec(fmt.Sprintf("COPY (%s) TO '%s' (FORMAT PARQUET)", spec.selectSQL, strings.ReplaceAll(filepath.ToSlash(path), "'", "''")))
+		_, err := db.ExecContext(tb.Context(), fmt.Sprintf("COPY (%s) TO '%s' (FORMAT PARQUET)", spec.selectSQL, strings.ReplaceAll(filepath.ToSlash(path), "'", "''")))
 		require.NoError(tb, err, "write typed empty work dataset")
 	}
 }

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { createAPIClient } from '../api/client';
 import type { DomainSummary, ExplorePredicate, PersonSummary } from '../explore/models';
+import { CACHE_REFRESH_POLL_MS as POLL } from '../explore/refresh-watch';
 import { RelationshipsController } from './controller.svelte';
 import type { RelationshipRow } from './models';
 
@@ -335,6 +336,122 @@ describe('RelationshipsController.loadList', () => {
 
     expect(fetchFn).toHaveBeenCalledOnce();
     vi.useRealTimers();
+  });
+});
+
+describe('RelationshipsController while the daemon refreshes its cache', () => {
+  const pending = { headers: { 'X-Msgvault-Analytics-Refresh': 'pending' } };
+  function serve(archive: { settled: boolean; people: RelationshipRow[]; missing: boolean; healthFails?: boolean }) {
+    const paths: string[] = [];
+    const fetchFn = vi.fn<typeof fetch>(async (input) => {
+      const request = input instanceof Request ? input : new Request(input);
+      const path = pathOf(request);
+      paths.push(path);
+      const init = archive.settled ? undefined : pending;
+      if (path === '/health') {
+        if (archive.healthFails) throw new TypeError('network down');
+        return Response.json({ status: 'ok', analytics_engine: 'duckdb' }, init);
+      }
+      if (path === '/api/v1/relationships') {
+        return Response.json({ rows: archive.people, total_count: archive.people.length, cache_revision: 'cache-rel', identity_revision: 1 }, init);
+      }
+      if (path === '/api/v1/participants/12') {
+        return archive.missing
+          ? Response.json({ error: 'not_found', message: 'Participant not found' }, { status: 404, headers: init?.headers })
+          : Response.json(person(12), init);
+      }
+      throw new Error(`unexpected path ${path}`);
+    });
+    return { fetchFn, paths };
+  }
+
+  it('reloads the open list and a missing person once the refresh finishes', async () => {
+    vi.useFakeTimers();
+    const archive = { settled: false, people: [relationshipRow(1, 'Old')], missing: true };
+    const { fetchFn } = serve(archive);
+    const controller = new RelationshipsController(createAPIClient(fetchFn), () => 'UTC');
+    try {
+      await controller.loadList({ filters: [], presentation: 'table' });
+      await controller.openTarget('cluster:12', { filters: [], presentation: 'table' });
+      expect(controller.listRows).toEqual([relationshipRow(1, 'Old')]);
+      expect(controller.detailMissing).toBe(true);
+
+      archive.settled = true;
+      archive.people = [relationshipRow(12, 'New')];
+      archive.missing = false;
+      await vi.advanceTimersByTimeAsync(2 * POLL);
+
+      expect(controller.listRows).toEqual([relationshipRow(12, 'New')]);
+      expect(controller.detailMissing).toBe(false);
+      expect(controller.detail).toEqual(person(12));
+    } finally {
+      controller.destroy();
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps watching after a failed status check and stops once settled', async () => {
+    vi.useFakeTimers();
+    const archive = { settled: false, people: [relationshipRow(1, 'Old')], missing: false, healthFails: true };
+    const { fetchFn, paths } = serve(archive);
+    const controller = new RelationshipsController(createAPIClient(fetchFn), () => 'UTC');
+    try {
+      await controller.loadList({ filters: [], presentation: 'table' });
+      await vi.advanceTimersByTimeAsync(3 * POLL);
+      archive.healthFails = false;
+      archive.settled = true;
+      archive.people = [relationshipRow(2, 'New')];
+      await vi.advanceTimersByTimeAsync(2 * POLL);
+      expect(controller.listRows).toEqual([relationshipRow(2, 'New')]);
+      const calls = paths.length;
+      await vi.advanceTimersByTimeAsync(10 * POLL);
+      expect(paths).toHaveLength(calls);
+    } finally {
+      controller.destroy();
+      vi.useRealTimers();
+    }
+  });
+
+  it('reloads the list at once when the serving engine changed before the first status check', async () => {
+    vi.useFakeTimers();
+    let lists = 0;
+    const pendingHeader = { 'X-Msgvault-Analytics-Refresh': 'pending' };
+    const fetchFn = vi.fn<typeof fetch>(async (input) => {
+      const request = input instanceof Request ? input : new Request(input);
+      if (pathOf(request) === '/health') {
+        return Response.json({ status: 'ok', analytics_engine: 'duckdb' }, { headers: pendingHeader });
+      }
+      lists += 1;
+      return Response.json(
+        { rows: [relationshipRow(lists, lists === 1 ? 'Old' : 'New')], total_count: 1, cache_revision: 'cache-rel', identity_revision: 1 },
+        { headers: { ...pendingHeader, 'X-Msgvault-Analytics-Engine': lists === 1 ? 'sql-fallback' : 'duckdb' } }
+      );
+    });
+    const controller = new RelationshipsController(createAPIClient(fetchFn), () => 'UTC');
+    try {
+      await controller.loadList({ filters: [], presentation: 'table' });
+      expect(controller.listRows).toEqual([relationshipRow(1, 'Old')]);
+      await vi.advanceTimersByTimeAsync(POLL);
+      expect(controller.listRows).toEqual([relationshipRow(2, 'New')]);
+    } finally {
+      controller.destroy();
+      vi.useRealTimers();
+    }
+  });
+
+  it('never checks a daemon that is not refreshing', async () => {
+    vi.useFakeTimers();
+    const archive = { settled: true, people: [relationshipRow(1, 'Old')], missing: false };
+    const { fetchFn, paths } = serve(archive);
+    const controller = new RelationshipsController(createAPIClient(fetchFn), () => 'UTC');
+    try {
+      await controller.loadList({ filters: [], presentation: 'table' });
+      await vi.advanceTimersByTimeAsync(5 * POLL);
+      expect(paths).toEqual(['/api/v1/relationships']);
+    } finally {
+      controller.destroy();
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -1167,6 +1284,14 @@ describe('RelationshipsController filtered header metrics', () => {
 });
 
 describe('RelationshipsController.linkParticipants / unlinkParticipants', () => {
+  it('keeps a newer stale revision after an older ready response', () => {
+    const controller = new RelationshipsController(createAPIClient(async () => { throw new Error('unexpected request'); }), () => 'UTC');
+    controller.recordIdentityCacheState(5, 'stale');
+    expect(controller.pendingIdentityCacheRevision).toBe(5);
+    controller.recordIdentityCacheState(4, 'ready');
+    expect(controller.pendingIdentityCacheRevision).toBe(5);
+    controller.destroy();
+  });
   it('maps 200 to ok with cacheState and reopens the target', async () => {
     let personCalls = 0;
     const fetchFn = vi.fn<typeof fetch>(async (input) => {
@@ -1489,4 +1614,130 @@ it('keeps the chosen People order on later pages', async () => {
   expect(bodies.map((body) => body.sort)).toEqual([{ field: 'display_label', direction: 'asc' }, { field: 'display_label', direction: 'asc' }]);
   expect(controller.listRows.map((row) => 'id' in row ? row.id : null)).toEqual([1, 2]);
   controller.destroy();
+});
+
+it.each([
+  { target: 'cluster:1', path: '/api/v1/participants/1', detail: person(1) },
+  { target: 'domain:example.com', path: '/api/v1/domains/example.com', detail: domainSummary('example.com') },
+])('refreshes the open $target and list after a cache build', async ({ target, path, detail }) => {
+  let built = false;
+  let buildAttempts = 0;
+  const fetchFn = vi.fn<typeof fetch>(async input => {
+    const request = input instanceof Request ? input : new Request(input);
+    const requestPath = pathOf(request);
+    if (requestPath === '/api/v1/cli/build-cache') {
+      if (++buildAttempts === 1) return new Response('');
+      built = true;
+      return new Response('{"type":"complete"}\n');
+    }
+    if (requestPath === '/api/v1/relationships') return built ? Response.json({ rows: [relationshipRow(1, 'Person 1'), relationshipRow(2, 'Person 2')] }) : Response.json({ error: 'analytical_cache_unavailable', readiness: 'absent', recovery_action: 'Run msgvault build-cache --full-rebuild and retry', message: 'The committed analytical cache is unavailable' }, { status: 503 });
+    if (requestPath === path) return built ? Response.json(detail) : Response.json({ error: 'analytical_cache_unavailable', message: 'The committed analytical cache is unavailable' }, { status: 503 });
+    return Response.json({ rows: [] });
+  });
+  const controller = new RelationshipsController(createAPIClient(fetchFn), () => 'UTC');
+  try {
+    await controller.openTarget(target, {});
+    await controller.loadList({});
+    expect(controller.degraded).not.toBeNull();
+    await controller.buildPeopleList();
+    expect(controller.listError).toBe('The operation did not complete.');
+    expect(controller.degraded?.readiness).toBe('absent');
+    fetchFn.mockClear();
+    await controller.buildPeopleList();
+    expect(controller.degraded).toBeNull();
+    expect(controller.detail).toMatchObject(detail);
+    expect(controller.activityRevision).toBe(1);
+    expect(controller.listRows).toHaveLength(2);
+    expect(fetchFn.mock.calls.map(([input]) => pathOf(input as Request))).not.toContain('/api/v1/participants/2');
+  } finally { controller.destroy(); }
+});
+
+it('captures cadence including zero for paging and rejects an old merge context', async () => {
+  const bodies: Record<string, unknown>[] = [];
+  const controller = new RelationshipsController(createAPIClient(async input => {
+    const request = input instanceof Request ? input : new Request(input);
+    bodies.push(await request.json());
+    return Response.json({ rows: [relationshipRow(bodies.length, 'Synthetic')], next_cursor: bodies.length === 1 ? 'next' : undefined });
+  }), () => 'UTC');
+  try {
+    controller.cadence = 'due'; controller.dueWithinDays = 0;
+    await controller.loadList({});
+    const context = controller.personMergeContextSnapshot();
+    controller.cadence = 'overdue'; controller.dueWithinDays = null;
+    await controller.loadMoreList();
+    expect(bodies[0]).toMatchObject({ cadence: 'due', due_within_days: 0 });
+    expect(bodies[1]).toMatchObject({ cadence: 'due', due_within_days: 0, cursor: 'next' });
+    await controller.reconcilePersonMerge(context);
+    expect(bodies).toHaveLength(2);
+    await controller.loadList({});
+    expect(bodies[2]).toMatchObject({ cadence: 'overdue' });
+    await controller.refreshList();
+    expect(bodies[3]).toMatchObject({ cadence: 'overdue' });
+  } finally { controller.destroy(); }
+});
+
+it('suspends pending list work and prevents merge and link refresh from reviving it', async () => {
+  let resolve!: (response: Response) => void;
+  const paths: string[] = [];
+  const controller = new RelationshipsController(createAPIClient(async input => {
+    const request = input instanceof Request ? input : new Request(input);
+    paths.push(new URL(request.url).pathname);
+    return paths.length === 1 ? new Promise<Response>(done => resolve = done) : Response.json({ identity_revision: 2, cache_state: 'ready' });
+  }), () => 'UTC');
+  try {
+    const pending = controller.loadList({});
+    const context = controller.personMergeContextSnapshot();
+    controller.suspendList();
+    resolve(Response.json({ rows: [relationshipRow(1, 'Hidden')], next_cursor: 'old' }));
+    await pending;
+    await controller.reconcilePersonMerge(context);
+    await controller.linkParticipants(1, 2);
+    await controller.refreshList();
+    expect(paths).toHaveLength(2);
+    expect(controller.listLoading).toBe(false);
+  } finally { controller.destroy(); }
+});
+
+it('cancels a building-cache retry when the list is suspended', async () => {
+  vi.useFakeTimers();
+  const fetch = vi.fn(async () => Response.json({ error: 'analytical_cache_unavailable', readiness: 'building', message: 'Building', recovery_action: '' }, { status: 503 }));
+  const controller = new RelationshipsController(createAPIClient(fetch), () => 'UTC');
+  try {
+    await controller.loadList({});
+    controller.suspendList();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(controller.degraded).toBeNull();
+  } finally { controller.destroy(); vi.useRealTimers(); }
+});
+
+it.each([false, true])('retains suspended rows only while reloading the same cadence context: changed=%s', async changed => {
+  const pending: Array<(response: Response) => void> = [];
+  let requests = 0;
+  const controller = new RelationshipsController(createAPIClient(async () => ++requests === 1
+    ? Response.json({ rows: [relationshipRow(1, 'Retained Example')], next_cursor: 'old' })
+    : new Promise<Response>(resolve => pending.push(resolve))), () => 'UTC');
+  controller.cadence = 'due'; controller.dueWithinDays = 7;
+  try {
+    await controller.loadList({});
+    const abandoned = controller.loadList({});
+    controller.suspendList();
+    expect(controller.listRows).toEqual([relationshipRow(1, 'Retained Example')]);
+    expect(controller.listCursor).toBeNull();
+    await controller.loadMoreList();
+    expect(requests).toBe(2);
+    if (changed) controller.cadence = 'overdue';
+    const reloaded = controller.loadList({});
+    expect(controller.listLoading).toBe(true);
+    const retained = changed ? [] : [relationshipRow(1, 'Retained Example')];
+    expect(controller.listRows).toEqual(retained);
+    pending[0](Response.json({ rows: [relationshipRow(2, 'Abandoned Example')], next_cursor: 'abandoned' }));
+    await abandoned;
+    expect(controller.listRows).toEqual(retained);
+    expect(controller.listCursor).toBeNull();
+    pending[1](Response.json({ rows: [relationshipRow(3, 'Current Example')], next_cursor: 'current' }));
+    await reloaded;
+    expect(controller.listRows).toEqual([relationshipRow(3, 'Current Example')]);
+    expect(controller.listCursor).toBe('current');
+  } finally { controller.destroy(); }
 });

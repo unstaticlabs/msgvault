@@ -101,6 +101,8 @@ for (const width of [320, 390]) {
     }
     await chips.filter({ hasText: 'Related email' }).getByRole('button').click();
     await expect(chips).toHaveCount(2);
+    // The related-email controls live in the Filters menu so the toolbar keeps its single row.
+    await page.getByRole('button', { name: 'Filter', exact: true }).click();
     await expect(page.getByRole('checkbox', { name: 'Group related email' })).not.toBeChecked();
   });
 }

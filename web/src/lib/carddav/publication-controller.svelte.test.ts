@@ -322,4 +322,69 @@ describe('CardDAVPublicationController', () => {
     expect(controller.announcement).toBeNull();
     controller.destroy();
   });
+
+  it('reports carddav_paused_for_upgrade as a definite error without reconciling', async () => {
+    let gets = 0;
+    const fetchFn = vi.fn<typeof fetch>(async (input) => {
+      const request = requestOf(input);
+      if (request.method === 'POST') {
+        return Response.json(
+          { error: 'carddav_paused_for_upgrade', message: 'CardDAV changes are paused until the archive upgrade finishes.' },
+          { status: 503 }
+        );
+      }
+      gets += 1;
+      return Response.json(publication(7, 'unpublished'));
+    });
+    const controller = new CardDAVPublicationController(createAPIClient(fetchFn));
+    await controller.setPerson(7);
+
+    expect(await controller.publish()).toEqual({ kind: 'error', action: 'publish' });
+    expect(gets).toBe(1);
+    expect(controller.unavailable).toBe(false);
+    expect(controller.stateUnknown).toBe(false);
+    expect(controller.announcement).toBeNull();
+    expect(controller.error).toBe(
+      'CardDAV changes are paused until the archive upgrade finishes. Try again after it finishes; if this continues, check the daemon log.'
+    );
+    controller.destroy();
+  });
+
+  it('clears review when a conflict preview follows a stale approval', async () => {
+    const reconcileGet = deferredResponse();
+    let previewCount = 0;
+    let blockNextGet = false;
+    const fetchFn = vi.fn<typeof fetch>(async (input) => {
+      const request = requestOf(input);
+      const url = new URL(request.url);
+      if (url.pathname.endsWith('/approve')) {
+        return Response.json({ error: 'carddav_review_stale', message: 'stale' }, { status: 409 });
+      }
+      if (url.pathname.endsWith('/preview')) {
+        previewCount += 1;
+        if (previewCount === 1) {
+          return Response.json({
+            person_id: 7, kind: 'current', review_required: true, approval_token: 'token-1',
+            address_book: { id: 5, name: 'Contacts' },
+            vcard: 'BEGIN:VCARD\nFN:Test\nEND:VCARD',
+          });
+        }
+        blockNextGet = true;
+        return Response.json({ person_id: 7, kind: 'conflict' });
+      }
+      if (request.method === 'POST') return Response.json({ error: 'carddav_inference_review_required', message: 'review' }, { status: 409 });
+      if (blockNextGet) return reconcileGet.promise;
+      return Response.json(publication(7, 'unpublished'));
+    });
+    const controller = new CardDAVPublicationController(createAPIClient(fetchFn));
+    await controller.setPerson(7);
+    expect(await controller.publish()).toEqual({ kind: 'review' });
+    expect(controller.review).toBeDefined();
+    const approvePromise = controller.approve();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(controller.review).toBeUndefined();
+    reconcileGet.resolve(Response.json(publication(7, 'unpublished')));
+    await approvePromise;
+    controller.destroy();
+  });
 });

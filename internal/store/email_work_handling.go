@@ -59,7 +59,7 @@ func EvaluateEmailWorkHandling(members []EmailWorkActivity) EmailWorkHandling {
 	}
 	for _, member := range members {
 		key := fmt.Sprintf("message:%d", member.MessageID)
-		if member.Linkage.Version == mime.EmailLinkageVersion && member.Linkage.MessageID != "" {
+		if member.Linkage.Version == mime.EmailWorkLinkageVersion && member.Linkage.MessageID != "" {
 			key = "rfc:" + member.Linkage.MessageID
 			identityEvent[member.Linkage.MessageID] = key
 		}
@@ -88,7 +88,7 @@ func EvaluateEmailWorkHandling(members []EmailWorkActivity) EmailWorkHandling {
 				}
 			}
 		}
-		if member.Linkage.Version != mime.EmailLinkageVersion || member.Linkage.Outcome != "complete" {
+		if member.Linkage.Version != mime.EmailWorkLinkageVersion || member.Linkage.Outcome != "complete" {
 			if !member.LocalHandled {
 				incomplete = true
 			}
@@ -96,7 +96,7 @@ func EvaluateEmailWorkHandling(members []EmailWorkActivity) EmailWorkHandling {
 		}
 		// Only direct verified replies establish handling ancestry. References may
 		// group sibling branches, but cannot close them as a side effect.
-		if member.Linkage.Version == mime.EmailLinkageVersion && member.Linkage.Outcome == "complete" {
+		if member.Linkage.Version == mime.EmailWorkLinkageVersion && member.Linkage.Outcome == "complete" {
 			for _, parent := range member.Linkage.Replies {
 				if !slices.Contains(event.parents, parent) {
 					event.parents = append(event.parents, parent)
@@ -128,7 +128,7 @@ func EvaluateEmailWorkHandling(members []EmailWorkActivity) EmailWorkHandling {
 		return 0
 	})
 	for _, outbound := range outbounds {
-		if !outbound.AttributionComplete || !outbound.ConfirmedSourceSender || !outbound.PositiveSent || outbound.Draft || !outbound.ExternalRecipient || outbound.OccurredAt.IsZero() || outbound.Linkage.Version != mime.EmailLinkageVersion || outbound.Linkage.Outcome != "complete" {
+		if !outbound.AttributionComplete || !outbound.ConfirmedSourceSender || !outbound.PositiveSent || outbound.Draft || !outbound.ExternalRecipient || outbound.OccurredAt.IsZero() || outbound.Linkage.Version != mime.EmailWorkLinkageVersion || outbound.Linkage.Outcome != "complete" {
 			continue
 		}
 		targetIDs := slices.Concat(outbound.Linkage.Replies, outbound.Linkage.AttachedOriginals)

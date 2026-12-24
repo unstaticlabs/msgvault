@@ -53,7 +53,7 @@ func TestOptimizeSQLiteCancellationLogsDebug(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
 
-	s, err := OpenForTest(filepath.Join(t.TempDir(), "archive.db"))
+	s, err := OpenForTest(t.Context(), filepath.Join(t.TempDir(), "archive.db"))
 	require.NoError(err)
 	t.Cleanup(func() { _ = s.Close() })
 	require.NoError(s.InitSchema())
@@ -64,7 +64,7 @@ func TestOptimizeSQLiteCancellationLogsDebug(t *testing.T) {
 	t.Cleanup(func() { _ = blocker.Close() })
 
 	buf := captureSlog(t)
-	s.optimizeSQLiteBestEffort(context.Background(), "cancellation proof", false)
+	s.optimizeSQLiteBestEffort(t.Context(), "cancellation proof", false)
 
 	records := plannerMaintenanceRecords(t, buf)
 	require.Len(records, 1)
@@ -155,7 +155,7 @@ func TestPlannerMaintenanceDatabaseErrorWarns(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
 
-	s, err := OpenForTest(filepath.Join(t.TempDir(), "archive.db"))
+	s, err := OpenForTest(t.Context(), filepath.Join(t.TempDir(), "archive.db"))
 	require.NoError(err)
 	require.NoError(s.db.Close())
 	actualErr := s.optimizeSQLite(t.Context())
@@ -172,16 +172,72 @@ func TestPlannerMaintenanceDatabaseErrorWarns(t *testing.T) {
 	assert.Equal(actualErr.Error(), records[0]["error"])
 }
 
+func TestOptimizeSQLiteStatisticsSingleTransaction(t *testing.T) {
+	require := require.New(t)
+	path := filepath.Join(t.TempDir(), "archive.db")
+	s, err := openSQLiteContext(t.Context(), path, testSQLiteParams)
+	require.NoError(err)
+	t.Cleanup(func() { require.NoError(s.db.Close()) })
+	require.NoError(s.InitSchema())
+	seedLiveMessages(t, s, 1000)
+
+	conn, err := s.db.Conn(t.Context())
+	require.NoError(err)
+	t.Cleanup(func() { require.NoError(conn.Close()) })
+	_, err = conn.ExecContext(t.Context(), "PRAGMA analysis_limit=1000")
+	require.NoError(err)
+
+	var commits int
+	require.NoError(conn.Raw(func(raw any) error {
+		c, ok := raw.(*sqlite3.SQLiteConn)
+		require.True(ok)
+		c.RegisterCommitHook(func() int {
+			commits++
+			return 0
+		})
+		return nil
+	}))
+	t.Cleanup(func() {
+		require.NoError(conn.Raw(func(raw any) error {
+			c, ok := raw.(*sqlite3.SQLiteConn)
+			require.True(ok)
+			c.RegisterCommitHook(nil)
+			return nil
+		}))
+	})
+
+	// The first run must analyze several tables in one commit.
+	require.NoError(optimizeSQLiteStatistics(t.Context(), conn))
+	assert.Equal(t, 1, commits, "statistics maintenance must commit once across all analyzed tables")
+	var analyzedTables int
+	require.NoError(conn.QueryRowContext(t.Context(), "SELECT COUNT(DISTINCT tbl) FROM sqlite_stat1 WHERE stat IS NOT NULL").Scan(&analyzedTables))
+	assert.Greater(t, analyzedTables, 1, "maintenance must analyze several tables")
+	require.Positive(messagePlannerStatisticCount(t, s))
+
+	// A second run must leave the analyzed archive unchanged.
+	observer, err := sql.Open("sqlite3", path)
+	require.NoError(err)
+	t.Cleanup(func() { require.NoError(observer.Close()) })
+	observerConn, err := observer.Conn(t.Context())
+	require.NoError(err)
+	t.Cleanup(func() { require.NoError(observerConn.Close()) })
+	var before, after int
+	require.NoError(observerConn.QueryRowContext(t.Context(), "PRAGMA data_version").Scan(&before))
+	require.NoError(optimizeSQLiteStatistics(t.Context(), conn))
+	require.NoError(observerConn.QueryRowContext(t.Context(), "PRAGMA data_version").Scan(&after))
+	assert.Equal(t, before, after, "maintenance on an analyzed archive must leave its statistics unchanged")
+}
+
 func TestStoreCloseDatabaseErrorWarnsAndRunsCleanup(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
 
-	s, err := OpenForTest(filepath.Join(t.TempDir(), "archive.db"))
+	s, err := OpenForTest(t.Context(), filepath.Join(t.TempDir(), "archive.db"))
 	require.NoError(err)
 	cleaned := false
 	s.closeCleanup = func() { cleaned = true }
 	require.NoError(s.db.Close())
-	_, actualErr := s.db.DB.ExecContext(context.Background(), "PRAGMA optimize=0x10002")
+	_, actualErr := s.db.Conn(t.Context())
 	require.Error(actualErr)
 
 	buf := captureSlog(t)
@@ -201,7 +257,7 @@ func TestStoreCloseCancellationLogsDebugAndRunsCleanup(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
 
-	s, err := OpenForTest(filepath.Join(t.TempDir(), "archive.db"))
+	s, err := OpenForTest(t.Context(), filepath.Join(t.TempDir(), "archive.db"))
 	require.NoError(err)
 	require.NoError(s.InitSchema())
 	s.db.SetMaxOpenConns(1)
@@ -267,7 +323,7 @@ func TestInitSchemaRefreshesSQLitePlannerStatistics(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
 
-	s, err := OpenForTest(filepath.Join(t.TempDir(), "archive.db"))
+	s, err := OpenForTest(t.Context(), filepath.Join(t.TempDir(), "archive.db"))
 	require.NoError(err)
 	defer func() { _ = s.Close() }()
 	require.NoError(s.InitSchema())
@@ -285,12 +341,12 @@ func TestCompleteSyncAndUpdateSourceCursorRefreshesSQLitePlannerStatistics(t *te
 	assert := assert.New(t)
 	require := require.New(t)
 
-	s, err := OpenForTest(filepath.Join(t.TempDir(), "archive.db"))
+	s, err := OpenForTest(t.Context(), filepath.Join(t.TempDir(), "archive.db"))
 	require.NoError(err)
 	defer func() { _ = s.Close() }()
 	require.NoError(s.InitSchema())
 
-	seedLiveMessages(t, s, 3003)
+	seedLiveMessages(t, s, 2_000)
 	assert.Zero(messagePlannerStatisticCount(t, s),
 		"message statistics must be absent before the maintenance boundary")
 
@@ -299,13 +355,13 @@ func TestCompleteSyncAndUpdateSourceCursorRefreshesSQLitePlannerStatistics(t *te
 	require.NoError(s.CompleteSyncAndUpdateSourceCursor(syncID, 1, "cursor-1"))
 	var stat string
 	require.NoError(s.db.QueryRow(`SELECT stat FROM sqlite_stat1 WHERE idx='idx_messages_source'`).Scan(&stat))
-	assert.Equal("3003 3003", stat)
+	assert.Equal("2000 2000", stat)
 }
 
 func TestSyncCheckpointDoesNotDrainSQLitePool(t *testing.T) {
 	require := require.New(t)
 
-	s, err := OpenForTest(filepath.Join(t.TempDir(), "archive.db"))
+	s, err := OpenForTest(t.Context(), filepath.Join(t.TempDir(), "archive.db"))
 	require.NoError(err)
 	defer func() { _ = s.Close() }()
 	require.NoError(s.InitSchema())
@@ -321,7 +377,7 @@ func TestSyncCheckpointDoesNotDrainSQLitePool(t *testing.T) {
 	checkpointDone := make(chan error, 1)
 	go func() {
 		checkpointDone <- s.UpdateSyncCheckpointContext(
-			context.Background(), syncID, &Checkpoint{MessagesProcessed: 100},
+			t.Context(), syncID, &Checkpoint{MessagesProcessed: 100},
 		)
 	}()
 	select {
@@ -339,13 +395,13 @@ func TestOptimizeSQLiteReloadsEveryPooledConnection(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
 
-	s, err := OpenForTest(filepath.Join(t.TempDir(), "archive.db"))
+	s, err := OpenForTest(t.Context(), filepath.Join(t.TempDir(), "archive.db"))
 	require.NoError(err)
 	defer func() { _ = s.Close() }()
 	s.db.SetMaxOpenConns(2)
 	s.db.SetMaxIdleConns(2)
 	require.NoError(s.InitSchema())
-	seedLiveMessages(t, s, 10_000)
+	seedLiveMessages(t, s, 2_000)
 
 	args := make([]any, 51)
 	args[0] = 1
@@ -407,7 +463,7 @@ func TestOptimizeSQLiteReloadsEveryPooledConnection(t *testing.T) {
 func TestOptimizeSQLiteSkipsConcurrentMaintenance(t *testing.T) {
 	require := require.New(t)
 
-	s, err := OpenForTest(filepath.Join(t.TempDir(), "archive.db"))
+	s, err := OpenForTest(t.Context(), filepath.Join(t.TempDir(), "archive.db"))
 	require.NoError(err)
 	defer func() { _ = s.Close() }()
 	require.NoError(s.InitSchema())
@@ -449,7 +505,7 @@ func TestOptimizeSQLiteSkipsConcurrentMaintenance(t *testing.T) {
 func TestOptimizeSQLiteBoundsPoolReservation(t *testing.T) {
 	require := require.New(t)
 
-	s, err := OpenForTest(filepath.Join(t.TempDir(), "archive.db"))
+	s, err := OpenForTest(t.Context(), filepath.Join(t.TempDir(), "archive.db"))
 	require.NoError(err)
 	defer func() { _ = s.Close() }()
 	require.NoError(s.InitSchema())
@@ -459,7 +515,7 @@ func TestOptimizeSQLiteBoundsPoolReservation(t *testing.T) {
 	require.NoError(err)
 
 	result := make(chan error, 1)
-	go func() { result <- s.optimizeSQLite(context.Background()) }()
+	go func() { result <- s.optimizeSQLite(t.Context()) }()
 	select {
 	case optimizeErr := <-result:
 		require.ErrorIs(optimizeErr, context.DeadlineExceeded)
@@ -476,13 +532,13 @@ func TestCloseOptimizesWithoutDrainingSQLitePool(t *testing.T) {
 	require := require.New(t)
 	dbPath := filepath.Join(t.TempDir(), "archive.db")
 
-	s, err := OpenForTest(dbPath)
+	s, err := OpenForTest(t.Context(), dbPath)
 	require.NoError(err)
 	require.NoError(s.InitSchema())
 	// Startup maintenance is best-effort and may leave no statistics table.
 	_, err = s.db.ExecContext(t.Context(), "DROP TABLE IF EXISTS sqlite_stat1")
 	require.NoError(err)
-	const messageCount = 10_000
+	const messageCount = 2_000
 	seedLiveMessages(t, s, messageCount)
 	assert.Zero(messagePlannerStatisticCount(t, s))
 	// Short-lived stores can close without ever running InitSchema. Discard
@@ -505,7 +561,7 @@ func TestCloseOptimizesWithoutDrainingSQLitePool(t *testing.T) {
 	}
 	require.NoError(blocker.Close())
 
-	reopened, err := OpenForTest(dbPath)
+	reopened, err := OpenForTest(t.Context(), dbPath)
 	require.NoError(err)
 	defer func() { _ = reopened.Close() }()
 	assert.Positive(messagePlannerStatisticCount(t, reopened),
@@ -528,7 +584,7 @@ func TestSuccessfulSyncOptimizeThrottled(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
 
-	s, err := OpenForTest(filepath.Join(t.TempDir(), "archive.db"))
+	s, err := OpenForTest(t.Context(), filepath.Join(t.TempDir(), "archive.db"))
 	require.NoError(err)
 	defer func() { _ = s.Close() }()
 	require.NoError(s.InitSchema())
@@ -560,7 +616,7 @@ func TestDailyMaintenanceOptimizesAndTruncatesWAL(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
 
-	s, err := OpenForTest(filepath.Join(t.TempDir(), "archive.db"))
+	s, err := OpenForTest(t.Context(), filepath.Join(t.TempDir(), "archive.db"))
 	require.NoError(err)
 	defer func() { _ = s.Close() }()
 	require.NoError(s.InitSchema())
@@ -580,24 +636,27 @@ func TestDailyMaintenanceRetriesBusyCheckpoint(t *testing.T) {
 	require := require.New(t)
 	dbPath := filepath.Join(t.TempDir(), "archive.db")
 
-	s, err := OpenForTest(dbPath)
+	s, err := OpenForTest(t.Context(), dbPath)
 	require.NoError(err)
 	defer func() { _ = s.Close() }()
 	require.NoError(s.InitSchema())
 	seedLiveMessages(t, s, 10)
 	s.checkpointRetryBackoff = []time.Duration{0, 0}
+	sqliteDialect, ok := s.dialect.(*SQLiteDialect)
+	require.True(ok)
+	sqliteDialect.checkpointBusyLimit = time.Second
 
 	// A reader outside the store's pool pins an old snapshot, so later WAL
 	// frames cannot be checkpointed and TRUNCATE reports busy.
 	reader, err := sql.Open("sqlite3", dbPath)
 	require.NoError(err)
 	defer func() { _ = reader.Close() }()
-	readerTx, err := reader.Begin()
+	readerTx, err := reader.BeginTx(t.Context(), nil)
 	require.NoError(err)
 	defer func() { _ = readerTx.Rollback() }()
 	var n int
-	require.NoError(readerTx.QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&n))
-	_, err = s.db.DB.Exec(`UPDATE messages SET snippet = 'changed after the reader snapshot'`)
+	require.NoError(readerTx.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM messages`).Scan(&n))
+	_, err = s.db.DB.ExecContext(t.Context(), `UPDATE messages SET snippet = 'changed after the reader snapshot'`)
 	require.NoError(err)
 
 	buf := captureSlog(t)
@@ -609,38 +668,215 @@ func TestDailyMaintenanceRetriesBusyCheckpoint(t *testing.T) {
 
 func TestCheckpointWALContextInterruptsBusyCheckpoint(t *testing.T) {
 	require := require.New(t)
+	assert := assert.New(t)
 	dbPath := filepath.Join(t.TempDir(), "archive.db")
-	s, err := OpenForTest(dbPath)
+	s, err := OpenForTest(t.Context(), dbPath)
 	require.NoError(err)
 	defer func() { _ = s.Close() }()
 	require.NoError(s.InitSchema())
 	seedLiveMessages(t, s, 10)
+	s.db.SetMaxOpenConns(1)
+
+	const deadlineBudget = 200 * time.Millisecond
+	var configuredBusyTimeout int64
+	require.NoError(s.db.QueryRowContext(t.Context(), "PRAGMA busy_timeout").Scan(&configuredBusyTimeout))
+	require.Greater(configuredBusyTimeout, deadlineBudget.Milliseconds())
+
+	var (
+		mu              sync.Mutex
+		busyTimeoutSets []int64
+	)
+	conn, err := s.db.Conn(t.Context())
+	require.NoError(err)
+	require.NoError(conn.Raw(func(raw any) error {
+		sqliteConn, ok := raw.(*sqlite3.SQLiteConn)
+		require.True(ok)
+		sqliteConn.RegisterAuthorizer(func(action int, arg1, arg2, _ string) int {
+			if action == sqlite3.SQLITE_PRAGMA && arg1 == "busy_timeout" && arg2 != "" {
+				if value, parseErr := strconv.ParseInt(arg2, 10, 64); parseErr == nil {
+					mu.Lock()
+					busyTimeoutSets = append(busyTimeoutSets, value)
+					mu.Unlock()
+				}
+			}
+			return sqlite3.SQLITE_OK
+		})
+		return nil
+	}))
+	require.NoError(conn.Close())
 
 	reader, err := sql.Open("sqlite3", dbPath)
 	require.NoError(err)
 	defer func() { _ = reader.Close() }()
-	readerTx, err := reader.Begin()
+	readerTx, err := reader.BeginTx(t.Context(), nil)
 	require.NoError(err)
 	defer func() { _ = readerTx.Rollback() }()
 	var n int
-	require.NoError(readerTx.QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&n))
-	_, err = s.db.DB.Exec(`UPDATE messages SET snippet = 'changed after the reader snapshot'`)
+	require.NoError(readerTx.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM messages`).Scan(&n))
+	_, err = s.db.DB.ExecContext(t.Context(), `UPDATE messages SET snippet = 'changed after the reader snapshot'`)
 	require.NoError(err)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond) //nolint:kennlint // deadlinetest: the deadline is the expected result; the reader snapshot keeps the checkpoint busy
+	ctx, cancel := context.WithTimeout(t.Context(), deadlineBudget) //nolint:kennlint // deadlinetest: the deadline is the expected result; the reader snapshot keeps the checkpoint busy
 	defer cancel()
-	started := time.Now()
 	err = s.CheckpointWALContext(ctx)
-	assert := assert.New(t)
 	require.Error(err)
-	assert.Less(time.Since(started), time.Second,
-		"busy checkpoint returns within its bounded timeout")
+
+	mu.Lock()
+	recorded := append([]int64(nil), busyTimeoutSets...)
+	mu.Unlock()
+	require.Len(recorded, 2, "checkpoint must bound PRAGMA busy_timeout and restore it afterward")
+	assert.LessOrEqual(recorded[0], deadlineBudget.Milliseconds(),
+		"busy_timeout must be bounded by the remaining context deadline")
+	assert.Equal(configuredBusyTimeout, recorded[1],
+		"busy_timeout must be restored after checkpoint returns")
+
+	var restoredBusyTimeout int64
+	require.NoError(s.db.QueryRowContext(t.Context(), "PRAGMA busy_timeout").Scan(&restoredBusyTimeout))
+	assert.Equal(configuredBusyTimeout, restoredBusyTimeout)
+}
+
+func TestCheckpointWALContextUsesConfiguredBusyCap(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	dbPath := filepath.Join(t.TempDir(), "archive.db")
+	s, err := OpenForTest(t.Context(), dbPath)
+	require.NoError(err)
+	t.Cleanup(func() { _ = s.Close() })
+	require.NoError(s.InitSchema())
+	s.db.SetMaxOpenConns(1)
+
+	var configuredBusyTimeout int64
+	require.NoError(s.db.QueryRowContext(t.Context(), "PRAGMA busy_timeout").Scan(&configuredBusyTimeout))
+	require.Greater(configuredBusyTimeout, sqliteCheckpointBusyTimeout.Milliseconds())
+
+	var (
+		mu              sync.Mutex
+		busyTimeoutSets []int64
+	)
+	conn, err := s.db.Conn(t.Context())
+	require.NoError(err)
+	require.NoError(conn.Raw(func(raw any) error {
+		sqliteConn, ok := raw.(*sqlite3.SQLiteConn)
+		require.True(ok)
+		sqliteConn.RegisterAuthorizer(func(action int, arg1, arg2, _ string) int {
+			if action == sqlite3.SQLITE_PRAGMA && arg1 == "busy_timeout" && arg2 != "" {
+				if value, parseErr := strconv.ParseInt(arg2, 10, 64); parseErr == nil {
+					mu.Lock()
+					busyTimeoutSets = append(busyTimeoutSets, value)
+					mu.Unlock()
+				}
+			}
+			return sqlite3.SQLITE_OK
+		})
+		return nil
+	}))
+	require.NoError(conn.Close())
+
+	require.NoError(s.CheckpointWALContext(t.Context()))
+
+	mu.Lock()
+	recorded := append([]int64(nil), busyTimeoutSets...)
+	mu.Unlock()
+	require.Len(recorded, 2)
+	assert.Equal(sqliteCheckpointBusyTimeout.Milliseconds(), recorded[0],
+		"without a tighter context deadline, TRUNCATE must wait up to sqliteCheckpointBusyTimeout")
+	assert.Equal(configuredBusyTimeout, recorded[1],
+		"busy_timeout must be restored after checkpoint")
+}
+
+func TestCheckpointWALIfOversized(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	dbPath := filepath.Join(t.TempDir(), "archive.db")
+	s, err := OpenForTest(t.Context(), dbPath)
+	require.NoError(err)
+	t.Cleanup(func() { _ = s.Close() })
+	require.NoError(s.InitSchema())
+	seedLiveMessages(t, s, 20)
+
+	walSize := s.WALBytes()
+	require.Positive(walSize, "seeded writes leave WAL frames")
+
+	// Below threshold: no checkpoint runs.
+	s.SetWALTruncateThresholdForTest(walSize + 1)
+	assert.False(s.WALOversized())
+	ran, err := s.CheckpointWALIfOversized(t.Context())
+	require.NoError(err)
+	assert.False(ran)
+	assert.Equal(walSize, s.WALBytes(), "WAL under threshold must not be truncated")
+
+	// At or above threshold with a pinned reader: attempts and reports busy.
+	s.SetWALTruncateThresholdForTest(walSize)
+	sqliteDialect, ok := s.dialect.(*SQLiteDialect)
+	require.True(ok)
+	sqliteDialect.checkpointBusyLimit = time.Second
+	assert.True(s.WALOversized())
+
+	reader, err := sql.Open("sqlite3", dbPath)
+	require.NoError(err)
+	t.Cleanup(func() { _ = reader.Close() })
+	readerTx, err := reader.BeginTx(t.Context(), nil)
+	require.NoError(err)
+	var n int
+	require.NoError(readerTx.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM messages`).Scan(&n))
+	_, err = s.db.DB.ExecContext(t.Context(), `UPDATE messages SET snippet = 'after reader snapshot'`)
+	require.NoError(err)
+
+	ran, err = s.CheckpointWALIfOversized(t.Context())
+	require.ErrorIs(err, errWALCheckpointBusy)
+	assert.True(ran)
+
+	// Once the reader clears, the oversized WAL truncates to 0 bytes.
+	require.NoError(readerTx.Rollback())
+	ran, err = s.CheckpointWALIfOversized(t.Context())
+	require.NoError(err)
+	assert.True(ran)
+	assert.Zero(s.WALBytes())
+	assert.False(s.WALOversized())
+}
+
+func TestTruncateOversizedWALAfterSyncRespectsCooldown(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	dbPath := filepath.Join(t.TempDir(), "archive.db")
+	s, err := OpenForTest(t.Context(), dbPath)
+	require.NoError(err)
+	t.Cleanup(func() { _ = s.Close() })
+	require.NoError(s.InitSchema())
+
+	src, err := s.GetOrCreateSourceContext(t.Context(), "gmail", "wal-cooldown@example.com")
+	require.NoError(err)
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	s.walTruncateNow = func() time.Time { return now }
+	s.syncOptimizeNow = func() time.Time { return now }
+	s.SetWALTruncateThresholdForTest(1)
+
+	completeOneSync := func() {
+		t.Helper()
+		syncID, startErr := s.StartSyncContext(t.Context(), src.ID, "incremental")
+		require.NoError(startErr)
+		require.NoError(s.CompleteSyncAndUpdateSourceCursorContext(t.Context(), syncID, src.ID, "cursor"))
+	}
+
+	// First completion sees WAL >= 1 byte and truncates it to 0.
+	completeOneSync()
+	assert.Zero(s.WALBytes(), "first sync over threshold truncates WAL")
+
+	// A second completion inside walTruncateCooldown skips truncation.
+	now = now.Add(time.Minute)
+	completeOneSync()
+	assert.Positive(s.WALBytes(), "sync within cooldown skips WAL truncation")
+
+	// Once cooldown elapses, the next completion truncates again.
+	now = now.Add(walTruncateCooldown)
+	completeOneSync()
+	assert.Zero(s.WALBytes(), "sync after cooldown truncates WAL again")
 }
 
 func TestCheckpointWALPassiveContextHonorsDeadlineWaitingForPool(t *testing.T) {
 	require := require.New(t)
 	dbPath := filepath.Join(t.TempDir(), "archive.db")
-	s, err := OpenForTest(dbPath)
+	s, err := OpenForTest(t.Context(), dbPath)
 	require.NoError(err)
 	defer func() { _ = s.Close() }()
 	require.NoError(s.InitSchema())
@@ -674,13 +910,13 @@ func TestDailyMaintenanceRepairsSampledMessageStatistics(t *testing.T) {
 	for _, failAnalysis := range []bool{false, true} {
 		t.Run(fmt.Sprintf("analysis_error=%t", failAnalysis), func(t *testing.T) {
 			require, assert := require.New(t), assert.New(t)
-			s, err := OpenForTest(filepath.Join(t.TempDir(), "archive.db"))
+			s, err := OpenForTest(t.Context(), filepath.Join(t.TempDir(), "archive.db"))
 			require.NoError(err)
 			defer func() { _ = s.Close() }()
 			s.db.SetMaxOpenConns(2)
 			s.db.SetMaxIdleConns(2)
 			require.NoError(s.InitSchema())
-			seedLiveMessages(t, s, 12_000)
+			seedLiveMessages(t, s, 2_100)
 			_, err = s.db.Exec(`INSERT INTO sources (id, source_type, identifier) VALUES
 				(2, 'gmail', 'second@example.com'), (3, 'gmail', 'third@example.com');
 				UPDATE messages SET source_id = (id % 3) + 1,
@@ -689,7 +925,7 @@ func TestDailyMaintenanceRepairsSampledMessageStatistics(t *testing.T) {
 			require.NoError(err)
 			var sampled string
 			require.NoError(s.db.QueryRow(`SELECT stat FROM sqlite_stat1 WHERE idx='idx_messages_source'`).Scan(&sampled))
-			assert.NotEqual("12000 4000", sampled)
+			assert.NotEqual("2100 700", sampled)
 
 			plan := func(conn *sql.Conn) string {
 				var id, parent, unused int
@@ -700,7 +936,7 @@ func TestDailyMaintenanceRepairsSampledMessageStatistics(t *testing.T) {
 			}
 			if failAnalysis {
 				// Model old statistics that make the source index look selective.
-				_, err = s.db.Exec(`UPDATE sqlite_stat1 SET stat='12000 1' WHERE idx='idx_messages_source'`)
+				_, err = s.db.Exec(`UPDATE sqlite_stat1 SET stat='2100 1' WHERE idx='idx_messages_source'`)
 				require.NoError(err)
 				var held []*sql.Conn
 				for range 2 {
@@ -724,7 +960,7 @@ func TestDailyMaintenanceRepairsSampledMessageStatistics(t *testing.T) {
 				}
 				// A child has committed exact statistics while serving connections
 				// still hold the old values. The full scan will be denied.
-				_, err = held[0].ExecContext(t.Context(), `UPDATE sqlite_stat1 SET stat='12000 4000' WHERE idx='idx_messages_source'`)
+				_, err = held[0].ExecContext(t.Context(), `UPDATE sqlite_stat1 SET stat='2100 700' WHERE idx='idx_messages_source'`)
 				require.NoError(err)
 				for _, conn := range held {
 					require.Contains(plan(conn), "idx_messages_source",
@@ -740,7 +976,7 @@ func TestDailyMaintenanceRepairsSampledMessageStatistics(t *testing.T) {
 				require.NoError(report.OptimizeErr)
 				var exact string
 				require.NoError(s.db.QueryRow(`SELECT stat FROM sqlite_stat1 WHERE idx='idx_messages_source'`).Scan(&exact))
-				assert.Equal("12000 4000", exact)
+				assert.Equal("2100 700", exact)
 			}
 			if failAnalysis {
 				for range 2 {

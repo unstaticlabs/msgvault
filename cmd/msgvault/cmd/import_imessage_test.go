@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"go.kenn.io/msgvault/internal/attachmentpolicy"
 	"go.kenn.io/msgvault/internal/config"
 	"go.kenn.io/msgvault/internal/imessage"
+	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/testutil"
 )
@@ -46,7 +48,7 @@ func TestBuildImessageOptsWiresAttachmentCapture(t *testing.T) {
 
 			opts, err := buildImessageOpts(slog.Default(), archive, messagesRoot, tc.noAttachments, config.IMessageConfig{}.MediaPolicy())
 			requirements.NoError(err)
-			client, err := imessage.NewClient(chatPath, opts...)
+			client, err := imessage.NewClient(t.Context(), chatPath, opts...)
 			requirements.NoError(err)
 			t.Cleanup(func() { _ = client.Close() })
 			_, err = client.Import(t.Context(), s, src.ID)
@@ -188,6 +190,59 @@ func runImessageImport(t *testing.T, home string, args ...string) {
 	require.NoError(t, err, output)
 }
 
+func TestManualImessageImportUsesScheduledConfig(t *testing.T) {
+	for _, explicitPath := range []bool{true, false} {
+		name := "configured database"
+		if explicitPath {
+			name = "flag overrides configured database"
+		}
+		t.Run(name, func(t *testing.T) {
+			assert, require := assert.New(t), require.New(t)
+			home := t.TempDir()
+			path, chat := testutil.NewIMessageChatDB(t)
+			_, err := chat.ExecContext(t.Context(), `CREATE TABLE attachment (filename TEXT);
+ CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
+ INSERT INTO message (date, text, is_from_me) VALUES (700000000, 'outgoing', 1)`)
+			require.NoError(err)
+			cfg := config.NewDefaultConfig()
+			cfg.Data.DataDir = home
+			cfg.Analytics.AutoBuildCache = false
+			cfg.IMessage.DBPath = path
+			cfg.IMessage.Me = "owner@example.test"
+			st := testutil.NewSQLiteTestStoreAt(t, cfg.DatabaseDSN())
+			ctx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+			require.NoError(runScheduledIMessage(ctx, st, cfg.IMessage))
+			var owner string
+			require.NoError(st.DB().QueryRowContext(t.Context(), `SELECT p.email_address FROM messages m JOIN participants p ON p.id = m.sender_id WHERE m.source_message_id = '1'`).Scan(&owner))
+			assert.Equal("owner@example.test", owner)
+			require.NoError(st.Close())
+
+			if explicitPath {
+				cfg.IMessage.DBPath = filepath.Join(home, "unused-chat.db")
+			}
+			require.NoError(os.WriteFile(filepath.Join(home, "config.toml"), fmt.Appendf(nil,
+				"[analytics]\nauto_build_cache = false\n[imessage]\ndb_path = %q\nme = %q\n", cfg.IMessage.DBPath, cfg.IMessage.Me), 0o600))
+
+			args := []string{"--no-attachments"}
+			if explicitPath {
+				args = append(args, "--db-path", path)
+			}
+			restoreImessageFlags(t)
+			t.Setenv(daemonCLISubprocessEnv, strconv.Itoa(os.Getppid()))
+			rootCmd.SetArgs(append([]string{"--home", home, "import-imessage"}, args...))
+			done := captureStdout(t)
+			err = executeRootContext(t.Context(), rootCmd)
+			output := done()
+			require.NoError(err, output)
+			st, err = store.Open(cfg.DatabaseDSN())
+			require.NoError(err)
+			t.Cleanup(func() { _ = st.Close() })
+			require.NoError(st.DB().QueryRowContext(t.Context(), `SELECT p.email_address FROM messages m JOIN participants p ON p.id = m.sender_id WHERE m.source_message_id = '1'`).Scan(&owner))
+			assert.Equal("owner@example.test", owner)
+		})
+	}
+}
+
 // Config limits and --max-media-mb must both reach the importer through the
 // command. Dropping either from the policy handoff leaves the attachment
 // stored and fails the case that sets it.
@@ -206,7 +261,7 @@ func TestImessageMediaLimitsChangeStoredAttachments(t *testing.T) {
 			home := t.TempDir()
 			require.NoError(os.WriteFile(filepath.Join(home, "config.toml"), []byte(tc.toml), 0o600))
 			chatPath, chat := testutil.NewIMessageAttachmentChatDB(t)
-			_, err := chat.Exec(`UPDATE attachment SET total_bytes=?`, 2<<20)
+			_, err := chat.ExecContext(t.Context(), `UPDATE attachment SET total_bytes=?`, 2<<20)
 			require.NoError(err)
 			root := t.TempDir()
 			require.NoError(os.MkdirAll(filepath.Join(root, "Attachments"), 0o700))
@@ -220,7 +275,7 @@ func TestImessageMediaLimitsChangeStoredAttachments(t *testing.T) {
 			src, err := resolveImessageSource(st)
 			require.NoError(err)
 			var messageID int64
-			require.NoError(st.DB().QueryRow(st.Rebind(
+			require.NoError(st.DB().QueryRowContext(t.Context(), st.Rebind(
 				`SELECT id FROM messages WHERE source_id=? AND source_message_id=?`), src.ID, "1").Scan(&messageID))
 			refs, err := st.MessageIMessageAttachmentsContext(t.Context(), messageID)
 			require.NoError(err)
@@ -252,8 +307,72 @@ func TestImessageMaxMediaMBRejectedBeforeStoreOpens(t *testing.T) {
 			err := executeRootContext(t.Context(), rootCmd)
 			require.Error(err)
 			require.ErrorContains(err, "--max-media-mb")
-			assert.Contains(output.String(), "Usage:", "a bad flag prints usage")
+			assert.Equal(2, ExitCode(err), "a bad flag returns usage exit code")
+			assert.Contains(output.String(), "hint:", "a bad flag prints recovery guidance")
 			assert.NoFileExists(filepath.Join(home, "msgvault.db"))
 		})
 	}
+}
+
+func TestImportImessageCLIRefusesDifferentChatDB(t *testing.T) {
+	assert, require := assert.New(t), require.New(t)
+	home := t.TempDir()
+	require.NoError(os.WriteFile(filepath.Join(home, "config.toml"), []byte("[analytics]\nauto_build_cache = false\n"), 0o600))
+
+	pathA, chatA := testutil.NewIMessageChatDB(t)
+	_, err := chatA.ExecContext(t.Context(), `INSERT INTO message (guid, date, text) VALUES ('guid-a', 700000000, 'original from A')`)
+	require.NoError(err)
+
+	pathB, chatB := testutil.NewIMessageChatDB(t)
+	_, err = chatB.ExecContext(t.Context(), `INSERT INTO message (guid, date, text) VALUES ('guid-b', 710000000, 'unrelated from B')`)
+	require.NoError(err)
+
+	runImessageImport(t, home, "--no-attachments", "--db-path", pathA)
+
+	restoreImessageFlags(t)
+	t.Setenv(daemonCLISubprocessEnv, strconv.Itoa(os.Getppid()))
+	rootCmd.SetArgs([]string{"--home", home, "import-imessage", "--no-attachments", "--db-path", pathB})
+	done := captureStdout(t)
+	err = executeRootContext(t.Context(), rootCmd)
+	_ = done()
+	require.ErrorIs(err, imessage.ErrSourceIdentityMismatch)
+	assert.Contains(err.Error(), "ROWID 1")
+	assert.Contains(err.Error(), "guid-a")
+	assert.Contains(err.Error(), "guid-b")
+
+	st, err := store.Open(filepath.Join(home, "msgvault.db"))
+	require.NoError(err)
+	t.Cleanup(func() { _ = st.Close() })
+	src, err := resolveImessageSource(st)
+	require.NoError(err)
+	var body string
+	require.NoError(st.DB().QueryRowContext(t.Context(), `SELECT b.body_text FROM messages m JOIN message_bodies b ON b.message_id = m.id WHERE m.source_id = ? AND m.source_message_id = '1'`, src.ID).Scan(&body))
+	assert.Equal("original from A", body)
+	run, err := st.GetLatestSync(src.ID)
+	require.NoError(err)
+	assert.Equal(store.SyncStatusFailed, run.Status)
+}
+
+func TestImportImessageNoBuildCacheSkipsCacheRefresh(t *testing.T) {
+	home := t.TempDir()
+	path, chat := testutil.NewIMessageChatDB(t)
+	_, err := chat.ExecContext(t.Context(), `
+		INSERT INTO chat VALUES ('any;-;synthetic', NULL, 'peer@example.test');
+		INSERT INTO message VALUES ('synthetic-1', 'hello', NULL, 725760000000000000, 0, 'SMS', 0, NULL);
+		INSERT INTO chat_message_join VALUES (1, 1);
+	`)
+	require.NoError(t, err)
+
+	runImessageImport(t, home, "--no-attachments", "--no-build-cache", "--db-path", path)
+
+	readiness, err := query.InspectCacheReadiness(filepath.Join(home, "analytics"))
+	require.NoError(t, err)
+	assert.Equal(t, query.CacheAbsent, readiness, "--no-build-cache must skip creating the analytics cache")
+
+	st, err := store.Open(filepath.Join(home, "msgvault.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	var count int
+	require.NoError(t, st.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM messages`).Scan(&count))
+	assert.Equal(t, 1, count)
 }

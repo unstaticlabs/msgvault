@@ -27,7 +27,7 @@ type archivedMCPReaction struct {
 
 func readMCPReactionSnapshot(t *testing.T, st *store.Store, messageID int64) []archivedMCPReaction {
 	t.Helper()
-	rows, err := st.DB().Query(st.Rebind(`SELECT pi.identifier_value, r.reaction_type, r.reaction_value, r.created_at
+	rows, err := st.DB().QueryContext(t.Context(), st.Rebind(`SELECT pi.identifier_value, r.reaction_type, r.reaction_value, r.created_at
 		FROM reactions r JOIN participant_identifiers pi ON pi.participant_id = r.participant_id
 		WHERE r.message_id = ? AND pi.identifier_type = ? ORDER BY pi.identifier_value, r.reaction_value`), messageID, SourceType)
 	require.NoError(t, err)
@@ -215,7 +215,7 @@ func TestMCPMediaRefreshVerificationFailureBlocksFurtherReads(t *testing.T) {
 			requires.NoError(imp.persistMedia(t.Context(), id, parsed.Text, conversation, parsed.Media, opts, summary))
 			checks.Equal(1, summary.Errors)
 			checks.Equal(1, summary.AttachmentsPending)
-			refs, err := st.MessageInlineProviderAttachments(id)
+			refs, err := st.MessageInlineProviderAttachments(t.Context(), id)
 			requires.NoError(err)
 			requires.Contains(refs, "inline:document:11")
 			checks.Equal(attachmentpolicy.StateFailed, refs["inline:document:11"].State)
@@ -273,7 +273,7 @@ func TestMCPImportPersistsDiscoveredHistoryAndBackfill(t *testing.T) {
 			checks.Equal(1, first.MessagesAdded)
 			checks.Equal(1, first.AttachmentsPending)
 			id := archivedMessage(t, st, first.SourceID, 7, 5)
-			body, err := st.GetMessageBodyText(id)
+			body, err := st.GetMessageBodyText(t.Context(), id)
 			requires.NoError(err)
 			checks.Equal("original body", body)
 			before, err := storedState(t, imp, first.SourceID, account.Identifier()).Marshal()
@@ -293,7 +293,7 @@ func TestMCPImportPersistsDiscoveredHistoryAndBackfill(t *testing.T) {
 			after, err := storedState(t, imp, first.SourceID, account.Identifier()).Marshal()
 			requires.NoError(err)
 			checks.Equal(before, after, "media work preserves message resume state")
-			refs, err := st.MessageInlineProviderAttachments(id)
+			refs, err := st.MessageInlineProviderAttachments(t.Context(), id)
 			requires.NoError(err)
 			requires.Contains(refs, "inline:document:11")
 			checks.Equal(attachmentpolicy.StateStored, refs["inline:document:11"].State)
@@ -310,7 +310,7 @@ func TestMCPImportPersistsDiscoveredHistoryAndBackfill(t *testing.T) {
 			checks.Equal(1, full.MessagesUpdated)
 			checks.Zero(full.MessagesAdded)
 			checks.Equal(id, archivedMessage(t, st, first.SourceID, 7, 5))
-			body, err = st.GetMessageBodyText(id)
+			body, err = st.GetMessageBodyText(t.Context(), id)
 			requires.NoError(err)
 			checks.Equal("edited body", body)
 			hasAttachments, count := storedMediaMessageStats(t, imp, id)
@@ -319,4 +319,88 @@ func TestMCPImportPersistsDiscoveredHistoryAndBackfill(t *testing.T) {
 			checks.Equal(1, calls, "stored media is retained during full refresh")
 		})
 	}
+}
+
+func TestMCPImportSkipsChatsWhoseListedNewestMessageIsArchived(t *testing.T) {
+	checks := assert.New(t)
+	requires := require.New(t)
+
+	catalogItem := `{"chatId":"7","title":"Synthetic","kind":"dm","lastMessageId":"5"}`
+	history := func(messages ...string) string {
+		return `{"chat":{"chatId":"7"},"nextOffsetId":null,"messages":[` + strings.Join(messages, ",") + `]}`
+	}
+	fixture := newInlineMCPFixture(t, map[string]string{
+		"conversations.get": `{"chat":{"chatId":"7","title":"Synthetic","kind":"dm","peer":{"userId":"2"}},"details":{"parentChatId":null,"parentMessageId":null}}`,
+		"messages.list":     history(inlineMessageJSON(t, 5, "first", "")),
+	}, true)
+	fixture.catalog = func(map[string]any) string {
+		return `{"sort":"id","nextAfterChatId":null,"items":[` + catalogItem + `]}`
+	}
+	setCatalogItem := func(item string) {
+		fixture.mu.Lock()
+		defer fixture.mu.Unlock()
+		catalogItem = item
+	}
+	chatReads := func() []string {
+		fixture.mu.Lock()
+		defer fixture.mu.Unlock()
+		var names []string
+		for _, call := range fixture.calls {
+			if call.name == "conversations.get" || call.name == "messages.list" {
+				names = append(names, call.name)
+			}
+		}
+		fixture.calls = nil
+		return names
+	}
+	st := testutil.NewTestStore(t)
+	account := Account{UserID: 1, Origin: ProductionOrigin}
+	_, err := st.GetOrCreateSource(SourceType, account.Identifier())
+	requires.NoError(err)
+	imp := NewImporter(st, connectInlineFixture(t, fixture))
+	opts := ImportOptions{Account: account, AttachmentsDir: t.TempDir(), NoMedia: true}
+
+	first, err := imp.Import(t.Context(), opts)
+	requires.NoError(err)
+	checks.Equal(1, first.MessagesAdded)
+	checks.Equal([]string{"conversations.get", "messages.list"}, chatReads())
+
+	unchanged, err := imp.Import(t.Context(), opts)
+	requires.NoError(err)
+	checks.Zero(unchanged.MessagesProcessed)
+	checks.Empty(chatReads(), "an archived newest message needs no chat reads")
+
+	fixture.mu.Lock()
+	fixture.payloads["messages.list"] = history(inlineMessageJSON(t, 6, "second", ""), inlineMessageJSON(t, 5, "first", ""))
+	fixture.mu.Unlock()
+	setCatalogItem(`{"chatId":"7","title":"Synthetic","kind":"dm","lastMessageId":"6"}`)
+	arrival, err := imp.Import(t.Context(), opts)
+	requires.NoError(err)
+	checks.Equal(1, arrival.MessagesAdded)
+	checks.Equal([]string{"conversations.get", "messages.list"}, chatReads())
+	archivedMessage(t, st, first.SourceID, 7, 6)
+
+	_, err = imp.Import(t.Context(), opts)
+	requires.NoError(err)
+	checks.Empty(chatReads())
+
+	// A rename refreshes the archived title even without new messages.
+	setCatalogItem(`{"chatId":"7","title":"Renamed","kind":"dm","lastMessageId":"6"}`)
+	_, err = imp.Import(t.Context(), opts)
+	requires.NoError(err)
+	checks.Equal([]string{"conversations.get", "messages.list"}, chatReads())
+
+	// A catalog without lastMessageId cannot show the chat is unchanged.
+	setCatalogItem(`{"chatId":"7","title":"Synthetic","kind":"dm"}`)
+	_, err = imp.Import(t.Context(), opts)
+	requires.NoError(err)
+	checks.Equal([]string{"conversations.get", "messages.list"}, chatReads())
+
+	// --full still revisits a listed chat that has not changed.
+	setCatalogItem(`{"chatId":"7","title":"Synthetic","kind":"dm","lastMessageId":"6"}`)
+	opts.Full = true
+	full, err := imp.Import(t.Context(), opts)
+	requires.NoError(err)
+	checks.Equal(2, full.MessagesUpdated)
+	checks.Equal([]string{"conversations.get", "messages.list"}, chatReads())
 }

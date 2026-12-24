@@ -48,6 +48,40 @@ func TestProjectorRunOnceDrainsQueueAndBuildsContactState(t *testing.T) {
 	assert.False(state.Stale)
 }
 
+func TestProjectorCommitsStaleContactsBeforeYield(t *testing.T) {
+	ctx := t.Context()
+	f, _, first := projectorFixture(t, time.Date(2026, 7, 31, 12, 0, 0, 0, time.UTC), false)
+	participant := f.EnsureParticipant("second@example.com", "Second", "example.com")
+	second, _, err := f.Store.CreatePersonFromParticipant(participant)
+	require.NoError(t, err)
+	initial, err := NewProjector(f.Store, Options{})
+	require.NoError(t, err)
+	_, err = initial.RunOnce(ctx)
+	require.NoError(t, err)
+	_, err = f.Store.DB().ExecContext(ctx, f.Store.Rebind(`INSERT INTO person_contact_state(person_id) VALUES (?)`), second.ID)
+	require.NoError(t, err)
+	require.NoError(t, f.Store.MarkAllContactStateDirtyContext(ctx))
+	stale, err := f.Store.StaleContactStatePersonsContext(ctx, 10)
+	require.NoError(t, err)
+	require.Equal(t, []int64{first, second.ID}, stale)
+
+	limited, err := NewProjector(f.Store, Options{MaxBatches: 1})
+	require.NoError(t, err)
+	ctx = jobctx.WithProgress(ctx)
+	result, err := limited.RunOnce(ctx)
+	require.ErrorIs(t, err, ErrWorkRemaining)
+	assert.True(t, jobctx.HasProgress(ctx))
+	assert.Equal(t, 1, result.PersonsRecomputed)
+	stale, err = f.Store.StaleContactStatePersonsContext(ctx, 10)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{second.ID}, stale)
+	_, err = limited.RunOnce(ctx)
+	require.NoError(t, err)
+	stale, err = f.Store.StaleContactStatePersonsContext(ctx, 10)
+	require.NoError(t, err)
+	assert.Empty(t, stale)
+}
+
 func TestProjectorSkipsUnsentMessagesForContactState(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
@@ -58,7 +92,7 @@ func TestProjectorSkipsUnsentMessagesForContactState(t *testing.T) {
 	require.NoError(f.Store.ReplaceMessageRecipients(unsentID, "from", []int64{owner}, []string{"Owner"}))
 	require.NoError(f.Store.ReplaceMessageRecipients(unsentID, "to", []int64{counterpart}, []string{"Counterpart"}))
 	labels := f.EnsureLabels(map[string]string{"DRAFT": "Drafts"}, "system")
-	require.NoError(f.Store.AddMessageLabels(unsentID, []int64{labels["DRAFT"]}))
+	require.NoError(f.Store.AddMessageLabels(t.Context(), unsentID, []int64{labels["DRAFT"]}))
 	projector, err := NewProjector(f.Store, Options{Timezone: "UTC"})
 	require.NoError(err)
 	_, err = projector.RunOnce(t.Context())
@@ -67,6 +101,35 @@ func TestProjectorSkipsUnsentMessagesForContactState(t *testing.T) {
 	require.NoError(err)
 	assert.Equal("message:"+formatProjectorID(receivedID), state.LastContactRef)
 	assert.Equal([]string{"message:" + formatProjectorID(receivedID)}, projectedActivityRefs(t, f.Store))
+}
+
+func TestProjectorRefreshesAfterIMAPDraftFlagCleared(t *testing.T) {
+	f := storetest.New(t)
+	var err error
+	f.Source, err = f.Store.GetOrCreateSource("imap", "imaps://owner%40example.com@mail.example.com:993")
+	require.NoError(t, err)
+	f.ConvID, err = f.Store.EnsureConversation(t.Context(), f.Source.ID, "thread", "Thread")
+	require.NoError(t, err)
+	at := time.Date(2026, 7, 31, 12, 0, 0, 0, time.UTC)
+	f, messageID, personID := seedProjectorFixture(t, f, at, false)
+	folder := store.IMAPFolderState{Mailbox: "Scratch", UIDValidity: 3, UIDNext: 2}
+	observation := store.IMAPMembershipObservation{Mailbox: "Scratch", UIDValidity: 3, UID: 1, SourceMessageID: "projector-fixture", Flags: []string{"\\Draft"}}
+	require.NoError(t, f.Store.ApplyIMAPMailboxDeltas(f.Source.ID, []store.IMAPMailboxDelta{{Mailbox: "Scratch", State: folder, Memberships: []store.IMAPMembershipObservation{observation}}}))
+	projector, err := NewProjector(f.Store, Options{Timezone: "UTC"})
+	require.NoError(t, err)
+	_, err = projector.RunOnce(t.Context())
+	require.NoError(t, err)
+	state, err := f.Store.ContactStateContext(t.Context(), personID, at)
+	require.NoError(t, err)
+	require.Empty(t, state.LastContactRef)
+
+	observation.Flags = nil
+	require.NoError(t, f.Store.ApplyIMAPMailboxDeltas(f.Source.ID, []store.IMAPMailboxDelta{{Mailbox: "Scratch", State: folder, Memberships: []store.IMAPMembershipObservation{observation}}}))
+	_, err = projector.RunOnce(t.Context())
+	require.NoError(t, err)
+	state, err = f.Store.ContactStateContext(t.Context(), personID, at)
+	require.NoError(t, err)
+	assert.Equal(t, "message:"+formatProjectorID(messageID), state.LastContactRef)
 }
 
 func TestProjectorRetractsMessageThatBecomesUnsent(t *testing.T) {
@@ -99,11 +162,11 @@ func TestProjectorCompletesAfterNullLastModifiedUpgrade(t *testing.T) {
 		t, time.Date(2026, 7, 31, 12, 0, 0, 0, time.UTC), false)
 	unchangedID := f.CreateMessage("already-stamped")
 	undatedID := f.CreateMessage("undated-bodyless")
-	_, err := f.Store.DB().Exec(f.Store.Rebind(
+	_, err := f.Store.DB().ExecContext(t.Context(), f.Store.Rebind(
 		`UPDATE messages SET last_modified = NULL WHERE id <> ?`), unchangedID)
 	require.NoError(err)
 	unchangedStamp := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
-	_, err = f.Store.DB().Exec(f.Store.Rebind(
+	_, err = f.Store.DB().ExecContext(t.Context(), f.Store.Rebind(
 		`UPDATE messages SET last_modified = ? WHERE id = ?`), unchangedStamp, unchangedID)
 	require.NoError(err)
 	projector, err := NewProjector(f.Store, Options{Timezone: "UTC", BatchSize: 1})
@@ -113,12 +176,12 @@ func TestProjectorCompletesAfterNullLastModifiedUpgrade(t *testing.T) {
 	require.ErrorContains(err, fmt.Sprintf("message %d", messageID))
 	// Reproduce an archive that already ran the original backfill but has
 	// since imported bodyless messages through a column without a DEFAULT.
-	_, err = f.Store.DB().Exec(f.Store.Rebind(
+	_, err = f.Store.DB().ExecContext(t.Context(), f.Store.Rebind(
 		`DELETE FROM applied_migrations WHERE name = ?`), "messages_last_modified_null_repair")
 	require.NoError(err)
 	require.NoError(f.Store.InitSchema())
 	var stamp time.Time
-	require.NoError(f.Store.DB().QueryRow(f.Store.Rebind(
+	require.NoError(f.Store.DB().QueryRowContext(t.Context(), f.Store.Rebind(
 		`SELECT last_modified FROM messages WHERE id = ?`), unchangedID).Scan(&stamp))
 	assert.Equal(unchangedStamp, stamp.UTC(), "repair must preserve existing timestamps")
 
@@ -453,7 +516,7 @@ func TestProjectorBoundsStaleTokenReloads(t *testing.T) {
 	require := require.New(t)
 	f, _, _ := projectorFixture(
 		t, time.Date(2026, 7, 31, 12, 0, 0, 0, time.UTC), false)
-	stale := &alwaysStaleProjectorStore{Store: f.Store}
+	stale := &alwaysStaleProjectorStore{projectorStore: f.Store}
 	projector, err := NewProjector(stale, Options{
 		Timezone: "UTC", BatchSize: 1,
 	})
@@ -484,7 +547,7 @@ func TestProjectorReloadsAndReclassifiesChangedStaleCandidate(t *testing.T) {
 	require.NoError(err)
 
 	reclassifying := &reclassifyingStaleProjectorStore{
-		Store: f.Store, messageID: messageID,
+		projectorStore: f.Store, Store: f.Store, messageID: messageID,
 	}
 	projector, err := NewProjector(reclassifying, Options{
 		Timezone: "UTC", BatchSize: 1,
@@ -560,7 +623,7 @@ func TestProjectorRepairQueueFailureCannotClearOldContactState(t *testing.T) {
 
 	injected := errors.New("injected projection failure")
 	failing, err := NewProjector(
-		&failingActivityProjectorStore{Store: f.Store, err: injected},
+		&failingActivityProjectorStore{projectorStore: f.Store, err: injected},
 		Options{Timezone: "UTC", BatchSize: 1},
 	)
 	require.NoError(err)
@@ -588,10 +651,11 @@ func TestProjectorPostDrainRepairFailureCannotPublishFreshOldFacts(t *testing.T)
 
 	injected := errors.New("injected post-drain projection failure")
 	racing := &postDrainRepairFailureStore{
-		Store:     f.Store,
-		messageID: messageID,
-		repaired:  time.Date(2026, 8, 2, 14, 0, 0, 0, time.UTC),
-		failure:   injected,
+		projectorStore: f.Store,
+		Store:          f.Store,
+		messageID:      messageID,
+		repaired:       time.Date(2026, 8, 2, 14, 0, 0, 0, time.UTC),
+		failure:        injected,
 	}
 	failing, err := NewProjector(racing, Options{
 		Timezone: "UTC", BatchSize: 1,
@@ -617,7 +681,7 @@ func TestProjectorRestartsWhenAnotherWorkerChangesTimezoneGeneration(t *testing.
 		t.Context(), "America/New_York")
 	require.NoError(err)
 
-	racing := &timezoneRacingProjectorStore{Store: f.Store}
+	racing := &timezoneRacingProjectorStore{projectorStore: f.Store}
 	projector, err := NewProjector(racing, Options{
 		Timezone: "America/New_York", BatchSize: 1,
 	})
@@ -716,6 +780,7 @@ func TestConcurrentDifferentTimezoneWorkersRejectStaleGeneration(t *testing.T) {
 	source, err := primary.GetOrCreateSource("gmail", "test@example.com")
 	require.NoError(err)
 	conversationID, err := primary.EnsureConversation(
+		t.Context(),
 		source.ID, "timezone-race", "Timezone Race")
 	require.NoError(err)
 	f := &storetest.Fixture{
@@ -781,7 +846,7 @@ func TestProjectorRestartAfterPartialTimezonePassDoesNotDoubleCount(t *testing.T
 	f, _ := projectorManyFixture(t, 3)
 	injected := errors.New("injected crash")
 	crashing := &failNthActivityProjectorStore{
-		Store: f.Store, failAt: 2, err: injected,
+		projectorStore: f.Store, failAt: 2, err: injected,
 	}
 	projector, err := NewProjector(crashing, Options{
 		Timezone: "UTC", BatchSize: 1,
@@ -819,7 +884,7 @@ func TestProjectorMutationDuringCommitLeavesAndDrainsHigherGeneration(t *testing
 	f, messageID, _ := projectorFixture(
 		t, time.Date(2026, 7, 31, 10, 0, 0, 0, time.UTC), false)
 	projector, err := NewProjector(
-		&mutatingAfterProjectionStore{Store: f.Store, messageID: messageID},
+		&mutatingAfterProjectionStore{projectorStore: f.Store, Store: f.Store, messageID: messageID},
 		Options{Timezone: "UTC", BatchSize: 1},
 	)
 	require.NoError(err)
@@ -845,7 +910,7 @@ func TestProjectorIdentityChangeMidPassRestartsAtNewEpoch(t *testing.T) {
 	_, created, err := f.Store.CreatePersonFromParticipant(participant)
 	require.NoError(err)
 	require.True(created)
-	racing := &identityRacingProjectorStore{Store: f.Store}
+	racing := &identityRacingProjectorStore{projectorStore: f.Store, Store: f.Store}
 	projector, err := NewProjector(racing, Options{
 		Timezone: "UTC", BatchSize: 1,
 	})
@@ -881,7 +946,7 @@ func TestProjectorAccountRevisionChangeDuringStaleRecomputeConverges(t *testing.
 	require.NoError(f.Store.MarkAllContactStateDirtyContext(t.Context()))
 
 	racing := &recomputeRevisionRacingStore{
-		Store: f.Store, sourceID: f.Source.ID,
+		projectorStore: f.Store, Store: f.Store, sourceID: f.Source.ID,
 	}
 	projector, err := NewProjector(racing, Options{
 		Timezone: "UTC", BatchSize: 1,
@@ -942,13 +1007,13 @@ func TestProjectorBackstopMatchesReverseExactProjection(t *testing.T) {
 }
 
 type failingActivityProjectorStore struct {
-	*store.Store
+	projectorStore
 
 	err error
 }
 
 type alwaysStaleProjectorStore struct {
-	*store.Store
+	projectorStore
 
 	calls atomic.Int64
 	loads atomic.Int64
@@ -969,7 +1034,7 @@ func (s *alwaysStaleProjectorStore) LoadActivityCandidatesByIDContext(
 	messageIDs []int64,
 ) ([]store.ActivityCandidate, error) {
 	s.loads.Add(1)
-	return s.Store.LoadActivityCandidatesByIDContext(ctx, messageIDs)
+	return s.projectorStore.LoadActivityCandidatesByIDContext(ctx, messageIDs)
 }
 
 // activityTouch renders a metadata payload that requeues a message without
@@ -979,8 +1044,9 @@ func activityTouch(marker string) string {
 }
 
 type reclassifyingStaleProjectorStore struct {
-	*store.Store
+	projectorStore
 
+	Store     *store.Store
 	messageID int64
 	calls     atomic.Int64
 	loads     atomic.Int64
@@ -996,7 +1062,7 @@ func (s *reclassifyingStaleProjectorStore) ProjectActivityBatchContext(
 	first := false
 	s.once.Do(func() {
 		first = true
-		_, s.err = s.Store.DB().ExecContext(ctx, s.Rebind(`
+		_, s.err = s.Store.DB().ExecContext(ctx, s.Store.Rebind(`
 			UPDATE messages
 			SET deleted_from_source_at = CURRENT_TIMESTAMP
 			WHERE id = ?
@@ -1024,8 +1090,9 @@ func (s *reclassifyingStaleProjectorStore) LoadActivityCandidatesByIDContext(
 }
 
 type postDrainRepairFailureStore struct {
-	*store.Store
+	projectorStore
 
+	Store     *store.Store
 	messageID int64
 	repaired  time.Time
 	once      sync.Once
@@ -1042,7 +1109,7 @@ func (r *postDrainRepairFailureStore) StaleContactStatePersonsContext(
 		return nil, err
 	}
 	r.once.Do(func() {
-		_, r.hookErr = r.Store.DB().ExecContext(ctx, r.Rebind(`
+		_, r.hookErr = r.Store.DB().ExecContext(ctx, r.Store.Rebind(`
 			UPDATE messages SET sent_at = ? WHERE id = ?
 		`), r.repaired, r.messageID)
 		if r.hookErr == nil {
@@ -1067,14 +1134,14 @@ func (f *failingActivityProjectorStore) ProjectActivityBatchContext(
 }
 
 type timezoneRacingProjectorStore struct {
-	*store.Store
+	projectorStore
 
 	once sync.Once
 	err  error
 }
 
 type failNthActivityProjectorStore struct {
-	*store.Store
+	projectorStore
 
 	calls  atomic.Int64
 	failAt int64
@@ -1088,12 +1155,13 @@ func (f *failNthActivityProjectorStore) ProjectActivityBatchContext(
 	if f.calls.Add(1) == f.failAt {
 		return store.ActivityProjectionResult{}, f.err
 	}
-	return f.Store.ProjectActivityBatchContext(ctx, items)
+	return f.projectorStore.ProjectActivityBatchContext(ctx, items)
 }
 
 type mutatingAfterProjectionStore struct {
-	*store.Store
+	projectorStore
 
+	Store     *store.Store
 	messageID int64
 	once      sync.Once
 	err       error
@@ -1108,7 +1176,7 @@ func (m *mutatingAfterProjectionStore) ProjectActivityBatchContext(
 		return result, err
 	}
 	m.once.Do(func() {
-		_, m.err = m.Store.DB().ExecContext(ctx, m.Rebind(`
+		_, m.err = m.Store.DB().ExecContext(ctx, m.Store.Rebind(`
 			UPDATE messages SET metadata = '{"touch":"changed while projecting"}'
 			WHERE id = ?
 		`), m.messageID)
@@ -1117,15 +1185,17 @@ func (m *mutatingAfterProjectionStore) ProjectActivityBatchContext(
 }
 
 type identityRacingProjectorStore struct {
-	*store.Store
+	projectorStore
 
-	once sync.Once
-	err  error
+	Store *store.Store
+	once  sync.Once
+	err   error
 }
 
 type recomputeRevisionRacingStore struct {
-	*store.Store
+	projectorStore
 
+	Store    *store.Store
 	sourceID int64
 	once     sync.Once
 	calls    atomic.Int64
@@ -1142,7 +1212,8 @@ func (r *recomputeRevisionRacingStore) StaleContactStatePersonsContext(
 		return personIDs, err
 	}
 	r.once.Do(func() {
-		r.err = r.AddAccountIdentity(
+		r.err = r.Store.AddAccountIdentityContext(
+			ctx,
 			r.sourceID, "recompute-epoch-owner@example.com", "manual")
 	})
 	return personIDs, r.err
@@ -1153,7 +1224,8 @@ func (r *identityRacingProjectorStore) ProjectActivityBatchContext(
 	items []store.ActivityProjection,
 ) (store.ActivityProjectionResult, error) {
 	r.once.Do(func() {
-		r.err = r.AddAccountIdentity(
+		r.err = r.Store.AddAccountIdentityContext(
+			ctx,
 			items[0].Token.SourceID, "epoch-race-owner@example.com", "manual")
 	})
 	if r.err != nil {
@@ -1200,7 +1272,7 @@ func (r *timezoneRacingProjectorStore) ProjectActivityBatchContext(
 	items []store.ActivityProjection,
 ) (store.ActivityProjectionResult, error) {
 	r.once.Do(func() {
-		helper, err := NewProjector(r.Store, Options{
+		helper, err := NewProjector(r.projectorStore, Options{
 			Timezone: "America/New_York", BatchSize: 1,
 		})
 		if err != nil {
@@ -1217,7 +1289,7 @@ func (r *timezoneRacingProjectorStore) ProjectActivityBatchContext(
 	if r.err != nil {
 		return store.ActivityProjectionResult{}, r.err
 	}
-	return r.Store.ProjectActivityBatchContext(ctx, items)
+	return r.projectorStore.ProjectActivityBatchContext(ctx, items)
 }
 
 func projectorFixture(
@@ -1292,21 +1364,22 @@ func newConcurrentActivityStores(t *testing.T) (*store.Store, *store.Store) {
 		require.NoError(t, err)
 		second, err = store.Open(testURL)
 		require.NoError(t, err)
+		// Cleanup runs after t.Context() is canceled.
 		t.Cleanup(func() {
 			_ = first.Close()
 			_ = second.Close()
 			cleanup, cleanupErr := sql.Open("pgx", databaseURL)
 			if cleanupErr == nil {
-				_, _ = cleanup.Exec("DROP SCHEMA " + schema + " CASCADE")
+				_, _ = cleanup.ExecContext(context.WithoutCancel(t.Context()), "DROP SCHEMA "+schema+" CASCADE")
 				_ = cleanup.Close()
 			}
 		})
 	} else {
 		databasePath := filepath.Join(t.TempDir(), "activity-concurrency.db")
 		var err error
-		first, err = store.OpenForTest(databasePath)
+		first, err = store.OpenForTest(t.Context(), databasePath)
 		require.NoError(t, err)
-		second, err = store.OpenForTest(databasePath)
+		second, err = store.OpenForTest(t.Context(), databasePath)
 		require.NoError(t, err)
 		t.Cleanup(func() {
 			_ = first.Close()
@@ -1364,7 +1437,7 @@ func TestRevisionReconciliationResumesAcrossBoundedRuns(t *testing.T) {
 	previousCursor := int64(-1)
 	for range 10 {
 		// Reconstruct the projector to prove progress is durable.
-		observed := &recordActivityScanStore{Store: f.Store}
+		observed := &recordActivityScanStore{projectorStore: f.Store, Store: f.Store}
 		p, err := NewProjector(observed, Options{Timezone: "UTC", BatchSize: 1, MaxBatches: 2})
 		require.NoError(err)
 		result, err := p.RunOnce(t.Context())
@@ -1395,34 +1468,149 @@ func TestRevisionReconciliationResumesAcrossBoundedRuns(t *testing.T) {
 	assert.Equal(lastID, watermark)
 }
 
-func TestRevisionReconciliationRestartsCursorAfterIdentityChange(t *testing.T) {
+func TestRevisionReconciliationResumesAcrossIdentityChanges(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
-	f, _ := projectorManyFixture(t, 5)
+	f, _ := projectorManyFixture(t, 7)
 	initial, err := NewProjector(f.Store, Options{Timezone: "UTC", BatchSize: 1})
 	require.NoError(err)
 	_, err = initial.RunOnce(t.Context())
 	require.NoError(err)
-	require.NoError(f.Store.AddAccountIdentity(f.Source.ID, "first-alias@example.com", "manual"))
-	limited, err := NewProjector(f.Store, Options{Timezone: "UTC", BatchSize: 1, MaxBatches: 2})
-	require.NoError(err)
-	result, err := limited.RunOnce(t.Context())
-	require.ErrorIs(err, ErrWorkRemaining)
-	assert.Equal(2, result.Processed)
-	require.NoError(f.Store.AddAccountIdentity(f.Source.ID, "second-alias@example.com", "manual"))
-	var total int
-	for range 10 {
-		result, err = limited.RunOnce(t.Context())
-		total += result.Processed
+
+	var cursor int64
+	var complete bool
+	for run := range 12 {
+		if run < 3 {
+			require.NoError(f.Store.AddAccountIdentityContext(t.Context(), f.Source.ID,
+				fmt.Sprintf("alias-%d@example.com", run), "manual"))
+		}
+		observed := &recordActivityScanStore{projectorStore: f.Store, Store: f.Store}
+		p, err := NewProjector(observed, Options{Timezone: "UTC", BatchSize: 1, MaxBatches: 2})
+		require.NoError(err)
+		_, err = p.RunOnce(t.Context())
 		require.True(err == nil || errors.Is(err, ErrWorkRemaining), "%v", err)
-		if err == nil {
+		require.NotEmpty(observed.afterIDs)
+		assert.Equal(cursor, observed.afterIDs[0], "resume the last committed position despite identity churn")
+		cursor, err = f.Store.ActivityProjectionCursorContext(t.Context(), "revisions", "")
+		require.NoError(err)
+		current, err := f.Store.ContactRevisionsContext(t.Context())
+		require.NoError(err)
+		got, ok, err := f.Store.ActivityReconciledRevisionsContext(t.Context())
+		require.NoError(err)
+		require.True(ok)
+		candidates, err := f.Store.ScanForActivityProjectionContext(t.Context(), 0, 10)
+		require.NoError(err)
+		if len(candidates) == 0 {
+			assert.Equal(current, got)
+			complete = true
 			break
 		}
 	}
-	assert.Equal(5, total, "a new revision restarts below the saved cursor")
-	candidates, err := f.Store.ScanForActivityProjectionContext(t.Context(), 0, 10)
-	require.NoError(err)
-	assert.Empty(candidates)
+	assert.True(complete, "reconciliation completes once identity churn stops")
+}
+
+func TestRevisionReconciliationFiniteIdentityChurn(t *testing.T) {
+	for _, changes := range []int{projectorPassRetries - 1, projectorPassRetries} {
+		t.Run(fmt.Sprintf("changes_%d", changes), func(t *testing.T) {
+			assert := assert.New(t)
+			require := require.New(t)
+			f, _ := projectorManyFixture(t, 7)
+			initial, err := NewProjector(f.Store, Options{Timezone: "UTC", BatchSize: 1})
+			require.NoError(err)
+			_, err = initial.RunOnce(t.Context())
+			require.NoError(err)
+			require.NoError(f.Store.AddAccountIdentityContext(t.Context(), f.Source.ID, "start@example.com", "manual"))
+			candidates, err := f.Store.ScanForActivityProjectionContext(t.Context(), 0, 1)
+			require.NoError(err)
+			require.Len(candidates, 1)
+			tracing := &finiteRevisionChurnStore{
+				projectorStore: f.Store, Store: f.Store,
+				sourceID: f.Source.ID, firstID: candidates[0].MessageID, maxChanges: changes,
+				freshnessChanges: changes == projectorPassRetries,
+			}
+			p, err := NewProjector(tracing, Options{Timezone: "UTC", BatchSize: 1})
+			require.NoError(err)
+			_, err = p.RunOnce(t.Context())
+			if changes < projectorPassRetries {
+				require.GreaterOrEqual(len(tracing.afterIDs), 3)
+				assert.Equal(tracing.firstID, tracing.afterIDs[2], "epoch retry keeps committed progress")
+				require.NoError(err, "manual build retains the base retry tolerance for finite identity churn")
+			} else {
+				require.ErrorContains(err, fmt.Sprintf("identity reconciliation did not stabilize after %d passes", projectorPassRetries))
+				assert.Equal(projectorPassRetries, tracing.zeroStartRemainders, "stale walks starting at zero spend the retry budget")
+			}
+			assert.Equal(changes, tracing.changes)
+			current, readErr := f.Store.ContactRevisionsContext(t.Context())
+			require.NoError(readErr)
+			got, ok, readErr := f.Store.ActivityReconciledRevisionsContext(t.Context())
+			require.NoError(readErr)
+			require.True(ok)
+			stale, readErr := f.Store.ScanForActivityProjectionContext(t.Context(), 0, 10)
+			require.NoError(readErr)
+			if err == nil {
+				assert.Equal(current, got)
+				assert.Empty(stale)
+			} else {
+				assert.NotEqual(current, got)
+				assert.NotEmpty(stale)
+			}
+		})
+	}
+}
+
+type finiteRevisionChurnStore struct {
+	recordActivityScanStore
+
+	sourceID, firstID                            int64
+	changes, maxChanges                          int
+	freshnessChanges, tailReached, startedAtZero bool
+	zeroStartRemainders                          int
+}
+
+func (s *finiteRevisionChurnStore) SetActivityProjectionCursorContext(ctx context.Context, pass, token string, afterID int64) error {
+	if err := s.Store.SetActivityProjectionCursorContext(ctx, pass, token, afterID); err != nil {
+		return err
+	}
+	if !s.freshnessChanges && pass == "revisions" && afterID == s.firstID && s.changes < s.maxChanges {
+		s.changes++
+		return s.Store.AddAccountIdentityContext(ctx, s.sourceID,
+			fmt.Sprintf("churn-%d@example.com", s.changes), "manual")
+	}
+	return nil
+}
+
+func (s *finiteRevisionChurnStore) ActivityProjectionCursorContext(ctx context.Context, pass, token string) (int64, error) {
+	afterID, err := s.Store.ActivityProjectionCursorContext(ctx, pass, token)
+	if pass == "revisions" {
+		s.startedAtZero = afterID == 0
+	}
+	return afterID, err
+}
+
+func (s *finiteRevisionChurnStore) ScanForActivityProjectionContext(ctx context.Context, afterID int64, limit int) ([]store.ActivityCandidate, error) {
+	// An identity write can race the gap after the final queue drain and before
+	// the freshness scan, leaving stale rows even after a walk started at zero.
+	freshness := s.freshnessChanges && s.tailReached && afterID == 0
+	if freshness {
+		s.tailReached = false
+		if s.changes < s.maxChanges {
+			s.changes++
+			if err := s.Store.AddAccountIdentityContext(ctx, s.sourceID,
+				fmt.Sprintf("churn-%d@example.com", s.changes), "manual"); err != nil {
+				return nil, err
+			}
+		}
+	}
+	items, err := s.recordActivityScanStore.ScanForActivityProjectionContext(ctx, afterID, limit)
+	if err == nil {
+		if afterID > 0 && len(items) == 0 {
+			s.tailReached = true
+		}
+		if freshness && s.startedAtZero && len(items) > 0 {
+			s.zeroStartRemainders++
+		}
+	}
+	return items, err
 }
 
 func TestBoundedProjectionCompletesConfigurationTransitions(t *testing.T) {
@@ -1460,7 +1648,7 @@ func TestProjectionYieldsAtBatchBoundary(t *testing.T) {
 	require.NoError(err)
 	require.NoError(f.Store.AddAccountIdentity(f.Source.ID, "yield-alias@example.com", "manual"))
 	ctx, preempt := jobctx.WithPreemption(t.Context())
-	st := &preemptAfterActivityBatchStore{Store: f.Store, preempt: preempt}
+	st := &preemptAfterActivityBatchStore{projectorStore: f.Store, preempt: preempt}
 	p, err := NewProjector(st, Options{Timezone: "UTC", BatchSize: 1})
 	require.NoError(err)
 	result, err := p.RunOnce(ctx)
@@ -1473,13 +1661,13 @@ func TestProjectionYieldsAtBatchBoundary(t *testing.T) {
 }
 
 type preemptAfterActivityBatchStore struct {
-	*store.Store
+	projectorStore
 
 	preempt func()
 }
 
 func (s *preemptAfterActivityBatchStore) ProjectActivityBatchContext(ctx context.Context, items []store.ActivityProjection) (store.ActivityProjectionResult, error) {
-	result, err := s.Store.ProjectActivityBatchContext(ctx, items)
+	result, err := s.projectorStore.ProjectActivityBatchContext(ctx, items)
 	if err == nil {
 		s.preempt()
 	}
@@ -1487,14 +1675,15 @@ func (s *preemptAfterActivityBatchStore) ProjectActivityBatchContext(ctx context
 }
 
 type recordActivityScanStore struct {
-	*store.Store
+	projectorStore
 
+	Store    *store.Store
 	afterIDs []int64
 }
 
 func (s *recordActivityScanStore) ScanForActivityProjectionContext(ctx context.Context, afterID int64, limit int) ([]store.ActivityCandidate, error) {
 	s.afterIDs = append(s.afterIDs, afterID)
-	return s.Store.ScanForActivityProjectionContext(ctx, afterID, limit)
+	return s.projectorStore.ScanForActivityProjectionContext(ctx, afterID, limit)
 }
 
 func TestTimezoneTransitionResumesAcrossIdentityChange(t *testing.T) {
@@ -1510,7 +1699,7 @@ func TestTimezoneTransitionResumesAcrossIdentityChange(t *testing.T) {
 	_, err = limited.RunOnce(t.Context())
 	require.ErrorIs(err, ErrWorkRemaining)
 	require.NoError(f.Store.AddAccountIdentity(f.Source.ID, "tz-alias@example.com", "manual"))
-	observed := &recordActivityScanAllStore{Store: f.Store}
+	observed := &recordActivityScanAllStore{projectorStore: f.Store}
 	resumed, err := NewProjector(observed, Options{Timezone: "America/New_York", BatchSize: 1, MaxBatches: 2})
 	require.NoError(err)
 	_, err = resumed.RunOnce(t.Context())
@@ -1535,14 +1724,14 @@ func TestTimezoneTransitionResumesAcrossIdentityChange(t *testing.T) {
 }
 
 type recordActivityScanAllStore struct {
-	*store.Store
+	projectorStore
 
 	afterIDs []int64
 }
 
 func (s *recordActivityScanAllStore) ScanAllActivityCandidatesContext(ctx context.Context, afterID int64, limit int) ([]store.ActivityCandidate, error) {
 	s.afterIDs = append(s.afterIDs, afterID)
-	return s.Store.ScanAllActivityCandidatesContext(ctx, afterID, limit)
+	return s.projectorStore.ScanAllActivityCandidatesContext(ctx, afterID, limit)
 }
 
 func TestConversationExpansionHonorsPreemptionAndBatchBudget(t *testing.T) {
@@ -1556,16 +1745,16 @@ func TestConversationExpansionHonorsPreemptionAndBatchBudget(t *testing.T) {
 	member := f.EnsureParticipant("new-member@example.com", "New Member", "example.com")
 	require.NoError(f.Store.EnsureConversationParticipant(f.ConvID, member, "member"))
 	var before, after int64
-	require.NoError(f.Store.DB().QueryRow(`SELECT SUM(revision) FROM activity_projection_queue`).Scan(&before))
+	require.NoError(f.Store.DB().QueryRowContext(t.Context(), `SELECT SUM(revision) FROM activity_projection_queue`).Scan(&before))
 	ctx, preempt := jobctx.WithPreemption(t.Context())
 	preempt()
 	result, err := initial.RunOnce(ctx)
 	require.ErrorIs(err, ErrWorkRemaining)
 	assert.Zero(result.Batches)
-	require.NoError(f.Store.DB().QueryRow(`SELECT SUM(revision) FROM activity_projection_queue`).Scan(&after))
+	require.NoError(f.Store.DB().QueryRowContext(t.Context(), `SELECT SUM(revision) FROM activity_projection_queue`).Scan(&after))
 	assert.Equal(before, after, "preemption leaves membership expansion untouched")
 	var pending int
-	require.NoError(f.Store.DB().QueryRow(`SELECT COUNT(*) FROM activity_projection_conversation_queue`).Scan(&pending))
+	require.NoError(f.Store.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM activity_projection_conversation_queue`).Scan(&pending))
 	assert.Equal(1, pending)
 
 	limited, err := NewProjector(f.Store, Options{Timezone: "UTC", MaxBatches: 1})
@@ -1573,6 +1762,6 @@ func TestConversationExpansionHonorsPreemptionAndBatchBudget(t *testing.T) {
 	result, err = limited.RunOnce(t.Context())
 	require.ErrorIs(err, ErrWorkRemaining)
 	assert.Zero(result.Processed, "expansion consumes the only batch before projection")
-	require.NoError(f.Store.DB().QueryRow(`SELECT COUNT(*) FROM activity_projection_conversation_queue`).Scan(&pending))
+	require.NoError(f.Store.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM activity_projection_conversation_queue`).Scan(&pending))
 	assert.Zero(pending)
 }

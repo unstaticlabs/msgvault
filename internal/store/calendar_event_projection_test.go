@@ -19,16 +19,20 @@ import (
 
 const calendarRaw = `{"id":"event-example","status":"confirmed","start":{"dateTime":"2027-03-02T17:00:00Z"},"end":{"dateTime":"2027-03-02T18:00:00Z"},"iCalUID":"event-uid@example.com","description":"Raw description","attendees":[{"email":"PERSON@EXAMPLE.COM","responseStatus":"accepted"}]}`
 
-func calendarFixture(t *testing.T, st *Store, key, raw string) (*MessagePersistData, int64) {
+func calendarFixture(t *testing.T, st *Store, key, raw string, calendars ...string) (*MessagePersistData, int64) {
 	t.Helper()
-	source, err := st.GetOrCreateSource("gcal", "calendar@example.com")
+	calendar := "calendar@example.com"
+	if len(calendars) > 0 {
+		calendar = calendars[0]
+	}
+	source, err := st.GetOrCreateSource("gcal", calendar)
 	require.NoError(t, err)
-	require.NoError(t, st.UpdateSourceSyncConfig(source.ID, `{"calendar_id":"calendar@example.com","time_zone":"UTC"}`))
+	require.NoError(t, st.UpdateSourceSyncConfig(t.Context(), source.ID, fmt.Sprintf(`{"calendar_id":%q,"time_zone":"UTC"}`, calendar)))
 	data := &MessagePersistData{
 		Message:      &Message{SourceID: source.ID, SourceMessageID: key, MessageType: "calendar_event", Subject: sql.NullString{String: "Example event", Valid: true}},
 		Conversation: &ConversationPersistData{SourceConversationID: key, ConversationType: "calendar", Title: "Example event"},
 		RawMIME:      []byte(raw), RawFormat: "gcal_json",
-		Metadata: &sql.NullString{String: `{"calendar_id":"calendar@example.com"}`, Valid: true},
+		Metadata: &sql.NullString{String: fmt.Sprintf(`{"calendar_id":%q}`, calendar), Valid: true},
 	}
 	id, err := st.PersistMessage(data)
 	require.NoError(t, err)
@@ -45,7 +49,7 @@ func calendarRows(t *testing.T, st *Store, ids ...int64) []CalendarEventRow {
 	for i, id := range ids {
 		args[i] = id
 	}
-	rows, err := queryCalendarEventRowsWithinBudget(ctx, st.db, "e.message_id IN ("+placeholders(len(ids))+")", args, len(ids))
+	rows, err := queryCalendarEventRowsWithinBudget(ctx, st.meetingSQLReader(ctx), "e.message_id IN ("+placeholders(len(ids))+")", args, len(ids))
 	require.NoError(t, err)
 	return rows
 }
@@ -116,10 +120,10 @@ func TestCalendarEventProjectionStorageFailureRollsBack(t *testing.T) {
 	assertions.Equal("confirmed", calendarRows(t, st, id)[0].Event.Status)
 }
 
-func TestCalendarEventBackfillResumesAfterCancel(t *testing.T) {
+func TestCalendarEventBackfillResumesCommittedPagesAfterCancel(t *testing.T) {
 	assertions, requirements := assert.New(t), require.New(t)
 	base := newRFC822IDBackfillBackendStore(t)
-	// More than one page, with real raw snapshots and real commits.
+	// Exercise cancellation through the calendar wrapper across a page boundary.
 	for i := range 103 {
 		calendarFixture(t, base, fmt.Sprintf("backfill-%d", i), calendarRaw)
 	}
@@ -141,7 +145,7 @@ func TestCalendarEventBackfillResumesAfterCancel(t *testing.T) {
 		committed: func(_ bool) {
 			if pending.Swap(false) {
 				committed++
-				if committed == 3 {
+				if committed == 1 {
 					cancel()
 				}
 			}
@@ -151,7 +155,7 @@ func TestCalendarEventBackfillResumesAfterCancel(t *testing.T) {
 	requirements.ErrorIs(st.InitSchemaContext(ctx), context.Canceled)
 	var count int
 	requirements.NoError(base.db.QueryRow(`SELECT COUNT(*) FROM calendar_events`).Scan(&count))
-	assertions.Equal(3, count)
+	assertions.Equal(100, count, "the committed page survives cancellation")
 	applied, err := base.IsMigrationAppliedContext(t.Context(), "calendar_event_projection_v1", 1)
 	requirements.NoError(err)
 	assertions.False(applied)
@@ -159,6 +163,9 @@ func TestCalendarEventBackfillResumesAfterCancel(t *testing.T) {
 	requirements.NoError(st.InitSchemaContext(t.Context()))
 	requirements.NoError(base.db.QueryRow(`SELECT COUNT(*) FROM calendar_events`).Scan(&count))
 	assertions.Equal(103, count)
+	applied, err = base.IsMigrationAppliedContext(t.Context(), "calendar_event_projection_v1", calendarEventProjectionVersion)
+	requirements.NoError(err)
+	assertions.True(applied)
 	rejectCalendarWrites(t, base)
 	requirements.NoError(st.InitSchemaContext(t.Context()))
 }
@@ -180,23 +187,59 @@ func TestCalendarEventBackfillMalformedRecurrenceDoesNotFailInit(t *testing.T) {
 }
 
 func TestCalendarEventUpgradeRebuildsProjection(t *testing.T) {
-	assertions := assert.New(t)
-	requirements := require.New(t)
-
-	st := newRFC822IDBackfillBackendStore(t)
-	_, id := calendarFixture(t, st, "upgrade", calendarRaw)
-	for _, query := range []string{`DROP TABLE calendar_event_attendees`, `DROP TABLE calendar_events`, `DELETE FROM applied_migrations WHERE name = 'calendar_event_projection_v1'`, `UPDATE archive_metadata SET value = '10' WHERE key = 'schema_version'`} {
-		_, err := st.db.Exec(query)
-		requirements.NoError(err)
+	for _, tc := range []struct {
+		name    string
+		queries []string
+	}{
+		{"missing table", []string{`DROP TABLE calendar_event_attendees`, `DROP TABLE calendar_events`, `DELETE FROM applied_migrations WHERE name = 'calendar_event_projection_v1'`, `UPDATE archive_metadata SET value = '10' WHERE key = 'schema_version'`}},
+		{"missing UID", []string{`DROP INDEX IF EXISTS idx_calendar_events_ical_uid`, `ALTER TABLE calendar_events DROP COLUMN ical_uid`, `UPDATE calendar_events SET projection_version = 2`, `UPDATE applied_migrations SET version = 2 WHERE name = 'calendar_event_projection_v1'`, `UPDATE archive_metadata SET value = '40' WHERE key = 'schema_version'`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertions, requirements := assert.New(t), require.New(t)
+			st := newRFC822IDBackfillBackendStore(t)
+			_, id := calendarFixture(t, st, "upgrade", calendarRaw)
+			for _, query := range tc.queries {
+				_, err := st.db.Exec(query)
+				requirements.NoError(err)
+			}
+			requirements.NoError(st.Close())
+			reopened, err := OpenForTest(t.Context(), st.dbPath)
+			requirements.NoError(err)
+			t.Cleanup(func() { assertions.NoError(reopened.Close()) })
+			requirements.NoError(reopened.InitSchemaContext(t.Context()))
+			rows := calendarRows(t, reopened, id)
+			requirements.Len(rows, 1)
+			assertions.Equal("event-example", rows[0].Event.ProviderEventID)
+			assertions.Equal("event-uid@example.com", rows[0].Event.ICalUID)
+		})
 	}
+}
+
+func TestCalendarEventProjectionUpgradeRebuildsLeapYearEnd(t *testing.T) {
+	assertions, requirements := assert.New(t), require.New(t)
+	st := newRFC822IDBackfillBackendStore(t)
+	_, id := calendarFixture(t, st, "leap-year-upgrade", `{"id":"leap-year-series","start":{"dateTime":"2040-12-27T10:00:00-05:00","timeZone":"America/New_York"},"end":{"dateTime":"2040-12-27T11:00:00-05:00","timeZone":"America/New_York"},"recurrence":["RRULE:FREQ=DAILY;UNTIL=20410101T150000Z"]}`)
+	// Version 1 truncated this series at its first occurrence. Preserve the
+	// event hash and completed migration to reproduce an existing archive.
+	_, err := st.db.Exec(`UPDATE calendar_events SET projection_version = 1, recurrence_end_at = ? WHERE message_id = ?`, time.Date(2040, 12, 27, 16, 0, 0, 0, time.UTC), id)
+	requirements.NoError(err)
+	_, err = st.db.Exec(`UPDATE applied_migrations SET version = 1 WHERE name = 'calendar_event_projection_v1'`)
+	requirements.NoError(err)
+	from := time.Date(2040, 12, 31, 0, 0, 0, 0, time.UTC)
+	page, err := st.ListCalendarOccurrencesContext(t.Context(), from, from.AddDate(0, 0, 1))
+	requirements.NoError(err)
+	assertions.Empty(page.Occurrences)
 	requirements.NoError(st.Close())
-	reopened, err := OpenForTest(st.dbPath)
+	reopened, err := OpenForTest(t.Context(), st.dbPath)
 	requirements.NoError(err)
 	t.Cleanup(func() { assertions.NoError(reopened.Close()) })
 	requirements.NoError(reopened.InitSchemaContext(t.Context()))
-	rows := calendarRows(t, reopened, id)
-	requirements.Len(rows, 1)
-	assertions.Equal("event-example", rows[0].Event.ProviderEventID)
+	page, err = reopened.ListCalendarOccurrencesContext(t.Context(), from, from.AddDate(0, 0, 1))
+	requirements.NoError(err)
+	requirements.Len(page.Occurrences, 1)
+	assertions.Equal(id, page.Occurrences[0].MessageID)
+	assertions.Equal("2040-12-31T15:00:00Z", page.Occurrences[0].Start.UTC().Format(time.RFC3339))
+	assertions.Equal("2040-12-31T16:00:00Z", page.Occurrences[0].End.UTC().Format(time.RFC3339))
 }
 
 func TestCopySubsetRebuildsCalendarEvents(t *testing.T) {
@@ -205,7 +248,7 @@ func TestCopySubsetRebuildsCalendarEvents(t *testing.T) {
 	}
 	requirements := require.New(t)
 	path := filepath.Join(t.TempDir(), "source.db")
-	st, err := OpenForTest(path)
+	st, err := OpenForTest(t.Context(), path)
 	requirements.NoError(err)
 	requirements.NoError(st.InitSchemaContext(t.Context()))
 	_, id := calendarFixture(t, st, "subset", calendarRaw)
@@ -214,9 +257,9 @@ func TestCopySubsetRebuildsCalendarEvents(t *testing.T) {
 	requirements.NoError(err)
 	requirements.NoError(st.Close())
 	dest := filepath.Join(t.TempDir(), "subset")
-	_, err = CopySubset(path, dest, 100, false)
+	_, err = CopySubset(t.Context(), path, dest, 100, false)
 	requirements.NoError(err)
-	copied, err := OpenForTest(filepath.Join(dest, "msgvault.db"))
+	copied, err := OpenForTest(t.Context(), filepath.Join(dest, "msgvault.db"))
 	requirements.NoError(err)
 	defer func() { requirements.NoError(copied.Close()) }()
 	rows := calendarRows(t, copied, id)
@@ -249,7 +292,9 @@ func TestCalendarSourceZoneRefreshKeepsConcurrentRawUpdate(t *testing.T) {
 	}}
 	st := gatedMeetingProjectionStore(t, base, gate)
 	done := make(chan error, 1)
-	go func() { done <- st.UpdateSourceSyncConfig(data.Message.SourceID, `{"time_zone":"Asia/Tokyo"}`) }()
+	go func() {
+		done <- st.UpdateSourceSyncConfig(t.Context(), data.Message.SourceID, `{"time_zone":"Asia/Tokyo"}`)
+	}()
 	select {
 	case <-reached:
 	case <-ctx.Done():

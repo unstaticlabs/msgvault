@@ -1,7 +1,6 @@
 package query
 
 import (
-	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -43,7 +42,7 @@ func TestCacheSyncStateEncodesStatsAsNestedObject(t *testing.T) {
 
 func TestAcquireReadyCacheReadLockRejectsAbsentCache(t *testing.T) {
 	t.Parallel()
-	_, err := AcquireReadyCacheReadLock(context.Background(), t.TempDir())
+	_, err := AcquireReadyCacheReadLock(t.Context(), t.TempDir())
 	require.ErrorIs(t, err, ErrCacheUnavailable)
 	var unavailable *CacheUnavailableError
 	require.ErrorAs(t, err, &unavailable)
@@ -146,7 +145,7 @@ func TestInspectCacheReadiness(t *testing.T) {
 }
 
 func TestCacheSchemaVersionIncludesProviderMailboxStateAndEmailWorkFacts(t *testing.T) {
-	assert.Equal(t, 36, CacheSchemaVersion)
+	assert.Equal(t, 47, CacheSchemaVersion)
 }
 
 func TestInspectCacheMarkerReadinessSkipsDatasetFingerprint(t *testing.T) {
@@ -172,7 +171,7 @@ func TestInspectCacheMarkerReadinessSkipsDatasetFingerprint(t *testing.T) {
 }
 
 func TestCacheSchemaVersionIncludesRelationshipContributions(t *testing.T) {
-	assert.Equal(t, 36, CacheSchemaVersion)
+	assert.Equal(t, 47, CacheSchemaVersion)
 }
 
 func TestInspectCacheReadinessNamesStaleSchemaAndDrift(t *testing.T) {
@@ -221,8 +220,6 @@ func TestCacheRevisionUsesOnlyCommittedStateWatermarks(t *testing.T) {
 		LastCompletedSyncRunID:         5,
 		LastCacheAdditionCount:         37,
 		LastCacheUpdateCount:           3,
-		LastFailedSyncRunCount:         2,
-		LastFailedSyncRunIDSum:         19,
 		IdentityRevision:               7,
 		ParticipantIdentifierRevision:  11,
 		ParticipantDisplayNameRevision: 13,
@@ -233,9 +230,6 @@ func TestCacheRevisionUsesOnlyCommittedStateWatermarks(t *testing.T) {
 
 	changed := state
 	changed.LastCacheUpdateCount++
-	assert.NotEqual(revision, changed.Revision())
-	changed = state
-	changed.LastFailedSyncRunIDSum++
 	assert.NotEqual(revision, changed.Revision())
 	changed = state
 	changed.LastRelatedChangeSeq++

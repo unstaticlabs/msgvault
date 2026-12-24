@@ -1,7 +1,6 @@
 package deletion
 
 import (
-	"context"
 	"fmt"
 	"testing"
 
@@ -20,7 +19,7 @@ func TestDeleteOneRejectsUnrecognisedMethod(t *testing.T) {
 
 	tc := NewTestContext(t)
 
-	result, err := tc.Exec.deleteOne(context.Background(), 1, "msg-1", Method("archive"))
+	result, err := tc.Exec.deleteOne(t.Context(), 1, "msg-1", Method("archive"))
 
 	require.Error(err)
 	assert.Equal(resultFatal, result, "an unknown method must halt execution")
@@ -36,7 +35,7 @@ func TestDeleteOneAcceptsKnownMethods(t *testing.T) {
 	require := require.New(t)
 
 	tc := NewTestContext(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	result, err := tc.Exec.deleteOne(ctx, 1, "msg-trash", MethodTrash)
 	require.NoError(err)

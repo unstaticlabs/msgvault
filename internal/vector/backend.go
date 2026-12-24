@@ -206,28 +206,28 @@ type Generation struct {
 // text identified by SourceBasis and are stored for debugging only — search
 // results do not currently surface "which chunk matched".
 type Chunk struct {
-	MessageID      int64
-	ChunkIndex     int
-	Vector         []float32
-	SourceCharLen  int
-	ChunkCharStart int
-	ChunkCharEnd   int
-	SourceBasis    SourceBasis
-	Truncated      bool
+	MessageID  int64
+	ChunkIndex int
+	Vector     []float32
+	// EmbeddingRevision is the message-input revision captured before this
+	// vector was built. Search compares it with the live archive revision so a
+	// still-valid active-generation vector remains visible during a rebuild of
+	// another generation.
+	EmbeddingRevision int64
+	SourceCharLen     int
+	ChunkCharStart    int
+	ChunkCharEnd      int
+	SourceBasis       SourceBasis
+	Truncated         bool
 }
 
 // Filter carries the structured filters pushed into both signal CTEs
-// in hybrid search. Values are pre-resolved to IDs at the Go layer
-// (addresses → participant IDs, labels → label IDs) so backend code
-// only deals in integers.
+// in hybrid search. Sender terms remain values; recipient addresses and labels
+// resolve to IDs at the Go layer.
 //
-// Semantics match the existing SQLite search path (internal/store/api.go,
-// internal/query/sqlite.go): each repeated same-field operator becomes
-// its own AND'd EXISTS clause at the message level, so a query like
-// `from:alice from:bob` requires the message to have one `from`
-// participant matching "alice" AND another (or the same) matching
-// "bob". Within a group, IDs are OR'd (any matching participant
-// satisfies the group); across groups they are AND'd.
+// SenderTerms require each from: value to match sender metadata. Other repeated
+// operators use independent message-level requirements; ID groups are OR within
+// each group and AND across groups.
 //
 //   - Sender/SenderExact/RecipientAny/To/Cc/Bcc/LabelGroups are AND-of-OR groups: each inner
 //     slice is one search-token resolution (substring → matching IDs).
@@ -254,7 +254,9 @@ type Filter struct {
 	MessageIDs         []int64   // exact bounded candidate population; empty = unrestricted
 	SourceIDs          []int64   // from [server/sources].identifier; empty = no source filter
 	ConversationIDs    []int64   // exact messages.conversation_id values; empty = unrestricted
-	SenderGroups       [][]int64 // one inner slice per `from:` token; AND across, OR within
+	SenderTerms        []string  // each normalized from: value; message and participant metadata
+	SenderDomain       string    // exact domain on a from row
+	SenderGroups       [][]int64 // structured domain selections; AND across, OR within
 	SenderExactGroups  [][]int64 // exact structured sender; from rows OR messages.sender_id
 	RecipientAnyGroups [][]int64 // exact structured recipient; to/cc/bcc rows are OR'd
 	ToGroups           [][]int64 // one inner slice per `to:` token; AND across, OR within
@@ -272,6 +274,53 @@ type Filter struct {
 	MessageTypes       []string // exact m.message_type values; empty = unrestricted
 
 	ListIDExactGroups [][]string // exact structured groups (AND across, OR within)
+
+	// Exclude holds negated criteria from leading '-' search syntax.
+	Exclude FilterExclusions
+}
+
+// FilterExclusions holds negated filter criteria ANDed as independent NOT
+// predicates against the candidate message set.
+type FilterExclusions struct {
+	TextTerms          []string   // excluded FTS terms (-word, -"phrase")
+	SenderTerms        []string   // excluded from: values
+	ToGroups           [][]int64  // excluded to: participant ID groups
+	CcGroups           [][]int64  // excluded cc: participant ID groups
+	BccGroups          [][]int64  // excluded bcc: participant ID groups
+	LabelGroups        [][]int64  // excluded label: ID groups
+	HasAttachment      *bool      // -has:attachment
+	After, Before      *time.Time // -after: / -before:
+	LargerThan         *int64     // -larger:
+	SmallerThan        *int64     // -smaller:
+	SubjectSubstrings  []string   // -subject:
+	FilenameSubstrings []string   // -filename:
+	ListIDSubstrings   []string   // -list: / -list-id:
+	AccountAddrs       []string   // -account:
+	ReceivedAddrs      []string   // -received:
+	ConversationIDs    []int64    // -conversation_id:
+	MessageTypes       []string   // -message_type:
+}
+
+// IsEmpty reports whether no exclusion predicates are set.
+func (e FilterExclusions) IsEmpty() bool {
+	return len(e.TextTerms) == 0 &&
+		len(e.SenderTerms) == 0 &&
+		len(e.ToGroups) == 0 &&
+		len(e.CcGroups) == 0 &&
+		len(e.BccGroups) == 0 &&
+		len(e.LabelGroups) == 0 &&
+		e.HasAttachment == nil &&
+		e.After == nil &&
+		e.Before == nil &&
+		e.LargerThan == nil &&
+		e.SmallerThan == nil &&
+		len(e.SubjectSubstrings) == 0 &&
+		len(e.FilenameSubstrings) == 0 &&
+		len(e.ListIDSubstrings) == 0 &&
+		len(e.AccountAddrs) == 0 &&
+		len(e.ReceivedAddrs) == 0 &&
+		len(e.ConversationIDs) == 0 &&
+		len(e.MessageTypes) == 0
 }
 
 // IsEmpty reports whether the filter has no restrictions. A zero-value
@@ -280,6 +329,8 @@ func (f Filter) IsEmpty() bool {
 	return len(f.AccountScopes) == 0 && len(f.MessageIDs) == 0 &&
 		len(f.SourceIDs) == 0 &&
 		len(f.ConversationIDs) == 0 &&
+		len(f.SenderTerms) == 0 &&
+		f.SenderDomain == "" &&
 		len(f.SenderGroups) == 0 &&
 		len(f.SenderExactGroups) == 0 &&
 		len(f.RecipientAnyGroups) == 0 &&
@@ -297,7 +348,8 @@ func (f Filter) IsEmpty() bool {
 		len(f.ListIDSubstrings) == 0 &&
 		len(f.ListIDExactGroups) == 0 &&
 		f.ListID == "" &&
-		len(f.MessageTypes) == 0
+		len(f.MessageTypes) == 0 &&
+		f.Exclude.IsEmpty()
 }
 
 const MaxFilterMessageIDs = 2_000
@@ -346,7 +398,7 @@ type PersonBackend interface {
 	UpsertPersons(ctx context.Context, gen GenerationID, persons []PersonEmbedding) error
 	ListPersonRevisions(ctx context.Context, gen GenerationID) (map[int64]string, error)
 	DeletePersonsNotIn(ctx context.Context, gen GenerationID, currentPersonIDs []int64) error
-	SearchPeople(ctx context.Context, gen GenerationID, queryVec []float32, k int) ([]PersonHit, error)
+	SearchPeople(ctx context.Context, gen GenerationID, queryVec []float32, k int, personIDs []int64) ([]PersonHit, error)
 }
 
 // PersonCoverageCounter reports terminal person publications that have no
@@ -365,6 +417,13 @@ type Stats struct {
 	// stability; semantically it is now a "missing" count.
 	PendingCount int64
 	StorageBytes int64
+}
+
+// BuildScopeBackend can pin coverage gates to a new scope over shared storage.
+// The original backend retains ownership of the shared storage handle.
+type BuildScopeBackend interface {
+	Backend
+	WithBuildScope(scope BuildScope) Backend
 }
 
 // Backend is the minimum contract a vector store must implement.
@@ -455,7 +514,10 @@ type Backend interface {
 // SearchMetadata reports bounded-search behavior that cannot be inferred from
 // result length. Exact backends may omit this optional capability.
 type SearchMetadata struct {
-	PoolSaturated bool
+	// CandidatePoolOmitted reports an eligible identity outside the retained
+	// union after a retrieval method actually exceeded KPerSignal.
+	CandidatePoolOmitted bool
+	PoolSaturated        bool
 	// Accelerator identifies the SQLite retrieval path: vec1_ivf_opq,
 	// exact-filter, exact, or exact-fallback. Other backends leave it empty.
 	Accelerator string
@@ -480,12 +542,13 @@ type FilteredCoverageBackend interface {
 	EmbeddedMessageCountForIDs(ctx context.Context, gen GenerationID, messageIDs []int64) (int64, error)
 }
 
-// CoverageSnapshotBackend intersects a generation with live, stamped message
-// IDs captured from one main-database read snapshot. Implementations count only
-// the supplied population and do not re-read mutable message lifecycle state.
-// Callers page at FilteredCoverageBatchSize.
+// CoverageSnapshotBackend intersects a generation with live, stamped messages
+// captured from one main-database read snapshot, each mapped to the embedding
+// revision that snapshot read. Implementations count only vectors for the
+// supplied population at those revisions and do not re-read mutable message
+// lifecycle state. Callers page at FilteredCoverageBatchSize.
 type CoverageSnapshotBackend interface {
-	EmbeddedMessageCountForSnapshot(ctx context.Context, gen GenerationID, stampedMessageIDs []int64) (int64, error)
+	EmbeddedMessageCountForSnapshot(ctx context.Context, gen GenerationID, stampedRevisions map[int64]int64) (int64, error)
 }
 
 // EmbeddingCoverage partitions the in-scope live messages for one generation:
@@ -510,6 +573,13 @@ type CoverageCountingBackend interface {
 // (generation, message) pairs, not chunks.
 type OrphanEmbeddingPruner interface {
 	PruneOrphanEmbeddings(ctx context.Context) (int64, error)
+}
+
+// IneligibleEmbeddingPruner reconciles message/context vectors against current
+// archive policy across every generation. Counts are generation/message pairs.
+// Call without holding a policy fence; the backend owns each bounded batch.
+type IneligibleEmbeddingPruner interface {
+	PruneIneligibleEmbeddings(ctx context.Context) (int64, error)
 }
 
 // FilteredCoverageBatchSize is the maximum number of canonical message IDs a
@@ -565,4 +635,33 @@ type FusedHit struct {
 	BM25Score      float64 // math.NaN() if missing
 	VectorScore    float64 // math.NaN() if missing
 	SubjectBoosted bool
+}
+
+// ScopePublicationMessageIDs includes preserved members as well as new chunks.
+func ScopePublicationMessageIDs(scopes []DocumentScopePublication) []int64 {
+	seen := make(map[int64]bool)
+	var ids []int64
+	add := func(id int64) {
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	for _, scope := range scopes {
+		for _, doc := range scope.Documents {
+			for _, id := range doc.Members {
+				add(id)
+			}
+		}
+		for _, chunk := range scope.Chunks {
+			add(chunk.MessageID)
+		}
+	}
+	return ids
+}
+
+// IneligibleVisualPruner reconciles current and pending visual tokens in every
+// generation, retaining current eligible publications and releasing W per batch.
+type IneligibleVisualPruner interface {
+	PruneIneligibleVisuals(ctx context.Context) (int64, error)
 }

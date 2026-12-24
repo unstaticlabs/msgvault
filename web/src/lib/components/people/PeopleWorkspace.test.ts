@@ -13,6 +13,19 @@ import PeopleWorkspace from './PeopleWorkspace.svelte';
 import { employment, organizationProfile } from '../../directory/entity-fixtures.test-support';
 import { emptyCalendar } from './fixtures.test-support';
 
+const personPageCallbacks = vi.hoisted(() => ({
+  split: undefined as ((context: { sourcePersonID: number; newPersonID: number }) => void | Promise<void>) | undefined,
+  open: undefined as ((id: number) => void) | undefined,
+}));
+vi.mock('./PersonPage.svelte', async importOriginal => {
+  const actual = await importOriginal<typeof import('./PersonPage.svelte')>();
+  return { default: (anchor: Parameters<typeof actual.default>[0], props: Parameters<typeof actual.default>[1]) => {
+    personPageCallbacks.split = props.onSplitCommitted;
+    personPageCallbacks.open = props.onOpenDirectoryPerson;
+    return actual.default(anchor, props);
+  } };
+});
+
 const when = '2026-07-19T10:00:00Z';
 function clientFor(routes: Record<string, (request: Request) => Promise<Response> | Response>) {
   return createAPIClient(async input => {
@@ -45,51 +58,18 @@ it('shows Saved badges only when the Saved filter is off', async () => {
 });
 
 it.each([
-  { relationshipFacet: 'people', identityQuery: '', empty: 'No people yet', count: '0 people' },
-  { relationshipFacet: 'people', identityQuery: 'missing', empty: 'No matches', count: '0 people' },
-  { relationshipFacet: 'domains', identityQuery: '', empty: 'No domains yet', count: '0 domains' },
-] as const)('hides the count alongside $empty', async ({ relationshipFacet, identityQuery, empty, count }) => {
+  { relationshipFacet: 'people', identityQuery: '', relationshipCadence: '', empty: 'No people yet', count: '0 people' },
+  { relationshipFacet: 'people', identityQuery: 'missing', relationshipCadence: '', empty: 'No matches', count: '0 people' },
+  { relationshipFacet: 'domains', identityQuery: '', relationshipCadence: '', empty: 'No domains yet', count: '0 domains' },
+  { relationshipFacet: 'people', identityQuery: '', relationshipCadence: 'no_list', empty: 'No matches', count: '0 people' },
+] as const)('hides the count alongside $empty', async ({ relationshipFacet, identityQuery, relationshipCadence, empty, count }) => {
   const client = clientFor({});
   const controller = new RelationshipsController(client, () => 'UTC'); const directory = new DirectoryController(client); const state = new ExploreState(null);
-  const view = render(PeopleWorkspace, { props: { client, controller, directory, reviews: new DirectoryReviewController(client), onDuplicatesChanged: vi.fn(), urlState: { ...state.current, relationshipFacet, identityQuery }, target: null, filesOpen: false, predicate: {}, onNavigate: vi.fn(), onReplaceNavigation: vi.fn(), onDraftNavigation: vi.fn(), onShowAllChange: vi.fn(), onFilesToggle: vi.fn(), onFiltersChange: vi.fn() } });
+  const view = render(PeopleWorkspace, { props: { client, controller, directory, reviews: new DirectoryReviewController(client), onDuplicatesChanged: vi.fn(), urlState: { ...state.current, relationshipFacet, identityQuery, relationshipCadence }, target: null, filesOpen: false, predicate: {}, onNavigate: vi.fn(), onReplaceNavigation: vi.fn(), onDraftNavigation: vi.fn(), onShowAllChange: vi.fn(), onFilesToggle: vi.fn(), onFiltersChange: vi.fn() } });
   try {
     const list = within(screen.getByRole('complementary', { name: 'People' }));
     await list.findByText(empty);
     expect(list.queryByText(count)).toBeNull();
-  } finally { view.unmount(); controller.destroy(); directory.destroy(); state.destroy(); }
-});
-
-it.each(['missing', 'draft', 'filtered'])('preserves the %s person state in the redesigned page', async (kind) => {
-  const client = clientFor({
-    '/api/v1/participants/1': () => kind === 'missing'
-      ? Response.json({ error: 'participant_not_found' }, { status: 404 })
-      : Response.json({ id: 1, display_label: 'Synthetic contact', identifiers: [], activity_count: kind === 'draft' ? 0 : 1,
-        ...(kind === 'draft' ? {} : { first_at: when, last_at: when }), file_count: 0, source_counts: [], cache_revision: 'cache-1' }),
-    '/api/v1/participants/1/summary': () => Response.json({ error: 'No matching activity' }, { status: 404 }),
-    '/api/v1/relationships/1/calendar': async request => Response.json(emptyCalendar((await request.json()).year)),
-  });
-  const controller = new RelationshipsController(client, () => 'UTC');
-  const directory = new DirectoryController(client);
-  const state = new ExploreState(null);
-  const predicate = kind === 'filtered' ? { filters: [{ dimension: 'source' as const, values: ['2'] }] } : {};
-  state.commitNavigation({ workspace: 'relationships', relationshipTarget: 'cluster:1' });
-  await controller.openTarget('cluster:1', predicate);
-  const view = render(PeopleWorkspace, { props: { client, controller, directory, reviews: new DirectoryReviewController(client), onDuplicatesChanged: vi.fn(), urlState: state.current, target: 'cluster:1', filesOpen: false, predicate,
-    onNavigate: vi.fn(), onReplaceNavigation: vi.fn(), onDraftNavigation: vi.fn(), onShowAllChange: vi.fn(), onFilesToggle: vi.fn(), onFiltersChange: vi.fn() } });
-  try {
-    if (kind === 'missing') {
-      expect(await screen.findByText('Person or domain not found')).toBeDefined();
-      expect(screen.queryByRole('region', { name: 'Relationship activity calendar' })).toBeNull();
-    } else {
-      expect(await screen.findByRole('heading', { name: 'Synthetic contact' })).toBeDefined();
-      expect(Boolean(screen.queryByRole('region', { name: 'Relationship activity calendar' }))).toBe(kind === 'filtered');
-      await fireEvent.click(screen.getByRole('radio', { name: 'Details' }));
-      if (kind === 'draft') expect(await screen.findByText('No sent or received messages with this contact yet.')).toBeDefined();
-      else {
-        expect(await screen.findByRole('heading', { name: 'Addresses' })).toBeDefined();
-        expect(screen.queryByText('No sent or received messages with this contact yet.')).toBeNull();
-      }
-    }
   } finally { view.unmount(); controller.destroy(); directory.destroy(); state.destroy(); }
 });
 
@@ -240,7 +220,7 @@ it.each([
       if (outcome === 'merges') return calls === 1 ? Response.json({ error: 'person_merge_required', message: 'Choose a survivor', profiles: [{ etag: '"person-7-r4"', person: profile(7, 4, [1]) }, { etag: '"person-9-r2"', person: profile(9, 2, [2]) }] }, { status: 409 }) : Response.json({ identity_revision: 5, cache_state: 'ready' });
       return calls === 1 ? Response.json({ identity_revision: 5, cache_state: 'ready' }) : Response.json({ error: 'person_merge_required', message: 'Choose a survivor', profiles: [{ etag: '"person-7-r4"', person: profile(7, 4, [1, 2]) }, { etag: '"person-9-r2"', person: profile(9, 2, [3]) }] }, { status: 409 });
     },
-    '/api/v1/people/9/merge': () => { merged = true; return Response.json(mergeResult(survivor), { headers: { ETag: '"person-9-r3"' } }); },
+    '/api/v1/people/9/merge': () => { merged = true; return Response.json(mergeResult(survivor, 'stale'), { headers: { ETag: '"person-9-r3"' } }); },
   });
   const controller = new RelationshipsController(client, () => 'UTC'); const directory = new DirectoryController(client); const state = new ExploreState(null);
   if (selectedID !== null) state.commitNavigation({ workspace: 'relationships', directoryPersonID: selectedID });
@@ -260,6 +240,7 @@ it.each([
       await fireEvent.click(screen.getByRole('button', { name: 'Merge into selected survivor' }));
       await waitFor(() => expect(releaseReconcile).toBeDefined());
       await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Resolve person merge' })).toBeNull());
+      expect(controller.pendingIdentityCacheRevision).toBe(8);
       if (selectedID === null) {
         expect(screen.getByRole('checkbox', { name: 'Unselect Bob Example' }).closest('.list-content')).toHaveProperty('inert', true);
         await fireEvent.click(screen.getByRole('button', { name: 'Merge' }));
@@ -309,7 +290,7 @@ it('resetting People filters commits one complete navigation', async () => {
     await fireEvent.click(await screen.findByRole('button', { name: /Filter/ }));
     await fireEvent.click(await screen.findByRole('button', { name: 'Clear filters' }));
     expect(onNavigate.mock.calls.length + onShowAllChange.mock.calls.length).toBe(1);
-    expect(onNavigate).toHaveBeenCalledExactlyOnceWith({ relationshipSaved: false, relationshipShowAll: false, directoryContactState: '', directoryCategory: '', directoryOrganization: '', directoryPrimaryChannel: '', directoryLastContactAfter: '', directoryLastContactBefore: '' });
+    expect(onNavigate).toHaveBeenCalledExactlyOnceWith({ relationshipSaved: false, relationshipShowAll: false, relationshipCadence: '', relationshipDueWithinDays: null, directoryContactState: '', directoryCategory: '', directoryOrganization: '', directoryPrimaryChannel: '', directoryLastContactAfter: '', directoryLastContactBefore: '' });
   } finally { view.unmount(); controller.destroy(); directory.destroy(); state.destroy(); }
 });
 
@@ -353,6 +334,33 @@ it.each(['list', 'deep link'])('opens a saved person from %s in its person page'
       expect(await screen.findByRole('button', { name: 'Synthetic Org' })).toBeDefined();
     }
   } finally { release(Response.json(saved)); view.unmount(); controller.destroy(); directory.destroy(); state.destroy(); }
+});
+
+it('keeps checked People on history restoration but clears them for a different filter', async () => {
+  const client = clientFor({
+    '/api/v1/people/directory': () => Response.json({ people: [directoryPerson(7, { display_name: 'Bob Example' })] }),
+  });
+  const controller = new RelationshipsController(client, () => 'UTC');
+  const directory = new DirectoryController(client);
+  const state = new ExploreState(null);
+  const urlState = { ...state.current, relationshipSaved: true, directoryCategory: 'friends' };
+  const view = render(PeopleWorkspace, { props: {
+    client, controller, directory, reviews: new DirectoryReviewController(client), onDuplicatesChanged: vi.fn(),
+    urlState, target: null, filesOpen: false, predicate: {}, onNavigate: vi.fn(), onReplaceNavigation: vi.fn(),
+    onDraftNavigation: vi.fn(), onShowAllChange: vi.fn(), onFilesToggle: vi.fn(), onFiltersChange: vi.fn(),
+  } });
+  try {
+    const checkbox = await screen.findByRole('checkbox', { name: 'Select Bob Example' });
+    await fireEvent.pointerDown(checkbox);
+    await fireEvent.click(checkbox);
+    expect(screen.getByRole('checkbox', { name: 'Unselect Bob Example' })).toBeDefined();
+
+    // Back and Forward replace the URL state and advance the restoration epoch.
+    await view.rerender({ urlState: { ...urlState }, restorationEpoch: 1, predicate: {} });
+    expect(await screen.findByRole('checkbox', { name: 'Unselect Bob Example' })).toBeDefined();
+    await view.rerender({ urlState: { ...urlState, directoryCategory: 'team' }, restorationEpoch: 2 });
+    expect(await screen.findByRole('checkbox', { name: 'Select Bob Example' })).toBeDefined();
+  } finally { view.unmount(); controller.destroy(); directory.destroy(); state.destroy(); }
 });
 
 it('opens the checkbox-clicked person when Enter follows the selection', async () => {
@@ -423,7 +431,7 @@ it('keeps Files on the survivor when a bulk link absorbs the open saved profile'
     },
     '/api/v1/people/7/merge': () => {
       merged = true;
-      return Response.json({ cache_state: 'ready', identity_revision: 8, review_candidates: [], person: survivor, merge: { id: 41, survivor_person_id: 7, absorbed_person_id: 9, current_person_id: 7, survivor_vcard_uid: 'synthetic-7', absorbed_vcard_uid: 'synthetic-9', survivor_revision_before: 4, absorbed_revision_before: 2, survivor_revision_after: 5, actor: 'web', snapshot_version: 1, snapshot_sha256: 'synthetic-digest', created_at: when } }, { headers: { ETag: '"person-7-r5"' } });
+      return Response.json({ cache_state: 'ready', identity_revision: 8, review_candidates: [], person: survivor, merge: { id: 41, survivor_person_id: 7, absorbed_person_id: 9, current_person_id: 7, survivor_vcard_uid: 'synthetic-7', absorbed_vcard_uid: 'synthetic-9', survivor_revision_before: 4, absorbed_revision_before: 2, survivor_revision_after: 5, actor: 'user', snapshot_version: 1, snapshot_sha256: 'synthetic-digest', created_at: when } }, { headers: { ETag: '"person-7-r5"' } });
     },
     '/api/v1/people/7/files/search': () => { fileReads.push(7); return Response.json({ files: [], total_count: 0, cache_revision: 'cache-1', search_provenance: {} }); },
     '/api/v1/people/9/files/search': () => { fileReads.push(9); return Response.json({ error: 'not_found' }, { status: 404 }); },
@@ -553,7 +561,7 @@ it.each(['link', 'merge'])('keeps Details current and its draft mounted after a 
   try {
     await waitFor(() => expect(directory.detailLoading).toBe(false));
     await fireEvent.click(await screen.findByRole('radio', { name: 'Details' }));
-    await waitFor(() => expect((screen.getByRole('switch', { name: 'Enroll this person in briefs' }) as HTMLInputElement).checked).toBe(false));
+    await waitFor(() => expect((screen.getByRole('switch', { name: 'Write briefs for this person' }) as HTMLInputElement).checked).toBe(false));
     await fireEvent.click(screen.getByRole('button', { name: 'Add phone' }));
     const draft = screen.getByRole('textbox', { name: 'Contact value' });
     await fireEvent.input(draft, { target: { value: '+12025550123' } });
@@ -576,7 +584,7 @@ it.each(['link', 'merge'])('keeps Details current and its draft mounted after a 
     expect(screen.getByRole('radio', { name: 'Details' }).getAttribute('aria-checked')).toBe('true');
     expect(screen.getByRole('textbox', { name: 'Contact value' })).toBe(draft);
     expect(draft).toHaveProperty('value', '+12025550123');
-    if (operation === 'merge') await waitFor(() => expect((screen.getByRole('switch', { name: 'Enroll this person in briefs' }) as HTMLInputElement).checked).toBe(true));
+    if (operation === 'merge') await waitFor(() => expect((screen.getByRole('switch', { name: 'Write briefs for this person' }) as HTMLInputElement).checked).toBe(true));
     expect(sawLoadingPerson).toBe(false);
   } finally { observer.disconnect(); view.unmount(); controller.destroy(); directory.destroy(); state.destroy(); }
 });
@@ -782,9 +790,9 @@ it('keeps person B selected when an earlier deletion of person A completes', asy
   const view = render(PeopleWorkspace, { props: { client, reviews: new DirectoryReviewController(client), onDuplicatesChanged, directory, controller, urlState: state.current, target: null, filesOpen: false, predicate: {}, onNavigate, onReplaceNavigation: vi.fn(), onDraftNavigation: vi.fn(), onShowAllChange: vi.fn(), onFilesToggle: vi.fn(), onFiltersChange: vi.fn() } });
   try {
     await fireEvent.click(await screen.findByRole('button', { name: 'More actions' }));
-    await fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Delete…' }));
     const deletion = vi.spyOn(directory.profile!, 'deletePerson');
-    await fireEvent.click(screen.getByRole('button', { name: 'Confirm delete person' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
     await waitFor(() => expect(directory.profile?.mutationPending).toBe(true));
     state.commitNavigation({ directoryPersonID: 9 });
     await view.rerender({ urlState: state.current });
@@ -794,19 +802,17 @@ it('keeps person B selected when an earlier deletion of person A completes', asy
   } finally { view.unmount(); controller.destroy(); directory.destroy(); state.destroy(); }
 });
 
-it.each([false, true])('refreshes duplicates and keeps the split receipt after source binding changes: saved=%s', async savedEntry => {
+it.each([false, true])('refreshes duplicates and navigation after source binding changes: saved=%s', async savedEntry => {
   let split = false;
-  const saved = () => profile(7, split ? 5 : 4, split ? [] : [1]);
-  const merge = mergeResult(saved()).merge;
+  const saved = () => profile(7, split ? 5 : 4, savedEntry ? (split ? [2] : [1, 2]) : (split ? [] : [1]));
   const client = clientFor({
+    '/api/v1/people/9': () => Response.json(profile(9, 1, [1]), { headers: { ETag: '"person-9-r1"' } }),
+    '/api/v1/people/9/profile/history': () => Response.json({ ...emptyProfile(profile(9, 1, [1])), observations: [] }),
     '/api/v1/people/7': () => Response.json(saved(), { headers: { ETag: `"person-7-r${saved().revision}"` } }),
     '/api/v1/people/7/profile': () => Response.json(emptyProfile(saved()), { headers: { ETag: `"person-7-r${saved().revision}"` } }),
     '/api/v1/people/7/profile/history': () => Response.json({ ...emptyProfile(saved()), observations: [] }),
     '/api/v1/people/7/brief-enrollment': () => Response.json({ person_id: 7, enrolled: !split, enabled_at: split ? null : when, actor: 'api' }),
     '/api/v1/people/7/brief': () => Response.json({ error: 'person_brief_not_found', message: 'Person brief not found' }, { status: 404 }),
-    '/api/v1/people/7/merges': () => Response.json({ merges: [{ merge, participant_count: 1, row_count: 0, pending_candidate_count: 0, split_count: 0, row_action_counts: {} }] }),
-    '/api/v1/person-merges/41': () => Response.json({ merge, participants: [{ merge_id: 41, participant_id: 1, origin_side: 'absorbed' }], rows: [], splits: [], review_candidates: [] }),
-    '/api/v1/people/7/split': () => { split = true; return Response.json({ source_person: saved(), new_person: profile(9, 1, [1]), split: { id: 55, merge_id: 41, source_person_id: 7, new_person_id: 9, new_person_uid: 'synthetic-9', source_revision_before: 4, source_revision_after: 5, exact_reversal: false, actor: 'web', created_at: when }, exact_reversal: false, ambiguous_rows: [{ table_name: 'person_names', original_row_key: 'synthetic-row', action: 'ambiguous' }], unrestored_rows: [], uid_alias_disposition: 'restored', identity_revision: 2, cache_state: 'ready' }); },
     '/api/v1/participants/1': () => Response.json({ id: 1, display_label: 'Synthetic One', profile: split ? profile(9, 1, [1]) : saved(), identifiers: [], first_at: when, last_at: when, activity_count: 1, file_count: 0, source_counts: [] }),
     '/api/v1/relationships/1/calendar': () => Response.json(emptyCalendar(2026)),
   });
@@ -814,23 +820,19 @@ it.each([false, true])('refreshes duplicates and keeps the split receipt after s
   state.commitNavigation({ workspace: 'relationships', directoryPersonID: savedEntry ? 7 : null, relationshipTarget: 'cluster:1' });
   await controller.openTarget('cluster:1', {});
   const onDuplicatesChanged = vi.fn();
-  const view = render(PeopleWorkspace, { props: { client, reviews: new DirectoryReviewController(client), onDuplicatesChanged, directory, controller, urlState: state.current, target: 'cluster:1', filesOpen: false, predicate: {}, onNavigate: vi.fn(), onReplaceNavigation: patch => { state.replaceCommittedNavigation(patch); void Promise.resolve().then(() => view.rerender({ urlState: state.current, target: state.current.relationshipTarget })); }, onDraftNavigation: vi.fn(), onShowAllChange: vi.fn(), onFilesToggle: vi.fn(), onFiltersChange: vi.fn() } });
+  const view = render(PeopleWorkspace, { props: { client, reviews: new DirectoryReviewController(client), onDuplicatesChanged, directory, controller, urlState: state.current, target: 'cluster:1', filesOpen: false, predicate: {}, onNavigate: vi.fn(), onOpenDirectoryPerson: id => { state.commitNavigation({ directoryPersonID: id, relationshipTarget: null }); void view.rerender({ urlState: state.current, target: null }); }, onReplaceNavigation: patch => { state.replaceCommittedNavigation(patch); void Promise.resolve().then(() => view.rerender({ urlState: state.current, target: state.current.relationshipTarget })); }, onDraftNavigation: vi.fn(), onShowAllChange: vi.fn(), onFilesToggle: vi.fn(), onFiltersChange: vi.fn() } });
   try {
     await fireEvent.click(await screen.findByRole('radio', { name: 'Details' }));
-    const enrollment = await screen.findByRole('switch', { name: 'Enroll this person in briefs' }) as HTMLInputElement;
+    const enrollment = await screen.findByRole('switch', { name: 'Write briefs for this person' }) as HTMLInputElement;
     await waitFor(() => expect(enrollment.checked).toBe(true));
-    await fireEvent.click(await screen.findByRole('button', { name: 'More actions' }));
-    await fireEvent.click(screen.getByRole('menuitem', { name: 'History' }));
-    await fireEvent.click(await screen.findByRole('button', { name: 'Inspect merge 41' }));
-    await fireEvent.click(await screen.findByRole('button', { name: 'Split merged profile' }));
-    await fireEvent.click(await screen.findByRole('checkbox', { name: 'Participant 1' }));
-    await fireEvent.click(screen.getByRole('checkbox', { name: /I confirm splitting/ }));
-    await fireEvent.click(screen.getByRole('button', { name: 'Create restored person' }));
-    await waitFor(() => expect(controller.detail).toMatchObject({ profile: { id: 9 } }));
-    expect(await screen.findByRole('heading', { name: 'Split completed' })).toBeDefined();
-    expect(onDuplicatesChanged).toHaveBeenCalled();
-    expect(state.current.relationshipTarget).toBeNull();
-    await waitFor(() => expect((screen.getByLabelText('Enroll this person in briefs') as HTMLInputElement).checked).toBe(false));
+    await act(async () => { split = true; await personPageCallbacks.split!({ sourcePersonID: 7, newPersonID: 9 }); });
+    await waitFor(() => expect(onDuplicatesChanged).toHaveBeenCalled());
+    await waitFor(() => expect(state.current.relationshipTarget).toBe(savedEntry ? 'cluster:2' : null));
+    await waitFor(() => expect((screen.getByLabelText('Write briefs for this person') as HTMLInputElement).checked).toBe(false));
+    if (savedEntry) {
+      await act(() => personPageCallbacks.open!(9));
+      expect(state.current.directoryPersonID).toBe(9);
+    }
   } finally { view.unmount(); controller.destroy(); directory.destroy(); state.destroy(); }
 });
 
@@ -854,56 +856,21 @@ it('leaving People aborts its pending Save', async () => {
   expect(pending!.signal.aborted).toBe(true);
 });
 
-it.each(['settled', 'pending', 'all pairs link'] as const)('preserves bulk-link work with stale-cache outcome: %s', async phase => {
-  const pairs: Array<{ participant_a: number; participant_b: number }> = [];
-  const names = phase !== 'pending' ? ['Alice Example', 'Bob Example', 'Cara Example'] : ['Alice Example', 'Bob Example'];
-  let cacheReady = false;
-  let resolveRetry: ((response: Response) => void) | undefined;
+it('keeps bulk progress when a later link fails', async () => {
+  let writes = 0;
   const client = clientFor({
-    '/api/v1/relationships': () => Response.json({ rows: names.map((display_label, index) => ({ canonical_id: index + 1, display_label, last_at: when, member_ids: cacheReady && index === 0 ? [1, 2] : [index + 1], score: 2, signals: { last_interaction_at: when, meeting_count: 0, meetings_together: 0, modalities: 2, received_from_them: 1, sent_count: 3, sent_to_them: 1 } })).filter(row => !cacheReady || row.canonical_id !== 2) }),
-    '/api/v1/identity/links': async request => {
-      pairs.push(await request.json());
-      if (phase === 'pending' && pairs.length === 2) return new Promise<Response>(resolve => { resolveRetry = resolve; });
-      if (phase === 'settled' && pairs.length === 2) return Response.json({ error: 'internal_error', message: 'Cara link failed' }, { status: 500 });
-      cacheReady = pairs.length > 1;
-      return Response.json({ identity_revision: 2, cache_state: cacheReady ? 'ready' : 'stale' });
-    },
+    '/api/v1/relationships': () => Response.json({ rows: ['Alice Example', 'Bob Example', 'Cara Example'].map((display_label, index) => ({ canonical_id: index + 1, display_label, last_at: when, member_ids: [index + 1], score: 2, signals: { sent_count: 3, received_from_them: 1, modalities: 2, sent_to_them: 1, meetings_together: 0, meeting_count: 0, last_interaction_at: when } })) }),
+    '/api/v1/identity/links': () => ++writes === 1 ? Response.json({ identity_revision: 2, cache_state: 'ready' }) : Response.json({ error: 'internal_error', message: 'Cara link failed' }, { status: 500 }),
   });
   const controller = new RelationshipsController(client, () => 'UTC'), directory = new DirectoryController(client), state = new ExploreState(null);
-  const view = render(PeopleWorkspace, { props: { client, controller, directory, reviews: new DirectoryReviewController(client), onDuplicatesChanged: vi.fn(), urlState: state.current, target: null, filesOpen: false, predicate: { filters: [], presentation: 'table' }, onNavigate: vi.fn(), onReplaceNavigation: vi.fn(), onDraftNavigation: vi.fn(), onShowAllChange: vi.fn(), onFilesToggle: vi.fn(), onFiltersChange: vi.fn() } });
+  const view = render(PeopleWorkspace, { props: { client, controller, directory, reviews: new DirectoryReviewController(client), onDuplicatesChanged: vi.fn(), urlState: state.current, target: null, filesOpen: false, predicate: {}, onNavigate: vi.fn(), onReplaceNavigation: vi.fn(), onDraftNavigation: vi.fn(), onShowAllChange: vi.fn(), onFilesToggle: vi.fn(), onFiltersChange: vi.fn() } });
   try {
-    for (const name of names) await fireEvent.click(await screen.findByRole('checkbox', { name: `Select ${name}` }));
+    for (const name of ['Alice Example', 'Bob Example', 'Cara Example']) await fireEvent.click(await screen.findByRole('checkbox', { name: `Select ${name}` }));
     await fireEvent.click(screen.getByRole('button', { name: 'Merge' }));
-    if (phase === 'all pairs link') {
-      await waitFor(() => expect(pairs).toHaveLength(2));
-      await waitFor(() => expect(screen.queryByRole('button', { name: 'Clear selection' })).toBeNull());
-      expect(screen.queryByRole('button', { name: 'Retry identity cache' })).toBeNull();
-      return;
-    }
-    const retry = await screen.findByRole('button', { name: 'Retry identity cache' });
-    if (phase === 'pending') for (const name of names) await fireEvent.click(await screen.findByRole('checkbox', { name: `Select ${name}` }));
-    else {
-      await waitFor(() => expect(screen.getByRole('status').textContent).toContain('1 of 2 linked.'));
-      expect(pairs).toEqual([{ participant_a: 1, participant_b: 2 }, { participant_a: 1, participant_b: 3 }]);
-    }
-    await fireEvent.click(retry);
-    if (phase === 'pending') {
-      await waitFor(() => expect(pairs).toHaveLength(2));
-      await fireEvent.click(screen.getByRole('button', { name: 'Merge' }));
-      expect(pairs).toHaveLength(2);
-    } else {
-      await waitFor(() => expect(screen.queryByRole('button', { name: 'Retry identity cache' })).toBeNull());
-      expect(pairs).toEqual([{ participant_a: 1, participant_b: 2 }, { participant_a: 1, participant_b: 3 }, { participant_a: 1, participant_b: 2 }]);
-      expect.soft(screen.queryByRole('checkbox', { name: /select Bob Example/i })).toBeNull();
-      for (const name of ['Alice Example', 'Cara Example']) expect.soft(screen.queryByRole('checkbox', { name: `Unselect ${name}` })).not.toBeNull();
-      expect.soft(screen.queryByRole('button', { name: 'Clear selection' })).not.toBeNull();
-      expect.soft(screen.getByRole('status').textContent).toContain('1 of 2 linked.');
-      expect.soft(screen.getByRole('status').textContent).not.toContain('People are now treated as the same person.');
-    }
-  } finally {
-    resolveRetry?.(Response.json({ identity_revision: 2, cache_state: 'ready' }));
-    view.unmount(); controller.destroy(); directory.destroy(); state.destroy();
-  }
+    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('1 of 2 linked.'));
+    expect(screen.getByRole('status').textContent).toContain('Cara link failed');
+    expect(writes).toBe(2);
+  } finally { view.unmount(); controller.destroy(); directory.destroy(); state.destroy(); }
 });
 
 it.each(['remount', 'restoration epoch'])('refreshes retained Saved rows after %s', async entry => {
@@ -1144,7 +1111,7 @@ it('refreshes linked identities after a pending attribute save fails and keeps i
     await fireEvent.click(screen.getByRole('button', { name: 'More fields' }));
     await fireEvent.click(await screen.findByRole('menuitem', { name: 'Location' }));
     await fireEvent.input(screen.getByRole('textbox', { name: 'Location' }), { target: { value: 'Example City' } });
-    await fireEvent.click(screen.getByRole('button', { name: 'Save attribute' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(attributeRequest).toBeDefined());
     await fireEvent.click(screen.getByRole('button', { name: 'Merge with…' }));
     await fireEvent.input(await openTypeahead('Search people'), { target: { value: 'Bob' } });
@@ -1161,9 +1128,146 @@ it('refreshes linked identities after a pending attribute save fails and keeps i
     expect(screen.getByRole('textbox', { name: 'Location' })).toHaveProperty('value', 'Example City');
     expect(directory.profile!.draft).toMatchObject({ kind: 'setAttribute', slug: 'location', body: { value: { type: 'text', text: 'Example City' } } });
     expect(directory.profile!.conflict).toMatchObject({ code: 'attribute_conflict', message: 'Location changed elsewhere', currentValueID: 99 });
-    expect(screen.getByRole('button', { name: 'Reload attributes' })).toBeDefined();
+    expect(screen.getByRole('button', { name: 'Reload' })).toBeDefined();
   } finally {
     releaseSave(Response.json({ error: 'unavailable' }, { status: 503 }));
     view.unmount(); controller.destroy(); directory.destroy(); state.destroy();
   }
+});
+
+it('offers to retry a failed people cache build', async () => {
+  let builds = 0;
+  const client = clientFor({
+    '/api/v1/relationships': () => Response.json({ error: 'analytical_cache_unavailable', readiness: 'absent', recovery_action: 'Run msgvault build-cache --full-rebuild and retry', message: 'The committed analytical cache is unavailable' }, { status: 503 }),
+    '/api/v1/cli/build-cache': request => {
+      builds++;
+      expect(new URL(request.url).searchParams.get('full_rebuild')).toBe('true');
+      return new Response('');
+    },
+  });
+  const controller = new RelationshipsController(client, () => 'UTC'); const directory = new DirectoryController(client); const state = new ExploreState(null);
+  const view = render(PeopleWorkspace, { props: { client, controller, directory, reviews: new DirectoryReviewController(client), onDuplicatesChanged: vi.fn(), urlState: state.current, target: null, filesOpen: false, predicate: {}, onNavigate: vi.fn(), onReplaceNavigation: vi.fn(), onDraftNavigation: vi.fn(), onShowAllChange: vi.fn(), onFilesToggle: vi.fn(), onFiltersChange: vi.fn() } });
+  try {
+    await fireEvent.click(await screen.findByRole('button', { name: 'Build the people list' }));
+    await screen.findByText('The operation did not complete.');
+    await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(builds).toBe(2));
+  } finally { view.unmount(); controller.destroy(); directory.destroy(); state.destroy(); }
+});
+
+it('keeps an in-flight cache build across People remounts', async () => {
+  let release!: (response: Response) => void;
+  const client = clientFor({
+    '/api/v1/relationships': () => Response.json({ error: 'analytical_cache_unavailable', readiness: 'absent', recovery_action: 'Run msgvault build-cache --full-rebuild and retry', message: 'The committed analytical cache is unavailable' }, { status: 503 }),
+    '/api/v1/cli/build-cache': () => new Promise(resolve => { release = resolve; }),
+  });
+  const controller = new RelationshipsController(client, () => 'UTC'); const directory = new DirectoryController(client); const state = new ExploreState(null);
+  const props = { client, controller, directory, reviews: new DirectoryReviewController(client), onDuplicatesChanged: vi.fn(), urlState: state.current, target: null, filesOpen: false, predicate: {}, onNavigate: vi.fn(), onReplaceNavigation: vi.fn(), onDraftNavigation: vi.fn(), onShowAllChange: vi.fn(), onFilesToggle: vi.fn(), onFiltersChange: vi.fn() };
+  let view = render(PeopleWorkspace, { props });
+  try {
+    await fireEvent.click(await screen.findByRole('button', { name: 'Build the people list' }));
+    view.unmount();
+    view = render(PeopleWorkspace, { props });
+    await screen.findByText('Preparing the people list…');
+    expect(screen.queryByRole('button', { name: 'Build the people list' })).toBeNull();
+    release(new Response('{"type":"complete"}\n'));
+    await waitFor(() => expect(controller.buildingCache).toBe(false));
+  } finally { view.unmount(); controller.destroy(); directory.destroy(); state.destroy(); }
+});
+
+it('renders only real saved cadence and clears selection when its filter changes', async () => {
+  const client = clientFor({ '/api/v1/relationships': () => Response.json({ rows: [
+    { canonical_id: 1, display_label: 'Saved Example', person_id: 91, signals: { sent_count: 3 }, cadence: { frequency_days: 17, status: 'unknown', stale: true } },
+    { canonical_id: 2, display_label: 'Unsaved Example', signals: { sent_count: 1 } },
+  ] }) });
+  const controller = new RelationshipsController(client, () => 'UTC'), directory = new DirectoryController(client), state = new ExploreState(null);
+  const view = render(PeopleWorkspace, { props: { client, controller, directory, reviews: new DirectoryReviewController(client), onDuplicatesChanged: vi.fn(), urlState: state.current, target: null, filesOpen: false, predicate: {}, onNavigate: vi.fn(), onReplaceNavigation: vi.fn(), onDraftNavigation: vi.fn(), onShowAllChange: vi.fn(), onFilesToggle: vi.fn(), onFiltersChange: vi.fn() } });
+  try {
+    expect(await screen.findByText('Every 17 days · Due date updating')).toBeDefined();
+    const savedRow = screen.getByRole('row', { name: /Saved Example/ });
+    expect(within(savedRow).getByRole('img', { name: 'Saved' })).toBeDefined();
+    expect(within(screen.getByRole('row', { name: /Unsaved Example/ })).queryByText('No list')).toBeNull();
+    await fireEvent.click(within(savedRow).getByRole('checkbox', { name: 'Select Saved Example' }));
+    expect(screen.getByText('1 selected')).toBeDefined();
+    await view.rerender({ urlState: { ...state.current, relationshipCadence: 'overdue' } });
+    await waitFor(() => expect(screen.queryByText('1 selected')).toBeNull());
+    await view.rerender({ urlState: { ...state.current, relationshipCadence: 'due', relationshipDueWithinDays: 0 } });
+    expect((screen.getByRole('spinbutton', { name: 'Due within days' }) as HTMLInputElement).value).toBe('0');
+  } finally { view.unmount(); controller.destroy(); directory.destroy(); state.destroy(); }
+});
+
+it.each([
+  { identityQuery: 'Example' }, { relationshipSort: 'name' as const },
+  { relationshipSaved: true }, { directoryCategory: 'work' }, { relationshipFacet: 'domains' as const },
+])('keeps cadence clearable and suppresses incompatible loads: %j', async patch => {
+  const client = clientFor({});
+  const controller = new RelationshipsController(client, () => 'UTC'), directory = new DirectoryController(client), state = new ExploreState(null);
+  const load = vi.spyOn(controller, 'loadList'), directoryLoad = vi.spyOn(directory, 'applyURLState'), onNavigate = vi.fn();
+  const view = render(PeopleWorkspace, { props: { client, controller, directory, reviews: new DirectoryReviewController(client), onDuplicatesChanged: vi.fn(), urlState: { ...state.current, ...patch, relationshipCadence: 'overdue' }, target: null, filesOpen: false, predicate: {}, onNavigate, onReplaceNavigation: vi.fn(), onDraftNavigation: vi.fn(), onShowAllChange: vi.fn(), onFilesToggle: vi.fn(), onFiltersChange: vi.fn() } });
+  try {
+    expect(await screen.findByText(/Keep-in-touch filters require People/)).toBeDefined();
+    expect(load).not.toHaveBeenCalled(); expect(directoryLoad).not.toHaveBeenCalled();
+    expect(screen.queryByRole('grid', { name: 'People results' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Remove Keep in touch: Overdue' })).toBeDefined();
+    expect(screen.queryByRole('button', { name: 'Clear cadence' })).toBeNull();
+    await fireEvent.click(screen.getByRole('button', { name: 'Remove Keep in touch: Overdue' }));
+    expect(onNavigate).toHaveBeenCalledExactlyOnceWith({ relationshipCadence: '', relationshipDueWithinDays: null });
+    await view.rerender({ urlState: { ...state.current, ...patch } });
+    await waitFor(() => expect(load.mock.calls.length + directoryLoad.mock.calls.length).toBe(1));
+  } finally { view.unmount(); controller.destroy(); directory.destroy(); state.destroy(); }
+});
+
+it('shows invalid due drafts without issuing another ranked request', async () => {
+  const client = clientFor({});
+  const controller = new RelationshipsController(client, () => 'UTC'), directory = new DirectoryController(client), state = new ExploreState(null);
+  const load = vi.spyOn(controller, 'loadList'), onNavigate = vi.fn(), onDraftNavigation = vi.fn();
+  const view = render(PeopleWorkspace, { props: { client, controller, directory, reviews: new DirectoryReviewController(client), onDuplicatesChanged: vi.fn(), urlState: { ...state.current, relationshipCadence: 'due' }, target: null, filesOpen: false, predicate: {}, onNavigate, onReplaceNavigation: vi.fn(), onDraftNavigation, onShowAllChange: vi.fn(), onFilesToggle: vi.fn(), onFiltersChange: vi.fn() } });
+  try {
+    const input = await screen.findByRole('spinbutton', { name: 'Due within days' });
+    await fireEvent.input(input, { target: { value: '3661' } });
+    expect((await screen.findByRole('alert')).textContent).toBe('Enter a whole number from 0 to 3660 to show results.');
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(onDraftNavigation).not.toHaveBeenCalled();
+    await fireEvent.input(input, { target: { value: '0' } });
+    expect(onDraftNavigation).toHaveBeenCalledExactlyOnceWith({ relationshipDueWithinDays: 0 });
+    expect(onNavigate).not.toHaveBeenCalled();
+  } finally { view.unmount(); controller.destroy(); directory.destroy(); state.destroy(); }
+});
+
+it('resets an invalid due draft when switching cadence filters and returning to Due', async () => {
+  const client = clientFor({});
+  const controller = new RelationshipsController(client, () => 'UTC'), directory = new DirectoryController(client), state = new ExploreState(null);
+  const load = vi.spyOn(controller, 'loadList');
+  const view = render(PeopleWorkspace, { props: { client, controller, directory, reviews: new DirectoryReviewController(client), onDuplicatesChanged: vi.fn(), urlState: { ...state.current, relationshipCadence: 'due' }, target: null, filesOpen: false, predicate: {}, onNavigate: vi.fn(), onReplaceNavigation: vi.fn(), onDraftNavigation: vi.fn(), onShowAllChange: vi.fn(), onFilesToggle: vi.fn(), onFiltersChange: vi.fn() } });
+  try {
+    const input = await screen.findByRole('spinbutton', { name: 'Due within days' });
+    await fireEvent.input(input, { target: { value: '4000' } });
+    expect(await screen.findByRole('alert')).toBeDefined();
+    expect(load).toHaveBeenCalledTimes(1);
+    await view.rerender({ urlState: { ...state.current, relationshipCadence: 'overdue', relationshipDueWithinDays: null } });
+    await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
+    await view.rerender({ urlState: { ...state.current, relationshipCadence: 'due', relationshipDueWithinDays: null } });
+    await waitFor(() => expect(load).toHaveBeenCalledTimes(3));
+    expect((screen.getByRole('spinbutton', { name: 'Due within days' }) as HTMLInputElement).value).toBe('');
+    expect(screen.queryByRole('alert')).toBeNull();
+  } finally { view.unmount(); controller.destroy(); directory.destroy(); state.destroy(); }
+});
+
+it('reloads cadence page one after a revision conflict without reusing its cursor', async () => {
+  const bodies: Record<string, unknown>[] = [];
+  const client = clientFor({ '/api/v1/relationships': async request => {
+    const body = await request.json(); bodies.push(body);
+    return body.cursor ? Response.json({ error: 'cadence_revision_changed', message: 'Cadence changed; reload the list.' }, { status: 409 })
+      : Response.json({ rows: [{ canonical_id: 1, display_label: 'Saved Example', person_id: 91, signals: { sent_count: 3 }, cadence: { list: 'A', frequency_days: 21, status: 'overdue', due_at: '2026-07-18T00:00:00Z', stale: false } }], next_cursor: 'next' });
+  } });
+  const controller = new RelationshipsController(client, () => 'UTC'), directory = new DirectoryController(client), state = new ExploreState(null);
+  const view = render(PeopleWorkspace, { props: { client, controller, directory, reviews: new DirectoryReviewController(client), onDuplicatesChanged: vi.fn(), urlState: { ...state.current, relationshipCadence: 'due', relationshipDueWithinDays: 7 }, target: null, filesOpen: false, predicate: {}, onNavigate: vi.fn(), onReplaceNavigation: vi.fn(), onDraftNavigation: vi.fn(), onShowAllChange: vi.fn(), onFilesToggle: vi.fn(), onFiltersChange: vi.fn() } });
+  try {
+    await screen.findByText('Saved Example');
+    await controller.loadMoreList();
+    await fireEvent.click(await screen.findByRole('button', { name: 'Reload' }));
+    await waitFor(() => expect(bodies).toHaveLength(3));
+    expect(bodies[2]).toMatchObject({ cadence: 'due', due_within_days: 7 });
+    expect(bodies[2]).not.toHaveProperty('cursor');
+  } finally { view.unmount(); controller.destroy(); directory.destroy(); state.destroy(); }
 });

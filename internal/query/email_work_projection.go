@@ -163,14 +163,15 @@ func (e *DuckDBEngine) materializeEmailWorkPopulation(ctx context.Context, p *em
 }
 
 func (e *DuckDBEngine) dropEmailWorkRelations(p *emailWorkPopulation) error {
-	tx, err := e.db.BeginTx(context.Background(), nil)
+	ctx := context.Background()
+	tx, err := e.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 	for _, name := range p.relations.names() {
 		if name != "" {
-			if _, err := tx.Exec("DROP TABLE IF EXISTS " + name); err != nil {
+			if _, err := tx.ExecContext(ctx, "DROP TABLE IF EXISTS "+name); err != nil {
 				return err
 			}
 		}

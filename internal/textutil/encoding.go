@@ -2,6 +2,8 @@
 package textutil
 
 import (
+	"bufio"
+	"io"
 	"strings"
 	"unicode/utf8"
 
@@ -13,6 +15,15 @@ import (
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/encoding/traditionalchinese"
 )
+
+// WithoutUTF8BOM removes a leading UTF-8 BOM before parsing bytes.
+func WithoutUTF8BOM(reader io.Reader) io.Reader {
+	buffered := bufio.NewReader(reader)
+	if prefix, err := buffered.Peek(3); err == nil && string(prefix) == "\ufeff" {
+		_, _ = buffered.Discard(3)
+	}
+	return buffered
+}
 
 // EnsureUTF8 ensures a string is valid UTF-8.
 // If already valid UTF-8, returns as-is.
@@ -154,6 +165,22 @@ func PrefixRunes(s string, n int) string {
 		return s
 	}
 	return string(runes[:n])
+}
+
+// PrefixBytes returns the longest prefix of s that fits in maxBytes without
+// splitting a UTF-8 sequence, or s when it already fits.
+func PrefixBytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
 }
 
 // FirstLine returns the first line of a string, capped at 200 runes.

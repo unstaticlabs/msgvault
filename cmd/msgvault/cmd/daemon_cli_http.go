@@ -12,6 +12,8 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"go.kenn.io/msgvault/internal/api"
+	"go.kenn.io/msgvault/internal/cligrammar"
+	"go.kenn.io/msgvault/internal/clirun"
 	"go.kenn.io/msgvault/internal/daemonclient"
 )
 
@@ -19,19 +21,6 @@ const (
 	cliStreamStdout = "stdout"
 	cliStreamStderr = "stderr"
 )
-
-// loggingPassthroughFlags are root persistent flags whose values express
-// per-invocation logging intent (verbosity, SQL tracing). Every other root
-// persistent flag is stripped from CLIRunRequest.Args because the daemon
-// re-resolves configuration from its own environment; these must instead
-// survive into the request so an explicit `msgvault --log-level debug <cmd>`
-// on the client is honored by the daemon-spawned CLI subprocess.
-var loggingPassthroughFlags = map[string]bool{
-	"log-level":       true,
-	"verbose":         true,
-	"log-sql":         true,
-	"log-sql-slow-ms": true,
-}
 
 func runDaemonCLICommandHTTPFromCobra(cmd *cobra.Command, args []string) error {
 	return runDaemonCLICommandHTTPFromCobraWithEnv(cmd, args, nil)
@@ -57,12 +46,12 @@ func runDaemonCLICommandHTTPFromCobraWithGrantDecision(
 	return runDaemonCLICommandHTTPWithEnv(cmd, runArgs, nil, false, grantDecided)
 }
 
-func runDaemonCLICommandHTTPFromCobraWithLocalFiles(cmd *cobra.Command, args []string, env map[string]string) error {
+func runDaemonCLICommandHTTPFromCobraWithLocalFiles(cmd *cobra.Command, args []string) error {
 	runArgs, err := daemonCLIArgsFromCobra(cmd, args)
 	if err != nil {
 		return err
 	}
-	return runDaemonCLICommandHTTPWithEnv(cmd, runArgs, env, true, false)
+	return runDaemonCLICommandHTTPWithEnv(cmd, runArgs, nil, true, false)
 }
 
 func runDaemonCLICommandHTTPWithEnv(
@@ -87,6 +76,7 @@ func runDaemonCLICommandHTTPWithEnv(
 	}
 
 	var draftFailureReported, paused bool
+	isDraft := api.IsCLIRunDraftCreate(args) || api.IsCLIRunDraftLifecycle(args) || api.IsCLIRunDraftSendAs(args) || api.IsCLIRunMessageSend(args)
 	stderr := &childStderr{w: cmd.ErrOrStderr()}
 	runErr := st.RunCLICommand(cmd.Context(), daemonclient.CLIRunRequest{
 		Args: args, Env: env, Cwd: cwd, GrantDecided: grantDecided,
@@ -102,12 +92,12 @@ func runDaemonCLICommandHTTPWithEnv(
 			if _, err := fmt.Fprint(stderr, data); err != nil {
 				return fmt.Errorf("write CLI stderr: %w", err)
 			}
-			draftFailureReported = (api.IsCLIRunDraftCreate(args) || api.IsCLIRunDraftLifecycle(args) || api.IsCLIRunDraftSendAs(args)) && data != ""
+			draftFailureReported = isDraft && data != ""
 		}
 		return nil
 	})
 	if runErr != nil && draftFailureReported {
-		// Draft stderr already contains the failure result or fixed code.
+		// Draft stderr already contains the structured failure result or fixed code.
 		cmd.SilenceErrors = true
 	}
 	if runErr != nil && strings.Contains(runErr.Error(), cliSubprocessExitSentinel) {
@@ -177,10 +167,26 @@ func daemonCLIRunCwd(info HTTPStoreInfo, requiresLocalFiles bool) (string, error
 }
 
 func daemonCLIArgsFromCobra(cmd *cobra.Command, args []string) ([]string, error) {
+	return cobraCommandArgs(cmd, args, false)
+}
+
+func cobraCommandArgs(cmd *cobra.Command, args []string, includeRoot bool) ([]string, error) {
 	if cmd == nil {
 		return nil, errors.New("missing command")
 	}
-	runArgs := daemonCLICommandPath(cmd)
+	var runArgs []string
+	if includeRoot {
+		cmd.Root().PersistentFlags().VisitAll(func(flag *pflag.Flag) {
+			if flag.Changed {
+				runArgs = appendDaemonCLIFlag(runArgs, flag)
+			}
+		})
+	}
+	cmdPath := daemonCLICommandPath(cmd)
+	if !includeRoot {
+		cmdPath = cligrammar.Legacy(cmdPath)
+	}
+	runArgs = append(runArgs, cmdPath...)
 
 	flags := make([]*pflag.Flag, 0)
 	cmd.Flags().Visit(func(flag *pflag.Flag) {
@@ -190,7 +196,15 @@ func daemonCLIArgsFromCobra(cmd *cobra.Command, args []string) ([]string, error)
 		if flag.Name == addAccountGrantDecidedFlag {
 			return
 		}
-		if isRootPersistentFlag(cmd, flag) && !loggingPassthroughFlags[flag.Name] {
+		if includeRoot && isRootPersistentFlag(cmd, flag) {
+			return
+		}
+		// Forwarding strips root persistent flags except the logging flags,
+		// because the daemon re-resolves configuration from its own
+		// environment. The logging flags express per-invocation intent, so
+		// an explicit `msgvault --log-level debug <cmd>` reaches the
+		// daemon-spawned CLI subprocess.
+		if !includeRoot && isRootPersistentFlag(cmd, flag) && !clirun.IsLoggingFlag(flag.Name) {
 			return
 		}
 		flags = append(flags, flag)
@@ -202,6 +216,10 @@ func daemonCLIArgsFromCobra(cmd *cobra.Command, args []string) ([]string, error)
 		runArgs = appendDaemonCLIFlag(runArgs, flag)
 	}
 
+	if n := cmd.ArgsLenAtDash(); n >= 0 {
+		runArgs = append(append(runArgs, args[:n]...), "--")
+		args = args[n:]
+	}
 	runArgs = append(runArgs, args...)
 	return runArgs, nil
 }

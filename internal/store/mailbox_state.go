@@ -3,114 +3,118 @@ package store
 import (
 	"context"
 	"fmt"
-	"strings"
 )
 
-// ProviderMailboxStateUnknown represents unavailable provider metadata.
-const ProviderMailboxStateUnknown = "unknown"
-
-// MailboxStateExpressions projects provider state from stored labels and IMAP
-// flags. Local messages.is_read is deliberately separate. Aliases/prefixes and
-// driver are repository-owned SQL names, never caller-supplied filter values.
-// Missing membership metadata and unsupported sources remain unknown. A cache
-// publisher can supply its committed-plus-staged label membership relation so
-// an incremental build never reopens already-published source child rows.
-func MailboxStateExpressions(alias, prefix, driver string, hasIMAP bool, membershipRelation ...string) (string, string) {
-	labelMembership := prefix + "message_labels"
-	if len(membershipRelation) > 0 {
-		labelMembership = membershipRelation[0]
-	}
-	source := fmt.Sprintf("(SELECT LOWER(ms.source_type) FROM %ssources ms WHERE ms.id = %s.source_id)", prefix, alias)
-	eligible := fmt.Sprintf("%s.deleted_at IS NULL AND %s.deleted_from_source_at IS NULL AND COALESCE(%s.source_message_id, '') <> '' AND LOWER(COALESCE(%s.message_type, 'email')) IN ('', 'email')", alias, alias, alias, alias)
-	labelName := "ml.name"
-	if driver == "duckdb" {
-		// The SQLite scanner can expose invalid bytes as VARCHAR. Validate
-		// before case conversion: malformed metadata is unknown, never a
-		// repaired role name that could become provider evidence.
-		labelName = "TRY(decode(encode(ml.name)))"
-	}
-	role := func(name string) string {
-		return fmt.Sprintf("ml.source_id = %s.source_id AND (ml.source_label_id = '%s' OR (COALESCE(ml.source_label_id, '') = '' AND ml.label_type = 'system' AND UPPER(%s) = '%s'))", alias, name, labelName, name)
-	}
-	known := func(name string) string {
-		return fmt.Sprintf("EXISTS (SELECT 1 FROM %slabels ml WHERE %s)", prefix, role(name))
-	}
-	carries := func(name string) string {
-		return fmt.Sprintf("EXISTS (SELECT 1 FROM %s mlink JOIN %slabels ml ON ml.id = mlink.label_id WHERE mlink.message_id = %s.id AND %s)", labelMembership, prefix, alias, role(name))
-	}
-	inbox := fmt.Sprintf("CASE WHEN NOT (%s) THEN 'unknown' WHEN %s = 'gmail' AND %s THEN CASE WHEN %s THEN 'inbox' ELSE 'outside' END ELSE 'unknown' END", eligible, source, known("INBOX"), carries("INBOX"))
-	read := fmt.Sprintf("CASE WHEN NOT (%s) THEN 'unknown' WHEN %s = 'gmail' AND %s THEN CASE WHEN %s THEN 'unread' ELSE 'read' END ELSE 'unknown' END", eligible, source, known("UNREAD"), carries("UNREAD"))
-	if !hasIMAP {
-		return inbox, read
-	}
-	member := fmt.Sprintf("mm.source_id = %s.source_id AND mm.message_id = %s.id", alias, alias)
-	exists := func(condition string) string {
-		return fmt.Sprintf("EXISTS (SELECT 1 FROM %simap_message_memberships mm WHERE %s AND (%s))", prefix, member, condition)
-	}
-	var valid, elements, elementType, elementValue, seen string
-	switch driver {
-	case "pgx":
-		elements = "jsonb_array_elements(CASE WHEN jsonb_typeof(mm.flags) = 'array' THEN mm.flags ELSE '[]'::jsonb END) AS mf(value)"
-		elementType = "jsonb_typeof(mf.value) = 'string'"
-		elementValue = "mf.value #>> '{}'"
-		valid = "jsonb_typeof(mm.flags) = 'array'"
-	case "duckdb":
-		// Scalar list operations avoid repeated correlated json_each readers
-		// during a large cache COPY while retaining strict element-type checks.
-		items := "json_extract(TRY_CAST(mm.flags AS JSON), '$[*]')"
-		valid = "json_type(TRY_CAST(mm.flags AS JSON)) = 'ARRAY' AND list_has_all(['VARCHAR'], list_transform(" + items + ", lambda flag: COALESCE(json_type(flag), 'NULL')))"
-		seen = "list_contains(list_transform(" + items + ", lambda flag: LOWER(json_extract_string(flag, '$'))), '\\seen')"
-	default:
-		elements = "json_each(CASE WHEN json_valid(mm.flags) THEN mm.flags ELSE '[]' END) AS mf"
-		elementType = "mf.type = 'text'"
-		elementValue = "CAST(mf.value AS TEXT)"
-		valid = "CASE WHEN json_valid(mm.flags) THEN json_type(mm.flags) = 'array' ELSE FALSE END"
-	}
-	if driver != "duckdb" {
-		valid += " AND NOT EXISTS (SELECT 1 FROM " + elements + " WHERE NOT (" + elementType + "))"
-		seen = "EXISTS (SELECT 1 FROM " + elements + " WHERE " + elementType + " AND LOWER(" + elementValue + ") = '\\seen')"
-	}
-	// Labels are updated immediately after a confirmed provider archive; stale
-	// pre-move membership flags must not put that item back into Inbox.
-	imapInbox := fmt.Sprintf("EXISTS (SELECT 1 FROM %s mlink JOIN %slabels ml ON ml.id = mlink.label_id WHERE mlink.message_id = %s.id AND ml.source_id = %s.source_id AND UPPER(%s) = 'INBOX')", labelMembership, prefix, alias, alias, labelName)
-	inbox = fmt.Sprintf("CASE WHEN NOT (%s) THEN 'unknown' WHEN %s = 'imap' AND (%s OR %s) THEN CASE WHEN %s THEN 'inbox' ELSE 'outside' END ELSE (%s) END", eligible, source, exists("TRUE"), imapInbox, imapInbox, inbox)
-	read = fmt.Sprintf("CASE WHEN NOT (%s) THEN 'unknown' WHEN %s = 'imap' AND %s THEN CASE WHEN %s THEN 'unknown' WHEN %s THEN 'unread' ELSE 'read' END ELSE (%s) END", eligible, source, exists("TRUE"), exists("NOT COALESCE(("+valid+"), FALSE)"), exists("NOT ("+seen+")"), read)
-	return inbox, read
+// MailboxStateSelectSQL projects each email's provider Inbox and read state,
+// which is separate from msgvault's local read state. It runs on SQLite,
+// PostgreSQL, and DuckDB over an attached SQLite archive; prefix is the
+// attached schema qualifier, such as "sqlite_db.". A message deleted from its
+// source, one with no provider observation, or an archive-only message from a
+// merged account, which its destination provider never reports, is unknown:
+// it has no row, or for Gmail a row of unknowns. An archive-only message keeps
+// its labels, observations, and mailbox copies as history.
+//
+// Gmail state comes from the INBOX and UNREAD system labels, which sync keeps
+// current from full fetches and label history. Only the account's own provider
+// labels record an observation: a Gmail message whose only labels came from
+// another source, or are history without a provider ID, is unknown. Microsoft state comes from
+// provider_mailbox_observations. IMAP state comes from the flags on the
+// message's archived mailbox copies, which IMAP sync keeps to each mailbox's
+// current UIDVALIDITY epoch. Every copy has its own \Seen flag, so a message
+// with an Inbox copy takes its read state from its Inbox copies only. A
+// message with no Inbox copy is outside the Inbox only when the account syncs
+// its Inbox; otherwise its Inbox membership is unknown. The flag match names
+// an escape character so PostgreSQL reads the JSON backslash literally.
+func MailboxStateSelectSQL(prefix string) string {
+	return fmt.Sprintf(`
+SELECT m.id AS message_id,
+	CASE WHEN COUNT(l.id) = 0 THEN 'unknown'
+		WHEN MAX(CASE WHEN l.label_type = 'system' AND l.source_label_id = 'INBOX' THEN 1 ELSE 0 END) = 1 THEN 'inbox' ELSE 'outside' END AS inbox_state,
+	CASE WHEN COUNT(l.id) = 0 THEN 'unknown'
+		WHEN MAX(CASE WHEN l.label_type = 'system' AND l.source_label_id = 'UNREAD' THEN 1 ELSE 0 END) = 1 THEN 'unread' ELSE 'read' END AS read_state
+FROM %[1]smessages m
+JOIN %[1]ssources s ON s.id = m.source_id
+LEFT JOIN %[1]smessage_labels ml ON ml.message_id = m.id
+LEFT JOIN %[1]slabels l ON l.id = ml.label_id AND l.source_id = m.source_id AND l.source_label_id <> ''
+WHERE s.source_type = 'gmail' AND (m.message_type IS NULL OR m.message_type = '' OR m.message_type = 'email') AND m.deleted_from_source_at IS NULL
+	AND NOT EXISTS (SELECT 1 FROM %[1]ssource_merge_archive_only_messages a WHERE a.message_id = m.id)
+GROUP BY m.id
+UNION ALL
+SELECT o.message_id,
+	CASE WHEN o.is_inbox THEN 'inbox' WHEN NOT o.is_inbox THEN 'outside' ELSE 'unknown' END AS inbox_state,
+	CASE WHEN o.provider_read THEN 'read' WHEN NOT o.provider_read THEN 'unread' ELSE 'unknown' END AS read_state
+FROM %[1]sprovider_mailbox_observations o
+JOIN %[1]smessages m ON m.id = o.message_id
+WHERE m.deleted_from_source_at IS NULL
+	AND NOT EXISTS (SELECT 1 FROM %[1]ssource_merge_archive_only_messages a WHERE a.message_id = m.id)
+UNION ALL
+SELECT copies.message_id,
+	CASE WHEN MAX(copies.in_inbox) = 1 THEN 'inbox'
+		WHEN MAX(inbox_synced.source_id) IS NOT NULL THEN 'outside'
+		ELSE 'unknown' END AS inbox_state,
+	CASE WHEN MAX(copies.in_inbox) = 1 THEN
+			CASE WHEN MIN(CASE WHEN copies.in_inbox = 1 THEN copies.seen END) = 1 THEN 'read' ELSE 'unread' END
+		WHEN MIN(copies.seen) = 1 THEN 'read'
+		ELSE 'unread' END AS read_state
+FROM (
+	SELECT mm.message_id, mm.source_id,
+		CASE WHEN UPPER(mm.mailbox) = 'INBOX' THEN 1 ELSE 0 END AS in_inbox,
+		CASE WHEN LOWER(CAST(mm.flags AS VARCHAR)) LIKE '%%"\\seen"%%' ESCAPE '!' THEN 1 ELSE 0 END AS seen
+	FROM %[1]simap_message_memberships mm
+	JOIN %[1]smessages m ON m.id = mm.message_id
+	WHERE m.deleted_from_source_at IS NULL
+		AND NOT EXISTS (SELECT 1 FROM %[1]ssource_merge_archive_only_messages a WHERE a.message_id = m.id)
+) copies
+LEFT JOIN (
+	SELECT DISTINCT source_id FROM %[1]simap_folder_state WHERE UPPER(mailbox) = 'INBOX'
+) inbox_synced ON inbox_synced.source_id = copies.source_id
+GROUP BY copies.message_id`, prefix)
 }
 
-type providerMailboxState struct {
-	inbox string
-	read  string
+// copyMergedLabelsSQL copies a hidden copy's labels onto the surviving message
+// of a source merge or deduplication. Its arguments are the survivor's and the
+// hidden copy's message IDs. A live Gmail survivor's own INBOX and UNREAD
+// labels are its provider status, so the hidden copy keeps those as history.
+const copyMergedLabelsSQL = `INSERT INTO message_labels(message_id, label_id)
+ SELECT survivor.id, ml.label_id FROM message_labels ml JOIN messages survivor ON survivor.id = ?
+ WHERE ml.message_id = ? AND NOT EXISTS (
+ SELECT 1 FROM labels l JOIN sources s ON s.id = survivor.source_id
+ WHERE l.id = ml.label_id AND l.source_id = survivor.source_id AND s.source_type = 'gmail'
+ AND l.label_type = 'system' AND l.source_label_id IN ('INBOX', 'UNREAD')
+ AND NOT EXISTS (SELECT 1 FROM source_merge_archive_only_messages a WHERE a.message_id = survivor.id))
+ ON CONFLICT (message_id, label_id) DO NOTHING`
+
+// MicrosoftMailboxObservation is what one Graph response reported about a
+// message. A nil field is one the response did not report.
+type MicrosoftMailboxObservation struct {
+	ProviderID string
+	Inbox      *bool
+	Read       *bool
 }
 
-func (s *Store) providerMailboxStates(ctx context.Context, ids []int64) (map[int64]providerMailboxState, error) {
-	states := make(map[int64]providerMailboxState, len(ids))
-	if len(ids) == 0 {
-		return states, nil
+// ObserveMicrosoftMailboxesContext saves one sync page's observations
+// together. Observations of messages the archive does not hold are skipped.
+func (s *Store) ObserveMicrosoftMailboxesContext(ctx context.Context, sourceID int64, observations []MicrosoftMailboxObservation) error {
+	if len(observations) == 0 {
+		return nil
 	}
-	driver := "sqlite3"
-	if s.IsPostgreSQL() {
-		driver = "pgx"
-	}
-	inbox, read := MailboxStateExpressions("m", "", driver, true)
-	placeholders := make([]string, len(ids))
-	args := make([]any, len(ids))
-	for i, id := range ids {
-		placeholders[i] = "?"
-		args[i] = id
-	}
-	rows, err := s.db.QueryContext(ctx, "SELECT m.id, "+inbox+", "+read+" FROM messages m WHERE m.id IN ("+strings.Join(placeholders, ",")+")", args...)
-	if err != nil {
-		return nil, fmt.Errorf("read provider mailbox states: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var id int64
-		var state providerMailboxState
-		if err := rows.Scan(&id, &state.inbox, &state.read); err != nil {
-			return nil, err
+	return s.withSyncSourceWriteContext(ctx, sourceID, func(q querier) error {
+		for _, o := range observations {
+			// A field the response did not report keeps the saved value, so a
+			// message never observed stays unknown. Unchanged rows are not
+			// rewritten, which keeps them out of the cache journal.
+			if _, err := q.Exec(`INSERT INTO provider_mailbox_observations (message_id, is_inbox, provider_read)
+SELECT m.id, ?, ? FROM messages m JOIN sources s ON s.id = m.source_id
+WHERE m.source_id = ? AND m.source_message_id = ? AND s.source_type = 'msmail'
+ON CONFLICT (message_id) DO UPDATE SET
+	is_inbox = COALESCE(excluded.is_inbox, provider_mailbox_observations.is_inbox),
+	provider_read = COALESCE(excluded.provider_read, provider_mailbox_observations.provider_read)
+WHERE COALESCE(excluded.is_inbox, provider_mailbox_observations.is_inbox) IS DISTINCT FROM provider_mailbox_observations.is_inbox
+	OR COALESCE(excluded.provider_read, provider_mailbox_observations.provider_read) IS DISTINCT FROM provider_mailbox_observations.provider_read`,
+				o.Inbox, o.Read, sourceID, o.ProviderID); err != nil {
+				return fmt.Errorf("observe Microsoft mailbox state: %w", err)
+			}
 		}
-		states[id] = state
-	}
-	return states, rows.Err()
+		return nil
+	})
 }

@@ -5,6 +5,9 @@ import type { CardDAVConnectionResponse, CardDAVRunResponse, CardDAVStatusRespon
 
 import { createCaptureClient } from '../../telemetry/capture.test-support';
 import SourcesWorkspace from './SourcesWorkspace.svelte';
+import { openImportStream, resetMailFileImport } from '../../sources/mail-file-import.test-support';
+import { mailFileImport } from '../../sources/mail-file-import.svelte';
+import { ADD_SOURCE_KINDS, type CommandSourceKind } from '../../sources/add-source';
 import { formatDateTime } from '../../util/format';
 import { cardDAVRepairCopy } from '../../carddav/account-settings';
 import { sourceStatus, syncRunStatus } from '../../jobs/fixtures.test-support';
@@ -47,13 +50,15 @@ function api(sources: unknown[], handler: Handler = () => undefined, contacts: A
     if (url.pathname.endsWith('/carddav/status')) return Response.json(contacts.find(contact => contact.connection === url.searchParams.get('connection'))?.status);
     if (url.pathname.endsWith('/carddav/books')) return Response.json({ books: [] });
     if (url.pathname.endsWith('/carddav/runs')) return Response.json({ runs: [] });
+    if (url.pathname.endsWith('/sync-settings')) return Response.json({ enabled: false, schedule: '', pending_restart: false }, { headers: { ETag: '"one"' } });
     return Response.json({}, { status: 404 });
   });
 }
 
-afterEach(() => {
+afterEach(async () => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  await resetMailFileImport();
 });
 
 const createAPIClient = (fetchFn: typeof fetch) => createCaptureClient(async (input, init) => {
@@ -64,6 +69,284 @@ const createAPIClient = (fetchFn: typeof fetch) => createCaptureClient(async (in
 const NOT_OBSERVED = "The sync was requested, but it hasn't started yet.";
 
 describe('SourcesWorkspace', () => {
+  describe('mail file import', () => {
+    async function startImport(path = '/mail/a.mbox') {
+      await fireEvent.input(await screen.findByLabelText('File location'), { target: { value: path } });
+      await fireEvent.input(screen.getByLabelText('Email address'), { target: { value: 'reader@example.com' } });
+      await fireEvent.click(screen.getByRole('button', { name: 'Import' }));
+    }
+
+    it('keeps a failed first import and its way back after the new source replaces the first-run page', async () => {
+      let imported = false;
+      const fetchFn = api([], (url) => {
+        if (url.pathname === '/api/v1/sources/status') return Response.json({ sources: imported ? [source({ source_type: 'mbox' })] : [] });
+        if (url.pathname === '/api/v1/cli/run') {
+          imported = true;
+          return new Response('{"type":"stdout","data":"Import complete (with errors).\\n  Added:          3 messages\\n"}\n{"type":"stderr","data":"Error: bad message\\n"}\n{"type":"failed","error":"exit status 1"}\n');
+        }
+      });
+      render(SourcesWorkspace, { client: createAPIClient(fetchFn) });
+      await startImport();
+      await screen.findByRole('button', { name: 'Details for Archive' });
+      screen.getByText('bad message');
+      screen.getByText(/Added: +3 messages/);
+      expect(screen.queryByLabelText('File location')).toBeNull();
+      await fireEvent.click(screen.getByRole('button', { name: 'Add source…' }));
+      expect((await screen.findByLabelText('File location') as HTMLInputElement).value).toBe('/mail/a.mbox');
+      expect((screen.getByLabelText('Email address') as HTMLInputElement).value).toBe('reader@example.com');
+    });
+
+    it('keeps an import running when Sources closes and shows it on return', async () => {
+      let signal: AbortSignal | undefined;
+      const fetchFn = api([], (url, request) => {
+        if (url.pathname === '/api/v1/cli/run') { signal = request.signal; return openImportStream(request).response; }
+      });
+      const view = render(SourcesWorkspace, { client: createAPIClient(fetchFn) });
+      await startImport();
+      await waitFor(() => expect(signal).toBeDefined());
+      view.unmount();
+      expect(signal?.aborted).toBe(false);
+      render(SourcesWorkspace, { client: createAPIClient(fetchFn) });
+      await screen.findByText('Importing a.mbox… a large file can take a while');
+    });
+
+    it('names the file without the quotes pasted around its path', async () => {
+      const fetchFn = api([], (url, request) => {
+        if (url.pathname === '/api/v1/cli/run') return openImportStream(request).response;
+      });
+      render(SourcesWorkspace, { client: createAPIClient(fetchFn) });
+      await startImport('"C:\\Users\\me\\Downloads\\export.mbox"');
+      await screen.findByText('Importing export.mbox… a large file can take a while');
+    });
+
+    it('says plainly when the file is missing and keeps the cause under Details', async () => {
+      const stderr = 'Error: file not found: "All mail.mbox": export file: stat /home/you/Downlods/All mail.mbox: no such file or directory\n';
+      const fetchFn = api([], (url) => {
+        if (url.pathname === '/api/v1/cli/run') return new Response(`${JSON.stringify({ type: 'stderr', data: stderr })}\n{"type":"failed"}\n`);
+      });
+      render(SourcesWorkspace, { client: createAPIClient(fetchFn) });
+      await startImport('/home/you/Downlods/All mail.mbox');
+      await screen.findByText("Can't find All mail.mbox at that location. Check the path, or use Look in Downloads.");
+      screen.getByText(stderr.trim());
+    });
+
+    it('waits for the importer to exit after Cancel', async () => {
+      let signal: AbortSignal | undefined, runId = '';
+      const cancelled: string[] = [];
+      let finish!: (event: string) => void;
+      const fetchFn = api([], (url, request) => {
+        if (url.pathname === '/api/v1/cli/run') {
+          signal = request.signal;
+          const stream = openImportStream(request); finish = stream.finish;
+          return request.clone().json().then(body => { runId = body.run_id; return stream.response; });
+        }
+        if (request.method === 'DELETE' && url.pathname.startsWith('/api/v1/cli/runs/')) {
+          cancelled.push(decodeURIComponent(url.pathname.split('/').pop()!));
+          return Response.json({ status: 'stopping' }, { status: 202 });
+        }
+      });
+      render(SourcesWorkspace, { client: createAPIClient(fetchFn) });
+      await startImport();
+      await fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }));
+      await screen.findByText('Stopping a.mbox…');
+      // The action stays in place, disabled, so the notice keeps its height while stopping.
+      expect((screen.getByRole('button', { name: 'Cancel' }) as HTMLButtonElement).disabled).toBe(true);
+      await waitFor(() => expect(cancelled).toEqual([runId]));
+      expect(signal?.aborted).toBe(false);
+      expect(screen.queryByText('Stopped importing a.mbox. Import it again to resume.')).toBeNull();
+      expect((screen.getByRole('button', { name: /^Import$/ }) as HTMLButtonElement).disabled).toBe(true);
+      finish(`${JSON.stringify({ type: 'stdout', data: 'Import interrupted. Run again to resume.\nResult: added=1 with_errors=false file=a.mbox\nNot imported:\n  Skipped folder: Deleted Items\n' })}\n${JSON.stringify({ type: 'stderr', data: 'Skipped attachment warning\n' })}\n${JSON.stringify({ type: 'outcome', data: 'interrupted' })}\n${JSON.stringify({ type: 'error', error: 'interrupted' })}`);
+      await screen.findByText('Stopped importing a.mbox. Import it again to resume.');
+      await fireEvent.click(screen.getByText('Details'));
+      expect(screen.getByText(/Skipped folder: Deleted Items/)).toBeDefined();
+      expect(screen.getByText(/Skipped attachment warning/)).toBeDefined();
+    });
+
+    it('shows a failed stop request and lets the user retry', async () => {
+      const fetchFn = api([], (url, request) => {
+        if (url.pathname === '/api/v1/cli/run') return openImportStream(request).response;
+        if (request.method === 'DELETE' && url.pathname.startsWith('/api/v1/cli/runs/')) throw new Error('Connection lost');
+      });
+      render(SourcesWorkspace, { client: createAPIClient(fetchFn) });
+      await startImport();
+      await fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }));
+      await screen.findByText("Couldn't stop importing a.mbox. It's still running.");
+      await fireEvent.click(screen.getByText('Details'));
+      screen.getByText('Connection lost');
+      expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
+      expect((screen.getByRole('button', { name: 'Try again' }) as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    it('says what the import added and keeps what the importer printed under Details until dismissed', async () => {
+      const fetchFn = api([], (url) => {
+        if (url.pathname === '/api/v1/cli/run') return new Response('{"type":"stdout","data":"Import complete.\\nResult: added=3 with_errors=false file=a.mbox\\n  Added:          3 messages\\n  Skipped:        2 messages\\n"}\n{"type":"stderr","data":"Skipped message 7: larger than 128 MiB\\n"}\n{"type":"complete"}\n');
+      });
+      render(SourcesWorkspace, { client: createAPIClient(fetchFn) });
+      await startImport();
+      await screen.findByText('Added 3 new messages from “a.mbox”.');
+      await fireEvent.click(screen.getByText('Details'));
+      screen.getByText('Import complete.\nResult: added=3 with_errors=false file=a.mbox\n  Added:          3 messages\n  Skipped:        2 messages\n\nSkipped message 7: larger than 128 MiB', { normalizer: text => text });
+      mailFileImport.path = '/mail/b.mbox';
+      await tick();
+      screen.getByText('Added 3 new messages from “a.mbox”.');
+      await fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+      expect(screen.queryByText('Added 3 new messages from “a.mbox”.')).toBeNull();
+    });
+  });
+
+  it('refreshes source status after restarting the first schedule', async () => {
+    let restarted = false;
+    const fetchFn = api([source({ source_type: 'gmail', scheduled: false, can_sync: false, sync_unavailable_reason: 'sync_not_configured' })], (url, request) => {
+      if (url.pathname === '/api/v1/sources/status' && request.method === 'GET') return Response.json({ sources: [source({ source_type: 'gmail', scheduled: restarted, can_sync: restarted, sync_unavailable_reason: restarted ? '' : 'sync_not_configured' })] });
+      if (url.pathname === '/api/v1/sources/1/sync-settings' && request.method === 'GET') return Response.json({ enabled: true, schedule: '0 2 * * *', skip_spam_trash: false, pending_restart: !restarted }, { headers: { ETag: '"one"' } });
+      if (url.pathname === '/api/v1/daemon/restart' && request.method === 'POST') { restarted = true; return new Response(null, { status: 202 }); }
+      if (url.pathname === '/api/v1/settings' && request.method === 'GET') return Response.json({ instance_id: restarted ? 'after' : 'before' });
+    });
+    render(SourcesWorkspace, { client: createAPIClient(fetchFn) });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Details for Archive' }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Restart now' }));
+    expect(await screen.findByRole('button', { name: 'Sync now Archive' }, { timeout: 5000 })).toBeDefined();
+  });
+  it('summarizes mail an import left out', async () => {
+    const fetchFn = api([source({ source_type: 'mbox', can_sync: false, sync_unavailable_reason: 'source_not_schedulable', latest_sync: run('completed', 3, { item_errors: [{ source_message_id: 'm', phase: 'ingest', error_kind: 'mbox_read', error_message: 'bad header', created_at: '2026-07-19T10:01:00Z' }] }),
+      unresolved: { total: 3, groups: [
+        { cause: 'unreadable', count: 2, examples: ['mail.mbox, message 4'] }, { cause: 'other', count: 1, examples: [] }] } })]);
+    render(SourcesWorkspace, { client: createAPIClient(fetchFn) });
+    expect(within(await screen.findByRole('row', { name: /Archive/ })).getByText('Partial')).toBeDefined();
+    await fireEvent.click(screen.getByRole('button', { name: 'Details for Archive' }));
+    const summary = await screen.findByRole('region', { name: '3 messages not imported' });
+    const status = within(screen.getByRole('region', { name: 'Sync' })).getByText('Imported file — nothing to sync');
+    expect(status.compareDocumentPosition(summary) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const first = within(summary).getByText("Couldn't read 2 messages from the file. Import this file again to retry.");
+    expect(within(first).getByText('mail.mbox, message 4')).toBeDefined();
+    expect(within(summary).getByText("Couldn't import 1 message.")).toBeDefined();
+    expect(screen.getByText('1 item failed')).toBeDefined();
+  });
+  it.each([
+    { from: { from_imports: true }, retry: 'import the file again' },
+    { from: { from_syncs: true }, retry: 'sync again' },
+    { from: { from_imports: true, from_syncs: true }, retry: 'import the file again and sync again' },
+  ])('advises a retry that matches where failures came from: $retry', async ({ from, retry }) => {
+    const fetchFn = api([source({ source_type: 'gmail', can_sync: true, latest_sync: run('completed', 1),
+      unresolved: { total: 2, ...from, groups: [{ cause: 'save', count: 1, examples: [] }, { cause: 'too_large', count: 1, examples: [] }] } })]);
+    render(SourcesWorkspace, { client: createAPIClient(fetchFn) });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Details for Archive' }));
+    const summary = await screen.findByRole('region', { name: '2 messages not imported' });
+    expect(within(summary).getByText(`Couldn't save 1 message. Check disk space and permissions, then ${retry}.`)).toBeDefined();
+  });
+  it('tells synced mail to import an oversized file again', async () => {
+    const fetchFn = api([source({ source_type: 'imap', can_sync: true, latest_sync: run('completed', 1),
+      unresolved: { total: 1, from_imports: true, groups: [{ cause: 'too_large', count: 1, examples: [] }] } })]);
+    render(SourcesWorkspace, { client: createAPIClient(fetchFn) });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Details for Archive' }));
+    const summary = await screen.findByRole('region', { name: '1 message not imported' });
+    expect(within(summary).getByText('1 message is over the size limit. To retry, import the file again.')).toBeDefined();
+  });
+  it('says attachment omissions leave messages not fully imported', async () => {
+    const fetchFn = api([source({ source_type: 'pst', can_sync: false, sync_unavailable_reason: 'source_not_schedulable', latest_sync: run('completed', 3),
+      unresolved: { total: 2, from_pst: true, groups: [{ cause: 'folders', count: 1, examples: ['a.pst › Archive'] }, { cause: 'attachments_too_large', count: 2, examples: ['a.pst › "Plans" in Sent Messages'] }] } })]);
+    render(SourcesWorkspace, { client: createAPIClient(fetchFn) });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Details for Archive' }));
+    const summary = await screen.findByRole('region', { name: '2 messages not fully imported' });
+    expect(within(summary).getByText("Left out attachments from 2 messages because they're over the size limit.")).toBeDefined();
+    expect(within(summary).getByText("Couldn't read 1 folder.")).toBeDefined();
+  });
+  const pstSteps = 'To retry what the PST import left out, import the PST again with --no-resume and no --skip-folder.';
+  const storageSteps = 'To save missing attachments and images, import again without --no-attachments.';
+  const imageSteps = 'Turn on Archive remote images in Settings › Sources';
+  const scheduledImap = { source_type: 'imap', can_sync: true, scheduled: true, sync_unavailable_reason: undefined };
+  const unschedulablePst = { source_type: 'pst', can_sync: false, sync_unavailable_reason: 'source_not_schedulable' };
+  type Advice = { pst?: boolean, files?: boolean, syncs?: boolean, storage?: boolean, images?: boolean };
+  it.each([
+    ['PST source, folders and oversized attachments', unschedulablePst, { pst: true, storage: true }, [['folders', 1], ['attachments_too_large', 2]]],
+    ['scheduled IMAP-typed PST, folders only', scheduledImap, { pst: true }, [['folders', 1]]],
+    ['scheduled IMAP-typed PST, oversized attachments only', scheduledImap, { pst: true, storage: true }, [['attachments_too_large', 1]]],
+    ['scheduled IMAP-typed PST, unsaved message', scheduledImap, { pst: true }, [['save', 1]]],
+    ['IMAP-typed PST and sync, oversized message and download', scheduledImap, { pst: true, syncs: true }, [['too_large', 1], ['download', 1]]],
+    ['IMAP-typed PST and sync, missing attachments', scheduledImap, { pst: true, syncs: true, storage: true }, [['attachments', 1]]],
+    ['PST and MBOX on a scheduled source', scheduledImap, { pst: true, files: true }, [['too_large', 2]]],
+    ['PST and MBOX on a PST source', unschedulablePst, { pst: true, files: true }, [['folders', 1], ['too_large', 1]]],
+    ['MBOX missing images with archiving off', scheduledImap, { files: true, storage: true, images: true }, [['attachments', 1]]],
+    ['PST missing images with archiving off', unschedulablePst, { pst: true, storage: true, images: true }, [['too_large', 1]]],
+  ] as [string, Record<string, unknown>, Advice, [string, number][]][])('gives each kind of omission its own retry advice: %s', async (_, kind, advice, causes) => {
+    const fetchFn = api([source({ ...kind, latest_sync: run('completed', 3), unresolved: { total: 2, from_pst: advice.pst, from_imports: advice.files, from_syncs: advice.syncs,
+      imports_need_attachments: advice.storage, remote_images_off: advice.images, groups: causes.map(([cause, count]) => ({ cause, count, examples: [] })) } })]);
+    render(SourcesWorkspace, { client: createAPIClient(fetchFn) });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Details for Archive' }));
+    const text = (await screen.findByRole('region', { name: /imported/ })).textContent ?? '';
+    expect(text.split(pstSteps).length - 1).toBe(advice.pst ? 1 : 0);
+    expect(/import (this|the) file again/i.test(text)).toBe(Boolean(advice.files));
+    expect(text.includes('sync again')).toBe(Boolean(advice.syncs));
+    expect(text.split(storageSteps).length - 1).toBe(advice.storage ? 1 : 0);
+    expect(text.includes(imageSteps)).toBe(Boolean(advice.images));
+  });
+  it('names folder-only omissions without a message count', async () => {
+    const fetchFn = api([source({ source_type: 'pst', can_sync: false, sync_unavailable_reason: 'source_not_schedulable', latest_sync: run('completed', 1),
+      unresolved: { total: 0, from_pst: true, groups: [{ cause: 'folders', count: 1, examples: ['a.pst › Archive'] }] } })]);
+    render(SourcesWorkspace, { client: createAPIClient(fetchFn) });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Details for Archive' }));
+    expect(await screen.findByRole('region', { name: 'Not imported' })).toBeDefined();
+  });
+  it('says missing attachments leave messages not fully imported', async () => {
+    const fetchFn = api([source({ source_type: 'imap', scheduled: false, sync_unavailable_reason: 'scheduler_unavailable', latest_sync: run('completed', 3), unresolved: { total: 3, attachments_dir: '/archive/attachments', remote_images_off: true, groups: [{ cause: 'attachments', count: 2, examples: [] }, { cause: 'download', count: 1, examples: [] }] } })]);
+    render(SourcesWorkspace, { client: createAPIClient(fetchFn) });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Details for Archive' }));
+    const summary = await screen.findByRole('region', { name: '3 messages not fully imported' });
+    expect(within(summary).getByText("Couldn't archive attachments or images from 2 messages. Check disk space and permissions for /archive/attachments. Turn on Archive remote images in Settings › Sources, then run the sync command below.")).toBeDefined();
+    expect(within(summary).getByText("Couldn't download 1 message. To retry, run the sync command below.")).toBeDefined();
+  });
+  it('shows the remote images setting when another cause hides the image failure', async () => {
+    const fetchFn = api([source({ source_type: 'mbox', can_sync: false, sync_unavailable_reason: 'source_not_schedulable', latest_sync: run('completed', 1),
+      unresolved: { total: 1, remote_images_off: true, groups: [{ cause: 'too_large', count: 1, examples: [] }] } })]);
+    render(SourcesWorkspace, { client: createAPIClient(fetchFn) });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Details for Archive' }));
+    const summary = await screen.findByRole('region', { name: '1 message not imported' });
+    expect(within(summary).getByText('Turn on Archive remote images in Settings › Sources.')).toBeDefined();
+  });
+  it('keeps failure details beside the summary', async () => {
+    const fetchFn = api([source({ source_type: 'gmail', latest_sync: run('completed', 1, { item_errors: [{ source_message_id: 'm', phase: 'fetch', error_kind: 'remote_image_error', error_message: 'image exceeds size limit', created_at: '2026-07-19T10:01:00Z' }] }),
+      unresolved: { total: 1, groups: [{ cause: 'attachments', count: 1, examples: [] }] } })]);
+    render(SourcesWorkspace, { client: createAPIClient(fetchFn) });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Details for Archive' }));
+    expect(await screen.findByRole('region', { name: '1 message not fully imported' })).toBeDefined();
+    expect(screen.getByText('1 item failed')).toBeDefined();
+  });
+
+  it('shows a Discord package skip cause and its recorded example', async () => {
+    const path = 'Messages/c200000000000000001/messages.json';
+    const examples = [`${path} · record 1: empty record`, `${path} · record 2: field /Attachments: JSON [ cannot decode as string: malformed record`, 'Messages/other/messages.json · record 1: missing id'];
+    const fetchFn = api([source({ display_name: 'Discord archive', source_type: 'discord_package',
+      latest_sync: run('completed', 4, { id: 9, skipped_count: 4 }), last_successful_sync: run('completed', 4, { id: 9, skipped_count: 4 }),
+      unresolved: { total: 4, groups: [{ cause: 'discord_skipped_rows', count: 4, examples }] }
+    })]);
+    render(SourcesWorkspace, { client: createAPIClient(fetchFn) });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Details for Discord archive' }));
+    const summary = await screen.findByRole('region', { name: '4 messages not imported' });
+    expect(within(summary).getByRole('heading', { name: '4 messages not imported' })).toBeDefined();
+    expect(within(summary).getByText('Import this file again to retry.')).toBeDefined();
+    expect(within(summary).getAllByText(path)).toHaveLength(1);
+    expect(within(summary).getByText('record 1: empty record')).toBeDefined();
+    expect(within(summary).getByText('record 2: malformed — Attachments field: expected text, got a list')).toBeDefined();
+    expect(within(summary).getByText('Messages/other/messages.json')).toBeDefined();
+    expect(within(screen.getByRole('dialog', { name: 'Discord archive' })).getAllByText('Partial')).toHaveLength(2);
+    const runs = within(await screen.findByRole('region', { name: 'Runs' }));
+    expect(runs.getByText('Partial')).toBeDefined();
+    expect(runs.getByText('4 skipped').classList.contains('warning')).toBe(true);
+    expect(runs.getByText('4 skipped').parentElement?.textContent).toBe('4 processed · 4 added · 4 skipped');
+  });
+
+  it('keeps a skipped Discord package run partial after a later failure', async () => {
+    const fetchFn = api([source({ display_name: 'Discord archive', source_type: 'discord_package',
+      latest_sync: run('failed', 5, { id: 10, skipped_count: 2 }),
+      last_successful_sync: run('completed', 4, { id: 9, skipped_count: 1 })
+    })]);
+    render(SourcesWorkspace, { client: createAPIClient(fetchFn) });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Details for Discord archive' }));
+    const runs = within(await screen.findByRole('region', { name: 'Runs' }));
+    expect(runs.getByText('Failed')).toBeDefined();
+    expect(runs.getByText('Partial')).toBeDefined();
+  });
+
   it('shows a scheduler handoff as queued without concealing a real failure', async () => {
     const fetchFn = vi.fn<typeof fetch>(async () => Response.json({ sources: [
       source({ display_name: 'Resuming archive', scheduled: true, scheduler_queued: true,
@@ -125,8 +408,10 @@ describe('SourcesWorkspace', () => {
     }
 
     const alert = await within(panel).findByRole('alert');
-    expect(alert.textContent).toContain('Source status unavailable');
-    await fireEvent.click(within(alert).getByRole('button', { name: 'Refresh' }));
+    expect(within(alert).getByText("Couldn't load your sources.")).toBeDefined();
+    const details = within(alert).getByText('Details').closest('details')!;
+    expect(details.textContent).toContain('Source status unavailable');
+    await fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
     await waitFor(() => expect(statusReads).toBe(3));
     await waitFor(() => expect(within(panel).queryByText('Source status unavailable')).toBeNull());
     expect(screen.getByRole('dialog', { name: 'Archive' })).toBe(panel);
@@ -147,11 +432,11 @@ describe('SourcesWorkspace', () => {
   });
 
   it('shows status and only exposes Sync now from server capability truth', async () => {
-    const fetchFn = vi.fn<typeof fetch>(async () => Response.json({ sources: [
-      source(),
-      source({ id: 2, source_type: 'imap', identifier: 'readonly@example.com', display_name: null,
+    const fetchFn = api([
+      source({ source_type: 'imap' }),
+      source({ id: 2, source_type: 'teams', identifier: 'readonly@example.com', display_name: null,
         scheduled: false })
-    ] }));
+    ]);
     render(SourcesWorkspace, { client: createAPIClient(fetchFn) });
 
     expect(await screen.findByRole('table', { name: 'Sources' })).toBeDefined();
@@ -160,9 +445,22 @@ describe('SourcesWorkspace', () => {
     expect(screen.getByRole('button', { name: 'Sync now Archive' })).toBeDefined();
     expect(screen.queryByRole('button', { name: 'Sync now readonly@example.com' })).toBeNull();
     expect(screen.getByText('Sync not set up')).toBeDefined();
+    await fireEvent.click(screen.getByRole('button', { name: 'Details for Archive' }));
+    expect(await screen.findByRole('switch', { name: 'Sync on a schedule' })).toBeDefined();
+    await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     await fireEvent.click(screen.getByRole('button', { name: 'Details for readonly@example.com' }));
     expect(screen.getByText('Not scheduled')).toBeDefined();
     expect(within(screen.getByRole('table', { name: 'Sources' })).getAllByText('Never synced')).toHaveLength(2);
+  });
+
+  it('shows an inline command when IMAP sync is unavailable', async () => {
+    render(SourcesWorkspace, { client: createAPIClient(api([source({ source_type: 'imap', last_successful_sync: run('completed', 1), scheduled: false, sync_unavailable_reason: 'scheduler_unavailable' })])) });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Details for Archive' }));
+    const sync = screen.getByRole('region', { name: 'Sync' });
+    const command = 'msgvault sync --source-id 1';
+    expect(within(sync).getByText(command).tagName).toBe('CODE');
+    expect(within(sync).getByText(command).parentElement?.classList.contains('muted')).toBe(false);
+    expect(within(sync).queryByRole('button', { name: /copy/i })).toBeNull();
   });
 
   it.each([
@@ -183,11 +481,14 @@ describe('SourcesWorkspace', () => {
     expect(within(panel).getAllByText(title, { exact: true })).toHaveLength(1);
   });
 
-  it('presents generic meeting imports as on-demand API sources', async () => {
+  it.each([
+    ['meeting_import', 'local-meetings', 'Local Meetings', 'Meeting import'],
+    ['message_import', 'feeds', 'Feeds', 'Message import']
+  ])('presents %s sources as on-demand API sources', async (sourceType, identifier, title, label) => {
     const fetchFn = vi.fn<typeof fetch>(async () => Response.json({ sources: [source({
-      source_type: 'meeting_import',
-      identifier: 'local-meetings',
-      display_name: 'Local Meetings',
+      source_type: sourceType,
+      identifier,
+      display_name: title,
       can_sync: false,
       scheduled: false,
       sync_unavailable_reason: 'source_not_schedulable'
@@ -195,15 +496,41 @@ describe('SourcesWorkspace', () => {
     render(SourcesWorkspace, { client: createAPIClient(fetchFn) });
 
     expect(await screen.findByText('On demand')).toBeDefined();
-    await fireEvent.click(screen.getByRole('button', { name: 'Details for Local Meetings' }));
-    const panel = screen.getByRole('dialog', { name: 'Local Meetings' });
+    await fireEvent.click(screen.getByRole('button', { name: `Details for ${title}` }));
+    const panel = screen.getByRole('dialog', { name: title });
     expect(within(within(panel).getByRole('region', { name: 'Schedule' })).getByText('On demand')).toBeDefined();
     expect(within(panel).getAllByText('On demand')).toHaveLength(1);
     expect(within(panel).queryByRole('region', { name: 'Sync' })).toBeNull();
-    expect(screen.getByText('Meeting import · local-meetings')).toBeDefined();
+    expect(screen.getByText(`${label} · ${identifier}`)).toBeDefined();
     expect(screen.queryByText('Not scheduled')).toBeNull();
     expect(screen.queryByText('source_not_schedulable')).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Sync now Local Meetings' })).toBeNull();
+    expect(screen.queryByRole('button', { name: `Sync now ${title}` })).toBeNull();
+  });
+
+  it('names Slackdump and Discord skips in run summaries', async () => {
+    const fetchFn = api([source({
+      source_type: 'slackdump',
+      latest_sync: run('failed', 4, { skipped_count: 1, errors_count: 1 }),
+      last_successful_sync: run('completed', 4, { id: 8, skipped_count: 2 })
+    }), source({ id: 2, display_name: 'Mail', source_type: 'imap',
+      latest_sync: run('failed', 4, { skipped_count: 1 })
+    }), source({ id: 3, display_name: 'Discord archive', source_type: 'discord_package',
+      latest_sync: run('completed', 5, { skipped_count: 4 })
+    })]);
+    render(SourcesWorkspace, { client: createAPIClient(fetchFn) });
+
+    await fireEvent.click(await screen.findByRole('button', { name: 'Details for Archive' }));
+    const panel = screen.getByRole('dialog', { name: 'Archive' });
+    expect(within(panel).getByText('4 processed · 4 added · 1 conversation without a folder · 1 error')).toBeDefined();
+    expect(within(panel).getByText('4 processed · 4 added · 2 conversations without a folder')).toBeDefined();
+    await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Details for Mail' }));
+    const mailPanel = screen.getByRole('dialog', { name: 'Mail' });
+    expect(within(mailPanel).getByText('4 processed · 4 added')).toBeDefined();
+    await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Details for Discord archive' }));
+    const discordPanel = screen.getByRole('dialog', { name: 'Discord archive' });
+    expect(within(discordPanel).getByText(/4 skipped/)).toBeDefined();
   });
 
   it('shows authoritative schedule, fresh result, and bounded item error details', async () => {
@@ -214,9 +541,10 @@ describe('SourcesWorkspace', () => {
         error_message: 'Malformed MIME header', created_at: '2026-07-19T11:30:00Z'
       }]
     });
-    const fetchFn = vi.fn<typeof fetch>(async () => Response.json({ sources: [source({
-      scheduled: true, schedule: '0 */6 * * *', next_sync_at: '2026-07-19T18:00:00Z', latest_sync: latest
-    })] }));
+    const fetchFn = api([source({
+      source_type: 'teams', scheduled: true, schedule: '0 */6 * * *', next_sync_at: '2026-07-19T18:00:00Z', latest_sync: latest,
+      last_successful_sync: run('completed', 4, { id: 8, started_at: '2026-07-18T08:00:00Z', completed_at: '2026-07-18T08:15:00Z' })
+    })]);
     vi.setSystemTime(new Date('2026-07-19T12:00:00Z'));
     render(SourcesWorkspace, { client: createAPIClient(fetchFn) });
 
@@ -224,13 +552,45 @@ describe('SourcesWorkspace', () => {
     const summary = await screen.findByText('At :00 past every 6th hour');
     expect(summary.getAttribute('title')).toBe('0 */6 * * *');
     expect(screen.queryByText('0 */6 * * *')).toBeNull();
-    expect(within(screen.getByRole('row', { name: /Archive/ })).getByText('Partial')).toBeDefined();
-    expect(screen.getByTitle(formatDateTime('2026-07-19T18:00:00Z', 'long'))).toBeDefined();
+    const row = screen.getByRole('row', { name: /Archive/ });
+    expect(within(row).getByText('Partial')).toBeDefined();
+    expect(within(row).getByText(formatDateTime('2026-07-19T18:00:00Z')).closest('span')!.textContent).toBe(`Next sync ${formatDateTime('2026-07-19T18:00:00Z')}`);
+    expect(within(screen.getByRole('region', { name: 'Schedule' })).getByTitle(formatDateTime('2026-07-19T18:00:00Z', 'long'))).toBeDefined();
     expect(screen.getByText('10 processed · 10 added · 1 error')).toBeDefined();
     expect(screen.queryByTitle(/T\d\d:\d\d:\d\dZ$/)).toBeNull();
     expect(screen.queryByText('This result may be out of date.')).toBeNull();
-    await fireEvent.click(screen.getByText('1 item failed'));
-    expect(screen.getByText('Malformed MIME header')).toBeDefined();
+    const runs = within(screen.getByRole('region', { name: 'Runs' }));
+    const latestRow = runs.getByText('10 processed · 10 added · 1 error').closest('li')!;
+    const previousRow = runs.getByText('4 processed · 4 added').closest('li')!;
+    expect(within(latestRow).getByText('1 item failed')).toBeDefined();
+    await fireEvent.click(within(latestRow).getByText('1 item failed'));
+    expect(within(latestRow).getByText('Malformed MIME header')).toBeDefined();
+    expect(within(previousRow).queryByText('1 item failed')).toBeNull();
+  });
+
+  it('explains a failed Discord channel without repeating the count or the backend error', async () => {
+    const latest = run('completed', 2, {
+      errors_count: 2,
+      item_errors: [{
+        source_message_id: '301', phase: 'fetch', error_kind: 'discord_fetch_error',
+        error_message: 'Discord channel announcements (301): page backward before 100: discord channel messages: HTTP 400 (Discord code 50035)',
+        created_at: '2026-07-19T10:01:00Z'
+      }, {
+        source_message_id: '302', phase: 'fetch', error_kind: 'discord_fetch_error',
+        error_message: 'Discord channel general (302): discord public archived threads: HTTP 503',
+        created_at: '2026-07-19T10:02:00Z'
+      }]
+    });
+    render(SourcesWorkspace, { client: createAPIClient(api([source({ source_type: 'discord', latest_sync: latest })])) });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Details for Archive' }));
+    const row = within(screen.getByRole('region', { name: 'Runs' })).getByText('2 processed · 2 added').closest('li')!;
+    expect(within(row).getAllByText(/2 channels failed/)).toHaveLength(1);
+    await fireEvent.click(within(row).getByText('2 channels failed'));
+    expect(within(row).getByText('Discord channel announcements (ID 301)').tagName).toBe('STRONG');
+    expect(within(row).getByText(/Some of its content couldn't be fetched this sync\. The next sync will try again\. Discord error code 50035\./)).toBeDefined();
+    expect(within(row).getByText('Discord channel general (ID 302)').tagName).toBe('STRONG');
+    expect(within(row).getByText(/Discord returned HTTP 503\./)).toBeDefined();
+    expect(within(row).queryByText(/discord channel messages/)).toBeNull();
   });
 
   it('shows the last successful sync with a readable full date in its tooltip', async () => {
@@ -239,7 +599,8 @@ describe('SourcesWorkspace', () => {
     })] }));
     render(SourcesWorkspace, { client: createAPIClient(fetchFn) });
 
-    expect(await screen.findByTitle(formatDateTime('2026-07-18T08:15:00Z', 'long'))).toBeDefined();
+    const timestamp = await screen.findByTitle(formatDateTime('2026-07-18T08:15:00Z', 'long'));
+    expect(timestamp.textContent).toBe(formatDateTime('2026-07-18T08:15:00Z'));
     expect(screen.queryByTitle('2026-07-18T08:15:00Z')).toBeNull();
   });
 
@@ -276,24 +637,34 @@ describe('SourcesWorkspace', () => {
       await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
       await fireEvent.click(button);
       expect(await within(panel).findByText('Other sync rejected')).toBeDefined();
+      expect(within(panel).getByText("Couldn't start the sync.")).toBeDefined();
       expect(posts).toEqual(['/api/v1/sync/archive%40example.com', '/api/v1/sync/other%40example.com']);
     } finally { view.unmount(); }
   });
 
-  it('reports each rejected click despite an unchanged stored run', async () => {
+  it('reports each rejected click despite an unchanged stored run, and drops Retry once a newer run appears', async () => {
     const events: unknown[] = [];
-    const fetchFn = api([source({ latest_sync: run('failed', 0) })], (_url, request) =>
-      request.method === 'POST' ? Response.json({ message: 'Credentials unavailable' }, { status: 500 }) : undefined
-    );
+    let latest = run('failed', 0);
+    const fetchFn = api([], (url, request) => {
+      if (request.method === 'POST') return Response.json({ message: 'Credentials unavailable' }, { status: 500 });
+      if (url.pathname.endsWith('/sources/status')) return Response.json({ sources: [source({ latest_sync: latest })] });
+    });
     render(SourcesWorkspace, { client: createCaptureClient(fetchFn, events) });
     await screen.findByText('Failed');
     expect(events).toEqual([]);
-    for (const count of [1, 2]) {
-      await fireEvent.click(screen.getByRole('button', { name: 'Sync now Archive' }));
+    for (const [count, name] of [[1, 'Sync now Archive'], [2, 'Retry sync Archive']] as const) {
+      await fireEvent.click(screen.getByRole('button', { name }));
       await screen.findByText('Credentials unavailable');
       await waitFor(() => expect(events).toHaveLength(count));
     }
+    await fireEvent.click(screen.getByRole('button', { name: 'Details for Archive' }));
+    expect(within(screen.getByRole('dialog', { name: 'Archive' })).getByRole('button', { name: /^Retry sync$/ })).toBeDefined();
     expect(events).toEqual(Array(2).fill({ event: 'error_shown', properties: { surface: 'web', kind: 'sync' } }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Details for Archive' }));
+    latest = run('succeeded', 3, { id: 10 });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Refresh' }));
+    expect(await screen.findByRole('button', { name: 'Sync now Archive' })).toBeDefined();
+    expect(screen.queryByText('Credentials unavailable')).toBeNull();
   });
 
   it('shows panel failure repair and queued or executing sync controls', async () => {
@@ -308,7 +679,9 @@ describe('SourcesWorkspace', () => {
 
     await fireEvent.click(await screen.findByRole('button', { name: 'Details for Alex' }));
     expect(await screen.findByText('oauth2: token expired and refresh token is invalid (invalid_grant)')).toBeDefined();
-    expect(screen.getByRole('button', { name: /^Copy / })).toBeDefined();
+    const syncSection = screen.getByRole('region', { name: 'Sync' });
+    expect(within(syncSection).getByText('msgvault sync-full --source-id 1').tagName).toBe('CODE');
+    expect(within(syncSection).queryByRole('button', { name: /^Copy / })).toBeNull();
 
     await fireEvent.click(screen.getByRole('button', { name: 'Details for Alex' }));
     await waitFor(() => expect(screen.queryByText(/invalid_grant/)).toBeNull());
@@ -329,6 +702,24 @@ describe('SourcesWorkspace', () => {
     expect(screen.getByText('On')).toBeDefined();
     await fireEvent.click(screen.getByRole('button', { name: 'Edit in Settings › Sources' }));
     expect(onOpenSettings).toHaveBeenCalledExactlyOnceWith('sources');
+  });
+
+  it('turns Sync now into Retry sync after a contacts sync fails', async () => {
+    let posts = 0;
+    const fetch = api([], (_url, request) => {
+      if (request.method !== 'POST') return;
+      posts += 1;
+      return Response.json({ message: 'rejected' }, { status: 400 });
+    }, [contact]);
+    const view = render(SourcesWorkspace, { client: createCaptureClient(fetch, []) });
+    const syncNow = await screen.findByRole('button', { name: 'Sync now user-a' });
+    await waitFor(() => expect((syncNow as HTMLButtonElement).disabled).toBe(false));
+    await fireEvent.click(syncNow);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Retry sync user-a' }));
+    await waitFor(() => expect(posts).toBe(2));
+    await fireEvent.click(screen.getByRole('button', { name: 'Details for user-a' }));
+    expect(within(screen.getByRole('dialog')).getByRole('button', { name: 'Retry sync' })).toBeDefined();
+    view.unmount();
   });
 
   it('keeps contacts usable when mail status fails', async () => {
@@ -522,14 +913,80 @@ describe('SourcesWorkspace', () => {
     view.unmount();
   });
 
-  it('opens source setup and sync history from an empty workspace', async () => {
+  it.each([{ state: 'messages', empty: false }, { state: 'contacts', empty: false }, { state: 'sources first', empty: true }, { state: 'contacts first', empty: true }, { state: 'delayed gmail', empty: true }] as const)('handles an Add source request during initial archive loading, $state', async ({ state, empty }) => {
+    let releaseStatus!: (response: Response) => void, releaseContacts!: (response: Response) => void;
+    const status = new Promise<Response>(resolve => { releaseStatus = resolve; });
+    const contacts = new Promise<Response>(resolve => { releaseContacts = resolve; });
+    let statusReads = 0, contactReads = 0;
+    const view = render(SourcesWorkspace, { client: createCaptureClient(api([], url => {
+      if (url.pathname.endsWith('/sources/status')) return ++statusReads === 1 ? status : Response.json({ sources: [source()] });
+      if (url.pathname.endsWith('/carddav/connections')) return ++contactReads === 1 ? contacts : Response.json({ connections: [] });
+      return undefined;
+    }), []) });
+    expect(await screen.findByText('Loading…')).toBeDefined();
+    expect(screen.queryByRole('list', { name: 'Source kinds' })).toBeNull();
+    if (state === 'delayed gmail') {
+      view.component.openAddSource(ADD_SOURCE_KINDS.find(kind => kind.id === 'gmail') as CommandSourceKind);
+      await fireEvent.input(within(await screen.findByRole('dialog', { name: 'Add Gmail' })).getByLabelText('Email address'), { target: { value: 'reader@example.org' } });
+    } else view.component.openAddSource();
+    const finishStatus = () => releaseStatus(Response.json({ sources: state === 'messages' ? [source()] : [] }));
+    const finishContacts = () => releaseContacts(Response.json({ connections: state === 'contacts' ? [contact] : [] }));
+    (state === 'contacts first' ? finishContacts : finishStatus)();
+    await tick();
+    (state === 'contacts first' ? finishStatus : finishContacts)();
+    if (empty) {
+      await screen.findByText('Add your first source');
+      if (state === 'delayed gmail') {
+        expect((within(screen.getByRole('dialog', { name: 'Add Gmail' })).getByLabelText('Email address') as HTMLInputElement).value).toBe('reader@example.org');
+        await fireEvent.click(screen.getByRole('button', { name: 'Back to Add source' }));
+      }
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(screen.getByRole('list', { name: 'Source kinds' })).toBeDefined();
+      document.dispatchEvent(new Event('visibilitychange'));
+      await screen.findByRole('table', { name: 'Sources' });
+      expect(screen.queryByRole('dialog', { name: 'Add source' })).toBeNull();
+    } else {
+      await screen.findByRole('table', { name: 'Sources' });
+      expect(within(await screen.findByRole('dialog', { name: 'Add source' })).getByRole('list', { name: 'Source kinds' })).toBeDefined();
+    }
+    view.unmount();
+  });
+
+  it('keeps source steps and their filled field through a status poll', async () => {
+    let reads = 0;
+    const view = render(SourcesWorkspace, { client: createCaptureClient(api([], url => {
+      if (!url.pathname.endsWith('/sources/status')) return undefined;
+      return Response.json({ sources: ++reads === 1 ? [] : [source()] });
+    }), []) });
+    await fireEvent.click(await screen.findByRole('button', { name: /^Gmail Includes/ }));
+    const email = within(await screen.findByRole('dialog', { name: 'Add Gmail' })).getByLabelText('Email address');
+    await fireEvent.input(email, { target: { value: 'reader@example.org' } });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await screen.findByRole('table', { name: 'Sources' });
+    expect(screen.queryByText('Add your first source')).toBeNull();
+    expect(within(screen.getByRole('dialog', { name: 'Add Gmail' })).getByLabelText('Email address')).toBe(email);
+    expect((email as HTMLInputElement).value).toBe('reader@example.org');
+    view.unmount();
+  });
+
+  it('opens sync history from an empty workspace', async () => {
     const onOpenOperations = vi.fn();
     render(SourcesWorkspace, { client: createCaptureClient(api([]), []), onOpenOperations });
-    expect(await screen.findByText('No sources yet')).toBeDefined();
-    await fireEvent.click(screen.getByRole('button', { name: 'Add source' }));
-    expect(within(screen.getByRole('dialog', { name: 'Add source' })).getByText('msgvault add-account user@example.com')).toBeDefined();
+    await screen.findByText('Add your first source');
     await fireEvent.click(screen.getByRole('button', { name: 'Sync history' }));
     expect(onOpenOperations).toHaveBeenCalledOnce();
+  });
+
+
+  it('opens existing CardDAV setup and closes the picker', async () => {
+    const onOpenSettings = vi.fn();
+    render(SourcesWorkspace, { client: createCaptureClient(api([source()]), []), onOpenSettings });
+    await screen.findByRole('table', { name: 'Sources' });
+    await fireEvent.click(screen.getByRole('button', { name: 'Add source…' }));
+    expect(within(screen.getByRole('dialog', { name: 'Add source' })).getByRole('list', { name: 'Source kinds' })).toBeDefined();
+    await fireEvent.click(await screen.findByRole('button', { name: /^Contacts Google/ }));
+    expect(onOpenSettings).toHaveBeenCalledWith('carddav');
+    expect(screen.queryByRole('dialog', { name: 'Add source' })).toBeNull();
   });
 
   it('keeps polling through idle races until the accepted run completes', async () => {
@@ -709,10 +1166,16 @@ describe('SourcesWorkspace', () => {
     await fireEvent.click(archiveButton);
     expect(archiveButton.disabled).toBe(true);
     expect(otherButton.disabled).toBe(true);
-    expect((await screen.findByRole('alert')).textContent).toMatch(/timed out/i);
+    const alert = await screen.findByRole('alert');
+    expect(within(alert).getByText('Starting sync timed out. Check source status before trying again.')).toBeDefined();
     expect(archiveButton.disabled).toBe(false);
     expect(otherButton.disabled).toBe(false);
-    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Details for Archive' }));
+    const panel = screen.getByRole('dialog', { name: 'Archive' });
+    const panelAlert = within(panel).getByRole('alert');
+    expect(within(panelAlert).getByText('Starting sync timed out. Check source status before trying again.')).toBeDefined();
+    expect(within(panelAlert).queryByText('Details')).toBeNull();
+    await fireEvent.click(within(panelAlert).getByRole('button', { name: 'Refresh' }));
     expect(await screen.findByText('5 processed')).toBeDefined();
     expect((screen.getByRole('button', { name: 'Sync now Archive' }) as HTMLButtonElement).disabled).toBe(true);
     expect(triggers).toBe(1);
@@ -742,6 +1205,9 @@ describe('SourcesWorkspace', () => {
     await tick();
     await Promise.all(requests);
     expect(events).toEqual([]);
+    await fireEvent.click(screen.getByRole('button', { name: 'Add source…' }));
+    expect(screen.getByRole('dialog', { name: 'Add source' })).toBeDefined();
+    await fireEvent.click(within(screen.getByRole('dialog', { name: 'Add source' })).getByRole('button', { name: 'Close' }));
 
     await vi.advanceTimersByTimeAsync(8_000);
     expect(reads).toBe(1);
@@ -821,7 +1287,10 @@ describe('SourcesWorkspace', () => {
       client: createAPIClient(fetchFn), requestTimeoutMs: 20
     });
 
-    expect((await screen.findByRole('alert')).textContent).toMatch(/timed out/i);
+    const alert = await screen.findByRole('alert');
+    const guidance = within(alert).getByText('Loading source status timed out; the server may be busy, so retry in a moment.');
+    expect(guidance).toBeDefined();
+    expect(within(alert).queryByText('Details')).toBeNull();
     expect(signals[0]!.aborted).toBe(true);
     expect(screen.queryByText('Loading…')).toBeNull();
     await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
@@ -1053,6 +1522,18 @@ it('publishes source rows while the optional contacts request waits', async () =
   } finally { view.unmount(); }
 });
 
+it('shows how long a repeatedly failing source has been failing', async () => {
+  const failingSince = '2026-11-27T08:00:00Z';
+  render(SourcesWorkspace, { client: createCaptureClient(api([source({
+    display_name: 'Beeper', consecutive_failures: 180, failing_since: failingSince,
+    latest_sync: run('failed', 0, { error_message: 'unauthorized (401): mint a new token' })
+  })]), []) });
+  await fireEvent.click(await screen.findByRole('button', { name: 'Details for Beeper' }));
+  const failure = within(screen.getByRole('region', { name: 'Failure' }));
+  expect(failure.getByText(`Failing since ${formatDateTime(failingSince)}: 180 failed syncs in a row`)).toBeDefined();
+  expect(failure.getByText('unauthorized (401): mint a new token')).toBeDefined();
+});
+
 it.each(['failed', 'partial'])('shows the latest contacts %s error in the account panel', async state => {
   const connection = { ...contact, status: { ...contact.status, latest: { ...contact.status.latest, state, error_code: 'upstream_failed', error_message: 'CardDAV server request failed.' } } };
   const view = render(SourcesWorkspace, { client: createCaptureClient(api([], () => undefined, [connection]), []) });
@@ -1079,7 +1560,7 @@ it.each(['error', 'timeout'])('recovers a contacts-only load %s without claiming
     if (request.url.endsWith('/sources/status')) return Response.json({ sources: [] });
     if (request.url.endsWith('/carddav/connections')) {
       if (++contactsReads > 1) return Response.json({ connections: [contact] });
-      if (failure === 'error') return Response.json({}, { status: 500 });
+      if (failure === 'error') return Response.json({ message: 'Contacts upstream unavailable' }, { status: 500 });
       return new Promise<Response>((_resolve, reject) => request.signal.addEventListener('abort', () => reject(request.signal.reason), { once: true }));
     }
     if (request.url.includes('/carddav/status')) return Response.json(contact.status);
@@ -1088,8 +1569,15 @@ it.each(['error', 'timeout'])('recovers a contacts-only load %s without claiming
   });
   const view = render(SourcesWorkspace, { client: createCaptureClient(fetch, []), requestTimeoutMs: 20 });
   try {
-    expect((await screen.findByRole('alert')).textContent).toMatch(/contacts/i);
+    const alert = await screen.findByRole('alert');
+    const message = failure === 'error' ? "Couldn't load your contact accounts." : 'Loading contact accounts timed out; retry in a moment.';
+    expect(within(alert).getByText(message)).toBeDefined();
+    if (failure === 'timeout') expect(within(alert).queryByText('Details')).toBeNull();
+    if (failure === 'error') expect(alert.textContent).toContain('Contacts upstream unavailable');
     expect(screen.queryByText('No sources yet')).toBeNull();
+    await fireEvent.click(screen.getByRole('button', { name: 'Add source…' }));
+    expect(screen.getByRole('dialog', { name: 'Add source' })).toBeDefined();
+    await fireEvent.click(within(screen.getByRole('dialog', { name: 'Add source' })).getByRole('button', { name: 'Close' }));
     await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     expect(await screen.findByRole('button', { name: 'Details for user-a' })).toBeDefined();
     expect(screen.queryByRole('alert')).toBeNull();
@@ -1114,5 +1602,81 @@ it('publishes usable contacts when mail status pends', async () => {
     expect(within(screen.getByRole('row', { name: /user-a/ })).getByText('Succeeded')).toBeDefined();
     expect((screen.getByRole('button', { name: 'Sync now user-a' }) as HTMLButtonElement).disabled).toBe(false);
     expect(within(screen.getByRole('row', { name: /user-b/ })).getByText('Sync in progress')).toBeDefined();
+  } finally { view.unmount(); }
+});
+
+it('shows Beeper re-anchor guidance even when a stale running sync is present', async () => {
+  const activeRun = run('running', 3);
+  const beeperSource = source({
+    id: 42,
+    source_type: 'beeper',
+    identifier: 'signal',
+    display_name: 'Signal',
+    can_sync: false,
+    scheduled: false,
+    sync_unavailable_reason: 'reanchor_required',
+    active_sync: activeRun,
+    latest_sync: activeRun,
+  });
+  const view = render(SourcesWorkspace, {
+    client: createCaptureClient(api([beeperSource], url => {
+      if (url.pathname.endsWith('/settings')) return Response.json({ settings: [] });
+    }), []),
+  });
+  try {
+    const row = await screen.findByRole('row', { name: /Signal/ });
+    expect(within(row).getByText('Re-anchor required')).toBeDefined();
+    expect(within(row).queryByText('Syncing…')).toBeNull();
+    expect(within(row).getByText('Running')).toBeDefined();
+
+    await fireEvent.click(within(row).getByRole('button', { name: /Signal/ }));
+    const syncSection = await screen.findByRole('region', { name: 'Sync' });
+    expect(within(syncSection).getByText('Re-anchor required')).toBeDefined();
+    expect(within(syncSection).getByRole('button', { name: 'Copy command: msgvault sync-beeper reanchor --account signal' })).toBeDefined();
+    expect(within(syncSection).getByRole('button', { name: 'Copy command: msgvault update-account --source-id 42 --history-only' })).toBeDefined();
+  } finally { view.unmount(); }
+});
+
+it('shows config filter recovery hints for Beeper and non-Beeper sources', async () => {
+  const excludedBeeper = source({
+    id: 43,
+    source_type: 'beeper',
+    identifier: 'whatsapp',
+    display_name: 'WhatsApp',
+    can_sync: false,
+    scheduled: false,
+    sync_unavailable_reason: 'excluded_by_config',
+    sync_unavailable_hint: 'Excluded by beeper.exclude_accounts. Remove "whatsapp" from exclude_accounts and run \'msgvault daemon restart\' to resume syncing, or run \'msgvault update-account --source-id 43 --history-only\' to keep it as history.',
+  });
+  const unlistedGcal = source({
+    id: 44,
+    source_type: 'gcal',
+    identifier: 'user@example.com/holidays',
+    display_name: 'Holidays',
+    can_sync: false,
+    scheduled: false,
+    sync_unavailable_reason: 'not_in_allowlist',
+    sync_unavailable_hint: "Not in gcal.calendars. Add it to gcal.calendars and run 'msgvault daemon restart' to resume syncing.",
+  });
+  const view = render(SourcesWorkspace, {
+    client: createCaptureClient(api([excludedBeeper, unlistedGcal], url => {
+      if (url.pathname.endsWith('/settings')) return Response.json({ settings: [] });
+    }), []),
+  });
+  try {
+    const beeperRow = await screen.findByRole('row', { name: /WhatsApp/ });
+    await fireEvent.click(within(beeperRow).getByRole('button', { name: /WhatsApp/ }));
+    const beeperSync = await screen.findByRole('region', { name: 'Sync' });
+    expect(within(beeperSync).getByText('Excluded by config')).toBeDefined();
+    expect(within(beeperSync).getByText(/Remove "whatsapp" from exclude_accounts and run 'msgvault daemon restart'/)).toBeDefined();
+    expect(within(beeperSync).getByText('Optional: keep as history')).toBeDefined();
+    expect(within(beeperSync).getByRole('button', { name: 'Copy command: msgvault update-account --source-id 43 --history-only' })).toBeDefined();
+
+    const gcalRow = await screen.findByRole('row', { name: /Holidays/ });
+    await fireEvent.click(within(gcalRow).getByRole('button', { name: /Holidays/ }));
+    const gcalSync = await screen.findByRole('region', { name: 'Sync' });
+    expect(within(gcalSync).getByText('Not in allowlist')).toBeDefined();
+    expect(within(gcalSync).getByText(/Add it to gcal\.calendars and run 'msgvault daemon restart'/)).toBeDefined();
+    expect(within(gcalSync).queryByText('Optional: keep as history')).toBeNull();
   } finally { view.unmount(); }
 });

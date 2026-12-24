@@ -1,18 +1,23 @@
 <script lang="ts">
-  import type { EntryRow, ExploreCacheUnavailable } from '../../explore/models';
+  import type { SortDirection } from '@kenn-io/kit-ui';
+  import type { EntryRow, ExploreCacheUnavailable, ExploreFilter } from '../../explore/models';
   import { untrack } from 'svelte';
+  import type { LoadFailure } from '../../explore/loader.svelte';
   import { ExploreSelectionState } from '../../explore/state.svelte';
   import type { ExploreScrollAnchor } from '../../explore/models';
   import EverythingTable from '../explore/EverythingTable.svelte';
 
   interface Props {
     rows: EntryRow[];
+    filters?: ExploreFilter[];
     totalCount?: number;
     loading?: boolean;
     loadingMore?: boolean;
     hasMore?: boolean;
     generation?: number;
     error?: string;
+    loadFailure?: LoadFailure;
+    errorAction?: { label: string; onclick: () => void };
     pageError?: string;
     unavailable?: ExploreCacheUnavailable;
     onOpen?: (row: EntryRow) => void;
@@ -27,13 +32,15 @@
     onActiveKey?: (key: string) => void;
     onScrollAnchor?: (key: string, offset: number) => void;
     onVisibleRows?: (keys: string[]) => void;
+    timeSort?: SortDirection;
+    onTimeSort?: () => void;
   }
 
-  let { rows, totalCount = undefined, loading = false, loadingMore = false, hasMore = false,
-    generation = 0, error = '', pageError = '', unavailable = undefined, onOpen = undefined, onRetry = undefined,
+  let { rows, filters = [], totalCount = undefined, loading = false, loadingMore = false, hasMore = false,
+    generation = 0, error = '', loadFailure = undefined, errorAction = undefined, pageError = '', unavailable = undefined, onOpen = undefined, onRetry = undefined,
     onLoadMore = undefined, onLoadThroughEnd = undefined, selection: providedSelection = undefined,
     focusedKey = null, inspectedKey = null, scrollAnchor = null, restoring = false,
-    onActiveKey = undefined, onScrollAnchor = undefined, onVisibleRows = undefined }: Props = $props();
+    onActiveKey = undefined, onScrollAnchor = undefined, onVisibleRows = undefined, timeSort = 'desc', onTimeSort = undefined }: Props = $props();
   const selection = untrack(() => providedSelection ?? new ExploreSelectionState());
 </script>
 
@@ -42,9 +49,10 @@
     <h2>Activity</h2>
     <span>{totalCount === undefined ? 'Bounded timeline' : `${totalCount.toLocaleString()} items`}</span>
   </header>
-  <EverythingTable {rows} {selection} {loading} {loadingMore} {hasMore} {generation} {error}
+  <EverythingTable {rows} {filters} {selection} {loading} {loadingMore} {hasMore} {generation} {error} {loadFailure} {errorAction}
     {pageError} {unavailable} {totalCount} {onOpen} {onRetry} {onLoadMore} {onLoadThroughEnd}
-    {focusedKey} {inspectedKey} {scrollAnchor} {restoring} {onActiveKey} {onScrollAnchor} {onVisibleRows} />
+    {focusedKey} {inspectedKey} {scrollAnchor} {restoring} {onActiveKey} {onScrollAnchor} {onVisibleRows}
+    {timeSort} {onTimeSort} />
 </section>
 
 <style>

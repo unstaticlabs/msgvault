@@ -2,6 +2,7 @@ package importer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -13,23 +14,31 @@ import (
 
 // pstMessageIngester stores a new PST message and then records the threading
 // facts that ReconcilePstEmailThreadsContext reads when the import finishes.
-func pstMessageIngester(images *remoteimage.Fetcher) rawMessageIngestFunc {
-	ingest := rawMessageIngester(images)
+func pstMessageIngester(images *remoteimage.Fetcher, rules []mime.RelayedSenderRule) rawMessageIngestFunc {
+	ingest := strictRawMessageIngester(images, rules)
 	return func(
 		ctx context.Context, st *store.Store, sourceID int64, identifier, attachmentsDir string,
 		labelIDs []int64, sourceMsgID, rawHash string, raw []byte, fallbackDate time.Time,
 		log *slog.Logger,
 	) error {
-		if err := ingest(ctx, st, sourceID, identifier, attachmentsDir, labelIDs, sourceMsgID,
-			rawHash, raw, fallbackDate, log); err != nil {
+		err := ingest(ctx, st, sourceID, identifier, attachmentsDir, labelIDs, sourceMsgID,
+			rawHash, raw, fallbackDate, log)
+		// A retryable failure or a cancel can come after the message is saved,
+		// so its headers are still recorded, even after a cancel, for threading.
+		if err != nil && !isEmlxRetryable(err) && ctx.Err() == nil {
 			return err
 		}
-		return recordPstMessageHeaders(ctx, st, sourceID, sourceMsgID, raw)
+		headersErr := recordPstMessageHeaders(context.WithoutCancel(ctx), st, sourceID, sourceMsgID, raw)
+		if err != nil && ctx.Err() != nil {
+			// A cancel before the save leaves nothing to record.
+			return err
+		}
+		return errors.Join(err, headersErr)
 	}
 }
 
 func recordPstMessageHeaders(ctx context.Context, st *store.Store, sourceID int64, sourceMsgID string, raw []byte) error {
-	ids, err := st.MessageExistsBatch(sourceID, []string{sourceMsgID})
+	ids, err := st.MessageExistsBatchContext(ctx, sourceID, []string{sourceMsgID})
 	if err != nil {
 		return fmt.Errorf("find imported PST message: %w", err)
 	}

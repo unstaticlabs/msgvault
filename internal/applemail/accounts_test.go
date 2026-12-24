@@ -9,6 +9,7 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/msgvault/internal/sqliteutil"
 )
 
 // createTestAccountsDB creates a temporary Accounts4.sqlite with the
@@ -21,7 +22,7 @@ func createTestAccountsDB(t *testing.T, accounts []testAccount) string {
 	require.NoError(t, err, "create test db")
 	defer func() { _ = db.Close() }()
 
-	_, err = db.Exec(`
+	_, err = db.ExecContext(t.Context(), `
 		CREATE TABLE ZACCOUNT (
 			Z_PK INTEGER PRIMARY KEY,
 			ZIDENTIFIER TEXT,
@@ -33,7 +34,8 @@ func createTestAccountsDB(t *testing.T, accounts []testAccount) string {
 	require.NoError(t, err, "create schema")
 
 	for _, a := range accounts {
-		_, err := db.Exec(
+		_, err := db.ExecContext(
+			t.Context(),
 			`INSERT INTO ZACCOUNT (Z_PK, ZIDENTIFIER, ZUSERNAME, ZACCOUNTDESCRIPTION, ZPARENTACCOUNT)
 			 VALUES (?, ?, ?, ?, ?)`,
 			a.pk, a.identifier, a.username, a.description, a.parentAccount,
@@ -168,7 +170,7 @@ func TestResolveAccounts(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert := assert.New(t)
-			result, err := ResolveAccounts(dbPath, tt.guids)
+			result, err := ResolveAccounts(t.Context(), dbPath, tt.guids)
 			require.NoError(t, err, "ResolveAccounts")
 
 			assert.Len(result, tt.wantLen)
@@ -197,9 +199,63 @@ func TestResolveAccounts(t *testing.T) {
 	}
 }
 
-func TestResolveAccounts_BadPath(t *testing.T) {
-	_, err := ResolveAccounts("/nonexistent/path/Accounts4.sqlite", []string{"some-guid"})
-	require.Error(t, err, "expected error for bad DB path")
+func TestResolveAccounts_MissingPathDoesNotCreateFile(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "Accounts4.sqlite")
+	_, err := ResolveAccounts(t.Context(), missing, []string{"some-guid"})
+	require.ErrorIs(t, err, os.ErrNotExist)
+	_, err = os.Stat(missing)
+	assert.ErrorIs(t, err, os.ErrNotExist, "a wrong path must not create a database")
+}
+
+func TestResolveAccounts_LeavesWALDatabaseUnchanged(t *testing.T) {
+	require := require.New(t)
+	// Copy the committed WAL while the writer is open. A writable last
+	// reader would checkpoint it into the copied database on close.
+	src := filepath.Join(t.TempDir(), "src.sqlite")
+	srcDSN, err := sqliteutil.DatabaseDSN(src, "_journal_mode=WAL")
+	require.NoError(err)
+	writer, err := sql.Open("sqlite3", srcDSN)
+	require.NoError(err)
+	// Windows cannot remove the temp dir while the file is open.
+	t.Cleanup(func() { _ = writer.Close() })
+	writer.SetMaxOpenConns(1)
+	_, err = writer.ExecContext(t.Context(), `
+		PRAGMA wal_autocheckpoint=0;
+		CREATE TABLE ZACCOUNT (
+			Z_PK INTEGER PRIMARY KEY,
+			ZIDENTIFIER TEXT,
+			ZUSERNAME TEXT,
+			ZACCOUNTDESCRIPTION TEXT,
+			ZPARENTACCOUNT INTEGER
+		);
+		INSERT INTO ZACCOUNT VALUES (1, 'GUID-1', 'user@example.com', 'Example', NULL);
+	`)
+	require.NoError(err)
+
+	// '#' in the directory must not end the file name in the URI.
+	dir := filepath.Join(t.TempDir(), "Accounts #dir")
+	mustMkdirAll(t, dir)
+	dbPath := filepath.Join(dir, "Accounts4.sqlite")
+	before := make(map[string][]byte)
+	for _, suffix := range []string{"", "-wal"} {
+		data, readErr := os.ReadFile(src + suffix)
+		require.NoError(readErr)
+		require.NotEmpty(data)
+		require.NoError(os.WriteFile(dbPath+suffix, data, 0o600))
+		before[dbPath+suffix] = data
+	}
+	require.NoError(writer.Close())
+	require.NoFileExists(dbPath + "-shm")
+
+	got, err := ResolveAccounts(t.Context(), dbPath, []string{"GUID-1"})
+	require.NoError(err)
+	assert.Equal(t, "user@example.com", got["GUID-1"].Email)
+
+	for path, original := range before {
+		after, err := os.ReadFile(path)
+		require.NoError(err)
+		assert.Equal(t, original, after, "reading accounts must not change %s", path)
+	}
 }
 
 func TestAccountInfo_Identifier(t *testing.T) {
@@ -251,7 +307,7 @@ func TestDiscoverV10Accounts(t *testing.T) {
 	}
 	dbPath := createTestAccountsDB(t, accounts)
 
-	result, err := DiscoverV10Accounts(mailDir, dbPath, nil)
+	result, err := DiscoverV10Accounts(t.Context(), mailDir, dbPath, nil)
 	require.NoError(err, "DiscoverV10Accounts")
 
 	require.Len(result, 2)

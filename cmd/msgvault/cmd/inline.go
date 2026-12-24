@@ -6,14 +6,13 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/spf13/cobra"
 	"go.kenn.io/msgvault/internal/clirun"
 	"go.kenn.io/msgvault/internal/config"
+	"go.kenn.io/msgvault/internal/identityops"
 	"go.kenn.io/msgvault/internal/inline"
 	"go.kenn.io/msgvault/internal/jobctx"
 	"go.kenn.io/msgvault/internal/store"
@@ -105,7 +104,7 @@ Examples:
 			if _, err := config.EditInlineAccount(state.cfg.ConfigFilePath(), snapshot.ETag, entry); err != nil {
 				return fmt.Errorf("save Inline selection: %w", err)
 			}
-			s, cleanup, err := openWritableStoreAndInitForIngestInvocation(state)
+			s, cleanup, err := openWritableStoreAndInitForIngestInvocation(cmd.Context(), state)
 			if err != nil {
 				return err
 			}
@@ -118,9 +117,9 @@ Examples:
 				return err
 			}
 			if !noDefaultIdentity {
-				confirmDefaultIdentity(cmd.OutOrStdout(), s, src.ID, account.Identifier(), account.Identifier(), "account-identifier", state.logger)
+				identityops.ConfirmDefaultIdentity(cmd.Context(), cmd.OutOrStdout(), s, src.ID, account.Identifier(), account.Identifier(), "account-identifier", state.logger)
 			}
-			if err := runPostSourceCreateMigrationsForInvocation(s, state); err != nil {
+			if err := runPostSourceCreateMigrationsForInvocation(cmd.Context(), s, state); err != nil {
 				return err
 			}
 			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Added Inline account %s. Run msgvault sync-inline %s. Restart the daemon after changing scheduled accounts.\n", account.Identifier(), account.Identifier()); err != nil {
@@ -252,7 +251,7 @@ func newInlineReadCommand(backfill bool) *cobra.Command {
 				}
 				return errors.Join(errs...)
 			}
-			s, cleanup, err := openWritableStoreAndInitForIngestInvocation(state)
+			s, cleanup, err := openWritableStoreAndInitForIngestInvocation(ctx, state)
 			if err != nil {
 				return err
 			}
@@ -302,7 +301,7 @@ func inlineImportOptions(cfg *config.Config, account config.InlineAccount) (inli
 }
 
 func runInlineAccount(ctx context.Context, state *invocation, s *store.Store, account config.InlineAccount, full, noMedia, backfill bool, limit int) (*inline.ImportSummary, error) {
-	registered, err := s.GetSourceByTypeAndIdentifier(sourceTypeInline, account.Identifier)
+	registered, err := s.GetSourceByTypeAndIdentifier(ctx, sourceTypeInline, account.Identifier)
 	if errors.Is(err, store.ErrSourceNotFound) || registered == nil && err == nil {
 		return nil, errors.New("inline account is not registered; run add-inline")
 	}
@@ -387,53 +386,27 @@ func runConfiguredInlineSync(ctx context.Context, s *store.Store) error {
 	if state == nil || state.cfg == nil {
 		return errors.New("configuration is unavailable")
 	}
-	var errs []error
-	resumeAt := ""
-	accounts := scheduledInlineRotation.order(state.cfg.Inline.Accounts)
-	for index, account := range accounts {
-		if ctx.Err() != nil || jobctx.PreemptionRequested(ctx) {
-			resumeAt = account.Identifier
-			break
-		}
-		if _, err := runInlineAccount(ctx, state, s, account, false, false, false, 0); err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", account.Identifier, err))
-		}
-		if ctx.Err() != nil || jobctx.PreemptionRequested(ctx) {
-			resumeAt = accounts[(index+1)%len(accounts)].Identifier
-			break
-		}
+	accounts := state.cfg.Inline.Accounts
+	ids := make([]string, 0, len(accounts))
+	byID := make(map[string]config.InlineAccount, len(accounts))
+	for _, account := range accounts {
+		ids = append(ids, account.Identifier)
+		byID[account.Identifier] = account
 	}
-	scheduledInlineRotation.resumeAt(resumeAt)
-	return errors.Join(ctx.Err(), errors.Join(errs...), rebuildCacheAfterScheduledSync(context.WithoutCancel(ctx), "inline"))
+	return runScheduledAccountAttempts(ctx, sourceTypeInline, cancelingAccountPreemption, ids, scheduledInlineRotation,
+		func() bool { return jobctx.PreemptionRequested(ctx) },
+		func(id string) (bool, error) {
+			_, err := runInlineAccount(ctx, state, s, byID[id], false, false, false, 0)
+			return false, err
+		},
+		// Publish partial writes even when the scheduled run was cancelled.
+		func() error { return rebuildCacheAfterScheduledSync(context.WithoutCancel(ctx), "inline") },
+	)
 }
 
-// Keep the next account across scheduler yields so a large account cannot
-// consume every pass. Each importer retains its own durable history checkpoint.
-var scheduledInlineRotation = &inlineAccountRotation{}
-
-type inlineAccountRotation struct {
-	mu   sync.Mutex
-	next string
-}
-
-func (r *inlineAccountRotation) order(accounts []config.InlineAccount) []config.InlineAccount {
-	r.mu.Lock()
-	next := r.next
-	r.mu.Unlock()
-	start := slices.IndexFunc(accounts, func(account config.InlineAccount) bool {
-		return account.Identifier == next
-	})
-	if start <= 0 {
-		return slices.Clone(accounts)
-	}
-	return append(slices.Clone(accounts[start:]), accounts[:start]...)
-}
-
-func (r *inlineAccountRotation) resumeAt(identifier string) {
-	r.mu.Lock()
-	r.next = identifier
-	r.mu.Unlock()
-}
+// Keep completed accounts across yield continuations; interrupted importers
+// retain their own durable history checkpoints.
+var scheduledInlineRotation = &scheduledAccountRotation{}
 
 func init() {
 	rootCmd.AddCommand(newAddInlineCmd(), newSyncInlineCmd(), newBackfillInlineMediaCmd())

@@ -19,6 +19,9 @@ var (
 	// ErrMessageBodySearchInvalidQuery means exact body search rejected a
 	// bounded-work query limit before touching the index.
 	ErrMessageBodySearchInvalidQuery = errors.New("invalid message body search query")
+	// ErrSemanticSearchRefused means a semantic search cannot run with this
+	// query or scope; repeating it unchanged fails the same way.
+	ErrSemanticSearchRefused = errors.New("semantic search refused")
 )
 
 // Engine provides query operations for msgvault data.
@@ -38,6 +41,9 @@ type Engine interface {
 
 	// Message queries
 	ListMessages(ctx context.Context, filter MessageFilter) ([]MessageSummary, error)
+
+	// GetMessage returns (nil, nil) if no message matches the ID in the current scope.
+	// It returns a non-nil error for operational failures.
 	GetMessage(ctx context.Context, id int64) (*MessageDetail, error)
 	GetMessageBySourceID(ctx context.Context, sourceMessageID string, sourceIDs []int64) (*MessageDetail, error)
 	GetAttachment(ctx context.Context, id int64) (*AttachmentInfo, error)
@@ -48,7 +54,7 @@ type Engine interface {
 	GetAttachmentsByHash(ctx context.Context, contentHash string) ([]AttachmentInfo, error)
 
 	// GetMessageRaw returns the decompressed raw MIME data for a message.
-	// Returns nil, nil if no raw data is stored for the given ID.
+	// Returns nil, nil if no original MIME is stored for the given ID.
 	GetMessageRaw(ctx context.Context, id int64) ([]byte, error)
 
 	// GetMessageSummariesByIDs returns summary-level rows (no body, no
@@ -206,11 +212,27 @@ type SemanticMessageSearchResult struct {
 	HasMore  bool
 }
 
-// Explorer is intentionally separate from Engine: only the committed
-// DuckDB/Parquet analytical read model implements it. Transactional engines
-// must never become a modality-specific fallback for exploration.
-type Explorer interface {
+// EntryExplorer lists message and conversation rows. Auto mode may serve
+// live SQLite rows during or after a full analytical cache rebuild.
+type EntryExplorer interface {
 	Explore(ctx context.Context, request ExploreRequest) (*ExploreResponse, error)
+}
+
+// LiveExplorer lists entry rows straight from the archive, inside one read
+// snapshot, while the analytical cache is rebuilding or absent. Callers detect
+// it by interface so a source-scoped wrapper keeps the capability.
+type LiveExplorer interface {
+	EntryExplorer
+	// BeginExploreSnapshot binds identity, search, and listing reads to one
+	// revision; the returned release ends it.
+	BeginExploreSnapshot(ctx context.Context) (context.Context, func(), string, error)
+	// ArchiveEmpty reports whether the caller can see no message at all.
+	ArchiveEmpty(ctx context.Context) (bool, error)
+}
+
+// Explorer adds operations that require the committed analytical cache.
+type Explorer interface {
+	EntryExplorer
 	ExploreCoverage(ctx context.Context, request ExploreCoverageRequest, visit func(messageIDs []int64) error) (*ExploreCoverageResult, error)
 	ExploreGroups(ctx context.Context, request ExploreGroupRequest) (*ExploreGroupResponse, error)
 	ExploreSelectionStats(ctx context.Context, request ExploreSelectionRequest) (*ExploreSelectionStats, error)
@@ -262,12 +284,22 @@ type DomainSearchResult struct {
 	HasMore  bool
 }
 
+// SearchHint suggests a retry when a search returns no matches.
+type SearchHint struct {
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+	RetryWith struct {
+		Query string `json:"query"`
+	} `json:"retry_with"`
+}
+
 // SearchFastResult carries messages and index status, with optional totals and aggregate stats.
 type SearchFastResult struct {
 	IndexState string
 	Messages   []MessageSummary
 	TotalCount int64
 	Stats      *TotalStats
+	Hints      []SearchHint
 }
 
 // TotalStats provides overall database statistics.

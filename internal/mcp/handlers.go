@@ -9,13 +9,16 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"go.kenn.io/msgvault/internal/daemonclient"
 	"go.kenn.io/msgvault/internal/deletion"
 	"go.kenn.io/msgvault/internal/export"
+	"go.kenn.io/msgvault/internal/mime"
 	"go.kenn.io/msgvault/internal/msgsegment"
 	"go.kenn.io/msgvault/internal/peoplebrowser"
 	"go.kenn.io/msgvault/internal/personscope"
@@ -24,10 +27,10 @@ import (
 	"go.kenn.io/msgvault/internal/savedview"
 	"go.kenn.io/msgvault/internal/search"
 	"go.kenn.io/msgvault/internal/senderauth"
+	"go.kenn.io/msgvault/internal/senderclass"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/vector"
 	"go.kenn.io/msgvault/internal/vector/chunkmatch"
-	vectordocument "go.kenn.io/msgvault/internal/vector/document"
 	"go.kenn.io/msgvault/internal/vector/embed"
 	"go.kenn.io/msgvault/internal/vector/hybrid"
 	"go.kenn.io/msgvault/internal/vector/visual"
@@ -50,10 +53,12 @@ const (
 	bodyFormatAuto       = "auto"
 	bodyFormatText       = "text"
 	bodyFormatHTML       = "html"
+	bodyFormatHTMLText   = "html_text" // text converted from an HTML body with no stored text
 	toolArgQuery         = "query"
 	toolArgLimit         = "limit"
 	toolArgCursor        = "cursor"
 	toolArgPersonID      = "person_id"
+	toolArgETag          = "etag"
 	toolArgParticipantID = "participant_id"
 	toolArgMode          = "mode"
 	toolArgMessageID     = "message_id"
@@ -139,8 +144,10 @@ func listLimitArg(args map[string]any) int {
 }
 
 type handlers struct {
+	toolDiscovery        toolDiscovery
 	embeddingStatus      EmbeddingStatusReader
 	delegatedOnly        bool
+	sensitiveConfirm     bool
 	downloads            *downloadCache
 	engine               query.Engine
 	archiveSQLQuerier    ArchiveSQLQuerier
@@ -150,26 +157,36 @@ type handlers struct {
 	hybridSearcher       HybridSearcher
 	similarSearcher      SimilarSearcher
 	dataDir              string
-	documentSearcher     DocumentSearcher
 	mediaSearcher        MediaSearcher
 	personFileSearcher   PersonFileSearcher
 	peopleBackend        peoplebrowser.Backend
 	directoryBackend     peoplebrowser.DirectoryLister
+	semanticPeople       peoplebrowser.SemanticPeopleSearcher
+	organizationBackend  peoplebrowser.OrganizationLister
 	savedViews           savedview.Service
 	meetings             MeetingBackend
 	calendar             CalendarBackend
 	calendarOccurrences  CalendarOccurrenceReader
+	calEvents            CalendarEventsBackend
+	timelineBackend      TimelineBackend
 	personAgendaBackend  PersonAgendaBackend
+	personCards          PersonCardsBackend
 	personTierBackend    PersonTierBackend
 	kata                 KataBackend
 	identityReview       IdentityReviewBackend
 	personCardDAV        PersonCardDAVBackend
 	messageTags          MessageTagBackend
+	personCreator        PersonCreator
+	messageArchive       MessageArchiveBackend
 	identityScoring      IdentityScoringBackend
 	drafts               DraftRunner
 	contactRoutesBackend ContactRoutesBackend
 	chatDiscoveryBackend ChatDiscoveryBackend
 	inboxArchiver        InboxArchiver
+	emailFamilyBackend   EmailFamilyBackend
+	deliveryPolicies     DeliveryPolicyBackend
+	// deletionSelections is set only when the daemon supports selection staging.
+	deletionSelections OperationBackend
 
 	// Optional vector-search wiring. When hybridEngine is nil, the
 	// search_message_bodies handler rejects mode=vector and mode=hybrid with
@@ -340,13 +357,6 @@ func (h *handlers) searchVisualAttachments(ctx context.Context, req toolRequest)
 	return jsonResult(response)
 }
 
-// DocumentSearcher runs the dedicated extracted-document retrieval contract.
-// Daemon-backed MCP supplies an HTTP client implementation, keeping this MCP
-// process out of the archive database.
-type DocumentSearcher interface {
-	SearchDocuments(ctx context.Context, request store.DocumentSearchRequest) (store.DocumentSearchResponse, error)
-}
-
 type PersonFileSearcher interface {
 	SearchPersonFiles(ctx context.Context, request PersonFileSearchRequest) (generated.PersonFileSearchHTTPResponse, error)
 }
@@ -460,6 +470,7 @@ type HybridSearchRequest struct {
 	Mode           string
 	Account        string
 	AccountScopes  []search.AccountScope
+	Collection     string
 	Limit          int
 	Offset         int
 	IncludeMatches bool
@@ -475,6 +486,7 @@ type HybridSearchMatch struct {
 
 type HybridSearchHit struct {
 	ID               int64
+	Summary          *query.MessageSummary
 	RRFScore         *float64
 	BM25Score        *float64
 	VectorScore      *float64
@@ -494,9 +506,17 @@ type HybridSearchResult struct {
 }
 
 type HybridSearchTimings struct {
-	QueryEmbeddingMS int64 `json:"query_embedding_ms"`
-	RetrievalMS      int64 `json:"retrieval_ms"`
-	HydrationMS      int64 `json:"hydration_ms"`
+	QueryEmbeddingMS   int64 `json:"query_embedding_ms"`
+	RetrievalMS        int64 `json:"retrieval_ms"`
+	HydrationMS        int64 `json:"hydration_ms"`
+	DaemonForwardingMS int64 `json:"daemon_forwarding_ms,omitzero"`
+}
+
+type SimilarSearchTimings struct {
+	SeedLookupMS       int64 `json:"seed_lookup_ms"`
+	RetrievalMS        int64 `json:"retrieval_ms"`
+	HydrationMS        int64 `json:"hydration_ms"`
+	DaemonForwardingMS int64 `json:"daemon_forwarding_ms,omitzero"`
 }
 
 type SimilarSearcher interface {
@@ -516,7 +536,10 @@ type SimilarSearchRequest struct {
 
 type SimilarSearchResult struct {
 	SeedMessageID int64
+	Accelerator   string
 	Generation    HybridGeneration
+	TookMS        int64
+	Timings       SimilarSearchTimings
 	Messages      []query.MessageSummary
 }
 
@@ -541,8 +564,8 @@ func translateDaemonRequestError(err error) *toolResult {
 
 	var message string
 	switch coded.APIErrorCode() {
-	case "permission_denied", "unsupported_agent_scope":
-		// The daemon's message names the missing permission or the supported scope.
+	case "permission_denied", "unsupported_agent_scope", "invalid_meeting_subtitles", "invalid_meeting_format", "context_budget_too_small":
+		// These known public diagnostics explain how the caller can repair the request.
 		message = coded.APIErrorCode() + ": " + daemonErrorMessage(err)
 	case "unauthorized":
 		message = "unauthorized: Archive authentication failed"
@@ -572,6 +595,10 @@ func translateDaemonRequestError(err error) *toolResult {
 		message = "body_search_index_unavailable: message body search index is unavailable; ask the archive owner to search or run rebuild-fts, then retry"
 	case "invalid_message_id":
 		message = "invalid_message_id: seed message ID is invalid"
+	case "query_timeout":
+		message = "query_timeout: the request exceeded its time limit; narrow the request and retry"
+	case "query_canceled":
+		message = "query_canceled: the request was canceled before it completed"
 	default:
 		return nil
 	}
@@ -772,8 +799,7 @@ func (h *handlers) searchMetadata(ctx context.Context, req toolRequest) (*toolRe
 	limit := searchLimitArg(args)
 	offset := offsetArg(args)
 
-	account, _ := args[toolArgAccount].(string)
-	selection, err := h.resolveAccount(ctx, account)
+	selection, err := h.resolveReadSelection(ctx, stringArgument(args, toolArgAccount), args)
 	if err != nil {
 		return dependencyError("resolve metadata-search account", err)
 	}
@@ -796,134 +822,18 @@ func (h *handlers) searchMetadata(ctx context.Context, req toolRequest) (*toolRe
 	}
 	if result.TotalCount < 0 {
 		return jsonResult(searchMetadataResponse{
-			paginatedResponse: newPaginatedResponseNoTotal(result.Messages, offset, hasMore), IndexState: result.IndexState, Warnings: search.LiteralORWarnings(queryStr), CalendarCache: h.calendarQueryCache(ctx, q),
+			paginatedResponse: newPaginatedResponseNoTotal(result.Messages, offset, hasMore), Hints: result.Hints, IndexState: result.IndexState, Warnings: search.LiteralORWarnings(queryStr), CalendarCache: h.calendarQueryCache(ctx, q),
 		})
 	}
-	return metadataSearchResult(result.Messages, result.TotalCount, offset, result.IndexState, search.LiteralORWarnings(queryStr), h.calendarQueryCache(ctx, q))
+	return metadataSearchResult(result.Messages, result.TotalCount, offset, result.IndexState, search.LiteralORWarnings(queryStr), result.Hints, h.calendarQueryCache(ctx, q))
 }
 
-func metadataSearchResult(messages []query.MessageSummary, total int64, offset int, state string, warnings []string, calendar ...*CalendarCache) (*toolResult, error) {
+func metadataSearchResult(messages []query.MessageSummary, total int64, offset int, state string, warnings []string, hints []query.SearchHint, calendar ...*CalendarCache) (*toolResult, error) {
 	var coverage *CalendarCache
 	if len(calendar) > 0 {
 		coverage = calendar[0]
 	}
-	return jsonResult(searchMetadataResponse{paginatedResponse: newPaginatedResponse(messages, total, offset), IndexState: state, Warnings: warnings, CalendarCache: coverage})
-}
-
-func (h *handlers) searchDocuments(ctx context.Context, req toolRequest) (*toolResult, error) {
-	args := req.GetArguments()
-	queryText, _ := args[toolArgQuery].(string)
-	if strings.TrimSpace(queryText) == "" {
-		return toolErrorResult("query parameter is required"), nil
-	}
-	if h.documentSearcher == nil {
-		return toolErrorResult("document_search_unavailable: document attachment search is not configured"), nil
-	}
-	sourceIDs, err := positiveInt64ArrayArg(args, "source_ids")
-	if err != nil {
-		return toolErrorResult(err.Error()), nil
-	}
-	messageTypes, err := stringArrayArg(args, "message_types")
-	if err != nil {
-		return toolErrorResult(err.Error()), nil
-	}
-	attachmentID, err := positiveInt64Arg(args, toolArgAttachmentID)
-	if err != nil {
-		return toolErrorResult(err.Error()), nil
-	}
-	messageID, err := positiveInt64Arg(args, toolArgMessageID)
-	if err != nil {
-		return toolErrorResult(err.Error()), nil
-	}
-	personID, err := positiveInt64Arg(args, toolArgPersonID)
-	if err != nil {
-		return toolErrorResult(err.Error()), nil
-	}
-	participantID, err := positiveInt64Arg(args, toolArgParticipantID)
-	if err != nil {
-		return toolErrorResult(err.Error()), nil
-	}
-	if personID > 0 && participantID > 0 {
-		return toolErrorResult("person_id and participant_id are mutually exclusive"), nil
-	}
-	rawDirections, err := stringArrayArg(args, "directions")
-	if err != nil {
-		return toolErrorResult(err.Error()), nil
-	}
-	if len(rawDirections) > 0 && personID == 0 && participantID == 0 {
-		return toolErrorResult("directions require person_id or participant_id"), nil
-	}
-	var directions []personscope.Direction
-	if len(rawDirections) > 0 {
-		directions = make([]personscope.Direction, len(rawDirections))
-		for i, raw := range rawDirections {
-			directions[i] = personscope.Direction(raw)
-		}
-		if _, _, err := personresolver.NormalizeDirections(directions); err != nil {
-			return toolErrorResult(err.Error()), nil
-		}
-	}
-	after, err := getDateArg(args, toolArgAfter)
-	if err != nil {
-		return toolErrorResult(err.Error()), nil
-	}
-	before, err := getDateArg(args, toolArgBefore)
-	if err != nil {
-		return toolErrorResult(err.Error()), nil
-	}
-	if after != nil && before != nil && !after.Before(*before) {
-		return toolErrorResult("invalid date range: after must be before before"), nil
-	}
-	limit := 20
-	if _, found := args[toolArgLimit]; found {
-		parsedLimit, parseErr := positiveInt64Arg(args, toolArgLimit)
-		if parseErr != nil {
-			return toolErrorResult(parseErr.Error()), nil
-		}
-		if parsedLimit > 100 {
-			return toolErrorResult("limit must be an integer between 1 and 100"), nil
-		}
-		limit = int(parsedLimit)
-	}
-	cursor, _ := args[toolArgCursor].(string)
-	mode, _ := args[toolArgMode].(string)
-	parsedMode := vectordocument.SearchModeAuto
-	if mode != "" {
-		parsed, parseErr := vectordocument.ParseSearchMode(mode)
-		if parseErr != nil {
-			return toolErrorResult(parseErr.Error()), nil
-		}
-		parsedMode = parsed
-		mode = string(parsed)
-	}
-	candidateLimit := 0
-	if _, found := args["candidate_limit"]; found {
-		parsed, parseErr := positiveInt64Arg(args, "candidate_limit")
-		if parseErr != nil {
-			return toolErrorResult(parseErr.Error()), nil
-		}
-		maxCandidateLimit := store.MaxLexicalDocumentSearchCandidateLimit
-		if parsedMode == vectordocument.SearchModeSemantic || parsedMode == vectordocument.SearchModeHybrid {
-			maxCandidateLimit = store.MaxDocumentSearchCandidateLimit
-		}
-		if parsed > int64(maxCandidateLimit) {
-			return toolErrorResult(fmt.Sprintf(
-				"candidate_limit must be an integer between 1 and %d for this mode", maxCandidateLimit,
-			)), nil
-		}
-		candidateLimit = int(parsed)
-	}
-	response, err := h.documentSearcher.SearchDocuments(ctx, store.DocumentSearchRequest{
-		Query: queryText, SourceIDs: sourceIDs, MessageTypes: messageTypes,
-		AttachmentID: attachmentID, MessageID: messageID,
-		PersonID: personID, ParticipantID: participantID, Directions: directions,
-		After: after, Before: before, PageSize: limit, Cursor: cursor,
-		SearchMode: mode, CandidateLimit: candidateLimit,
-	})
-	if err != nil {
-		return toolErrorResult(fmt.Sprintf("document search failed: %v", err)), nil
-	}
-	return jsonResult(response)
+	return jsonResult(searchMetadataResponse{paginatedResponse: newPaginatedResponse(messages, total, offset), IndexState: state, Warnings: warnings, Hints: hints, CalendarCache: coverage})
 }
 
 // searchMessageBodies searches message bodies by keyword, vector, or hybrid.
@@ -962,10 +872,12 @@ func (h *handlers) searchMessageBodies(ctx context.Context, req toolRequest) (*t
 	limit := searchLimitArg(args)
 	offset := offsetArg(args)
 
-	account, _ := args[toolArgAccount].(string)
-	selection, err := h.resolveAccount(ctx, account)
+	selection, err := h.resolveReadSelection(ctx, stringArgument(args, toolArgAccount), args)
 	if err != nil {
 		return dependencyError("resolve body-search account", err)
+	}
+	if err := selection.singleSourceCollection(); err != nil {
+		return dependencyError("resolve body-search collection", err)
 	}
 	if err := selection.applyToQuery(q); err != nil {
 		return toolErrorResult(err.Error()), nil
@@ -1103,37 +1015,52 @@ func (h *handlers) searchMessageBodiesHybrid(
 	ctx context.Context, args map[string]any,
 	queryStr string, parsed *search.Query, mode string, explain bool,
 ) (*toolResult, error) {
-	if h.hybridSearcher != nil {
-		return h.searchMessageBodiesHybridViaSearcher(ctx, args, queryStr, parsed, mode, explain)
+	if parsed.IncludeCold {
+		return toolErrorResult("include:cold is available only for lexical search; use search_message_bodies or search_metadata"), nil
 	}
-	if h.hybridEngine == nil {
-		return toolErrorResult(
-			"vector_not_enabled: vector search is not configured on this server",
-		), nil
+	if h.hybridSearcher == nil && h.hybridEngine == nil {
+		return toolErrorResult("vector_not_enabled: vector search is not configured on this server"), nil
+	}
+	freeText := strings.Join(parsed.TextTerms, " ")
+	if freeText == "" {
+		return toolErrorResult("missing_free_text: mode=" + mode +
+			" requires at least one free-text term; use search_metadata for filter-only queries"), nil
 	}
 	started := time.Now()
-
-	// Resolve account filter to a source ID for the structured Filter.
-	account, _ := args[toolArgAccount].(string)
-	selection, err := h.resolveAccount(ctx, account)
-	if err != nil {
-		return dependencyError("resolve semantic-search account", err)
-	}
-	sourceID := selection.sourceID
-
+	account := stringArgument(args, toolArgAccount)
 	limit := searchLimitArg(args)
-	offset := offsetArg(args)
-
-	freeText := strings.Join(parsed.TextTerms, " ")
-
-	// mode=vector|hybrid requires at least one free-text term; filter-only
-	// queries have no query vector to rank by. Callers that want pure
-	// structured filtering should omit mode (metadata search).
-	if freeText == "" {
-		return toolErrorResult(
-			"missing_free_text: mode=" + mode +
-				" requires at least one free-text term; use search_metadata for filter-only queries",
-		), nil
+	offset := intArg(args, toolArgOffset, 0)
+	var selection accountSelection
+	var err error
+	if _, ok := args["collection"]; ok {
+		selection, err = h.resolveReadSelection(ctx, account, args)
+		if err != nil {
+			if result, ok := searchDeadlineToolError(ctx, err, ToolSemanticSearchMessages, mode, true, limit, h.hybridSearcher != nil, searchPhaseDiagnostics{
+				Phase:  "filter",
+				TookMS: time.Since(started).Milliseconds(),
+			}); ok {
+				return result, nil
+			}
+			return dependencyError("resolve semantic-search collection", err)
+		}
+	}
+	if selection.sourceIDs != nil && len(selection.sourceIDs) == 0 && h.hybridSearcher == nil {
+		parsed.ConversationIDs = []int64{} // An empty scope matches no conversations.
+	}
+	if h.hybridSearcher != nil {
+		return h.searchMessageBodiesHybridViaSearcher(ctx, args, queryStr, mode, explain, selection, started)
+	}
+	if selection.sourceIDs == nil {
+		selection, err = h.resolveAccount(ctx, account)
+		if err != nil {
+			if result, ok := searchDeadlineToolError(ctx, err, ToolSemanticSearchMessages, mode, account != "", limit, false, searchPhaseDiagnostics{
+				Phase:  "filter",
+				TookMS: time.Since(started).Milliseconds(),
+			}); ok {
+				return result, nil
+			}
+			return dependencyError("resolve semantic-search account", err)
+		}
 	}
 
 	subjectTerms := make([]string, 0, len(parsed.TextTerms))
@@ -1143,12 +1070,21 @@ func (h *handlers) searchMessageBodiesHybrid(
 
 	filter, err := h.hybridEngine.BuildFilter(ctx, parsed)
 	if err != nil {
+		if result, ok := searchDeadlineToolError(ctx, err, ToolSemanticSearchMessages, mode, account != "" || selection.sourceIDs != nil, limit, false, searchPhaseDiagnostics{
+			Phase:  "filter",
+			TookMS: time.Since(started).Milliseconds(),
+		}); ok {
+			return result, nil
+		}
 		return nil, newInternalError("build semantic-search filter", err)
 	}
-	if sourceID != nil {
-		filter.SourceIDs = []int64{*sourceID}
+	if selection.sourceIDs != nil {
+		filter.SourceIDs = selection.sourceIDs
+	} else if selection.sourceID != nil {
+		filter.SourceIDs = []int64{*selection.sourceID}
 	}
 	filter.AccountScopes = append(filter.AccountScopes, selection.scopes()...)
+	scoped := !filter.IsEmpty()
 
 	maxPage := h.vectorCfg.Search.MaxPageSizeHybridClamp()
 	requestedEnd := offset + limit
@@ -1180,6 +1116,19 @@ func (h *handlers) searchMessageBodiesHybrid(
 
 	hits, meta, err := h.hybridEngine.Search(ctx, req)
 	if err != nil {
+		phase := meta.FailedPhase
+		if phase == "" {
+			phase = "retrieval"
+		}
+		if result, ok := searchDeadlineToolError(ctx, err, ToolSemanticSearchMessages, mode, scoped, limit, false, searchPhaseDiagnostics{
+			Phase:            phase,
+			Accelerator:      meta.Accelerator,
+			TookMS:           time.Since(started).Milliseconds(),
+			QueryEmbeddingMS: meta.QueryEmbeddingDuration.Milliseconds(),
+			RetrievalMS:      meta.RetrievalDuration.Milliseconds(),
+		}); ok {
+			return result, nil
+		}
 		return dependencyError("search semantic index", err)
 	}
 	hydrationStarted := time.Now()
@@ -1194,6 +1143,16 @@ func (h *handlers) searchMessageBodiesHybrid(
 	}
 	summaries, err := h.engine.GetMessageSummariesByIDs(ctx, hitIDs)
 	if err != nil {
+		if result, ok := searchDeadlineToolError(ctx, err, ToolSemanticSearchMessages, mode, scoped, limit, false, searchPhaseDiagnostics{
+			Phase:            "hydration",
+			Accelerator:      meta.Accelerator,
+			TookMS:           time.Since(started).Milliseconds(),
+			QueryEmbeddingMS: meta.QueryEmbeddingDuration.Milliseconds(),
+			RetrievalMS:      meta.RetrievalDuration.Milliseconds(),
+			HydrationMS:      time.Since(hydrationStarted).Milliseconds(),
+		}); ok {
+			return result, nil
+		}
 		return nil, newInternalError("hydrate semantic-search results", err)
 	}
 	byID := make(map[int64]query.MessageSummary, len(summaries))
@@ -1234,6 +1193,16 @@ func (h *handlers) searchMessageBodiesHybrid(
 
 	minScore := floatArg(args, toolArgMinScore, 0)
 	if err := h.attachVectorChunkMatches(ctx, meta.Generation.ID, meta.QueryVector, page, minScore); err != nil {
+		if result, ok := searchDeadlineToolError(ctx, err, ToolSemanticSearchMessages, mode, scoped, limit, false, searchPhaseDiagnostics{
+			Phase:            "hydration",
+			Accelerator:      meta.Accelerator,
+			TookMS:           time.Since(started).Milliseconds(),
+			QueryEmbeddingMS: meta.QueryEmbeddingDuration.Milliseconds(),
+			RetrievalMS:      meta.RetrievalDuration.Milliseconds(),
+			HydrationMS:      time.Since(hydrationStarted).Milliseconds(),
+		}); ok {
+			return result, nil
+		}
 		return nil, err
 	}
 	hydrationDuration := time.Since(hydrationStarted)
@@ -1271,34 +1240,52 @@ func (h *handlers) searchMessageBodiesHybrid(
 
 func (h *handlers) searchMessageBodiesHybridViaSearcher(
 	ctx context.Context, args map[string]any,
-	queryStr string, parsed *search.Query, mode string, explain bool,
+	queryStr string, mode string, explain bool, selection accountSelection, started time.Time,
 ) (*toolResult, error) {
 	limit := searchLimitArg(args)
 	offset := offsetArg(args)
 
-	freeText := strings.Join(parsed.TextTerms, " ")
-	if freeText == "" {
-		return toolErrorResult(
-			"missing_free_text: mode=" + mode +
-				" requires at least one free-text term; use search_metadata for filter-only queries",
-		), nil
+	var account string
+	var accountScopes []search.AccountScope
+	var collection string
+	if selection.sourceIDs == nil {
+		rawAccount := stringArgument(args, toolArgAccount)
+		var err error
+		account, accountScopes, err = h.resolveForwardedAccount(ctx, rawAccount)
+		if err != nil {
+			if result, ok := searchDeadlineToolError(ctx, err, ToolSemanticSearchMessages, mode, rawAccount != "", limit, true, searchPhaseDiagnostics{
+				Phase:  "filter",
+				TookMS: time.Since(started).Milliseconds(),
+			}); ok {
+				return result, nil
+			}
+			return dependencyError("resolve semantic-search account", err)
+		}
+	} else {
+		collection = stringArgument(args, "collection")
 	}
-
-	account, accountScopes, err := h.resolveForwardedAccount(ctx, stringArgument(args, toolArgAccount))
-	if err != nil {
-		return dependencyError("resolve semantic-search account", err)
-	}
+	scoped := account != "" || len(accountScopes) > 0 || collection != ""
+	forwardStarted := time.Now()
 	result, err := h.hybridSearcher.SearchHybrid(ctx, HybridSearchRequest{
 		Query:          queryStr,
 		Mode:           mode,
 		Account:        account,
 		AccountScopes:  accountScopes,
+		Collection:     collection,
 		Limit:          limit,
 		Offset:         offset,
 		IncludeMatches: true,
 		MinScore:       floatArg(args, toolArgMinScore, 0),
 	})
+	forwardDuration := time.Since(forwardStarted)
 	if err != nil {
+		if toolErr, ok := searchDeadlineToolError(ctx, err, ToolSemanticSearchMessages, mode, scoped, limit, true, searchPhaseDiagnostics{
+			Phase:              "daemon_forwarding",
+			TookMS:             time.Since(started).Milliseconds(),
+			DaemonForwardingMS: forwardDuration.Milliseconds(),
+		}); ok {
+			return toolErr, nil
+		}
 		return dependencyError("search daemon semantic index", err)
 	}
 	if result == nil {
@@ -1309,17 +1296,37 @@ func (h *handlers) searchMessageBodiesHybridViaSearcher(
 	hasMore := result.HasMore
 	pageHits := hits
 
-	hitIDs := make([]int64, len(pageHits))
-	for i, hit := range pageHits {
-		hitIDs[i] = hit.ID
+	byID := make(map[int64]query.MessageSummary, len(pageHits))
+	var missingIDs []int64
+	for _, hit := range pageHits {
+		if hit.Summary != nil {
+			byID[hit.ID] = *hit.Summary
+			continue
+		}
+		missingIDs = append(missingIDs, hit.ID)
 	}
-	summaries, err := h.engine.GetMessageSummariesByIDs(ctx, hitIDs)
-	if err != nil {
-		return nil, newInternalError("hydrate daemon semantic-search results", err)
-	}
-	byID := make(map[int64]query.MessageSummary, len(summaries))
-	for _, s := range summaries {
-		byID[s.ID] = s
+	var extraHydration time.Duration
+	if len(missingIDs) > 0 {
+		hydrationStarted := time.Now()
+		summaries, err := h.engine.GetMessageSummariesByIDs(ctx, missingIDs)
+		extraHydration = time.Since(hydrationStarted)
+		if err != nil {
+			if toolErr, ok := searchDeadlineToolError(ctx, err, ToolSemanticSearchMessages, mode, scoped, limit, true, searchPhaseDiagnostics{
+				Phase:              "hydration",
+				Accelerator:        result.Accelerator,
+				TookMS:             time.Since(started).Milliseconds(),
+				QueryEmbeddingMS:   result.Timings.QueryEmbeddingMS,
+				RetrievalMS:        result.Timings.RetrievalMS,
+				HydrationMS:        result.Timings.HydrationMS + extraHydration.Milliseconds(),
+				DaemonForwardingMS: forwardDuration.Milliseconds(),
+			}); ok {
+				return toolErr, nil
+			}
+			return nil, newInternalError("hydrate daemon semantic-search results", err)
+		}
+		for _, s := range summaries {
+			byID[s.ID] = s
+		}
 	}
 
 	items := make([]searchMessageItem, 0, len(pageHits))
@@ -1353,14 +1360,22 @@ func (h *handlers) searchMessageBodiesHybridViaSearcher(
 		items = append(items, item)
 	}
 
+	timings := result.Timings
+	timings.HydrationMS += extraHydration.Milliseconds()
+	timings.DaemonForwardingMS = forwardDuration.Milliseconds()
+	tookMS := result.TookMS
+	if elapsed := time.Since(started).Milliseconds(); elapsed > tookMS {
+		tookMS = elapsed
+	}
+
 	return jsonResult(searchMessageBodiesResponse{
 		paginatedResponse: newPaginatedResponseNoTotal(items, offset, hasMore),
 		Mode:              mode,
 		PoolSaturated:     result.PoolSaturated,
 		Accelerator:       result.Accelerator,
 		Generation:        result.Generation,
-		TookMS:            result.TookMS,
-		Timings:           result.Timings,
+		TookMS:            tookMS,
+		Timings:           timings,
 	})
 }
 
@@ -1369,7 +1384,10 @@ func (h *handlers) searchMessageBodiesHybridViaSearcher(
 type similarMessagesResponse struct {
 	SeedMessageID int64                   `json:"seed_message_id"`
 	Returned      int                     `json:"returned"`
+	Accelerator   string                  `json:"accelerator,omitempty"`
 	Generation    hybridGenerationSummary `json:"generation"`
+	TookMS        int64                   `json:"took_ms"`
+	Timings       SimilarSearchTimings    `json:"timings"`
 	Messages      []query.MessageSummary  `json:"messages"`
 }
 
@@ -1386,6 +1404,7 @@ func (h *handlers) findSimilarMessages(ctx context.Context, req toolRequest) (*t
 			"vector_not_enabled: vector search is not configured on this server",
 		), nil
 	}
+	started := time.Now()
 	args := req.GetArguments()
 
 	seedID, err := getIDArg(args, toolArgMessageID)
@@ -1400,11 +1419,26 @@ func (h *handlers) findSimilarMessages(ctx context.Context, req toolRequest) (*t
 
 	filter, err := h.filterFromFindSimilarArgs(ctx, args)
 	if err != nil {
+		if result, ok := searchDeadlineToolError(ctx, err, ToolFindSimilarMessages, "similar", stringArgument(args, toolArgAccount) != "", limit, false, searchPhaseDiagnostics{
+			Phase:  "filter",
+			TookMS: time.Since(started).Milliseconds(),
+		}); ok {
+			return result, nil
+		}
 		return dependencyError("build similar-message filter", err)
 	}
+	scoped := !filter.IsEmpty()
 
+	seedLookupStarted := time.Now()
 	active, err := vector.ResolveActiveForFingerprint(ctx, h.backend, h.vectorCfg.GenerationFingerprint())
 	if err != nil {
+		if result, ok := searchDeadlineToolError(ctx, err, ToolFindSimilarMessages, "similar", scoped, limit, false, searchPhaseDiagnostics{
+			Phase:        "seed_lookup",
+			TookMS:       time.Since(started).Milliseconds(),
+			SeedLookupMS: time.Since(seedLookupStarted).Milliseconds(),
+		}); ok {
+			return result, nil
+		}
 		return dependencyError("resolve active vector generation", err)
 	}
 	if err := hybrid.ValidateBuildScope(h.vectorCfg.Embed.Scope.BuildScope(), filter); err != nil {
@@ -1412,16 +1446,42 @@ func (h *handlers) findSimilarMessages(ctx context.Context, req toolRequest) (*t
 	}
 
 	seed, err := h.backend.LoadVector(ctx, seedID)
+	seedLookupDuration := time.Since(seedLookupStarted)
 	if err != nil {
+		if result, ok := searchDeadlineToolError(ctx, err, ToolFindSimilarMessages, "similar", scoped, limit, false, searchPhaseDiagnostics{
+			Phase:        "seed_lookup",
+			TookMS:       time.Since(started).Milliseconds(),
+			SeedLookupMS: seedLookupDuration.Milliseconds(),
+		}); ok {
+			return result, nil
+		}
 		return dependencyError("load seed vector", err)
 	}
 
 	// +1 so we can drop the seed itself from results without coming up short.
-	hits, err := h.backend.Search(ctx, active.ID, seed, limit+1, filter)
+	retrievalStarted := time.Now()
+	var hits []vector.Hit
+	var searchMeta vector.SearchMetadata
+	if metaBackend, ok := h.backend.(vector.MetadataSearchingBackend); ok {
+		hits, searchMeta, err = metaBackend.SearchWithMetadata(ctx, active.ID, seed, limit+1, filter)
+	} else {
+		hits, err = h.backend.Search(ctx, active.ID, seed, limit+1, filter)
+	}
+	retrievalDuration := time.Since(retrievalStarted)
 	if err != nil {
+		if result, ok := searchDeadlineToolError(ctx, err, ToolFindSimilarMessages, "similar", scoped, limit, false, searchPhaseDiagnostics{
+			Phase:        "retrieval",
+			Accelerator:  searchMeta.Accelerator,
+			TookMS:       time.Since(started).Milliseconds(),
+			SeedLookupMS: seedLookupDuration.Milliseconds(),
+			RetrievalMS:  retrievalDuration.Milliseconds(),
+		}); ok {
+			return result, nil
+		}
 		return dependencyError("search similar-message vectors", err)
 	}
 
+	hydrationStarted := time.Now()
 	// Bulk-hydrate keeping rank order. Drop the seed first so the +1
 	// over-fetch is paid for in the size budget rather than the
 	// hydration round-trip.
@@ -1437,6 +1497,16 @@ func (h *handlers) findSimilarMessages(ctx context.Context, req toolRequest) (*t
 	}
 	summaries, err := h.engine.GetMessageSummariesByIDs(ctx, wantIDs)
 	if err != nil {
+		if result, ok := searchDeadlineToolError(ctx, err, ToolFindSimilarMessages, "similar", scoped, limit, false, searchPhaseDiagnostics{
+			Phase:        "hydration",
+			Accelerator:  searchMeta.Accelerator,
+			TookMS:       time.Since(started).Milliseconds(),
+			SeedLookupMS: seedLookupDuration.Milliseconds(),
+			RetrievalMS:  retrievalDuration.Milliseconds(),
+			HydrationMS:  time.Since(hydrationStarted).Milliseconds(),
+		}); ok {
+			return result, nil
+		}
 		return nil, newInternalError("hydrate similar-message results", err)
 	}
 	byID := make(map[int64]query.MessageSummary, len(summaries))
@@ -1449,10 +1519,12 @@ func (h *handlers) findSimilarMessages(ctx context.Context, req toolRequest) (*t
 			messages = append(messages, msg)
 		}
 	}
+	hydrationDuration := time.Since(hydrationStarted)
 
 	return jsonResult(similarMessagesResponse{
 		SeedMessageID: seedID,
 		Returned:      len(messages),
+		Accelerator:   searchMeta.Accelerator,
 		Generation: hybridGenerationSummary{
 			ID:          int64(active.ID),
 			Model:       active.Model,
@@ -1460,11 +1532,18 @@ func (h *handlers) findSimilarMessages(ctx context.Context, req toolRequest) (*t
 			Fingerprint: active.Fingerprint,
 			State:       string(active.State),
 		},
+		TookMS: time.Since(started).Milliseconds(),
+		Timings: SimilarSearchTimings{
+			SeedLookupMS: seedLookupDuration.Milliseconds(),
+			RetrievalMS:  retrievalDuration.Milliseconds(),
+			HydrationMS:  hydrationDuration.Milliseconds(),
+		},
 		Messages: messages,
 	})
 }
 
 func (h *handlers) findSimilarMessagesViaSearcher(ctx context.Context, req toolRequest) (*toolResult, error) {
+	started := time.Now()
 	args := req.GetArguments()
 
 	seedID, err := getIDArg(args, toolArgMessageID)
@@ -1476,8 +1555,15 @@ func (h *handlers) findSimilarMessagesViaSearcher(ctx context.Context, req toolR
 	if maxPage := h.vectorCfg.Search.MaxPageSizeHybridClamp(); maxPage > 0 && limit > maxPage {
 		limit = maxPage
 	}
-	account, accountScopes, err := h.resolveForwardedAccount(ctx, stringArgument(args, toolArgAccount))
+	rawAccount := stringArgument(args, toolArgAccount)
+	account, accountScopes, err := h.resolveForwardedAccount(ctx, rawAccount)
 	if err != nil {
+		if result, ok := searchDeadlineToolError(ctx, err, ToolFindSimilarMessages, "similar", rawAccount != "", limit, true, searchPhaseDiagnostics{
+			Phase:  "filter",
+			TookMS: time.Since(started).Milliseconds(),
+		}); ok {
+			return result, nil
+		}
 		return dependencyError("resolve similar-search account", err)
 	}
 	messageType, _ := args["message_type"].(string)
@@ -1493,7 +1579,9 @@ func (h *handlers) findSimilarMessagesViaSearcher(ctx context.Context, req toolR
 	if v, ok := args["has_attachment"].(bool); ok {
 		hasAttachment = &v
 	}
+	scoped := account != "" || len(accountScopes) > 0 || messageType != "" || after != nil || before != nil || hasAttachment != nil
 
+	forwardStarted := time.Now()
 	result, err := h.similarSearcher.FindSimilar(ctx, SimilarSearchRequest{
 		AccountScopes: accountScopes,
 		MessageID:     seedID,
@@ -1504,7 +1592,15 @@ func (h *handlers) findSimilarMessagesViaSearcher(ctx context.Context, req toolR
 		Before:        before,
 		HasAttachment: hasAttachment,
 	})
+	forwardDuration := time.Since(forwardStarted)
 	if err != nil {
+		if toolErr, ok := searchDeadlineToolError(ctx, err, ToolFindSimilarMessages, "similar", scoped, limit, true, searchPhaseDiagnostics{
+			Phase:              "daemon_forwarding",
+			TookMS:             time.Since(started).Milliseconds(),
+			DaemonForwardingMS: forwardDuration.Milliseconds(),
+		}); ok {
+			return toolErr, nil
+		}
 		return dependencyError("search daemon similar messages", err)
 	}
 	if result == nil {
@@ -1513,11 +1609,20 @@ func (h *handlers) findSimilarMessagesViaSearcher(ctx context.Context, req toolR
 	if result.SeedMessageID == 0 {
 		result.SeedMessageID = seedID
 	}
+	timings := result.Timings
+	timings.DaemonForwardingMS = forwardDuration.Milliseconds()
+	tookMS := result.TookMS
+	if elapsed := time.Since(started).Milliseconds(); elapsed > tookMS {
+		tookMS = elapsed
+	}
 
 	return jsonResult(similarMessagesResponse{
 		SeedMessageID: result.SeedMessageID,
 		Returned:      len(result.Messages),
+		Accelerator:   result.Accelerator,
 		Generation:    result.Generation,
+		TookMS:        tookMS,
+		Timings:       timings,
 		Messages:      result.Messages,
 	})
 }
@@ -1651,6 +1756,8 @@ func lineNumberAt(body string, byteOffset int) int {
 }
 
 type getMessageResponse struct {
+	senderclass.Readout
+
 	SenderAuth           *senderauth.Verdict       `json:"sender_auth,omitempty"`
 	CalendarState        *store.CalendarEventState `json:"calendar_state,omitempty"`
 	SourceID             int64                     `json:"source_id,omitempty"`
@@ -1668,6 +1775,7 @@ type getMessageResponse struct {
 	Subject              string                    `json:"subject"`
 	MessageType          string                    `json:"message_type,omitempty"`
 	RelatedMessageID     *int64                    `json:"related_message_id,omitempty"`
+	LinkedMessageIDs     []int64                   `json:"linked_message_ids,omitempty"`
 	Calendar             *store.CalendarProjection `json:"calendar,omitempty"`
 	Snippet              string                    `json:"snippet"`
 	SentAt               time.Time                 `json:"sent_at"`
@@ -1675,6 +1783,7 @@ type getMessageResponse struct {
 	DeletedAt            *time.Time                `json:"deleted_at,omitempty"`
 	SizeEstimate         int64                     `json:"size_estimate"`
 	HasAttachments       bool                      `json:"has_attachments"`
+	IsFromMe             bool                      `json:"is_from_me" jsonschema:"True when the account owner or a confirmed alias sent this message."`
 	From                 []query.Address           `json:"from"`
 	To                   []query.Address           `json:"to"`
 	Cc                   []query.Address           `json:"cc"`
@@ -1699,11 +1808,15 @@ func (h *handlers) getMessage(ctx context.Context, req toolRequest) (*toolResult
 		return toolErrorResult(err.Error()), nil
 	}
 
+	selection, err := h.resolveReadSelection(ctx, "", args)
+	if err != nil {
+		return dependencyError("resolve message collection", err)
+	}
 	msg, err := h.engine.GetMessage(ctx, id)
 	if err != nil {
 		return messageLookupError("load message", err)
 	}
-	if msg == nil {
+	if msg == nil || (selection.sourceIDs != nil && !slices.Contains(selection.sourceIDs, msg.SourceID)) {
 		return toolErrorResult("message not found"), nil
 	}
 
@@ -1719,11 +1832,16 @@ func (h *handlers) getMessage(ctx context.Context, req toolRequest) (*toolResult
 		requestedBodyFormat = bodyFormatAuto
 	}
 
+	includeSegments, _ := args["include_segments"].(bool)
 	fullBody := msg.BodyText
 	bodyFormat := bodyFormatText
 	switch requestedBodyFormat {
 	case bodyFormatAuto:
 		fullBody, bodyFormat = automaticMessageBody(msg)
+		if includeSegments && bodyFormat == bodyFormatHTML {
+			// Ranges index text, so page the text ingest stores for HTML-only mail.
+			fullBody, bodyFormat = mime.HTMLBodyText(fullBody), bodyFormatHTMLText
+		}
 	case bodyFormatText:
 	case bodyFormatHTML:
 		fullBody = msg.BodyHTML
@@ -1756,6 +1874,7 @@ func (h *handlers) getMessage(ctx context.Context, req toolRequest) (*toolResult
 
 	response := getMessageResponse{
 		CalendarState:        msg.CalendarState,
+		Readout:              msg.Readout,
 		SenderAuth:           msg.SenderAuth,
 		Calendar:             msg.Calendar,
 		WebURL:               msg.WebURL,
@@ -1769,12 +1888,14 @@ func (h *handlers) getMessage(ctx context.Context, req toolRequest) (*toolResult
 		Subject:              msg.Subject,
 		MessageType:          msg.MessageType,
 		RelatedMessageID:     msg.RelatedMessageID,
+		LinkedMessageIDs:     msg.LinkedMessageIDs,
 		Snippet:              msg.Snippet,
 		SentAt:               msg.SentAt,
 		ReceivedAt:           msg.ReceivedAt,
 		DeletedAt:            msg.DeletedAt,
 		SizeEstimate:         msg.SizeEstimate,
 		HasAttachments:       msg.HasAttachments,
+		IsFromMe:             msg.IsFromMe,
 		From:                 msg.From,
 		To:                   msg.To,
 		Cc:                   msg.Cc,
@@ -1790,7 +1911,7 @@ func (h *handlers) getMessage(ctx context.Context, req toolRequest) (*toolResult
 		Labels:               msg.Labels,
 		Attachments:          msg.Attachments,
 	}
-	if includeSegments, _ := args["include_segments"].(bool); includeSegments {
+	if includeSegments {
 		if bodyFormat == bodyFormatHTML {
 			response.SegmentsUnavailable = "unsupported_format"
 		} else {
@@ -1828,8 +1949,14 @@ func (h *handlers) attachVectorChunkMatches(
 		return nil
 	}
 	for i := range items {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		msg, err := h.engine.GetMessage(ctx, items[i].ID)
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				return err
+			}
 			return newInternalError("load message for semantic match context", err)
 		}
 		if msg == nil {
@@ -1837,6 +1964,9 @@ func (h *handlers) attachVectorChunkMatches(
 		}
 		chunkHits, err := scorer.ScoreMessageChunks(ctx, genID, msg.ID, queryVec)
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				return err
+			}
 			return newInternalError("score semantic match chunks", err)
 		}
 		matches, truncated := chunkmatch.Build(
@@ -1977,32 +2107,58 @@ func automaticMessageBody(msg *query.MessageDetail) (string, string) {
 	return msg.BodyText, bodyFormatText
 }
 
+// findTermMatches compares runes in the original body under Unicode simple
+// case folding, so offsets, lines, and snippets point at the original bytes
+// and every sigma form (Σ, σ, ς) matches the others.
 func findTermMatches(body, term string) []messageMatch {
 	if body == "" || term == "" {
 		return nil
 	}
-	lowerBody := strings.ToLower(body)
-	lowerTerm := strings.ToLower(term)
-	termLen := len(term)
 	var matches []messageMatch
-	searchFrom := 0
-	for {
-		idx := strings.Index(lowerBody[searchFrom:], lowerTerm)
-		if idx < 0 {
-			break
+	for pos := 0; pos < len(body); {
+		if n := foldPrefixLen(body[pos:], term); n > 0 {
+			start, end := contextWindow(len(body), pos, n, searchContextChars)
+			charOffset := pos
+			line := lineNumberAt(body, pos)
+			matches = append(matches, messageMatch{
+				CharOffset: &charOffset,
+				Snippet:    bodyByteSlice(body, start, end),
+				Line:       &line,
+			})
 		}
-		pos := searchFrom + idx
-		searchFrom = pos + 1
-		start, end := contextWindow(len(body), pos, termLen, searchContextChars)
-		charOffset := pos
-		line := lineNumberAt(body, pos)
-		matches = append(matches, messageMatch{
-			CharOffset: &charOffset,
-			Snippet:    bodyByteSlice(body, start, end),
-			Line:       &line,
-		})
+		_, size := utf8.DecodeRuneInString(body[pos:])
+		pos += size
 	}
 	return matches
+}
+
+// foldPrefixLen returns the byte length of the prefix of s that equals term
+// under Unicode simple case folding, or 0 when s does not start with term.
+func foldPrefixLen(s, term string) int {
+	n := 0
+	for _, want := range term {
+		if n >= len(s) {
+			return 0
+		}
+		got, size := utf8.DecodeRuneInString(s[n:])
+		if !runesEqualFold(got, want) {
+			return 0
+		}
+		n += size
+	}
+	return n
+}
+
+func runesEqualFold(a, b rune) bool {
+	if a == b {
+		return true
+	}
+	for r := unicode.SimpleFold(a); r != a; r = unicode.SimpleFold(r) {
+		if r == b {
+			return true
+		}
+	}
+	return false
 }
 
 const maxAttachmentSize = 50 * 1024 * 1024 // 50MB
@@ -2032,7 +2188,7 @@ func (h *handlers) getAttachment(ctx context.Context, req toolRequest) (*toolRes
 	var snapshot *downloadSnapshot
 	if chunked {
 		snapshot, err = h.downloads.get(ctx, downloadKey{attachment: id}, chunkReq, func() (*downloadSnapshot, error) {
-			payload, err := h.attachmentService().loadBounded(ctx, id, maxDownloadBytes)
+			payload, err := h.attachmentService().loadBounded(ctx, id, MaxDownloadBytes)
 			if err != nil {
 				return nil, err
 			}
@@ -2166,8 +2322,7 @@ func (h *handlers) listMessages(ctx context.Context, req toolRequest) (*toolResu
 	args := req.GetArguments()
 
 	// Look up account filter
-	account, _ := args[toolArgAccount].(string)
-	selection, err := h.resolveAccount(ctx, account)
+	selection, err := h.resolveReadSelection(ctx, stringArgument(args, toolArgAccount), args)
 	if err != nil {
 		return dependencyError("resolve message-list account", err)
 	}
@@ -2278,14 +2433,14 @@ func (h *handlers) aggregate(ctx context.Context, req toolRequest) (*toolResult,
 	}
 
 	// Look up account filter
-	account, _ := args[toolArgAccount].(string)
-	selection, err := h.resolveAccount(ctx, account)
+	selection, err := h.resolveReadSelection(ctx, stringArgument(args, toolArgAccount), args)
 	if err != nil {
 		return dependencyError("resolve aggregate account", err)
 	}
 
 	opts := query.AggregateOptions{
 		SourceID:      selection.sourceID,
+		SourceIDs:     selection.sourceIDs,
 		AccountScopes: selection.scopes(),
 		Limit:         limitArg(args, toolArgLimit, 50),
 	}
@@ -2840,6 +2995,9 @@ func (h *handlers) resolveFreshSearchTargets(
 
 func (h *handlers) stageDeletion(ctx context.Context, req toolRequest) (*toolResult, error) {
 	args := req.GetArguments()
+	if _, ok := args["selection"]; ok {
+		return h.stageDeletionSelection(ctx, req)
+	}
 
 	// Look up account filter
 	account, _ := args[toolArgAccount].(string)
@@ -2911,9 +3069,6 @@ func (h *handlers) stageDeletion(ctx context.Context, req toolRequest) (*toolRes
 		targets, matched, err = resolver.GetDeletionTargetsBySearchBounded(ctx, q, filter, mode, maxStageDeletionResults+1)
 		if err == nil && mode == query.DeletionSearchFast && matched == 0 && q.HasTextTerms() {
 			targets, matched, err = resolver.GetDeletionTargetsBySearchBounded(ctx, q, filter, query.DeletionSearchDeep, maxStageDeletionResults+1)
-		}
-		if errors.Is(err, daemonclient.ErrBoundedDeletionSearchUnsupported) {
-			return toolErrorResult(err.Error()), nil
 		}
 		if err != nil {
 			return dependencyError("search messages for deletion", err)
@@ -3021,19 +3176,23 @@ func (h *handlers) stageDeletion(ctx context.Context, req toolRequest) (*toolRes
 		return nil, newInternalError("save deletion manifest", err)
 	}
 
-	resp := stageDeletionResponse{
+	return jsonResult(stageDeletionResponse{
 		BatchID:       manifest.ID,
 		SkippedCount:  skipped,
 		TotalMatching: new(skipped + len(targets)),
 		MessageCount:  len(gmailIDs),
 		Status:        string(manifest.Status),
-		NextStep:      searchNote + "In the invoking CLI's config.toml, set '[deletion] remote_enabled = true' for durable consent and run 'msgvault delete-staged'; for one command instead, run 'MSGVAULT_ENABLE_REMOTE_DELETE=1 msgvault delete-staged'. Run 'msgvault cancel-deletion " + manifest.ID + "' to cancel",
-	}
+		NextStep:      deletionNextStep(manifest.ID, skipped, len(targets), searchNote),
+	})
+}
 
+func deletionNextStep(id string, skipped, staged int, searchNote string) string {
+	// Name the batch so execution cannot pick up another pending batch.
+	next := searchNote + "In the invoking CLI's config.toml, set '[deletion] remote_enabled = true' for durable consent and run 'msgvault deletion execute " + id + "'; for one command instead, run 'MSGVAULT_ENABLE_REMOTE_DELETE=1 msgvault deletion execute " + id + "'. Run 'msgvault deletion cancel " + id + "' to cancel"
 	if skipped > 0 {
-		resp.NextStep = fmt.Sprintf("%d of %d matching item(s) were skipped because they are no longer in the archive or cannot be deleted from their source. ", skipped, skipped+len(targets)) + resp.NextStep
+		next = fmt.Sprintf("%d of %d matching item(s) were skipped because they are no longer in the archive or cannot be deleted from their source. ", skipped, skipped+staged) + next
 	}
-	return jsonResult(resp)
+	return next
 }
 
 func (h *handlers) saveDeletionManifest(ctx context.Context, manifest *deletion.Manifest) error {

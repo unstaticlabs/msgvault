@@ -1,3 +1,4 @@
+import type { RelationshipsHTTPRequest } from '../api/generated/models';
 import type {
   DomainContextSummaryHTTPResponse as GeneratedDomainContextSummaryHTTPResponse,
   DomainSummary as GeneratedDomainSummary,
@@ -57,6 +58,10 @@ export type PersonFileSearchRow = GeneratedPersonFileSearchRow;
 export type PersonFileProvenance = GeneratedPersonFileProvenance;
 export type PersonFileDirection = NonNullable<PersonFileSearchRequest['directions']>[number];
 export interface FileViewerTarget {
+  occurred_at?: FileSearchRow['occurred_at'];
+  containing_title?: FileSearchRow['containing_title'];
+  participant_labels?: FileSearchRow['participant_labels'];
+  mime_family?: FileSearchRow['mime_family'];
   id: FileSearchRow['id'];
   key?: FileSearchRow['key'];
   entry_key?: FileSearchRow['entry_key'];
@@ -89,6 +94,16 @@ export type OperationStatusAuthority = Exclude<
   'listSourceStatus' | 'getCardDAVStatus'
 >;
 export type ExploreSort = GeneratedExploreSort;
+
+/** Semantic and hybrid search rank by relevance, so only they ignore the time order. */
+export function ranksByRelevance(state: Pick<ExploreURLState, 'query' | 'searchMode'>): boolean {
+  return state.query.trim() !== '' && (state.searchMode === 'semantic' || state.searchMode === 'hybrid');
+}
+
+/** The entry sort a request sends: the chosen time order, or newest first while relevance ranks the rows. */
+export function requestSort(state: Pick<ExploreURLState, 'query' | 'searchMode' | 'sort'>): ExploreSort[] {
+  return ranksByRelevance(state) ? [{ field: 'occurred_at', direction: 'desc' }] : state.sort;
+}
 export type SearchProvenance = GeneratedSearchProvenance;
 export type SourceIdentitiesResponse = GeneratedSourceIdentitiesResponse;
 export type SourceIdentityResponse = GeneratedSourceIdentityResponse;
@@ -102,8 +117,11 @@ export type PersonContextSummaryResponse = GeneratedParticipantContextSummaryHTT
 export type DomainContextSummaryResponse = GeneratedDomainContextSummaryHTTPResponse;
 export type IdentitySearchSort = GeneratedIdentitySearchSort;
 
+export type TimelineTab = 'day' | 'person' | 'around';
+
 export type ExploreWorkspace =
   | 'everything'
+  | 'timeline'
   | 'files'
   | 'relationships'
   | 'sources'
@@ -122,6 +140,11 @@ export const DEFAULT_EXPLORE_COLUMNS: ExploreColumn[] = ['kind', 'people', 'titl
 export interface ExploreScrollAnchor {
   key: string;
   offset: number;
+}
+
+export const DUE_WITHIN_MAX = 3660;
+export function validDueWithin(value: number): boolean {
+  return Number.isInteger(value) && value >= 0 && value <= DUE_WITHIN_MAX;
 }
 
 /** Browser-restorable exploration context. Bulk selection is session-only. */
@@ -144,7 +167,7 @@ export interface ExploreURLState {
   searchMode: ExploreSearchMode;
   filters: ExploreFilter[];
   groupingChain: ExploreGroupDimension[];
-  presentation: 'table' | 'timeline' | 'files';
+  presentation: 'table' | 'timeline' | 'files' | 'conversations';
   sort: ExploreSort[];
   fileSort?: FileSearchSort;
   fileFilenameQuery: string;
@@ -158,6 +181,8 @@ export interface ExploreURLState {
   relationshipFacet: RelationshipFacet;
   relationshipTarget: string | null;
   relationshipShowAll: boolean;
+  relationshipCadence: NonNullable<RelationshipsHTTPRequest['cadence']> | '';
+  relationshipDueWithinDays: number | null;
   relationshipFiles: boolean;
   relationshipSaved: boolean;
   peopleDuplicates: boolean;
@@ -172,12 +197,20 @@ export interface ExploreURLState {
   operationStatus: '' | OperationStatusAuthority;
   settingsAuthority: '' | SettingsNavigationAuthority;
   settingsCategory: string;
+  timelineTab: TimelineTab;
+  /** A local calendar date; empty shows the days up to today. */
+  timelineDate: string;
+  /** The person a Person timeline is with: `person:N`, `participant:N`, or typed text. */
+  timelineWith: string;
+  /** What an Around timeline centers on: an entry reference or a date. */
+  timelineAround: string;
   columns: ExploreColumn[];
   columnWidths: Partial<Record<ExploreColumn, number>>;
   activeRow: string | null;
   selectedRow: string | null;
   inspectorPinned: boolean;
   conversationAnchor: string | null;
+  conversationTitleAnchor: string | null;
   scrollAnchor: ExploreScrollAnchor | null;
   selection?: never;
   [futureField: string]: unknown;
@@ -276,7 +309,10 @@ export interface ExploreResult {
   nextCursor?: string;
 }
 
+export type ExploreGroupOverview = NonNullable<ExploreGroupsResponse['overview']>;
+
 export interface ExploreGroupResult {
+  overview?: ExploreGroupOverview;
   warnings?: string[];
   rows: ExploreGroupRow[];
   totalCount: number;
@@ -299,11 +335,12 @@ export interface ExploreFilesResult {
   nextCursor?: string;
 }
 
+/** `refreshPending` marks a result the daemon served while it still prepares its analytical cache. */
 export type ExploreLoadResult =
-  { status: 'ready'; result: ExploreResult } | { status: 'unavailable'; unavailable: ExploreCacheUnavailable };
+  { status: 'ready'; result: ExploreResult; refreshPending?: boolean; servedEngine?: string } | { status: 'unavailable'; unavailable: ExploreCacheUnavailable };
 
 export type ExploreGroupLoadResult =
-  { status: 'ready'; result: ExploreGroupResult } | { status: 'unavailable'; unavailable: ExploreCacheUnavailable };
+  { status: 'ready'; result: ExploreGroupResult; refreshPending?: boolean; servedEngine?: string } | { status: 'unavailable'; unavailable: ExploreCacheUnavailable };
 
 export type ExploreFilesLoadResult =
   { status: 'ready'; result: ExploreFilesResult } | { status: 'unavailable'; unavailable: ExploreCacheUnavailable };

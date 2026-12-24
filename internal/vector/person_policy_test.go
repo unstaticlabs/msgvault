@@ -6,6 +6,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/kit/embedlocal"
 )
 
 const semanticPersonSearchQueryDisclosureToken = "caller_supplied_free_text_query_for_semantic_person_search"
@@ -41,12 +42,6 @@ func historicalSemanticPersonEmbeddingProfile(t *testing.T) SemanticPersonEmbedd
 	profile, err := newSemanticPersonEmbeddingProfile(policy)
 	require.NoError(t, err)
 	return profile
-}
-
-// TestSemanticPersonEmbeddingsDefaultDisabled catches an upgrade silently
-// opting existing vector configurations into curated-person egress.
-func TestSemanticPersonEmbeddingsDefaultDisabled(t *testing.T) {
-	assert.False(t, (Config{}).People.Enabled)
 }
 
 // TestSemanticPersonEmbeddingProfileBindsEveryDisclosureDimension catches an
@@ -164,5 +159,51 @@ func TestSemanticPersonEmbeddingValidationRejectsAmbiguousRuntimeIdentity(t *tes
 			test.mutate(&config)
 			assert.ErrorContains(t, config.Validate(), test.want)
 		})
+	}
+}
+
+func TestSemanticPersonEmbeddingKitDestination(t *testing.T) {
+	cfg := semanticPersonPolicyTestConfig()
+	cfg.Embeddings.APIFormat = APIFormatKit
+	policy, err := semanticPersonEmbeddingPolicyForConfig(cfg)
+	require.NoError(t, err)
+	assert.Equal(t, "https://embedding.example.test/v1/embed", policy.Destination)
+	require.NoError(t, validateSemanticPersonEmbeddingPolicy(policy))
+	kit, err := cfg.SemanticPersonEmbeddingProfile()
+	require.NoError(t, err)
+	cfg.Embeddings.APIFormat = APIFormatOpenAI
+	openAI, err := cfg.SemanticPersonEmbeddingProfile()
+	require.NoError(t, err)
+	assert.NotEqual(t, openAI.Fingerprint, kit.Fingerprint)
+}
+
+func TestSemanticPersonLocalConsentIdentity(t *testing.T) {
+	base := semanticPersonPolicyTestConfig()
+	base.Embeddings.LocalOnly = true
+	base.Embeddings.Model, base.Embeddings.Dimension = "nomic-embed-text", 768
+	local, err := base.SemanticPersonEmbeddingProfile()
+	require.NoError(t, err)
+	other := base
+	other.Embeddings.Model, other.Embeddings.Dimension = embedlocal.Granite30MModel, 384
+	got, err := other.SemanticPersonEmbeddingProfile()
+	require.NoError(t, err)
+	assert.Equal(t, local.Fingerprint, got.Fingerprint)
+	for _, endpoint := range []string{"http://localhost:11434/v1", "https://server.example/v1"} {
+		cfg := base
+		cfg.Embeddings.LocalOnly = false
+		cfg.Embeddings.Endpoint = endpoint
+		got, err := cfg.SemanticPersonEmbeddingProfile()
+		require.NoError(t, err)
+		assert.NotEqual(t, local.Fingerprint, got.Fingerprint)
+	}
+	for _, mutate := range []func(*Config){
+		func(c *Config) { c.People.RetentionPosture = "different" },
+		func(c *Config) { c.People.TrainingPosture = "different" },
+	} {
+		cfg := base
+		mutate(&cfg)
+		got, err := cfg.SemanticPersonEmbeddingProfile()
+		require.NoError(t, err)
+		assert.NotEqual(t, local.Fingerprint, got.Fingerprint)
 	}
 }

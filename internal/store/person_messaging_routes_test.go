@@ -352,7 +352,7 @@ func TestMessagingRoutesMissingMetadataStaleSourceAndReadOnly(t *testing.T) {
 	requirements.NoError(err)
 	var before, after int64
 	if !f.Store.IsPostgreSQL() {
-		requirements.NoError(f.Store.DB().QueryRow(`SELECT total_changes()`).Scan(&before))
+		requirements.NoError(f.Store.DB().QueryRowContext(t.Context(), `SELECT total_changes()`).Scan(&before))
 	}
 	page, err := f.Store.GetPersonMessagingRoutesContext(t.Context(), store.PersonMessagingRouteQuery{PersonUID: p.VCardUID})
 	requirements.NoError(err)
@@ -360,7 +360,7 @@ func TestMessagingRoutesMissingMetadataStaleSourceAndReadOnly(t *testing.T) {
 	assertions.Contains(page.Routes.Items[0].Reasons, "route_metadata_missing")
 	assertions.Contains(page.Routes.Items[0].Reasons, "source_stale")
 	if !f.Store.IsPostgreSQL() {
-		requirements.NoError(f.Store.DB().QueryRow(`SELECT total_changes()`).Scan(&after))
+		requirements.NoError(f.Store.DB().QueryRowContext(t.Context(), `SELECT total_changes()`).Scan(&after))
 		assertions.Equal(before, after, "route discovery must not write")
 	}
 	_, err = f.Store.DB().ExecContext(t.Context(), f.Store.Rebind(`DELETE FROM sources WHERE id=?`), src)
@@ -510,6 +510,7 @@ func TestMessagingRoutesNetworkFilterMatchesNativeAndBeeperRoutes(t *testing.T) 
 	}
 	// Created first, so an unfiltered page of one would return only Slack.
 	nativeConversation("slack", "D-slack")
+	googleChatID := nativeConversation("google_chat", "DM synthetic")
 	native := nativeConversation("discord", "D-discord")
 	_, bridged := messagingConversation(t, f.Store, "discordgo", "!bridged:example.test", "direct_chat", peer)
 	writeMessagingEvidence(t, f.Store, bridged, store.MessagingRouteEvidence{
@@ -542,12 +543,18 @@ func TestMessagingRoutesNetworkFilterMatchesNativeAndBeeperRoutes(t *testing.T) 
 	assertions.Len(networks, 2, "only the Slack and Slack export routes match")
 
 	telegramID := nativeConversation("telegram", "user42")
-	telegram, err := f.Store.GetPersonMessagingRoutesContext(t.Context(),
-		store.PersonMessagingRouteQuery{PersonUID: person.VCardUID, Network: "telegram"})
-	requirements.NoError(err)
-	requirements.Len(telegram.Routes.Items, 1)
-	assertions.Equal(telegramID, telegram.Routes.Items[0].ConversationID)
-	assertions.Equal("telegram", telegram.Routes.Items[0].Network)
+	signalID := nativeConversation("signal_export", "aci:01010101-0101-0101-0101-010101010101")
+	for _, tc := range []struct {
+		network string
+		id      int64
+	}{{"telegram", telegramID}, {"google-chat", googleChatID}, {"signal", signalID}} {
+		page, err := f.Store.GetPersonMessagingRoutesContext(t.Context(),
+			store.PersonMessagingRouteQuery{PersonUID: person.VCardUID, Network: tc.network})
+		requirements.NoError(err)
+		requirements.Len(page.Routes.Items, 1)
+		assertions.Equal(tc.id, page.Routes.Items[0].ConversationID)
+		assertions.Equal(tc.network, page.Routes.Items[0].Network)
+	}
 }
 
 func TestMessagingRoutesKeepDeletionSignalAfterArchiveGC(t *testing.T) {
@@ -557,7 +564,7 @@ func TestMessagingRoutesKeepDeletionSignalAfterArchiveGC(t *testing.T) {
 	st := testutil.NewSQLiteTestStore(t)
 	person, peer := messagingPerson(t, st, "gc-peer")
 	sourceID, conversationID := messagingConversation(t, st, "account", "!gc:example.test", "direct_chat", peer)
-	_, err := st.DB().Exec(`INSERT INTO messages (conversation_id, source_id, source_message_id, message_type)
+	_, err := st.DB().ExecContext(t.Context(), `INSERT INTO messages (conversation_id, source_id, source_message_id, message_type)
 		VALUES (?, ?, 'gc-message', 'email')`, conversationID, sourceID)
 	requirements.NoError(err)
 	query := store.PersonMessagingRouteQuery{PersonUID: person.VCardUID}
@@ -573,7 +580,7 @@ func TestMessagingRoutesKeepDeletionSignalAfterArchiveGC(t *testing.T) {
 	assertions.Equal("unresolved", deleted.Routes.Items[0].Status)
 	assertions.Contains(deleted.Routes.Items[0].Reasons, "source_messages_deleted")
 
-	plan, err := st.PlanGCContext(t.Context())
+	plan, err := st.PlanGCContext(t.Context(), store.GCFilter{})
 	requirements.NoError(err)
 	purged, err := st.ExecuteGCContext(t.Context(), plan)
 	requirements.NoError(err)

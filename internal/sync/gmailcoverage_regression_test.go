@@ -27,7 +27,7 @@ func gmailCoverageEnv(t *testing.T) *TestEnv {
 	require.NoError(t, st.InitSchema())
 	mock := gmail.NewMockAPI()
 	mock.Profile = &gmail.Profile{EmailAddress: testEmail, HistoryID: 1000}
-	e := &TestEnv{Store: st, Mock: mock, Syncer: New(mock, st, nil), TmpDir: dir, Context: context.Background()}
+	e := &TestEnv{Store: st, Mock: mock, Syncer: New(mock, st, nil), TmpDir: dir, Context: t.Context()}
 	t.Cleanup(func() { require.NoError(t, e.Store.Close()) })
 	return e
 }
@@ -40,25 +40,25 @@ func gmailCoverageReopen(t *testing.T, e *TestEnv) {
 	e.Store = st
 	e.Syncer = New(api, st, nil)
 }
-func gmailCoverageSource(t *testing.T, e *TestEnv) *store.Source {
+func gmailCoverageSource(ctx context.Context, t *testing.T, e *TestEnv) *store.Source {
 	t.Helper()
-	s, err := e.Store.GetSourceByIdentifier(testEmail)
+	s, err := e.Store.GetSourceByIdentifier(ctx, testEmail)
 	require.NoError(t, err)
 	return s
 }
 func gmailCoverageAbsent(t *testing.T, e *TestEnv, id string) {
 	t.Helper()
-	s := gmailCoverageSource(t, e)
+	s := gmailCoverageSource(t.Context(), t, e)
 	m, err := e.Store.MessageExistsBatch(s.ID, []string{id})
 	require.NoError(t, err)
 	require.Empty(t, m)
 	var raws int
-	require.NoError(t, e.Store.DB().QueryRow("SELECT count(*) FROM message_raw").Scan(&raws))
+	require.NoError(t, e.Store.DB().QueryRowContext(t.Context(), "SELECT count(*) FROM message_raw").Scan(&raws))
 	t.Logf("missing=%s total_raws=%d cursor=%s", id, raws, s.SyncCursor.String)
 }
 func gmailCoverageRaw(t *testing.T, e *TestEnv, id string) {
 	t.Helper()
-	s := gmailCoverageSource(t, e)
+	s := gmailCoverageSource(t.Context(), t, e)
 	m, err := e.Store.MessageExistsBatch(s.ID, []string{id})
 	require.NoError(t, err)
 	require.Contains(t, m, id)
@@ -76,6 +76,23 @@ type gmailCoverageTransport struct {
 	failPage    bool
 	failGet     bool
 	omitSpecial bool
+	// labels overrides a message's current label; moveOnList changes a
+	// message's label right after a listing returns it.
+	labels     map[string]string
+	moveOnList map[string]string
+}
+
+func (f *gmailCoverageTransport) label(id string) string {
+	if label, ok := f.labels[id]; ok {
+		return label
+	}
+	switch id {
+	case "spam":
+		return "SPAM"
+	case "trash":
+		return "TRASH"
+	}
+	return "INBOX"
 }
 
 func (f *gmailCoverageTransport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -113,15 +130,24 @@ func (f *gmailCoverageTransport) RoundTrip(r *http.Request) (*http.Response, err
 			f.failPage = false
 			break
 		}
-		ids := []string{"normal1", "normal2"}
-		if q.Get("includeSpamTrash") == "true" && !f.omitSpecial && !strings.Contains(q.Get("q"), "-in:spam") {
-			ids = append(ids, "spam", "trash")
+		var ids []string
+		for _, id := range []string{"normal1", "normal2", "spam", "trash"} {
+			special := f.label(id) == "SPAM" || f.label(id) == "TRASH"
+			switch {
+			case q.Get("q") == gmailSpamTrashQuery:
+				if special {
+					ids = append(ids, id)
+				}
+			case special && (q.Get("includeSpamTrash") != "true" || f.omitSpecial || strings.Contains(q.Get("q"), "-in:spam")):
+			default:
+				ids = append(ids, id)
+			}
 		}
 		page := 0
 		if q.Get("pageToken") == "p2" {
 			page = 1
 		}
-		half := len(ids) / 2
+		half := (len(ids) + 1) / 2
 		chosen := ids[:half]
 		if page == 1 {
 			chosen = ids[half:]
@@ -129,6 +155,12 @@ func (f *gmailCoverageTransport) RoundTrip(r *http.Request) (*http.Response, err
 		messages := []any{}
 		for _, id := range chosen {
 			messages = append(messages, map[string]any{"id": id, "threadId": "thread_" + id})
+			if label, ok := f.moveOnList[id]; ok {
+				if f.labels == nil {
+					f.labels = map[string]string{}
+				}
+				f.labels[id] = label
+			}
 		}
 		resp := map[string]any{"messages": messages, "resultSizeEstimate": len(ids)}
 		if page == 0 {
@@ -137,7 +169,7 @@ func (f *gmailCoverageTransport) RoundTrip(r *http.Request) (*http.Response, err
 		body = resp
 	case strings.Contains(p, "/messages/"):
 		id := p[strings.LastIndex(p, "/")+1:]
-		if q.Get("format") != "raw" {
+		if q.Get("format") != "raw" && q.Get("format") != "metadata" {
 			return nil, fmt.Errorf("unexpected format: %s", r.URL)
 		}
 		if f.failGet && id == "spam" {
@@ -145,17 +177,18 @@ func (f *gmailCoverageTransport) RoundTrip(r *http.Request) (*http.Response, err
 			body = map[string]any{"error": map[string]any{"code": 400, "message": "synthetic transient fetch"}}
 			break
 		}
-		label := "INBOX"
-		if id == "spam" {
-			label = "SPAM"
+		label := f.label(id)
+		body = map[string]any{"id": id, "threadId": "thread_" + id, "labelIds": []string{label}}
+		if q.Get("format") == "raw" {
+			body = map[string]any{"id": id, "threadId": "thread_" + id, "labelIds": []string{label}, "historyId": strconv.FormatUint(f.history, 10), "internalDate": "1700000000000", "raw": base64.RawURLEncoding.EncodeToString(testMIME())}
 		}
-		if id == "trash" {
-			label = "TRASH"
-		}
-		body = map[string]any{"id": id, "threadId": "thread_" + id, "labelIds": []string{label}, "historyId": strconv.FormatUint(f.history, 10), "internalDate": "1700000000000", "raw": base64.RawURLEncoding.EncodeToString(testMIME())}
 	default:
 		return nil, fmt.Errorf("unexpected synthetic endpoint: %s", r.URL)
 	}
+	return gmailJSONResponse(r, status, body)
+}
+
+func gmailJSONResponse(r *http.Request, status int, body any) (*http.Response, error) {
 	b, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
@@ -167,11 +200,7 @@ func TestGmailCoverageScenario3(t *testing.T) {
 
 	e := gmailCoverageEnv(t)
 	f := &gmailCoverageTransport{history: 1000, failPage: true}
-	old := http.DefaultClient
-	http.DefaultClient = &http.Client{Transport: f}
-	t.Cleanup(func() { http.DefaultClient = old })
-	// nil source uses DefaultClient and does not construct any OAuth credential.
-	e.Syncer = New(gmail.NewClient(nil, gmail.WithConcurrency(1)), e.Store, nil)
+	e.Syncer = New(gmailTransportClient(t, f), e.Store, nil)
 	first, err := e.Syncer.Full(e.Context, testEmail)
 	require.Error(err)
 	require.Nil(first)
@@ -185,13 +214,13 @@ func TestGmailCoverageScenario3(t *testing.T) {
 	gmailCoverageRaw(t, e, "normal2")
 	gmailCoverageRaw(t, e, "spam")
 	gmailCoverageRaw(t, e, "trash")
-	_, err = e.Syncer.Incremental(e.Context, gmailCoverageSource(t, e))
+	_, err = e.Syncer.Incremental(e.Context, gmailCoverageSource(t.Context(), t, e))
 	require.NoError(err)
 	gmailCoverageRaw(t, e, "spam")
 	// Expired history drives real full + complete snapshot + catchup paths.
 	f.history = 1001
 	f.expire = true
-	recovered, err := e.Syncer.IncrementalWithHistoryRecovery(e.Context, gmailCoverageSource(t, e), nil)
+	recovered, err := e.Syncer.IncrementalWithHistoryRecovery(e.Context, gmailCoverageSource(t.Context(), t, e), nil)
 	require.NoError(err)
 	require.Zero(recovered.Errors)
 	gmailCoverageReopen(t, e)

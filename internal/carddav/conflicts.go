@@ -73,7 +73,7 @@ func (s *Service) GetConflictView(ctx context.Context, id int64) (*ConflictDetai
 	}
 	return &ConflictDetail{
 		ID: source.ID, AddressBook: publicAddressBookIdentity(source.AddressBookID, source.AddressBookName),
-		Status: source.Status, Resolution: source.Resolution, Base: base,
+		ReviewRevision: source.ReviewRevision, Status: source.Status, Resolution: source.Resolution, Base: base,
 		Local:              projectConflictContact(source.LocalBody, source.LocalTombstone),
 		Remote:             projectConflictContact(source.RemoteBody, source.RemoteTombstone),
 		AllowedResolutions: allowedConflictResolutions(source.Status),
@@ -105,6 +105,13 @@ func allowedConflictResolutions(status store.CardDAVConflictStatus) []Resolution
 }
 
 func (s *Service) ResolveConflict(ctx context.Context, id int64, choice ResolutionChoice) error {
+	return s.ResolveConflictAtRevision(ctx, id, choice, nil)
+}
+
+// ResolveConflictAtRevision also refuses with ErrCardDAVConflictStale when
+// expectedRevision is set and the conflict's contents were replaced under the
+// same ID, so no choice is applied to a version the caller did not approve.
+func (s *Service) ResolveConflictAtRevision(ctx context.Context, id int64, choice ResolutionChoice, expectedRevision *int64) error {
 	if choice != ResolutionKeepLocal && choice != ResolutionKeepRemote {
 		return ErrInvalidResolutionChoice
 	}
@@ -120,14 +127,19 @@ func (s *Service) ResolveConflict(ctx context.Context, id int64, choice Resoluti
 	if err != nil {
 		return err
 	}
-	if conflict.Status != store.CardDAVConflictUnresolved {
+	if conflict.Status != store.CardDAVConflictUnresolved ||
+		(expectedRevision != nil && conflict.ReviewRevision != *expectedRevision) {
 		return store.ErrCardDAVConflictStale
 	}
 	if choice == ResolutionKeepRemote {
 		operationCtx, cancel := context.WithTimeout(ctx, s.operationTimeout())
 		defer cancel()
 		remote, tombstone, fetchErr := s.fetchCanonical(operationCtx, conflict.Href)
-		if fetchErr != nil {
+		if conflict.RemoteTombstone && errors.Is(fetchErr, ErrGroupCard) {
+			// Pull treats a group at this href as an absent contact. Confirm
+			// that absence only for keep-remote: the href is not free to write.
+			remote, tombstone = store.CardDAVRemoteResource{Href: conflict.Href}, true
+		} else if fetchErr != nil {
 			return fetchErr
 		}
 		if tombstone != conflict.RemoteTombstone ||
@@ -136,7 +148,7 @@ func (s *Service) ResolveConflict(ctx context.Context, id int64, choice Resoluti
 		}
 		_, err = s.store.ResolveCardDAVConflictRemoteContext(operationCtx, store.CardDAVConflictRemoteResolution{
 			ConflictID: conflict.ID, ExpectedMappingRevision: conflict.MappingRevision, ExpectedPersonID: conflictGuardPersonID(operationCtx),
-			Remote: remote, RemoteTombstone: tombstone,
+			ExpectedReviewRevision: expectedRevision, Remote: remote, RemoteTombstone: tombstone,
 		})
 		if err != nil {
 			return err
@@ -144,7 +156,7 @@ func (s *Service) ResolveConflict(ctx context.Context, id int64, choice Resoluti
 		_, err = s.store.SweepResolvedCardDAVConflictsContext(operationCtx, time.Now())
 		return err
 	}
-	return s.resolveConflictKeepLocal(ctx, conflict)
+	return s.resolveConflictKeepLocal(ctx, conflict, expectedRevision)
 }
 
 func (s *Service) prepareSyncConflicts(
@@ -381,7 +393,7 @@ func (s *Service) prepareMappingConflict(
 }
 
 func (s *Service) resolveConflictKeepLocal(
-	ctx context.Context, conflict *store.CardDAVConflict,
+	ctx context.Context, conflict *store.CardDAVConflict, expectedRevision *int64,
 ) error {
 	operationCtx, cancel := context.WithTimeout(ctx, s.operationTimeout())
 	defer cancel()
@@ -393,7 +405,7 @@ func (s *Service) resolveConflictKeepLocal(
 		if personID := conflictGuardPersonID(operationCtx); personID != 0 && pending.PersonID != personID {
 			return store.ErrCardDAVReviewStale
 		}
-		pending.RecoveryOnly = true
+		pending.RecoveryOnly, pending.ExpectedConflictReviewRevision = true, expectedRevision
 		return s.executeMutation(operationCtx, pending)
 	}
 	remote, tombstone, err := s.fetchCanonical(operationCtx, conflict.Href)
@@ -411,6 +423,7 @@ func (s *Service) resolveConflictKeepLocal(
 				PreviousMappingRevision: conflict.PreviousMappingRevision,
 				PendingStartedAt:        conflict.PendingStartedAt,
 				RecoveryOnly:            true, ResolutionConflictID: conflict.ID,
+				ExpectedConflictReviewRevision: expectedRevision,
 			}
 			if err := s.executeMutation(operationCtx, pending); err != nil {
 				return err
@@ -420,7 +433,7 @@ func (s *Service) resolveConflictKeepLocal(
 		}
 		if !tombstone {
 			pending, prepareErr := s.store.PrepareCardDAVConflictLocalTombstoneContext(
-				operationCtx, conflict.ID, conflict.MappingRevision, remote)
+				operationCtx, conflict.ID, conflict.MappingRevision, expectedRevision, remote)
 			if prepareErr != nil {
 				return prepareErr
 			}
@@ -429,7 +442,7 @@ func (s *Service) resolveConflictKeepLocal(
 			}
 		} else {
 			_, err = s.store.ResolveCardDAVConflictLocalTombstoneContext(
-				operationCtx, conflict.ID, conflict.MappingRevision)
+				operationCtx, conflict.ID, conflict.MappingRevision, expectedRevision)
 			if err != nil {
 				return err
 			}
@@ -471,7 +484,7 @@ func (s *Service) resolveConflictKeepLocal(
 	prepared, err := s.store.PrepareCardDAVConflictLocalContext(operationCtx,
 		store.CardDAVConflictLocalPlan{
 			ConflictID: conflict.ID, ExpectedMappingRevision: conflict.MappingRevision, ExpectedPersonID: conflictGuardPersonID(operationCtx),
-			RemoteETag: remote.RemoteETag, RemoteTombstone: tombstone,
+			ExpectedReviewRevision: expectedRevision, RemoteETag: remote.RemoteETag, RemoteTombstone: tombstone,
 			OutgoingSemanticHash: semanticHash, OutgoingEnvelopeMetadata: metadata,
 		})
 	if err != nil {

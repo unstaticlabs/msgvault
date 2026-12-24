@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"database/sql"
+	"encoding/base64"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -72,17 +73,17 @@ func TestExportEMLUsesLocalDaemonHTTPAndPreservesFileOutput(t *testing.T) {
 	assert.Contains(out.String(), "("+strconv.Itoa(len(raw))+" bytes)", "stdout size")
 }
 
-func TestExportEMLHTTPRawDataHintOnlyWhenRawIsMissing(t *testing.T) {
+func TestExportEMLHTTPErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		status         int
 		body           string
-		wantHint       bool
 		ref, wantError string
+		wantCode       string
+		wantExit       int
 	}{
-		{"raw missing", http.StatusNotFound, `{"error":"raw_message_not_found","message":"Message raw data not found"}`, true, "gmail-raw", ""},
-		{"too large", http.StatusRequestEntityTooLarge, `{"error":"remote_message_too_large","message":"Message content exceeds the remote client byte limit"}`, false, "gmail-raw", ""},
-		{"message missing", http.StatusNotFound, `{"error":"not_found","message":"Message not found"}`, false, "missing", "message not found: missing"},
+		{"too large", http.StatusRequestEntityTooLarge, `{"error":"original_message_too_large","message":"Original MIME exceeds the requested byte limit"}`, "gmail-raw", "", "original_message_too_large", 1},
+		{"message missing", http.StatusNotFound, `{"error":"message_not_found","message":"Message not found"}`, "missing", "message not found: missing", "message_not_found", 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			must := require.New(t)
@@ -97,12 +98,60 @@ func TestExportEMLHTTPRawDataHintOnlyWhenRawIsMissing(t *testing.T) {
 
 			err := runExportEML(cmd, tc.ref, filepath.Join(dataDir, "message.eml"))
 			must.Error(err)
+			classified := classifyCLIError(cmd, err)
+			assert.Equal(t, tc.wantCode, classified.Code)
+			assert.Equal(t, tc.wantExit, classified.ExitCode)
 			assert.Empty(t, out.String(), "stdout")
 			if tc.wantError != "" {
 				must.ErrorContains(err, tc.wantError)
 				assert.NotContains(t, err.Error(), "API error")
 			}
-			assert.Equal(t, tc.wantHint, strings.Contains(err.Error(), "may not have raw data stored"), err.Error())
+		})
+	}
+}
+
+func TestExportEMLRejectsNonMIMERaw(t *testing.T) {
+	st := testutil.NewTestStore(t)
+	src, err := st.GetOrCreateSource("message_import", "north@example.test")
+	require.NoError(t, err)
+	convID, err := st.EnsureConversation(t.Context(), src.ID, "room", "Room")
+	require.NoError(t, err)
+	_, err = st.PersistMessage(&store.MessagePersistData{
+		Message: &store.Message{
+			SourceID:        src.ID,
+			ConversationID:  convID,
+			SourceMessageID: "post-8",
+			MessageType:     "chat_line",
+		},
+		RawMIME:   []byte(`{"external_id":"post-8","message_type":"chat_line"}`),
+		RawFormat: "message_json",
+	})
+	require.NoError(t, err)
+
+	cmd, out, dataDir := emlArchiveCommand(t, st, nil)
+	for _, tc := range []struct {
+		name   string
+		output string
+	}{
+		{name: "file", output: filepath.Join(dataDir, "post.eml")},
+		{name: "stdout", output: stdoutSentinel},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			must := require.New(t)
+			checks := assert.New(t)
+			out.Reset()
+			err := runExportEML(cmd, "post-8", tc.output)
+			must.Error(err)
+			checks.Contains(err.Error(), "original MIME unavailable for message post-8")
+			checks.NotContains(err.Error(), "API error")
+			classified := classifyCLIError(cmd, err)
+			checks.Equal("raw_message_not_found", classified.Code)
+			checks.Equal(4, classified.ExitCode)
+			checks.Empty(out.Bytes(), "stdout")
+			if tc.output != stdoutSentinel {
+				_, statErr := os.Stat(tc.output)
+				checks.ErrorIs(statErr, os.ErrNotExist, "output file")
+			}
 		})
 	}
 }
@@ -146,19 +195,18 @@ func emlHTTPDaemon(t *testing.T, raw []byte) (*httptest.Server, *atomic.Int32) {
 		Service: daemonService,
 		Version: Version,
 	}))
-	mux.HandleFunc("/api/v1/cli/message/raw", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/cli/message/original", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if r.URL.Query().Get("id") != "gmail-raw" {
+		if r.URL.Query().Get("source_message_id") != "gmail-raw" {
 			http.Error(w, "wrong id", http.StatusBadRequest)
 			return
 		}
 		requests.Add(1)
-		w.Header().Set("Content-Type", "message/rfc822")
-		w.Header().Set("X-Msgvault-Source-Message-Id", "gmail-raw")
-		_, _ = w.Write(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"message":{"source_message_id":"gmail-raw"},"mime":%q}`, base64.StdEncoding.EncodeToString(raw))
 	})
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
@@ -172,7 +220,7 @@ func emlHTTPErrorDaemon(t *testing.T, status int, body string) *httptest.Server 
 		Service: daemonService,
 		Version: Version,
 	}))
-	mux.HandleFunc("/api/v1/cli/message/raw", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("/api/v1/cli/message/original", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(body))
@@ -192,7 +240,7 @@ func TestExportEMLThreadWritesEveryOriginalInOrder(t *testing.T) {
 
 	src, err := st.GetOrCreateSource("imap", "owner@example.com")
 	must.NoError(err)
-	convID, err := st.EnsureConversation(src.ID, "<root@example.com>", "Quarterly report")
+	convID, err := st.EnsureConversation(t.Context(), src.ID, "<root@example.com>", "Quarterly report")
 	must.NoError(err)
 	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	persist := func(sourceMessageID string, sentAt time.Time, raw []byte) {
@@ -271,7 +319,7 @@ func TestExportEMLThreadResolvesNumericReferencesAndAccount(t *testing.T) {
 	st := testutil.NewTestStore(t)
 	src, err := st.GetOrCreateSource("gmail", "owner@example.com")
 	require.NoError(err)
-	conv, err := st.EnsureConversation(src.ID, "wanted-thread", "Wanted")
+	conv, err := st.EnsureConversation(t.Context(), src.ID, "wanted-thread", "Wanted")
 	require.NoError(err)
 	persist := func(source, conversation int64, provider, body string) int64 {
 		id, err := st.PersistMessage(&store.MessagePersistData{Message: &store.Message{
@@ -280,21 +328,33 @@ func TestExportEMLThreadResolvesNumericReferencesAndAccount(t *testing.T) {
 		require.NoError(err)
 		return id
 	}
-	wantedID := persist(src.ID, conv, "999999", "wanted MIME")
+	wantedID := persist(src.ID, conv, "999999", "wanted MIME\x00\xff")
 	other, err := st.GetOrCreateSource("gmail", "other@example.com")
 	require.NoError(err)
-	otherConv, err := st.EnsureConversation(other.ID, "other-thread", "Other")
+	otherConv, err := st.EnsureConversation(t.Context(), other.ID, "other-thread", "Other")
 	require.NoError(err)
 	persist(other.ID, otherConv, strconv.FormatInt(wantedID, 10), "unrelated MIME")
 	cmd, out, dataDir := emlArchiveCommand(t, st, nil)
+	path := filepath.Join(dataDir, "numeric.eml")
+	require.NoError(runExportEML(cmd, "999999", path))
+	got, err := os.ReadFile(path)
+	require.NoError(err)
+	assert.Equal("wanted MIME\x00\xff", string(got))
 	for _, ref := range []string{"999999", strconv.FormatInt(wantedID, 10)} {
 		outDir := filepath.Join(dataDir, ref)
 		require.NoError(runExportEMLThread(cmd, ref, "", outDir))
 		got, err := os.ReadFile(filepath.Join(outDir, "1-999999.eml"))
 		require.NoError(err)
-		assert.Equal("wanted MIME", string(got))
+		assert.Equal("wanted MIME\x00\xff", string(got))
 	}
 	persist(other.ID, otherConv, "999999", "other MIME")
+	out.Reset()
+	err = runExportEML(cmd, "999999", stdoutSentinel)
+	require.Error(err)
+	classified := classifyCLIError(cmd, err)
+	assert.Equal(6, classified.ExitCode)
+	assert.Equal("message_ambiguous", classified.Code)
+	assert.Empty(out.Bytes())
 	err = runExportEMLThread(cmd, "999999", "", filepath.Join(dataDir, "ambiguous"))
 	require.ErrorIs(err, query.ErrAmbiguousReference)
 	assert.Equal(1, strings.Count(err.Error(), "--account"))
@@ -312,7 +372,7 @@ func TestExportEMLThreadHandlesOriginalReadFailures(t *testing.T) {
 			st := testutil.NewTestStore(t)
 			src, err := st.GetOrCreateSource("gmail", "owner@example.com")
 			require.NoError(err)
-			conv, err := st.EnsureConversation(src.ID, "partial-thread", "Partial")
+			conv, err := st.EnsureConversation(t.Context(), src.ID, "partial-thread", "Partial")
 			require.NoError(err)
 			var ids []int64
 			for _, name := range []string{"first", "middle", "last"} {
@@ -328,17 +388,17 @@ func TestExportEMLThreadHandlesOriginalReadFailures(t *testing.T) {
 				}
 				switch missing {
 				case "message":
-					_, err := st.MergeDuplicates(ids[0], []int64{ids[1]}, "test-dedup")
+					_, err := st.MergeDuplicates(t.Context(), ids[0], []int64{ids[1]}, "test-dedup")
 					if !assert.NoError(err) { //nolint:testifylint // HTTP callback cannot call FailNow on the test goroutine.
 						return
 					}
 				case "MIME":
-					_, err := st.DB().Exec(st.Rebind("DELETE FROM message_raw WHERE message_id = ?"), ids[1])
+					_, err := st.DB().ExecContext(t.Context(), st.Rebind("DELETE FROM message_raw WHERE message_id = ?"), ids[1])
 					if !assert.NoError(err) { //nolint:testifylint // HTTP callback cannot call FailNow on the test goroutine.
 						return
 					}
 				case "corrupt MIME":
-					_, err := st.DB().Exec(st.Rebind("UPDATE message_raw SET raw_data = ? WHERE message_id = ?"), []byte("invalid zlib data"), ids[1])
+					_, err := st.DB().ExecContext(t.Context(), st.Rebind("UPDATE message_raw SET raw_data = ? WHERE message_id = ?"), []byte("invalid zlib data"), ids[1])
 					assert.NoError(err)
 				}
 			})
@@ -369,7 +429,7 @@ func TestExportEMLThreadKeepsInitialMembershipDuringInsert(t *testing.T) {
 	st := testutil.NewTestStore(t)
 	src, err := st.GetOrCreateSource("gmail", "owner@example.com")
 	require.NoError(err)
-	conv, err := st.EnsureConversation(src.ID, "large-thread", "Large")
+	conv, err := st.EnsureConversation(t.Context(), src.ID, "large-thread", "Large")
 	require.NoError(err)
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	persist := func(name string, sentAt time.Time) error {

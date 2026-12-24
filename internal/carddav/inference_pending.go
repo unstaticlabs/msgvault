@@ -35,7 +35,7 @@ func (s *Service) pendingPublicationSourceUnlocked(ctx context.Context, personID
 	if err := s.requireOwnBook(ctx, identity.AddressBookID); err != nil {
 		return nil, err
 	}
-	pending, err := s.store.RefreshCardDAVPublicationFenceContext(ctx, personID)
+	pending, err := s.store.RefreshCardDAVPublicationFenceContext(ctx, personID, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -43,6 +43,11 @@ func (s *Service) pendingPublicationSourceUnlocked(ctx context.Context, personID
 		return nil, store.ErrCardDAVPublicationPending
 	}
 	absent, err := s.observePendingCreateUnlocked(ctx, pending)
+	if errors.Is(err, ErrGroupCard) {
+		// A group cannot be our pending contact, but the href is not free
+		// for a retry. Retire the failed creation without offering approval.
+		return nil, errors.Join(err, s.rollbackDefinitiveMutation(ctx, pending))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -93,20 +98,22 @@ func (s *Service) publishReviewedPendingUnlocked(ctx context.Context, personID i
 	return s.executeMutation(ctx, pending)
 }
 
-func (s *Service) cancelPendingCreateUnlocked(ctx context.Context, pending *store.CardDAVPublication) error {
+func (s *Service) cancelPendingCreateUnlocked(ctx context.Context, pending *store.CardDAVPublication, expectedBookID int64) error {
 	if err := s.requireOwnBook(ctx, pending.AddressBookID); err != nil {
 		return err
 	}
-	pending, err := s.store.RefreshCardDAVPublicationFenceContext(ctx, pending.PersonID)
+	pending, err := s.store.RefreshCardDAVPublicationFenceContext(ctx, pending.PersonID, expectedBookID)
 	if err != nil {
 		return err
 	}
 	absent, err := s.observePendingCreateUnlocked(ctx, pending)
+	// A group occupies the href, but the contact is absent. Cancel only
+	// the exact pending create; never turn this into a remote DELETE.
+	if absent || errors.Is(err, ErrGroupCard) {
+		return s.store.CancelAbsentCardDAVCreateContext(ctx, *pending)
+	}
 	if err != nil {
 		return err
 	}
-	if absent {
-		return s.store.CancelAbsentCardDAVCreateContext(ctx, *pending)
-	}
-	return s.mutateUnlocked(ctx, Mutation{PersonID: pending.PersonID, Desired: false})
+	return s.mutateUnlocked(ctx, Mutation{PersonID: pending.PersonID, Desired: false, ExpectedAddressBookID: expectedBookID})
 }

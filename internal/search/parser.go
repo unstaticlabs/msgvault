@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -12,6 +13,8 @@ import (
 
 // Query represents a parsed search query with all supported filters.
 type Query struct {
+	IncludeCold bool // explicit lexical access to retained cold conversations
+
 	// AccountScopes carries picker and API account selections into the
 	// engines. Only MergeFilterIntoQuery and engine code set it; the query
 	// syntax never parses or formats it, so a client must send scopes in
@@ -38,6 +41,11 @@ type Query struct {
 	ConversationIDs []int64    // conversation_id: local conversation filter
 	MessageTypes    []string   // message_type filter (e.g. sms, mms, whatsapp, teams)
 	HideDeleted     bool       // exclude messages where deleted_from_source_at IS NOT NULL
+
+	// Exclude holds negated criteria from leading '-' tokens (e.g. -label:SPAM,
+	// -from:alice@example.com, -word, -"exact phrase"). Every entry is an
+	// independent NOT predicate ANDed with the rest of the query.
+	Exclude Exclusions
 
 	// Alternatives holds parsed terms; parent criteria apply to every alternative.
 	Alternatives []*Query `json:",omitempty"`
@@ -69,6 +77,90 @@ type Query struct {
 	// as text terms. Callers that need strict validation should check
 	// Err before searching.
 	parseErrs []error
+}
+
+// Exclusions holds negated search criteria from leading '-' tokens.
+// Each populated entry is an independent NOT predicate ANDed with the query.
+type Exclusions struct {
+	TextTerms       []string   // -word / -"phrase" full-text exclusions
+	FromAddrs       []string   // -from: exclusions
+	ToAddrs         []string   // -to: exclusions
+	CcAddrs         []string   // -cc: exclusions
+	BccAddrs        []string   // -bcc: exclusions
+	SubjectTerms    []string   // -subject: exclusions
+	Labels          []string   // -label: / -l: exclusions
+	Filenames       []string   // -filename: exclusions
+	ListIDs         []string   // -list: / -list-id: exclusions
+	AccountAddrs    []string   // -account: exclusions
+	ReceivedAddrs   []string   // -received: exclusions
+	HasAttachment   *bool      // -has:attachment
+	BeforeDate      *time.Time // -before: / -older_than: exclusions
+	AfterDate       *time.Time // -after: / -newer_than: exclusions
+	LargerThan      *int64     // -larger: exclusions (bytes)
+	SmallerThan     *int64     // -smaller: exclusions (bytes)
+	ConversationIDs []int64    // -conversation_id: exclusions
+	MessageTypes    []string   // -message_type: exclusions
+}
+
+// IsEmpty reports whether no exclusions are set.
+func (e Exclusions) IsEmpty() bool {
+	return len(e.TextTerms) == 0 && !e.HasOperators()
+}
+
+// HasOperators reports whether any structured exclusion operator is set.
+func (e Exclusions) HasOperators() bool {
+	return len(e.FromAddrs) > 0 ||
+		len(e.ToAddrs) > 0 ||
+		len(e.CcAddrs) > 0 ||
+		len(e.BccAddrs) > 0 ||
+		len(e.SubjectTerms) > 0 ||
+		len(e.Labels) > 0 ||
+		len(e.Filenames) > 0 ||
+		len(e.ListIDs) > 0 ||
+		len(e.AccountAddrs) > 0 ||
+		len(e.ReceivedAddrs) > 0 ||
+		e.HasAttachment != nil ||
+		e.BeforeDate != nil ||
+		e.AfterDate != nil ||
+		e.LargerThan != nil ||
+		e.SmallerThan != nil ||
+		len(e.ConversationIDs) > 0 ||
+		len(e.MessageTypes) > 0
+}
+
+// Clone returns a deep copy of e so callers can mutate slices safely.
+func (e Exclusions) Clone() Exclusions {
+	out := Exclusions{
+		TextTerms:       slices.Clone(e.TextTerms),
+		FromAddrs:       slices.Clone(e.FromAddrs),
+		ToAddrs:         slices.Clone(e.ToAddrs),
+		CcAddrs:         slices.Clone(e.CcAddrs),
+		BccAddrs:        slices.Clone(e.BccAddrs),
+		SubjectTerms:    slices.Clone(e.SubjectTerms),
+		Labels:          slices.Clone(e.Labels),
+		Filenames:       slices.Clone(e.Filenames),
+		ListIDs:         slices.Clone(e.ListIDs),
+		AccountAddrs:    slices.Clone(e.AccountAddrs),
+		ReceivedAddrs:   slices.Clone(e.ReceivedAddrs),
+		ConversationIDs: slices.Clone(e.ConversationIDs),
+		MessageTypes:    slices.Clone(e.MessageTypes),
+	}
+	if e.HasAttachment != nil {
+		out.HasAttachment = new(*e.HasAttachment)
+	}
+	if e.BeforeDate != nil {
+		out.BeforeDate = new(*e.BeforeDate)
+	}
+	if e.AfterDate != nil {
+		out.AfterDate = new(*e.AfterDate)
+	}
+	if e.LargerThan != nil {
+		out.LargerThan = new(*e.LargerThan)
+	}
+	if e.SmallerThan != nil {
+		out.SmallerThan = new(*e.SmallerThan)
+	}
+	return out
 }
 
 // DeletionScope selects which messages a search covers relative to
@@ -159,7 +251,8 @@ func (q *Query) IsEmpty() bool {
 		q.SmallerThan == nil &&
 		len(q.AccountIDs) == 0 &&
 		q.ConversationIDs == nil &&
-		len(q.MessageTypes) == 0
+		len(q.MessageTypes) == 0 &&
+		q.Exclude.IsEmpty()
 }
 
 // HasOR reports whether the query contains multiple complete alternatives.
@@ -167,7 +260,23 @@ func (q *Query) HasOR() bool {
 	return q != nil && len(q.Alternatives) > 0
 }
 
-// HasTextTerms reports whether the query or an alternative contains free text.
+// HasExclusions reports whether the query or an alternative contains any '-' exclusions.
+func (q *Query) HasExclusions() bool {
+	if q == nil {
+		return false
+	}
+	if !q.Exclude.IsEmpty() {
+		return true
+	}
+	for _, alternative := range q.Alternatives {
+		if alternative.HasExclusions() {
+			return true
+		}
+	}
+	return false
+}
+
+// HasTextTerms reports whether the query or an alternative contains positive free text.
 func (q *Query) HasTextTerms() bool {
 	if q == nil {
 		return false
@@ -177,6 +286,23 @@ func (q *Query) HasTextTerms() bool {
 	}
 	for _, alternative := range q.Alternatives {
 		if alternative.HasTextTerms() {
+			return true
+		}
+	}
+	return false
+}
+
+// HasAnyTextTerms reports whether the query or an alternative contains positive
+// or excluded free text.
+func (q *Query) HasAnyTextTerms() bool {
+	if q == nil {
+		return false
+	}
+	if len(q.TextTerms) > 0 || len(q.Exclude.TextTerms) > 0 {
+		return true
+	}
+	for _, alternative := range q.Alternatives {
+		if alternative.HasAnyTextTerms() {
 			return true
 		}
 	}
@@ -265,6 +391,13 @@ const (
 )
 
 var operators = map[string]operatorFn{
+	"include": func(q *Query, v string, _ time.Time) error {
+		if strings.ToLower(v) != "cold" {
+			return operatorValueError("include", v, "want cold")
+		}
+		q.IncludeCold = true
+		return nil
+	},
 	"from": func(q *Query, v string, _ time.Time) error {
 		q.FromAddrs = append(q.FromAddrs, normalizeAddr(v))
 		return nil
@@ -487,6 +620,8 @@ func (p *Parser) parse(queryStr string, pipeOR bool) *Query {
 		if branch.IsEmpty() && branch.Err() == nil {
 			branch.parseErrs = append(branch.parseErrs, errors.New("invalid OR query: every pipe must separate two non-empty searches"))
 		}
+		q.IncludeCold = q.IncludeCold || branch.IncludeCold
+		branch.IncludeCold = false
 		q.Alternatives = append(q.Alternatives, branch)
 	}
 	return q
@@ -497,6 +632,13 @@ func parseConjunction(tokens []string, now time.Time) *Query {
 	for _, token := range tokens {
 		if isQuotedPhrase(token) {
 			q.TextTerms = append(q.TextTerms, unquote(token))
+			continue
+		}
+
+		// Leading single '-' negates the following operator or text term.
+		// Bare "-", "--", and "--flag" stay literal text terms.
+		if len(token) > 1 && token[0] == '-' && token[1] != '-' {
+			parseNegatedToken(q, token[1:], now)
 			continue
 		}
 
@@ -526,6 +668,92 @@ func parseConjunction(tokens []string, now time.Time) *Query {
 	}
 
 	return q
+}
+
+func parseNegatedToken(q *Query, body string, now time.Time) {
+	if isQuotedPhrase(body) {
+		q.Exclude.TextTerms = append(q.Exclude.TextTerms, unquote(body))
+		return
+	}
+
+	if op, value, ok := splitOperatorToken(body); ok {
+		value = unquote(value)
+		if op == "include" {
+			q.parseErrs = append(q.parseErrs, errors.New("include:cold cannot be negated"))
+			return
+		}
+		switch op {
+		case "from", "to", "cc", "bcc":
+			if strings.TrimSpace(value) == "" {
+				q.parseErrs = append(q.parseErrs, operatorValueError(op, value, "expected a non-empty address filter"))
+				return
+			}
+		case "conversation_id":
+			if strings.TrimSpace(value) == conversationIDMatchNone {
+				q.parseErrs = append(q.parseErrs, operatorValueError(op, value, conversationIDFormatHint))
+				return
+			}
+		}
+		if handler, ok := operators[op]; ok {
+			var scratch Query
+			if err := handler(&scratch, value, now); err != nil {
+				q.parseErrs = append(q.parseErrs, err)
+				return
+			}
+			mergeIntoExclusions(&q.Exclude, &scratch)
+			return
+		}
+		q.Exclude.TextTerms = append(q.Exclude.TextTerms, body)
+		return
+	}
+
+	q.Exclude.TextTerms = append(q.Exclude.TextTerms, body)
+}
+
+func mergeIntoExclusions(dst *Exclusions, src *Query) {
+	dst.FromAddrs = append(dst.FromAddrs, src.FromAddrs...)
+	dst.ToAddrs = append(dst.ToAddrs, src.ToAddrs...)
+	dst.CcAddrs = append(dst.CcAddrs, src.CcAddrs...)
+	dst.BccAddrs = append(dst.BccAddrs, src.BccAddrs...)
+	dst.SubjectTerms = append(dst.SubjectTerms, src.SubjectTerms...)
+	dst.Labels = append(dst.Labels, src.Labels...)
+	dst.Filenames = append(dst.Filenames, src.Filenames...)
+	dst.ListIDs = append(dst.ListIDs, src.ListIDs...)
+	dst.AccountAddrs = append(dst.AccountAddrs, src.AccountAddrs...)
+	dst.ReceivedAddrs = append(dst.ReceivedAddrs, src.ReceivedAddrs...)
+	if src.HasAttachment != nil {
+		dst.HasAttachment = src.HasAttachment
+	}
+	if src.BeforeDate != nil {
+		// -before:T excludes sent_at < T (keeps sent_at >= T); repeating
+		// requires every bound, which tightens to the latest cutoff.
+		if dst.BeforeDate == nil || src.BeforeDate.After(*dst.BeforeDate) {
+			dst.BeforeDate = src.BeforeDate
+		}
+	}
+	if src.AfterDate != nil {
+		// -after:T excludes sent_at >= T (keeps sent_at < T); repeating
+		// requires every bound, which tightens to the earliest cutoff.
+		if dst.AfterDate == nil || src.AfterDate.Before(*dst.AfterDate) {
+			dst.AfterDate = src.AfterDate
+		}
+	}
+	if src.LargerThan != nil {
+		// -larger:N excludes size > N (keeps size <= N); repeating
+		// requires every bound, which tightens to the smallest threshold.
+		if dst.LargerThan == nil || *src.LargerThan < *dst.LargerThan {
+			dst.LargerThan = src.LargerThan
+		}
+	}
+	if src.SmallerThan != nil {
+		// -smaller:N excludes size < N (keeps size >= N); repeating
+		// requires every bound, which tightens to the largest threshold.
+		if dst.SmallerThan == nil || *src.SmallerThan > *dst.SmallerThan {
+			dst.SmallerThan = src.SmallerThan
+		}
+	}
+	dst.ConversationIDs = append(dst.ConversationIDs, src.ConversationIDs...)
+	dst.MessageTypes = append(dst.MessageTypes, src.MessageTypes...)
 }
 
 // Parse is a convenience function that parses using default settings.
@@ -625,6 +853,8 @@ func tokenize(queryStr string, pipeOR bool) ([]string, []int, bool) {
 	afterColon := false
 	// Track if this quoted section started as op:"value" (quote immediately after colon)
 	opQuoted := false
+	// Track if this quoted section started as -"phrase" / -'phrase'
+	negQuoted := false
 	escaped := false
 
 	for i, char := range queryStr {
@@ -634,14 +864,21 @@ func tokenize(queryStr string, pipeOR bool) ([]string, []int, bool) {
 		} else if inQuotes && char == '\\' {
 			current.WriteRune(char)
 			escaped = true
-		} else if (char == '"' || char == '\'') && !inQuotes {
+		} else if !inQuotes && (char == '"' || char == '\'') {
+			currentToken := current.String()
+			if char == '\'' && !afterColon && currentToken != "" && currentToken != "-" {
+				current.WriteRune(char)
+				continue
+			}
 			// Start of quoted section
 			inQuotes = true
 			quoteChar = char
 			// If we just saw a colon, this is an op:"value" case
 			opQuoted = afterColon
-			// If we just saw a colon, keep building the same token (op:"value" case)
-			if !afterColon && current.Len() > 0 {
+			// A lone leading '-' before a quote starts a negated phrase (-"phrase")
+			negQuoted = !afterColon && currentToken == "-"
+			// Keep building the same token for op:"value" and -"phrase"; flush otherwise
+			if !afterColon && !negQuoted && current.Len() > 0 {
 				literalOR = literalOR || current.String() == "OR"
 				tokens = append(tokens, current.String())
 				current.Reset()
@@ -660,6 +897,11 @@ func tokenize(queryStr string, pipeOR bool) ([]string, []int, bool) {
 				current.WriteRune(char)
 				tokens = append(tokens, current.String())
 				current.Reset()
+			} else if negQuoted {
+				if body := current.String()[1:]; body != "" {
+					tokens = append(tokens, `-"`+body+`"`)
+				}
+				current.Reset()
 			} else if current.Len() > 0 {
 				// Standalone quoted phrase (may contain colons, but not op:"value")
 				tokens = append(tokens, "\""+current.String()+"\"")
@@ -667,6 +909,7 @@ func tokenize(queryStr string, pipeOR bool) ([]string, []int, bool) {
 			}
 			quoteChar = 0
 			opQuoted = false
+			negQuoted = false
 		} else if pipeOR && !inQuotes && IsStandalonePipe(queryStr, i) {
 			if current.Len() > 0 {
 				literalOR = literalOR || current.String() == "OR"
@@ -738,9 +981,9 @@ func parseRelativeDate(value string, now time.Time) *time.Time {
 	case "w":
 		result = now.AddDate(0, 0, -amount*7)
 	case "m":
-		result = now.AddDate(0, -amount, 0)
+		result = subtractMonths(now, amount)
 	case "y":
-		result = now.AddDate(-amount, 0, 0)
+		result = subtractMonths(now, amount*12)
 	default:
 		return nil
 	}
@@ -748,10 +991,27 @@ func parseRelativeDate(value string, now time.Time) *time.Time {
 	return &result
 }
 
+// subtractMonths moves now back by months. When the target month lacks now's
+// day, the result is the end of the target month, expressed as midnight on the
+// first of the following month: time.AddDate would normalize March 31 minus one
+// month to March 3, and keeping now's clock on a clamped day would move the
+// cutoff backwards across midnight (March 30 23:00 to March 31 01:00). Midnight
+// is exact in Go, SQLite, PostgreSQL, and DuckDB comparisons, unlike a
+// nanosecond before it.
+func subtractMonths(now time.Time, months int) time.Time {
+	target := time.Date(now.Year(), now.Month()-time.Month(months), 1, 0, 0, 0, 0, now.Location())
+	next := target.AddDate(0, 1, 0)
+	if now.Day() > next.AddDate(0, 0, -1).Day() {
+		return next
+	}
+	return time.Date(target.Year(), target.Month(), now.Day(),
+		now.Hour(), now.Minute(), now.Second(), now.Nanosecond(), now.Location())
+}
+
 // HasOperators returns true if the query contains any structured
 // operators beyond plain text terms.
 func (q *Query) HasOperators() bool {
-	return len(q.AccountScopes) > 0 || len(q.FromAddrs) > 0 ||
+	return q.IncludeCold || len(q.AccountScopes) > 0 || len(q.FromAddrs) > 0 ||
 		len(q.ToAddrs) > 0 ||
 		len(q.CcAddrs) > 0 ||
 		len(q.BccAddrs) > 0 ||
@@ -767,7 +1027,8 @@ func (q *Query) HasOperators() bool {
 		q.LargerThan != nil ||
 		q.SmallerThan != nil ||
 		q.ConversationIDs != nil ||
-		len(q.MessageTypes) > 0
+		len(q.MessageTypes) > 0 ||
+		q.Exclude.HasOperators()
 }
 
 // parseSize parses size strings like 5M, 100K, 1G into bytes.

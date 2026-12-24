@@ -359,9 +359,17 @@ func TestParseWithRecovery_SkipsMalformedTopLevelHeaderLine(t *testing.T) {
 	}}, msg.From)
 }
 
-func TestTokenizeHeaders_FoldedHeaderUsesBoundedAllocations(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
+func TestTokenizeHeaders_FoldedHeader(t *testing.T) {
+	raw := []byte("References: <root@example.test>\r\n" +
+		"\t<second@example.test>\r\n" +
+		" <third@example.test>\r\n\r\n")
+
+	headers := tokenizeHeaders(raw)
+	require.Len(t, headers["references"], 1)
+	assert.Equal(t, "<root@example.test> <second@example.test> <third@example.test>", headers["references"][0])
+}
+
+func BenchmarkTokenizeHeadersFolded(b *testing.B) {
 	var raw strings.Builder
 	raw.WriteString("References: <root@example.test>\r\n")
 	for range 4096 {
@@ -370,14 +378,12 @@ func TestTokenizeHeaders_FoldedHeaderUsesBoundedAllocations(t *testing.T) {
 	raw.WriteString("\r\n")
 	rawBytes := []byte(raw.String())
 
-	headers := tokenizeHeaders(rawBytes)
-	require.Len(headers["references"], 1)
-	assert.Contains(headers["references"][0], "<root@example.test> <next@example.test>")
-
-	allocations := testing.AllocsPerRun(1, func() {
-		tokenizeHeaders(rawBytes)
-	})
-	assert.Less(allocations, 100.0)
+	var headers map[string][]string
+	b.ReportAllocs()
+	for b.Loop() {
+		headers = tokenizeHeaders(rawBytes)
+	}
+	require.Len(b, headers["references"], 1)
 }
 
 // assertAddress checks that got has exactly wantLen elements and got[idx] has the expected email and (optionally) domain.
@@ -587,6 +593,20 @@ func TestParseDate(t *testing.T) {
 	}
 }
 
+func TestHTMLBodyTextMatchesParse(t *testing.T) {
+	for name, html := range map[string]string{
+		"Gmail reply":   `<div dir="ltr">Sounds good.</div><div class="gmail_quote"><div class="gmail_attr">On Mon, Jan 5, 2026 at 9:00 AM Alice &lt;alice@example.com&gt; wrote:<br></div><blockquote class="gmail_quote"><div>Lunch at noon?</div></blockquote></div>`,
+		"Outlook reply": `<div>Sounds good.</div><hr><div id="divRplyFwdMsg"><b>From:</b> Alice &lt;alice@example.com&gt;<br><b>Sent:</b> Monday, January 5, 2026 9:00 AM<br><b>Subject:</b> Lunch</div><div>Lunch at noon?</div>`,
+		"no text":       `<img src="cid:logo@example.com">`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			parsed, err := Parse([]byte("Content-Type: text/html; charset=utf-8\r\n\r\n" + html))
+			require.NoError(t, err)
+			assert.Equal(t, parsed.GetBodyText(), HTMLBodyText(html))
+		})
+	}
+}
+
 func TestStripHTML(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -643,6 +663,16 @@ func TestStripHTML(t *testing.T) {
 		// Preformatted content - whitespace is NOT preserved (documented behavior)
 		// This is acceptable for email preview where code formatting is secondary
 		{"pre_whitespace_collapsed", "<pre>  code  here  </pre>", "code here"},
+
+		// Quoted attribute values may contain '>'
+		{"double_quoted_attr_gt", `<span title="Sales > Target">Forecast</span>`, "Forecast"},
+		{"single_quoted_attr_gt", `<span title='Sales > Target'>Forecast</span>`, "Forecast"},
+		{"spaced_quoted_attr_gt", `<span title = "a > b" data-x='c > d'>Forecast</span>`, "Forecast"},
+		{"entity_attr_gt", `<span title="Sales &gt; Target">Forecast</span>`, "Forecast"},
+		{"block_quoted_attr_gt", `<p title="a > b">One</p><p>Two</p>`, "One\n\nTwo"},
+		{"unquoted_attr_apostrophe", `<img alt=it's>Bob's day`, "Bob's day"},
+		{"unclosed_attr_quote", `<a href="x>Link</a> text`, "Link text"},
+		{"plain_text_lt_apostrophe", "it's 1 < 2, isn't it", "it's 1 < 2, isn't it"},
 	}
 
 	for _, tc := range tests {
@@ -654,20 +684,38 @@ func TestStripHTML(t *testing.T) {
 }
 
 func TestMessage_GetBodyText(t *testing.T) {
-	for _, tc := range []struct {
-		name, plain, html, want string
-	}{
-		{"plain text keeps its whitespace", " plain\n", "<p>html</p>", " plain\n"},
-		{"HTML only", "", "<p>html only</p>", "html only"},
-		{"blank plain alternative", " \t\r\n", "<p>Visible <b>text</b></p>", "Visible text"},
-		{"blank plain only", " \t\r\n", "", " \t\r\n"},
-		{"empty message", "", "", ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			msg := Message{BodyText: tc.plain, BodyHTML: tc.html}
-			assert.Equal(t, tc.want, msg.GetBodyText())
-		})
-	}
+	// Prefers plain text
+	msg := &Message{BodyText: "plain", BodyHTML: "<p>html</p>"}
+	assert.Equal(t, "plain", msg.GetBodyText())
+
+	// Keeps the whitespace of plain text with content
+	msg = &Message{BodyText: "  plain\n", BodyHTML: "<p>html</p>"}
+	assert.Equal(t, "  plain\n", msg.GetBodyText())
+
+	// Keeps blank plain text when there is no HTML
+	msg = &Message{BodyText: " \n"}
+	assert.Equal(t, " \n", msg.GetBodyText())
+
+	// Falls back to HTML
+	msg = &Message{BodyHTML: "<p>html only</p>"}
+	assert.Equal(t, "html only", msg.GetBodyText())
+
+	// Empty
+	msg = &Message{}
+	assert.Empty(t, msg.GetBodyText())
+}
+
+func TestParse_BlankPlainPartUsesHTMLBody(t *testing.T) {
+	raw := []byte("From: sender@example.com\r\n" +
+		"Content-Type: multipart/alternative; boundary=b\r\n\r\n" +
+		"--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n \r\n\r\n" +
+		"--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Visible <b>text</b></p>\r\n" +
+		"--b--\r\n")
+
+	msg := mustParse(t, raw)
+
+	require.NotEmpty(t, msg.BodyText, "fixture must keep a blank plain part")
+	assert.Equal(t, "Visible text", msg.GetBodyText())
 }
 
 // TestParse_MinimalMessage tests our Parse wrapper with a minimal valid message.

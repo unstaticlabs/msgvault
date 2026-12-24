@@ -1,12 +1,15 @@
 package cmd
 
 import (
+	"database/sql"
 	"encoding/csv"
 	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	_ "github.com/duckdb/duckdb-go/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/msgvault/internal/query"
@@ -19,7 +22,7 @@ func TestCacheCatchUpRepairsNewlyExportableOldMessage(t *testing.T) {
 		t.Run(map[bool]string{false: "within_boundary", true: "with_append"}[withAppend], func(t *testing.T) {
 			assert, require := assert.New(t), require.New(t)
 			c, st := openTestDaemonAnalyticsStore(t)
-			_, err := st.DB().Exec(`
+			_, err := st.DB().ExecContext(t.Context(), `
 				INSERT INTO sources (id, source_type, identifier) VALUES (1, 'gmail', 'owner@example.com');
 				INSERT INTO conversations (id, source_id, source_conversation_id, conversation_type)
 					VALUES (1, 1, 'thread', 'email_thread');
@@ -29,11 +32,11 @@ func TestCacheCatchUpRepairsNewlyExportableOldMessage(t *testing.T) {
 				INSERT INTO labels (id, name) VALUES (1, 'synthetic');
 			`)
 			require.NoError(err)
-			_, err = buildCache(c.DatabaseDSN(), c.AnalyticsDir(), true)
+			_, err = buildCache(t.Context(), c.DatabaseDSN(), c.AnalyticsDir(), true)
 			require.NoError(err)
 			// Finishing this parent changes the message population below the
 			// cache's ID boundary. Its journaled labels alone cannot repair it.
-			_, err = st.DB().Exec(`
+			_, err = st.DB().ExecContext(t.Context(), `
 				UPDATE messages SET sent_at = '2024-01-01 00:00:00' WHERE id = 1;
 				INSERT INTO message_labels (message_id, label_id) VALUES (1, 1);
 				INSERT INTO sync_runs (source_id, started_at, completed_at, status, messages_added)
@@ -42,26 +45,25 @@ func TestCacheCatchUpRepairsNewlyExportableOldMessage(t *testing.T) {
 			require.NoError(err)
 			wantCount := int64(2)
 			if withAppend {
-				_, err = st.DB().Exec(`INSERT INTO messages
+				_, err = st.DB().ExecContext(t.Context(), `INSERT INTO messages
 					(id, source_id, source_message_id, conversation_id, message_type, sent_at)
 					VALUES (3, 1, 'message-3', 1, 'email', '2024-01-03 00:00:00')`)
 				require.NoError(err)
 				wantCount++
 			} else {
-				// Serving defers the population check to the builder. Background
-				// inspection still detects the missing old message facts.
+				// The message edit journal detects the missing old message facts.
 				light, err := cacheNeedsBuildForServing(t.Context(), c.DatabaseDSN(), c.AnalyticsDir())
 				require.NoError(err)
 				assert.True(light.NeedsBuild)
 				assert.True(light.HasRelatedRowDrift)
-				assert.False(light.FullRebuild, "builder verifies the population before repair")
+				assert.True(light.FullRebuild)
 				assert.True(cacheNeedsBuild(c.DatabaseDSN(), c.AnalyticsDir()).FullRebuild)
 			}
-			built, err := buildCache(c.DatabaseDSN(), c.AnalyticsDir(), false)
+			built, err := buildCache(t.Context(), c.DatabaseDSN(), c.AnalyticsDir(), false)
 			require.NoError(err)
 			assert.Equal(wantCount, built.StagedCount, "the old missing parent requires a full facts repair")
 			assert.False(cacheNeedsBuild(c.DatabaseDSN(), c.AnalyticsDir()).NeedsBuild)
-			engine, err := openDaemonDuckDBEngine(c, st)
+			engine, err := openDaemonDuckDBEngine(t.Context(), c, st)
 			require.NoError(err)
 			t.Cleanup(func() { require.NoError(engine.Close()) })
 			result, err := engine.QuerySQL(t.Context(), "SELECT COUNT(*) FROM messages")
@@ -87,7 +89,7 @@ func TestCacheCatchUpExportsSourceDeletedMessageAboveBoundary(t *testing.T) {
 			assert, require := assert.New(t), require.New(t)
 			t.Setenv("MSGVAULT_FORCE_CSV_SNAPSHOT", tt.csv)
 			c, st := openTestDaemonAnalyticsStore(t)
-			_, err := st.DB().Exec(`
+			_, err := st.DB().ExecContext(t.Context(), `
 				INSERT INTO sources (id, source_type, identifier) VALUES (1, 'gmail', 'owner@example.com');
 				INSERT INTO conversations (id, source_id, source_conversation_id, conversation_type)
 					VALUES (1, 1, 'thread', 'email_thread');
@@ -96,27 +98,25 @@ func TestCacheCatchUpExportsSourceDeletedMessageAboveBoundary(t *testing.T) {
 				INSERT INTO labels (id, name) VALUES (1, 'synthetic');
 			`)
 			require.NoError(err)
-			_, err = buildCache(c.DatabaseDSN(), c.AnalyticsDir(), true)
+			_, err = buildCache(t.Context(), c.DatabaseDSN(), c.AnalyticsDir(), true)
 			require.NoError(err)
 			// The deletion time predates the cache build, so the deletion check
 			// does not force a full rebuild on its own.
-			_, err = st.DB().Exec(`
+			_, err = st.DB().ExecContext(t.Context(), `
 				INSERT INTO messages (id, source_id, source_message_id, conversation_id, message_type,
 					sent_at, deleted_from_source_at)
 					VALUES (2, 1, 'message-2', 1, 'email', '2024-01-02 00:00:00', '2024-01-03 00:00:00');
 				INSERT INTO message_labels (message_id, label_id) VALUES (1, 1);
-				INSERT INTO sync_runs (source_id, started_at, completed_at, status, messages_added)
-					VALUES (1, datetime('now'), datetime('now'), 'completed', 1);
 			`)
 			require.NoError(err)
 			stale := cacheNeedsBuild(c.DatabaseDSN(), c.AnalyticsDir())
 			require.False(stale.HasNew, "a source-deleted message is not live")
 			require.True(stale.HasRelatedRowDrift)
 
-			_, err = buildCacheAuto(c.DatabaseDSN(), c.AnalyticsDir())
+			_, err = buildCacheAuto(t.Context(), c.DatabaseDSN(), c.AnalyticsDir())
 			require.NoError(err)
 			assert.False(cacheNeedsBuild(c.DatabaseDSN(), c.AnalyticsDir()).NeedsBuild)
-			engine, err := openDaemonDuckDBEngine(c, st)
+			engine, err := openDaemonDuckDBEngine(t.Context(), c, st)
 			require.NoError(err)
 			t.Cleanup(func() { require.NoError(engine.Close()) })
 			result, err := engine.QuerySQL(t.Context(), "SELECT id FROM messages ORDER BY id")
@@ -138,6 +138,12 @@ func TestCSVIncrementalBuildExportsOnlyNewChildRows(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			assert, require := assert.New(t), require.New(t)
+			// Relationship temperatures decay by whole UTC days from each
+			// build's watermark, so builds on either side of midnight differ.
+			// One instant for every build keeps the comparison to the data.
+			buildAt := time.Now()
+			cacheExportNow = func() time.Time { return buildAt }
+			t.Cleanup(func() { cacheExportNow = time.Now })
 			tmp := t.TempDir()
 			dbPath := filepath.Join(tmp, "msgvault.db")
 			incDir, fullDir := filepath.Join(tmp, "analytics-inc"), filepath.Join(tmp, "analytics-full")
@@ -150,44 +156,34 @@ func TestCSVIncrementalBuildExportsOnlyNewChildRows(t *testing.T) {
 			require.NoError(err)
 			_, err = st.LinkParticipants(bob, alias)
 			require.NoError(err)
-			label, err := st.EnsureLabel(sourceID, "inbox", "Inbox", "system")
+			label, err := st.EnsureLabel(t.Context(), sourceID, "INBOX", "Inbox", "system")
 			require.NoError(err)
 			addMessage := func(i int) {
-				_, id := addCacheExportParityMessage(t, st, sourceID, bob, alice, i)
+				messageType := "meeting_transcript"
+				if i == 2 {
+					messageType = "email"
+				}
+				_, id := addCacheExportParityMessage(t, st, sourceID, bob, alice, i, messageType)
 				require.Equal(int64(i), id)
-				require.NoError(st.AddMessageLabels(id, []int64{label}))
-				require.NoError(st.UpsertAttachment(id, "document.txt", "text/plain", "", fmt.Sprintf("hash-%d", i), 42))
+				_, err := st.ReconcileMessageLabels(t.Context(), id, []int64{label}, true)
+				require.NoError(err)
+				require.NoError(st.UpsertAttachment(t.Context(), id, "document.txt", "text/plain", "", fmt.Sprintf("hash-%d", i), 42))
 			}
 			addMessage(1)
-			// The parity helper requires a meaningful row in every required
-			// dataset, including local related-email evidence and recovery.
-			// Seed those before the baseline so the append below still tests
-			// only newly added source children, without a repair revision.
-			require.NoError(st.UpsertMessageRaw(1, []byte("Message-ID: <initial@example.test>\r\nFrom: Bob <bob@example.com>\r\nTo: Alice <alice@example.com>\r\n\r\nSynthetic initial message")))
-			seed, err := st.EmailWorkSeedForMessage(t.Context(), 1)
-			require.NoError(err)
-			snapshot, err := st.EmailWorkRecoverySnapshot(t.Context())
-			require.NoError(err)
-			_, err = st.CreateEmailWorkAction(t.Context(), store.EmailWorkActionInput{
-				UID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Kind: "handled",
-				Targets:  []store.EmailWorkActionTarget{{UID: seed.UID, SourceID: sourceID}},
-				Snapshot: snapshot, ActorKind: "user", ActorUserID: 7,
-			})
-			require.NoError(err)
 			require.NoError(st.Close())
-			_, err = buildCache(dbPath, incDir, true)
+			_, err = buildCache(t.Context(), dbPath, incDir, true)
 			require.NoError(err)
 
 			st, err = store.Open(dbPath)
 			require.NoError(err)
 			addMessage(2)
 			addMessage(3)
-			_, err = st.DB().Exec(`UPDATE messages SET sent_at = NULL WHERE id = 2`)
+			_, err = st.DB().ExecContext(t.Context(), `UPDATE messages SET sent_at = NULL WHERE id = 2`)
 			require.NoError(err)
 			if tt.repair {
 				require.NoError(st.ReplaceMessageRecipients(1, "to", []int64{bob}, []string{"Updated"}))
 			}
-			_, err = st.DB().Exec(`INSERT INTO sync_runs (source_id, started_at, completed_at, status, messages_processed, messages_added)
+			_, err = st.DB().ExecContext(t.Context(), `INSERT INTO sync_runs (source_id, started_at, completed_at, status, messages_processed, messages_added)
 				VALUES (?, datetime('now'), datetime('now'), 'completed', 1, 1)`, sourceID)
 			require.NoError(err)
 			require.NoError(st.Close())
@@ -229,14 +225,47 @@ func TestCSVIncrementalBuildExportsOnlyNewChildRows(t *testing.T) {
 				return nil
 			}
 			t.Cleanup(func() { buildCacheBeforeMessagesExportHook = nil })
-			built, err := buildCache(dbPath, incDir, false)
+			built, err := buildCache(t.Context(), dbPath, incDir, false)
 			buildCacheBeforeMessagesExportHook = nil
 			require.NoError(err)
 			assert.True(hookCalled)
 			assert.Equal(int64(1), built.StagedCount)
-			_, err = buildCache(dbPath, fullDir, true)
+			duck, err := sql.Open("duckdb", "")
+			require.NoError(err)
+			t.Cleanup(func() { require.NoError(duck.Close()) })
+			rows, err := duck.QueryContext(t.Context(), `SELECT message_id, group_id FROM read_parquet(?)`, filepath.Join(incDir, "meeting_groups", "*.parquet"))
+			require.NoError(err)
+			defer func() { require.NoError(rows.Close()) }()
+			actualGroups := make(map[int64]int64)
+			for rows.Next() {
+				var messageID, groupID int64
+				require.NoError(rows.Scan(&messageID, &groupID))
+				actualGroups[messageID] = groupID
+			}
+			require.NoError(rows.Err())
+			assert.Equal(map[int64]int64{1: 1, 3: 3}, actualGroups)
+			_, err = buildCache(t.Context(), dbPath, fullDir, true)
 			require.NoError(err)
 			assertCacheExportParity(t, tmp, incDir, fullDir, query.RequiredParquetDirs)
 		})
 	}
+}
+
+func TestCacheCatchUpRepairsInsertedMessageWithinBoundary(t *testing.T) {
+	c, st := openTestDaemonAnalyticsStore(t)
+	_, err := st.DB().ExecContext(t.Context(), `
+		INSERT INTO sources (id, source_type, identifier) VALUES (1, 'gmail', 'owner@example.com');
+		INSERT INTO conversations (id, source_id, source_conversation_id, conversation_type) VALUES (1, 1, 'thread', 'email_thread');
+		INSERT INTO messages (id, source_id, source_message_id, conversation_id, message_type, sent_at) VALUES (2, 1, 'm2', 1, 'email', '2024-01-02');
+	`)
+	require.NoError(t, err)
+	_, err = buildCache(t.Context(), c.DatabaseDSN(), c.AnalyticsDir(), true)
+	require.NoError(t, err)
+	_, err = st.DB().ExecContext(t.Context(), `INSERT INTO messages (id, source_id, source_message_id, conversation_id, message_type, sent_at) VALUES (1, 1, 'm1', 1, 'email', '2024-01-01')`)
+	require.NoError(t, err)
+	assert.True(t, cacheNeedsBuild(c.DatabaseDSN(), c.AnalyticsDir()).FullRebuild)
+	built, err := buildCacheAuto(t.Context(), c.DatabaseDSN(), c.AnalyticsDir())
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, built.StagedCount)
+	assert.False(t, cacheNeedsBuild(c.DatabaseDSN(), c.AnalyticsDir()).NeedsBuild)
 }

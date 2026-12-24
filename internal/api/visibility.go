@@ -11,6 +11,7 @@ import (
 
 	"go.kenn.io/msgvault/internal/authz"
 	"go.kenn.io/msgvault/internal/query"
+	"go.kenn.io/msgvault/internal/scheduler"
 	"go.kenn.io/msgvault/internal/sourcescope"
 	"go.kenn.io/msgvault/internal/store"
 )
@@ -370,6 +371,72 @@ func visibleSources(ctx context.Context, requested []int64) []int64 {
 		return []int64{-1}
 	}
 	return out
+}
+
+// principalSourceScope installs the principal's visible sources as the
+// request's source scope, the one every store and engine read honors. A user's
+// sources reach the readers through this single boundary instead of each
+// handler remembering to pass them on. An administrator or an unbound caller
+// carries none; an empty binding stays an empty set, which reads as nothing
+// visible, never as everything.
+func principalSourceScope(ctx context.Context, principal authz.Principal) context.Context {
+	if !principal.Scoped() {
+		return ctx
+	}
+	return sourcescope.WithSourceIDs(ctx, principal.VisibleSourceIDs)
+}
+
+// scheduleVisibility reports whether the principal sees some, and whether it
+// sees all, of the sources a scheduled account label syncs.
+func (s *Server) scheduleVisibility(ctx context.Context, principal authz.Principal, label string) (some, all bool, err error) {
+	if !principal.Scoped() {
+		return true, true, nil
+	}
+	// The lookup resolves every source behind the label; the request's source
+	// scope would hide the ones the answer is about.
+	cliStore, apiErr := s.cliStore()
+	if apiErr != nil {
+		return false, false, fmt.Errorf("resolve scheduled account: %w", apiErr)
+	}
+	matches, err := bindCLIStoreContext(sourcescope.WithoutSourceIDs(ctx), cliStore).GetSourcesByIdentifierOrDisplayName(label)
+	if err != nil {
+		return false, false, fmt.Errorf("resolve scheduled account: %w", err)
+	}
+	matches, _ = scheduler.SelectSyncSources(matches, label)
+	all = len(matches) > 0
+	for _, match := range matches {
+		sees := principal.Sees(match.ID)
+		some = some || sees
+		all = all && sees
+	}
+	return some, all, nil
+}
+
+// visibleSchedules keeps the account schedules that sync a source the
+// principal sees. The last error is dropped when the schedule also syncs a
+// hidden source, because its text may describe that one.
+func (s *Server) visibleSchedules(ctx context.Context, principal authz.Principal, statuses []AccountStatus) ([]AccountStatus, error) {
+	visible := make([]AccountStatus, 0, len(statuses))
+	for _, status := range statuses {
+		some, all, err := s.scheduleVisibility(ctx, principal, status.Email)
+		if err != nil {
+			return nil, err
+		}
+		if !some {
+			continue
+		}
+		if !all {
+			status.LastError = ""
+		}
+		visible = append(visible, status)
+	}
+	return visible, nil
+}
+
+// hostSourceScoped reports a source scope installed by an embedding host, as
+// opposed to the one derived from a user's own visible sources.
+func hostSourceScoped(ctx context.Context) bool {
+	return sourcescope.Restricted(ctx) && !principalFromContext(ctx).Scoped()
 }
 
 // scopedStoreReadContext carries the same source boundary used by the query

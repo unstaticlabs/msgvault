@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { waitFor } from '@testing-library/svelte';
 
 import type {
@@ -15,9 +15,37 @@ import {
   serializeExploreURLState
 } from './state.svelte';
 import { createAllMatchingSelection, predicateFingerprint } from './selection';
-import { SEARCH_MODE_PREFERENCE_KEY } from '../search/modes';
+import { SEARCH_MODE_PREFERENCE_KEY, searchModePreference } from '../search/modes';
+
+beforeEach(() => searchModePreference.reset());
 
 describe('Explore URL state', () => {
+  it('keeps oldest first in the link and sends newest first only while relevance ranks', () => {
+    const oldest = {
+      ...defaultExploreURLState, workspace: 'everything', sort: [{ field: 'occurred_at', direction: 'asc' }]
+    } satisfies ExploreURLState;
+    const parsed = parseExploreURLState(serializeExploreURLState(oldest));
+    expect(parsed.sort).toEqual([{ field: 'occurred_at', direction: 'asc' }]);
+
+    const state = new ExploreState(null);
+    try {
+      state.commitNavigation({ sort: parsed.sort });
+      expect(state.predicate().sort).toEqual([{ field: 'occurred_at', direction: 'asc' }]);
+      state.commitNavigation({ query: 'invoice', searchMode: 'full_text' });
+      expect(state.predicate().sort).toEqual([{ field: 'occurred_at', direction: 'asc' }]);
+      state.commitNavigation({ searchMode: 'semantic' });
+      expect(state.predicate().sort).toEqual([{ field: 'occurred_at', direction: 'desc' }]);
+      expect(state.current.sort).toEqual([{ field: 'occurred_at', direction: 'asc' }]);
+    } finally {
+      state.destroy();
+    }
+
+    for (const sort of [[{ field: 'occurred_at', direction: 'sideways' }], [{ field: 'size', direction: 'asc' }], []]) {
+      const search = `?explore=${encodeURIComponent(JSON.stringify({ schemaVersion: defaultExploreURLState.schemaVersion, sort }))}`;
+      expect(parseExploreURLState(search).sort).toEqual([{ field: 'occurred_at', direction: 'desc' }]);
+    }
+  });
+
   it.each([
     ['Back', 'stay'], ['Back', 'leave'], ['click', 'leave']
   ] as const)('holds Back to an unindexed entry from dirty Settings, then handles %s and %s', async (navigation, outcome) => {
@@ -351,8 +379,8 @@ describe('Explore URL state', () => {
     const restored = parseExploreURLState(serializeExploreURLState({
       ...defaultExploreURLState,
       workspace: 'everything', operationHistory: true,
-      operationLane: 'documents',
-      operationKind: 'document_extraction',
+      operationLane: 'visual_attachments',
+      operationKind: 'visual_embedding',
       operationState: 'partial',
       operationStartedFrom: '2026-08-01T00:00:00Z',
       operationStartedBefore: '2026-09-01T00:00:00.1Z',
@@ -362,8 +390,8 @@ describe('Explore URL state', () => {
 
     expect(restored).toMatchObject({
       workspace: 'everything', operationHistory: true,
-      operationLane: 'documents',
-      operationKind: 'document_extraction',
+      operationLane: 'visual_attachments',
+      operationKind: 'visual_embedding',
       operationState: 'partial',
       operationStartedFrom: '2026-08-01T00:00:00Z',
       operationStartedBefore: '2026-09-01T00:00:00.1Z',
@@ -372,15 +400,11 @@ describe('Explore URL state', () => {
     expect(restored).not.toHaveProperty('operationCursor');
   });
 
-  it('round-trips only the three live Operations status authorities', () => {
-    for (const operationStatus of [
-      'getDocumentIndexStatus', 'getDocumentVectorStatus', 'getVisualAttachmentStatus'
-    ] as const) {
-      const restored = parseExploreURLState(serializeExploreURLState({
-        ...defaultExploreURLState, workspace: 'everything', operationHistory: true, operationStatus
-      }));
-      expect(restored.operationStatus).toBe(operationStatus);
-    }
+  it('round-trips only the live Operations status authority', () => {
+    const restored = parseExploreURLState(serializeExploreURLState({
+      ...defaultExploreURLState, workspace: 'everything', operationHistory: true, operationStatus: 'getVisualAttachmentStatus'
+    }));
+    expect(restored.operationStatus).toBe('getVisualAttachmentStatus');
     const invalid = parseExploreURLState(serializeExploreURLState({
       ...defaultExploreURLState, workspace: 'everything', operationHistory: true, operationStatus: 'getCardDAVStatus'
     } as unknown as ExploreURLState));
@@ -396,11 +420,22 @@ describe('Explore URL state', () => {
       ...defaultExploreURLState, workspace: 'everything', settingsCategory: 'search'
     });
     expect(elsewhere).not.toContain('settingsCategory');
-    for (const [category, expected] of [['<script>', 'overview'], [42, 'overview'], ['', 'overview'], ['Search', 'overview'], ['toString', 'overview'], ['people', 'enrichment']]) {
+    for (const [category, expected] of [['<script>', 'overview'], [42, 'overview'], ['', 'overview'], ['Search', 'overview'], ['toString', 'overview']]) {
       expect(parseExploreURLState(serializeExploreURLState({
         ...defaultExploreURLState, workspace: 'settings', settingsCategory: category
       } as unknown as ExploreURLState)).settingsCategory).toBe(expected);
     }
+  });
+
+  it.each([
+    ['browser', 'browser'],
+    ['server', 'advanced'],
+    ['archive', 'advanced'],
+    ['enrichment', 'people_catalog'],
+    ['people', 'people_catalog']
+  ])('opens a Settings link for %s in %s', (category, expected) => {
+    const details = encodeURIComponent(JSON.stringify({ schemaVersion: 2, settingsCategory: category }));
+    expect(parseExploreURLState(`?workspace=settings&explore=${details}`).settingsCategory).toBe(expected);
   });
 
   it('lets a Settings authority choose its category', () => {
@@ -418,8 +453,8 @@ describe('Explore URL state', () => {
     const state = new ExploreState(window);
     try {
       state.commitNavigation({ workspace: 'settings', settingsAuthority: 'person_embeddings' });
-      state.commitNavigation({ settingsCategory: 'server', settingsAuthority: '' });
-      expect(state.current.settingsCategory).toBe('server');
+      state.commitNavigation({ settingsCategory: 'advanced', settingsAuthority: '' });
+      expect(state.current.settingsCategory).toBe('advanced');
       const restored = new Promise((resolve) => window.addEventListener('popstate', resolve, { once: true }));
       window.history.back();
       await restored;
@@ -492,7 +527,7 @@ describe('Explore URL state', () => {
       ...defaultExploreURLState,
       workspace: 'everything', operationHistory: true,
       operationLane: 'contacts',
-      operationKind: 'document_embedding',
+      operationKind: 'person_embedding',
       operationState: 'future_state',
       operationStartedFrom: '2026-08-01',
       operationStartedBefore: '2026-09-01T02:00:00+02:00',
@@ -629,7 +664,7 @@ describe('Explore URL state', () => {
     window.history.replaceState(null, '', `/?workspace=everything&explore=${encodeURIComponent(
       JSON.stringify({ presentation: 'files', query: 'budget' })
     )}`);
-    const state = new ExploreState(window, null);
+    const state = new ExploreState(window);
     try {
       expect(new URLSearchParams(window.location.search).get('workspace')).toBe('files');
       expect(new URLSearchParams(window.location.search).has('mode')).toBe(false);
@@ -646,7 +681,7 @@ describe('Explore URL state', () => {
     window.history.replaceState(null, '', `/?workspace=everything&explore=${encodeURIComponent(
       JSON.stringify({ presentation: 'files', searchMode: 'semantic', query: 'budget' })
     )}`);
-    const state = new ExploreState(window, null);
+    const state = new ExploreState(window);
     try {
       expect(new URLSearchParams(window.location.search).get('mode')).toBe('semantic');
       expect(state.current).toMatchObject({ workspace: 'files', searchMode: 'semantic' });
@@ -1108,34 +1143,44 @@ describe('ExploreState history ownership', () => {
   });
 
   it('uses remembered mode only when the URL has no explicit mode and remembers user changes', () => {
-    const values = new Map([[SEARCH_MODE_PREFERENCE_KEY, 'semantic']]);
-    const storage = {
-      getItem: (key: string) => values.get(key) ?? null,
-      setItem: (key: string, value: string) => values.set(key, value)
-    };
+    searchModePreference.set('semantic');
     window.history.replaceState(null, '', '/');
-    const remembered = new ExploreState(window, storage);
+    const remembered = new ExploreState(window);
     expect(remembered.current.searchMode).toBe('semantic');
     remembered.replaceSearchDraft('', 'hybrid');
-    expect(values.get(SEARCH_MODE_PREFERENCE_KEY)).toBe('hybrid');
+    expect(localStorage.getItem(SEARCH_MODE_PREFERENCE_KEY)).toBe('hybrid');
     remembered.destroy();
 
     window.history.replaceState(null, '', serializeExploreURLState({
       ...defaultExploreURLState, searchMode: 'full_text'
     }));
-    const explicit = new ExploreState(window, storage);
+    const explicit = new ExploreState(window);
     expect(explicit.current.searchMode).toBe('full_text');
     explicit.destroy();
   });
 
+  it('keeps the chosen mode when storage is full and a mode-less view opens', () => {
+    searchModePreference.set('semantic');
+    const setItem = vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw new DOMException('full', 'QuotaExceededError'); });
+    try {
+      window.history.replaceState(null, '', '/');
+      const first = new ExploreState(window);
+      expect(first.current.searchMode).toBe('semantic');
+      first.replaceSearchDraft('', 'hybrid');
+      first.destroy();
+      window.history.replaceState(null, '', '/');
+      const reopened = new ExploreState(window);
+      expect(reopened.current.searchMode).toBe('hybrid');
+      expect(localStorage.getItem(SEARCH_MODE_PREFERENCE_KEY)).toBe('semantic');
+      reopened.destroy();
+    } finally {
+      setItem.mockRestore();
+    }
+  });
+
   it('commits a search into another workspace as one history entry', () => {
-    const values = new Map<string, string>();
-    const storage = {
-      getItem: (key: string) => values.get(key) ?? null,
-      setItem: (key: string, value: string) => values.set(key, value)
-    };
     window.history.replaceState(null, '', '/?workspace=sources&mode=full_text');
-    const state = new ExploreState(window, storage);
+    const state = new ExploreState(window);
     const before = window.history.length;
 
     state.commitSearchIn('everything', 'quarterly report', 'hybrid');
@@ -1145,17 +1190,13 @@ describe('ExploreState history ownership', () => {
     expect(state.current.query).toBe('quarterly report');
     expect(state.current.searchMode).toBe('hybrid');
     expect(state.current.selectedRow).toBeNull();
-    expect(values.get(SEARCH_MODE_PREFERENCE_KEY)).toBe('hybrid');
+    expect(localStorage.getItem(SEARCH_MODE_PREFERENCE_KEY)).toBe('hybrid');
     state.destroy();
   });
 
   it('adopts the configured default mode when URL and saved preference are silent', () => {
-    const emptyStorage = {
-      getItem: () => null,
-      setItem: () => undefined
-    };
     window.history.replaceState(null, '', '/');
-    const state = new ExploreState(window, emptyStorage);
+    const state = new ExploreState(window);
     expect(state.current.searchMode).toBe('full_text');
 
     state.setConfiguredDefaultSearchMode('semantic');
@@ -1167,13 +1208,9 @@ describe('ExploreState history ownership', () => {
   });
 
   it('keeps a saved browser preference over the configured default', () => {
-    const values = new Map([[SEARCH_MODE_PREFERENCE_KEY, 'full_text']]);
-    const storage = {
-      getItem: (key: string) => values.get(key) ?? null,
-      setItem: (key: string, value: string) => values.set(key, value)
-    };
+    searchModePreference.set('full_text');
     window.history.replaceState(null, '', '/');
-    const state = new ExploreState(window, storage);
+    const state = new ExploreState(window);
 
     state.setConfiguredDefaultSearchMode('semantic');
 
@@ -1185,7 +1222,7 @@ describe('ExploreState history ownership', () => {
     window.history.replaceState(null, '', serializeExploreURLState({
       ...defaultExploreURLState, searchMode: 'hybrid'
     }));
-    const state = new ExploreState(window, null);
+    const state = new ExploreState(window);
 
     state.setConfiguredDefaultSearchMode('semantic');
 
@@ -1195,7 +1232,7 @@ describe('ExploreState history ownership', () => {
 
   it('does not clobber an in-session explicit mode choice when the configured default arrives late', () => {
     window.history.replaceState(null, '', '/');
-    const state = new ExploreState(window, null);
+    const state = new ExploreState(window);
     state.replaceSearchDraft('quarterly plan', 'hybrid');
 
     state.setConfiguredDefaultSearchMode('semantic');
@@ -1848,4 +1885,31 @@ describe('native Saved View identity filter restoration', () => {
     ] };
     expect(parseExploreURLState(serializeExploreURLState(state)).filters).toEqual(state.filters);
   });
+});
+
+it('round-trips provider Inbox Unread filters through the URL', () => {
+  const filters = [
+    { dimension: 'inbox_state' as const, values: ['inbox', 'unknown'] },
+    { dimension: 'read_state' as const, values: ['unread'] },
+  ];
+  const url = serializeExploreURLState({ ...defaultExploreURLState, filters });
+  expect(parseExploreURLState(url).filters).toEqual(filters);
+});
+
+it.each([0, 7, 3660])('round trips the due horizon %s', horizon => {
+  const state = { ...defaultExploreURLState, workspace: 'relationships' as const, relationshipCadence: 'due' as const, relationshipDueWithinDays: horizon };
+  expect(parseExploreURLState(serializeExploreURLState(state))).toMatchObject({ relationshipCadence: 'due', relationshipDueWithinDays: horizon });
+});
+it.each([
+  { cadence: 'due', horizon: -1, expected: 'due' },
+  { cadence: 'due', horizon: 3661, expected: 'due' },
+  { cadence: 'due', horizon: 1.5, expected: 'due' },
+  { cadence: 'due', horizon: '7', expected: 'due' },
+  { cadence: 'overdue', horizon: 7, expected: 'overdue' },
+  { cadence: 'no_list', horizon: 7, expected: 'no_list' },
+  { cadence: 'unknown', horizon: 7, expected: 'unknown' },
+  { cadence: 'invalid', horizon: 7, expected: '' },
+  { cadence: ['due'], horizon: 7, expected: '' },
+])('normalizes cadence $cadence and horizon $horizon', ({ cadence, horizon, expected }) => {
+  expect(parseExploreURLState(`?workspace=relationships&explore=${encodeURIComponent(JSON.stringify({ relationshipCadence: cadence, relationshipDueWithinDays: horizon }))}`)).toMatchObject({ relationshipCadence: expected, relationshipDueWithinDays: null });
 });
