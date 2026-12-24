@@ -125,11 +125,6 @@ func newRelationshipsDuckDBFixtureForParticipantCount(
 	t.Helper()
 	requirementsForTest := require.New(t)
 	requirementsForTest.GreaterOrEqual(participantCount, int64(4))
-	analyticsDir := t.TempDir()
-	db, err := sql.Open("duckdb", "")
-	requirementsForTest.NoError(err)
-	t.Cleanup(func() { require.NoError(t, db.Close()) })
-
 	var messageRows, recipientRows []string
 	participantRows := []string{
 		`(1::BIGINT, 'owner@example.com', 'example.com', 'Owner', '')`,
@@ -163,8 +158,41 @@ func newRelationshipsDuckDBFixtureForParticipantCount(
 		))
 		addMessage(relOwnerID, participantID, true, "email", now.AddDate(0, 0, -2))
 	}
-	sources := `(1::BIGINT, 'owner@example.com', 'gmail')`
-	owners := `(1::BIGINT, 1::BIGINT)`
+	return writeRelationshipsCache(t, now, relationshipsCacheRows{
+		messages: messageRows, recipients: recipientRows, participants: participantRows,
+		sources: []string{`(1::BIGINT, 'owner@example.com', 'gmail')`}, owners: []string{`(1::BIGINT, 1::BIGINT)`},
+		clusters: []string{`(2::BIGINT, 2::BIGINT)`, `(3::BIGINT, 2::BIGINT)`},
+	})
+}
+
+// relationshipsCacheRows holds the SQL rows of each base dataset of a cache.
+type relationshipsCacheRows struct {
+	messages, recipients, participants, sources, owners, clusters []string
+	identifiers, personNames, attachments, conversations          []string
+}
+
+// writeRelationshipsCache builds a committed cache from its base rows, with the
+// production index builder, and opens the DuckDB engine on it.
+func writeRelationshipsCache(t *testing.T, now time.Time, rows relationshipsCacheRows) (*query.DuckDBEngine, string) {
+	t.Helper()
+	requirementsForTest := require.New(t)
+	analyticsDir := t.TempDir()
+	db, err := sql.Open("duckdb", "")
+	requirementsForTest.NoError(err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	// A dataset without rows keeps its columns through one row that is filtered out.
+	values := func(rows []string, placeholder string) (string, bool) {
+		if len(rows) == 0 {
+			return placeholder, true
+		}
+		return strings.Join(rows, ",\n"), false
+	}
+	identifiers, noIdentifiers := values(rows.identifiers, `(0::BIGINT, '', '', '', false)`)
+	personNames, noPersonNames := values(rows.personNames, `(0::BIGINT, 0::BIGINT, '')`)
+	attachments, noAttachments := values(rows.attachments, `(0::BIGINT, 0::BIGINT, 0::BIGINT, '')`)
+	conversations, noConversations := values(rows.conversations, `(0::BIGINT, '', '', 'email')`)
+	clusters, noClusters := values(rows.clusters, `(0::BIGINT, 0::BIGINT)`)
+	owners, noOwners := values(rows.owners, `(0::BIGINT, 0::BIGINT)`)
 
 	tables := []struct {
 		dir, file, columns, values string
@@ -174,26 +202,26 @@ func newRelationshipsDuckDBFixtureForParticipantCount(
 		{
 			dir: "messages/year=2026", file: "messages.parquet",
 			columns: "id, source_id, source_message_id, conversation_id, subject, snippet, sent_at, size_estimate, has_attachments, attachment_count, deleted_from_source_at, sender_id, owner_participant_id, message_type, is_from_me, year, month",
-			values:  strings.Join(messageRows, ",\n"),
+			values:  strings.Join(rows.messages, ",\n"),
 		},
-		{dir: "sources", file: "sources.parquet", columns: "id, account_email, source_type", values: sources},
+		{dir: "sources", file: "sources.parquet", columns: "id, account_email, source_type", values: strings.Join(rows.sources, ",\n")},
 		{
 			dir: "participants", file: "participants.parquet", columns: "id, email_address, domain, display_name, phone_number",
-			values: strings.Join(participantRows, ",\n"),
+			values: strings.Join(rows.participants, ",\n"),
 		},
-		{dir: "participant_identifiers", file: "participant_identifiers.parquet", columns: "participant_id, identifier_type, identifier_value, display_value, is_primary", values: `(0::BIGINT, '', '', '', false)`, empty: true},
-		{dir: "message_recipients", file: "message_recipients.parquet", columns: "message_id, participant_id, recipient_type, display_name", values: strings.Join(recipientRows, ",\n")},
+		{dir: "participant_identifiers", file: "participant_identifiers.parquet", columns: "participant_id, identifier_type, identifier_value, display_value, is_primary", values: identifiers, empty: noIdentifiers},
+		{dir: "message_recipients", file: "message_recipients.parquet", columns: "message_id, participant_id, recipient_type, display_name", values: strings.Join(rows.recipients, ",\n")},
 		{dir: "labels", file: "labels.parquet", columns: "id, name", values: `(0::BIGINT, '')`, empty: true},
 		{dir: "message_labels", file: "message_labels.parquet", columns: "message_id, label_id", values: `(0::BIGINT, 0::BIGINT)`, empty: true},
-		{dir: "attachments", file: "attachments.parquet", columns: "attachment_id, message_id, size, filename", values: `(0::BIGINT, 0::BIGINT, 0::BIGINT, '')`, empty: true},
-		{dir: "conversations", file: "conversations.parquet", columns: "id, source_conversation_id, title, conversation_type", values: `(0::BIGINT, '', '', 'email')`, empty: true},
+		{dir: "attachments", file: "attachments.parquet", columns: "attachment_id, message_id, size, filename", values: attachments, empty: noAttachments},
+		{dir: "conversations", file: "conversations.parquet", columns: "id, source_conversation_id, title, conversation_type", values: conversations, empty: noConversations},
 		{dir: "conversation_participants", file: "conversation_participants.parquet", columns: "conversation_id, participant_id", values: `(0::BIGINT, 0::BIGINT)`, empty: true},
-		{dir: "owner_participants", file: "owner_participants.parquet", columns: "source_id, participant_id", values: owners},
+		{dir: "owner_participants", file: "owner_participants.parquet", columns: "source_id, participant_id", values: owners, empty: noOwners},
 		{
 			dir: "participant_clusters", file: "participant_clusters.parquet", columns: "participant_id, canonical_id",
-			values: `(2::BIGINT, 2::BIGINT), (3::BIGINT, 2::BIGINT)`,
+			values: clusters, empty: noClusters,
 		},
-		{dir: "person_display_names", file: "person_display_names.parquet", columns: "participant_id, person_id, display_name", values: `(0::BIGINT, 0::BIGINT, '')`, empty: true},
+		{dir: "person_display_names", file: "person_display_names.parquet", columns: "participant_id, person_id, display_name", values: personNames, empty: noPersonNames},
 	}
 	for _, table := range tables {
 		dir := filepath.Join(analyticsDir, table.dir)
@@ -225,7 +253,7 @@ func newRelationshipsDuckDBFixtureForParticipantCount(
 	fingerprint, err := query.CacheDatasetFingerprint(analyticsDir)
 	requirementsForTest.NoError(err)
 	state, err := json.Marshal(query.CacheSyncState{
-		LastMessageID: nextID - 1, LastSyncAt: now, SchemaVersion: query.CacheSchemaVersion,
+		LastMessageID: int64(len(rows.messages)), LastSyncAt: now, SchemaVersion: query.CacheSchemaVersion,
 		PublishedAt: now, DatasetFingerprint: fingerprint,
 		ConversationParticipantsFingerprint: derived.ConversationParticipantsFingerprint,
 		Stats:                               derived.Stats,

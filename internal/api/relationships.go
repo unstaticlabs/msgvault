@@ -220,6 +220,10 @@ func (s *Server) handleRelationships(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if err := s.limitRelationshipMembers(r.Context(), result.Rows); err != nil {
+		s.writeVisibilityError(w, err)
+		return
+	}
 	response := RelationshipsHTTPResponse{
 		Rows: result.Rows, TotalCount: result.TotalCount,
 		CacheRevision: result.CacheRevision, IdentityRevision: result.IdentityRevision,
@@ -274,6 +278,14 @@ func (s *Server) hydrateRelationshipRows(ctx context.Context, rows []query.Relat
 		}
 		return &relationshipDirectoryError{err: err}
 	}
+	personIDs := make([]int64, 0, len(people))
+	for _, person := range people {
+		personIDs = append(personIDs, person.ID)
+	}
+	seesPerson, err := s.visibleRecords(ctx, store.ScopedPerson, personIDs)
+	if err != nil {
+		return &relationshipDirectoryError{err: err}
+	}
 	for index := range rows {
 		members := rows[index].MemberIDs
 		if len(members) == 0 {
@@ -283,7 +295,7 @@ func (s *Server) hydrateRelationshipRows(ctx context.Context, rows []query.Relat
 		ambiguous := false
 		for _, participantID := range members {
 			person, ok := people[participantID]
-			if !ok {
+			if !ok || !seesPerson(person.ID) {
 				continue
 			}
 			if matchedPersonID != 0 && matchedPersonID != person.ID {
@@ -535,6 +547,10 @@ func (s *Server) handleRelationshipTimeline(w http.ResponseWriter, r *http.Reque
 			writeError(w, http.StatusConflict, "cursor_invalidated", "The timeline context changed; restart pagination")
 			return
 		}
+	}
+	if result.TotalCount == 0 && principalFromContext(r.Context()).Scoped() {
+		// Name the identity only next to a message that the caller sees.
+		canonicalID = participantID
 	}
 	response := RelationshipTimelineHTTPResponse{
 		CanonicalID: canonicalID, Rows: result.Rows, TotalCount: result.TotalCount,

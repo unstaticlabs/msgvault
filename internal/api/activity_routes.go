@@ -282,6 +282,20 @@ func (s *Server) handlePersonContactState(w http.ResponseWriter, r *http.Request
 		s.writeActivityError(w, err)
 		return
 	}
+	if state.Introducer != nil && principalFromContext(r.Context()).Scoped() {
+		record, introducer := store.ScopedParticipant, state.Introducer.ParticipantID
+		if state.Introducer.PersonID != nil {
+			record, introducer = store.ScopedPerson, *state.Introducer.PersonID
+		}
+		sees, err := s.visibleRecords(r.Context(), record, []int64{introducer})
+		if err != nil {
+			s.writeVisibilityError(w, err)
+			return
+		}
+		if !sees(introducer) {
+			state.Introducer = nil
+		}
+	}
 	writeJSON(w, http.StatusOK, state)
 }
 
@@ -495,6 +509,9 @@ func (s *Server) handleCreateDayEntry(w http.ResponseWriter, r *http.Request) {
 				"person_ids must contain only positive IDs")
 			return
 		}
+	}
+	if !s.requireVisibleRecords(w, r, store.ScopedPerson, request.PersonIDs...) {
+		return
 	}
 	entry, err := activityStore.CreateDailyNoteEntryContext(
 		r.Context(), store.DailyNoteEntryInput{

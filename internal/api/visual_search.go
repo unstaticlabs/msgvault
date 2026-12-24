@@ -185,7 +185,10 @@ func (s *Server) resolveVisualPersonScope(
 	if participantID > 0 {
 		reference = resolver.Reference{Kind: resolver.ReferenceParticipant, ID: participantID}
 	}
-	resolved, err := resolver.Resolve(r.Context(), s.store, reference, directions)
+	if !s.requireVisibleReference(r.Context(), w, reference) {
+		return false
+	}
+	resolved, err := s.resolveReference(r.Context(), s.store, reference, directions)
 	if err != nil {
 		s.writePersonScopeError(w, reference, err, "visual")
 		return false

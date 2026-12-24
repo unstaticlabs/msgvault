@@ -102,7 +102,10 @@ func (s *Server) resolveDirectMeetingScope(
 		if participantProvided.present {
 			reference = resolver.Reference{Kind: resolver.ReferenceParticipant, ID: request.ParticipantID}
 		}
-		person, err := resolver.Resolve(ctx, s.store, reference, nil)
+		if !s.requireVisibleReference(ctx, w, reference) {
+			return meetingScopeResolution{}, false
+		}
+		person, err := s.resolveReference(ctx, s.store, reference, nil)
 		if err != nil {
 			s.writePersonScopeError(w, reference, err, "meeting")
 			return meetingScopeResolution{}, false

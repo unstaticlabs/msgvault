@@ -206,12 +206,14 @@ func (s *Store) ListDailyNoteEntriesContext(
 	if err != nil {
 		return nil, err
 	}
+	scope, scopeArgs := dailyNoteScopeClause(ctx, "e.id")
+	args := append([]any{localDate}, scopeArgs...)
 	return s.listDailyNoteEntries(ctx, `
 		WITH page AS (
 			SELECT e.id, e.local_date, e.ordinal, e.body, e.author, e.source,
 			       e.source_ref, e.created_at, e.updated_at
 			FROM daily_note_entries e
-			WHERE e.local_date = ?
+			WHERE e.local_date = ?`+scope+`
 			ORDER BY e.ordinal, e.id
 			LIMIT ? OFFSET ?
 		)
@@ -221,7 +223,7 @@ func (s *Store) ListDailyNoteEntriesContext(
 		FROM page
 		LEFT JOIN daily_note_entry_persons target ON target.entry_id = page.id
 		ORDER BY page.ordinal, page.id, target.person_id
-	`, localDate, limit, offset)
+	`, append(args, limit, offset)...)
 }
 
 func (s *Store) ListDailyNoteEntriesForPersonContext(

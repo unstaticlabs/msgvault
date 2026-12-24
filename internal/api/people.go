@@ -11,6 +11,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"go.kenn.io/msgvault/internal/query"
+	"go.kenn.io/msgvault/internal/store"
 )
 
 type IdentitySearchSort struct {
@@ -139,6 +140,10 @@ func (s *Server) handleSearchParticipants(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusConflict, "archive_revision_changed", "The committed analytical cache changed; restart pagination")
 		return
 	}
+	if err := s.limitActivityScores(r.Context(), result.Rows); err != nil {
+		s.writeVisibilityError(w, err)
+		return
+	}
 	response := ParticipantSearchHTTPResponse{Rows: result.Rows, TotalCount: result.TotalCount, CacheRevision: result.CacheRevision,
 		SearchProvenance: result.SearchProvenance, CandidateSnapshotID: prepared.snapshotID}
 	if next := prepared.offset + len(result.Rows); next < int(result.TotalCount) {
@@ -246,7 +251,15 @@ func (s *Server) handleGetParticipant(w http.ResponseWriter, r *http.Request) {
 		s.writeExploreUnavailable(r.Context(), w, query.CacheAbsent)
 		return
 	}
-	members := s.clusterMemberIDs(id)
+	members, visible, err := s.visibleClusterMembers(r.Context(), id)
+	if err != nil {
+		s.writeVisibilityError(w, err)
+		return
+	}
+	if !visible {
+		writeError(w, http.StatusNotFound, "participant_not_found", "Participant cluster not found")
+		return
+	}
 	person, err := analyzer.GetPerson(r.Context(), id, query.Context{}, members)
 	if err != nil {
 		s.writeExploreError(r.Context(), w, err)
@@ -256,6 +269,12 @@ func (s *Server) handleGetParticipant(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "participant_not_found", "Participant cluster not found")
 		return
 	}
+	rows := []query.PersonSummary{*person}
+	if err := s.limitActivityScores(r.Context(), rows); err != nil {
+		s.writeVisibilityError(w, err)
+		return
+	}
+	person = &rows[0]
 	s.attachPersonCluster(person, id, members)
 	if identityStore, ok := s.store.(ParticipantIdentityContextStore); ok {
 		identityIDs := members
@@ -298,6 +317,9 @@ func (s *Server) attachPersonProfile(
 	if profile == nil {
 		return
 	}
+	if sees, err := s.visibleRecords(ctx, store.ScopedPerson, []int64{profile.ID}); err != nil || !sees(profile.ID) {
+		return
+	}
 	person.Profile = &query.PersonProfile{
 		ID: profile.ID, DisplayName: profile.DisplayName, Revision: profile.Revision,
 	}
@@ -322,6 +344,26 @@ func (s *Server) clusterMemberIDs(id int64) []int64 {
 	return members
 }
 
+// visibleClusterMembers is clusterMemberIDs without the members that only a
+// source hidden from the caller mentions. visible is false when the caller does
+// not see id itself: the request then reads like one for a missing participant,
+// whatever id is linked to.
+func (s *Server) visibleClusterMembers(ctx context.Context, id int64) (members []int64, visible bool, err error) {
+	members = s.clusterMemberIDs(id)
+	sees, err := s.visibleRecords(ctx, store.ScopedParticipant, append([]int64{id}, members...))
+	if err != nil {
+		return nil, false, err
+	}
+	if !sees(id) {
+		return nil, false, nil
+	}
+	members = slices.DeleteFunc(members, func(member int64) bool { return !sees(member) })
+	if len(members) < 2 {
+		return nil, true, nil
+	}
+	return members, true, nil
+}
+
 // attachPersonCluster sets person.Cluster from the store's edge graph when
 // id is linked (members has ≥2 entries, as returned by clusterMemberIDs).
 // Canonical is members[0]: ClusterMembers returns members sorted ascending,
@@ -343,6 +385,9 @@ func (s *Server) attachPersonCluster(person *query.PersonSummary, id int64, memb
 	}
 	clusterEdges := make([]query.PersonClusterEdge, 0, len(edges))
 	for _, e := range edges {
+		if !slices.Contains(members, e.A) || !slices.Contains(members, e.B) {
+			continue
+		}
 		clusterEdges = append(clusterEdges, query.PersonClusterEdge{ParticipantA: e.A, ParticipantB: e.B})
 	}
 	person.Cluster = &query.PersonCluster{CanonicalID: members[0], MemberIDs: members, Edges: clusterEdges}
@@ -365,13 +410,26 @@ func (s *Server) handleParticipantContextSummary(w http.ResponseWriter, r *http.
 	// Scope the summary to the whole identity cluster so alias-owned
 	// activity counts, matching the person detail, timeline, and files
 	// search for the same identity.
-	result, err := analyzer.GetPersonSummary(r.Context(), id, explore, s.clusterMemberIDs(id))
+	members, visible, err := s.visibleClusterMembers(r.Context(), id)
+	if err != nil {
+		s.writeVisibilityError(w, err)
+		return
+	}
+	if !visible {
+		writeError(w, http.StatusNotFound, "participant_not_found", "Participant cluster not found in the active analytical context")
+		return
+	}
+	result, err := analyzer.GetPersonSummary(r.Context(), id, explore, members)
 	if err != nil {
 		s.writeExploreError(r.Context(), w, err)
 		return
 	}
 	if result == nil || len(result.Rows) == 0 {
 		writeError(w, http.StatusNotFound, "participant_not_found", "Participant cluster not found in the active analytical context")
+		return
+	}
+	if err := s.limitActivityScores(r.Context(), result.Rows[:1]); err != nil {
+		s.writeVisibilityError(w, err)
 		return
 	}
 	s.fillParticipantSenderCeiling(r.Context(), &result.Rows[0], id)
@@ -456,7 +514,11 @@ func (s *Server) handleParticipantTimeline(w http.ResponseWriter, r *http.Reques
 	}
 	// Scope the timeline to the whole identity cluster so alias-owned
 	// activity appears, matching the person summary and files search.
-	members := s.clusterMemberIDs(id)
+	members, _, err := s.visibleClusterMembers(r.Context(), id)
+	if err != nil {
+		s.writeVisibilityError(w, err)
+		return
+	}
 	if len(members) == 0 {
 		members = []int64{id}
 	}

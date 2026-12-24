@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"go.kenn.io/msgvault/internal/sourcescope"
 )
 
 type IdentityMatchEndpointKind string
@@ -708,6 +710,15 @@ func (s *Store) decideIdentityMatchCandidateContext(
 		if state == IdentityMatchStateAccepted && decidedBy != string(ProvenanceUser) {
 			if err := s.checkAutomaticObservationCandidateTx(ctx, tx, current); err != nil {
 				return err
+			}
+		}
+		if sourcescope.Restricted(ctx) {
+			visible, err := visibleRecords(ctx, tx, ScopedMatchCandidate, []int64{current.ID})
+			if err != nil {
+				return err
+			}
+			if !visible[current.ID] {
+				return ErrIdentityMatchNotFound
 			}
 		}
 		before = current

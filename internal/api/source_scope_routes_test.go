@@ -28,6 +28,7 @@ import (
 const (
 	routeScopeAdmin   = "route-admin-key"
 	routeScopeLimited = "route-limited-key"
+	routeScopeMember  = "route-member-key"
 	routeScopeEmpty   = "route-empty-key"
 
 	routeSeenAccount   = "seen@example.test"
@@ -80,6 +81,7 @@ func newRouteScopeFixture(t *testing.T) routeScopeFixture {
 		Server: config.ServerConfig{APIKey: routeScopeAdmin},
 		Auth: config.AuthConfig{APIKeys: []config.APIKeyConfig{
 			{Name: "limited", Key: routeScopeLimited, Role: "viewer", User: "limited@users.example.test"},
+			{Name: "member", Key: routeScopeMember, Role: "member", User: "limited@users.example.test"},
 			{Name: "empty", Key: routeScopeEmpty, Role: "viewer", User: "empty@users.example.test"},
 		}},
 		Accounts: []config.AccountSchedule{

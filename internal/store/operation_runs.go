@@ -12,6 +12,7 @@ import (
 
 	"go.kenn.io/msgvault/internal/operations"
 	"go.kenn.io/msgvault/internal/peoplesweep"
+	"go.kenn.io/msgvault/internal/sourcescope"
 )
 
 // ErrOperationRunNotFound reports that a valid operation run ID has no row in
@@ -120,6 +121,11 @@ func (s *Store) listSourceOperationRunsFrom(
 		args = append(args, positionArgs...)
 	}
 
+	if scope, scopeArgs := sourceScopeClause(ctx, "source_id"); scope != "" {
+		conditions = append(conditions, strings.TrimPrefix(scope, " AND "))
+		args = append(args, scopeArgs...)
+	}
+
 	statement := `SELECT ` + sourceOperationRunColumns + ` FROM sync_runs`
 	if len(conditions) > 0 {
 		statement += ` WHERE ` + strings.Join(conditions, ` AND `)
@@ -163,8 +169,9 @@ func (s *Store) getSourceOperationRun(
 		return operations.Run{}, fmt.Errorf("get operation run: %w", ErrOperationRunNotFound)
 	}
 
+	scope, scopeArgs := sourceScopeClause(ctx, "source_id")
 	run, err := scanSourceOperationRun(s.db.QueryRowContext(ctx,
-		`SELECT `+sourceOperationRunColumns+` FROM sync_runs WHERE id = ?`, runID))
+		`SELECT `+sourceOperationRunColumns+` FROM sync_runs WHERE id = ?`+scope, append([]any{runID}, scopeArgs...)...))
 	if errors.Is(err, sql.ErrNoRows) {
 		return operations.Run{}, fmt.Errorf("get operation run: %w", ErrOperationRunNotFound)
 	}
@@ -281,7 +288,8 @@ func sourceOperationStatusQuery(condition string) string {
 func sourceOperationStatusRun(
 	ctx context.Context, queryer *loggedTx, condition string,
 ) (*operations.Run, error) {
-	run, err := scanSourceOperationRun(queryer.QueryRowContext(ctx, sourceOperationStatusQuery(condition)))
+	scope, args := sourceScopeClause(ctx, "source_id")
+	run, err := scanSourceOperationRun(queryer.QueryRowContext(ctx, sourceOperationStatusQuery(condition+scope), args...))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil //nolint:nilnil // No matching source run is a valid empty status.
 	}
@@ -902,6 +910,9 @@ func selectedDurableOperationKinds(requested []operations.Kind) ([]operations.Ki
 func (s *Store) GetRun(ctx context.Context, id operations.StableID) (operations.Run, error) {
 	if err := id.Validate(); err != nil {
 		return operations.Run{}, fmt.Errorf("get operation run: %w", err)
+	}
+	if id.Kind() != operations.KindSourceSync && sourcescope.Restricted(ctx) {
+		return operations.Run{}, fmt.Errorf("get operation run: %w", ErrOperationRunNotFound)
 	}
 	switch id.Kind() {
 	case operations.KindCardDAVSync:

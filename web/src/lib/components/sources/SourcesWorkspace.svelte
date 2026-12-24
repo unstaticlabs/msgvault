@@ -9,6 +9,7 @@
   import { onDestroy, onMount, untrack } from 'svelte';
   import type { APIClient } from '../../api/client';
   import type { CardDAVConnectionResponse, SourceStatus } from '../../api/generated/models';
+  import { administrator } from '../../api/administrator';
   import { CardDAVController } from '../../carddav/controller.svelte';
   import { SvelteMap } from 'svelte/reactivity';
   import { contactCanSync, contactLabel, contactLastGood, contactRunState } from '../../sources/contacts';
@@ -50,6 +51,8 @@
   } = $props();
 
   let sources = $state<Source[]>([]);
+  // The server gives the contact accounts to an administrator only.
+  const isAdministrator = administrator();
   let connections = $state<CardDAVConnectionResponse[]>([]);
   const contactControllers = new SvelteMap<string, CardDAVController>();
   const contacts = $derived(connections.map(connection => ({
@@ -129,7 +132,7 @@
   });
 
   async function loadContacts(): Promise<void> {
-    if (disposed || document.hidden) {
+    if (disposed || document.hidden || !isAdministrator()) {
       contactsLoading = false;
       return;
     }

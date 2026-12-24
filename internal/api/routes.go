@@ -304,6 +304,9 @@ func (s *Server) humaAuthMiddleware(ctx huma.Context, next func(huma.Context)) {
 			"The access token does not carry the "+oidc.ScopeWrite+" scope")
 		return
 	}
+	if !s.authorizeRecord(ctx) {
+		return
+	}
 	next(ctx)
 }
 

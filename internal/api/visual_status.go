@@ -85,7 +85,8 @@ func (s *Server) handleVisualStatus(w http.ResponseWriter, r *http.Request) {
 	// with no trusted-loopback exemption, and serialized — on a keyless
 	// loopback daemon a hostile page could otherwise sustain archive-wide
 	// scans through ambient cross-origin GETs.
-	includeCoverage := r.URL.Query().Get("coverage") == "1"
+	scoped := s.requestPrincipal(r).Scoped()
+	includeCoverage := r.URL.Query().Get("coverage") == "1" && !scoped
 	if includeCoverage {
 		if s.requestAuthentication(r).Mode == AuthModeLoopback &&
 			s.crossOriginAmbientReadRequest(r) {
@@ -111,6 +112,14 @@ func (s *Server) handleVisualStatus(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "visual_status_failed", err.Error())
 		return
+	}
+	if scoped {
+		// The counters cover every source; the index state is shared.
+		status.Generation.SourceFence = 0
+		status = visual.Status{
+			Generation: status.Generation, ReconciliationComplete: status.ReconciliationComplete,
+			Formats: []visual.FormatCoverage{},
+		}
 	}
 	writeJSON(w, http.StatusOK, status)
 }

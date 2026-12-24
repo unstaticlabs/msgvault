@@ -189,6 +189,8 @@ func (s *Store) PersonDaysContext(
 			entryWhere = append(entryWhere, "e.local_date <= ?")
 			entryArgs = append(entryArgs, request.To)
 		}
+		entryScope, entryScopeArgs := dailyNoteScopeClause(ctx, "e.id")
+		entryArgs = append(entryArgs, entryScopeArgs...)
 		query := `
 			WITH event_links AS (
 				SELECT aep.local_date, aep.message_id,
@@ -208,7 +210,7 @@ func (s *Store) PersonDaysContext(
 				SELECT e.local_date, COUNT(*) AS entry_count
 				FROM daily_note_entries e
 				JOIN daily_note_entry_persons target ON target.entry_id = e.id
-				WHERE ` + strings.Join(entryWhere, " AND ") + `
+				WHERE ` + strings.Join(entryWhere, " AND ") + entryScope + `
 				GROUP BY e.local_date
 			),
 			days AS (
@@ -493,6 +495,9 @@ func listDayPersonsTx(
 	offset int,
 	activityLimit int,
 ) ([]DayPerson, int64, error) {
+	scope, scopeArgs := personScopeClause(ctx, "aep.person_id")
+	args := append([]any{localDate}, scopeArgs...)
+	args = append(args, limit, offset, activityLimit)
 	rows, err := tx.QueryContext(ctx, `
 		WITH links AS (
 			SELECT aep.person_id, aep.message_id,
@@ -500,7 +505,7 @@ func listDayPersonsTx(
 			       CASE WHEN MAX(CASE WHEN aep.evidence = 'direct' THEN 1 ELSE 0 END) = 1
 			            THEN 'direct' ELSE 'co_presence' END AS evidence
 			FROM activity_event_persons aep
-			WHERE aep.local_date = ? AND `+FullActivityEventWhere("aep")+`
+			WHERE aep.local_date = ? AND `+FullActivityEventWhere("aep")+scope+`
 			GROUP BY aep.person_id, aep.message_id
 		),
 		aggregated AS (
@@ -547,7 +552,7 @@ func listDayPersonsTx(
 		)
 		SELECT * FROM result
 		ORDER BY sentinel, last_at DESC, person_id ASC, occurred_at DESC, message_id DESC
-	`, localDate, limit, offset, activityLimit)
+	`, args...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("list day persons: %w", err)
 	}
@@ -618,6 +623,9 @@ func listDailyNotePageTx(
 		)`
 		args = append(args, *personID)
 	}
+	scope, scopeArgs := dailyNoteScopeClause(ctx, "e.id")
+	filter += scope
+	args = append(args, scopeArgs...)
 	args = append(args, limit, offset)
 	rows, err := queryDailyNoteRowsTx(ctx, tx, `
 		WITH base AS (

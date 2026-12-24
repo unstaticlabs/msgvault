@@ -138,7 +138,7 @@ func TestParticipantCompletionCuratedDuplicatePreservesObservedRelationshipMetad
 		&completionAPIStore{mockStore: &mockStore{}},
 	)
 
-	rows, err := server.mergeParticipantCompletions("alice", []query.PeopleCompletion{{
+	rows, err := server.mergeParticipantCompletions(t.Context(), "alice", []query.PeopleCompletion{{
 		ParticipantID: 9, DisplayLabel: "Alice Observed", Kind: query.PeopleCompletionName,
 		Value: "Alice", MatchValue: "alice", Source: "observed",
 		CurrentRelationshipTemperature: 72, LastAt: when,

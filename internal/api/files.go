@@ -359,7 +359,7 @@ func (s *Server) handleSearchPersonFilesReference(
 		writeError(w, http.StatusBadRequest, "invalid_person_file_directions", err.Error())
 		return
 	}
-	resolved, err := resolver.Resolve(r.Context(), s.store, reference, personRequest.Directions)
+	resolved, err := s.resolveReference(r.Context(), s.store, reference, personRequest.Directions)
 	if err != nil {
 		s.writePersonScopeError(w, reference, err, "file")
 		return

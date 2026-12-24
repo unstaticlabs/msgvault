@@ -654,7 +654,9 @@ export class RelationshipsController {
       )
         return;
       if (!data) {
-        this.relationshipCalendarError = errorMessage(error, response.status);
+        this.relationshipCalendarError = response.status === 404
+          ? 'No activity calendar is available for this person.'
+          : errorMessage(error, response.status);
         return;
       }
       if (!isRelationshipCalendar(data)) {

@@ -515,7 +515,11 @@ import (
 // files, import jobs and deletion batches.
 // 5.117.0 keeps one reply draft per message and destination in the CLI runner
 // and adds draft-reply --idempotency-key.
-const APISchemaVersion = "5.117.0"
+// 5.118.0 applies per-user source visibility to people, organizations, match
+// candidates, day entries, operation history, visual index status, settings and
+// the seed of a similar-message search. CardDAV reads, person merge history and
+// task search need an administrator.
+const APISchemaVersion = "5.118.0"
 
 // OpenAPIDocument builds the API schema from the same Huma route registration
 // used by the daemon. It binds no socket and needs no database.

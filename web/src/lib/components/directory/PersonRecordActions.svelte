@@ -6,6 +6,7 @@
   import type { DirectoryProfileController } from '../../directory/profile-controller.svelte';
   import { PersonTrackingController } from '../../directory/person-tracking-controller.svelte';
   import PersonTrackingControl from './PersonTrackingControl.svelte';
+  import { administrator } from '../../api/administrator';
   import CardDAVPublicationControl from './CardDAVPublicationControl.svelte';
   import type { PersonSplitCommittedContext } from '../../directory/person-merge-history-controller.svelte';
   import ProfileHistoryDialog from './ProfileHistoryDialog.svelte';
@@ -26,6 +27,8 @@
     onSplitCommitted?: (context: PersonSplitCommittedContext) => void | Promise<void>;
   }
   let { client, controller, personID, onDeleted, onOpenPerson, onSetUpTracking, onAnnounce, onOpenCardDAVConflict, onOpenCardDAVSettings, onSplitCommitted }: Props = $props();
+  // Only an administrator can publish a person.
+  const isAdministrator = administrator();
   let publishing = $state(false);
   let historyOpen = $state(false);
   let renaming = $state(false);
@@ -78,7 +81,7 @@
   <MenuContent ariaLabel="More actions">
     <MenuItem disabled={!controller.canWritePerson} textValue="Rename…" onselect={beginRename}>Rename…</MenuItem>
     <PersonTrackingControl controller={tracking} {onAnnounce} onSetUp={onSetUpTracking} />
-    <MenuItem textValue="Publish to address book…" onselect={async () => { await tick(); publishing = true; }}>Publish to address book…</MenuItem>
+    {#if isAdministrator()}<MenuItem textValue="Publish to address book…" onselect={async () => { await tick(); publishing = true; }}>Publish to address book…</MenuItem>{/if}
     <MenuItem textValue="History" onselect={() => void openHistory()}>History</MenuItem>
     <MenuItem disabled={!controller.canWritePerson} tone="danger" textValue="Delete…" onselect={beginDelete}>Delete…</MenuItem>
   </MenuContent>

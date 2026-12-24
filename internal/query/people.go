@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.kenn.io/msgvault/internal/identityindex"
+	"go.kenn.io/msgvault/internal/sourcescope"
 	"go.kenn.io/msgvault/internal/store"
 )
 
@@ -338,6 +339,19 @@ func (e *DuckDBEngine) searchPeopleLegacy(
 	if err != nil {
 		return nil, err
 	}
+	// A curated name and a score describe an identity as a whole.
+	whole := true
+	if sourcescope.Restricted(ctx) {
+		var identity visibleIdentity
+		if exactID != nil {
+			identities, err := e.visibleIdentities(ctx, []int64{*exactID})
+			if err != nil {
+				return nil, err
+			}
+			identity = identities[*exactID]
+		}
+		whole = identity.Whole
+	}
 	release, err := e.acquireQuerySlot(ctx)
 	if err != nil {
 		return nil, err
@@ -368,7 +382,16 @@ func (e *DuckDBEngine) searchPeopleLegacy(
 	if exactID != nil && len(clusterMemberIDs) == 0 {
 		clusterMemberIDs = []int64{*exactID}
 	}
-	entriesCTE, entryArgs := personEntriesCTE(exactID, clusterMemberIDs, request.Explore.Context.RowUnit == RowUnitEmailWork,
+	entryMembers := clusterMemberIDs
+	if exactID != nil && request.Explore.Context.RowUnit == RowUnitEmailWork && sourcescope.Restricted(ctx) {
+		// Activity edges name the canonical member, which a limited caller
+		// does not always see. The population holds visible messages only.
+		entryMembers, err = e.expandParticipantClusterMembers(ctx, clusterMemberIDs)
+		if err != nil {
+			return nil, err
+		}
+	}
+	entriesCTE, entryArgs := personEntriesCTE(exactID, entryMembers, request.Explore.Context.RowUnit == RowUnitEmailWork,
 		e.parquetPath(datasetParticipantClusters))
 	args = append(args, entryArgs...)
 	// bestNameExpr is the shared cluster label policy (see person_label.go).
@@ -393,6 +416,8 @@ func (e *DuckDBEngine) searchPeopleLegacy(
 	personDisplayNamesGlob := quoteIdentitySQLPath(e.parquetPath(datasetPersonDisplayNames))
 	overrideFilter := "pnv.participant_id = p.id"
 	switch {
+	case !whole:
+		overrideFilter = "FALSE"
 	case exactID == nil:
 		overrideFilter = "pnv.participant_id IN (SELECT cno.participant_id FROM canon cno WHERE cno.canonical_id = p.id)"
 	case len(clusterMemberIDs) > 1:
@@ -534,6 +559,9 @@ FROM counted ORDER BY ` + order + ` LIMIT ? OFFSET ?`
 			return nil, fmt.Errorf("scan analytical person: %w", err)
 		}
 		row.FirstAt, row.LastAt = firstAt.Time, lastAt.Time
+		if !whole {
+			row.CurrentRelationshipTemperature, row.PeakRelationshipTemperature, row.PeakRelationshipYear = 0, 0, 0
+		}
 		if err := json.Unmarshal([]byte(identifiersJSON), &row.Identifiers); err != nil {
 			return nil, fmt.Errorf("decode person identifiers: %w", err)
 		}

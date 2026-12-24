@@ -59,11 +59,11 @@ func readAccountIdentityRevision(q rowQuerier) (int64, error) {
 
 // bumpAccountIdentityRevisionContext increments the account-identity revision
 // inside tx, seeding the row with 0 first if it does not exist yet. Follows
-// bumpIdentityRevision's approach in participant_links.go. Callers are the
+// bumpIdentityRevisionContext's approach in participant_links.go. Callers are the
 // identity mutations that invalidate baked message data: AddAccountIdentity,
 // RemoveAccountIdentity, and the participant-merge paths (MergeParticipants,
 // mergeParticipant); none of them expose the new value, so unlike
-// bumpIdentityRevision this returns only an error.
+// bumpIdentityRevisionContext this returns only an error.
 func (s *Store) bumpAccountIdentityRevisionContext(ctx context.Context, tx *loggedTx) error {
 	if _, err := tx.ExecContext(ctx, s.dialect.InsertOrIgnore(
 		`INSERT OR IGNORE INTO archive_metadata (key, value) VALUES (?, '0')`),
@@ -132,7 +132,7 @@ func looksLikeEmail(addr string) bool {
 // attribution and both revisions untouched.
 //
 // Concurrency: the read-modify-write runs inside a transaction that first
-// takes lockIdentityMutationTx's write lock, mirroring LinkParticipants so
+// takes lockIdentityMutationTxContext's write lock, mirroring LinkParticipants so
 // every identity mutation serializes against the others. PostgreSQL also
 // takes a row-level lock on the account_identities row with
 // SELECT ... FOR UPDATE so the merge sees the latest committed value.
@@ -516,7 +516,7 @@ func listAccountIdentitiesWith(ctx context.Context, q chunkQuerier, sourceID int
 // account-identity revision (the message-baked is_from_me flag depends on
 // it); removing an address that was never confirmed is a no-op and leaves
 // both unchanged. The delete runs inside a transaction that first takes
-// lockIdentityMutationTx's write lock, mirroring LinkParticipants and
+// lockIdentityMutationTxContext's write lock, mirroring LinkParticipants and
 // AddAccountIdentity so every identity mutation serializes against the
 // others.
 func (s *Store) RemoveAccountIdentity(sourceID int64, address string) (int64, error) {

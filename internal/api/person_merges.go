@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -148,12 +149,26 @@ func (s *Server) handleMergePersons(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	result, err := profiles.MergePersonsContext(r.Context(), store.PersonMergeRequest{
+	request := store.PersonMergeRequest{
 		SurvivorID: survivorID, AbsorbedID: body.AbsorbedPersonID,
 		ExpectedSurvivorRevision: revisions[survivorID],
 		ExpectedAbsorbedRevision: revisions[body.AbsorbedPersonID],
 		IdempotencyKey:           idempotencyKey, Actor: apiPersonMergeActor,
-	})
+	}
+	if refused := s.recordAccessError(r.Context(), store.ScopedPerson, body.AbsorbedPersonID); refused != nil {
+		// A merge removes the absorbed person. A retry of a recorded merge
+		// answers from the record, as it does for an unrestricted caller.
+		recorded, err := s.recordedPersonMerge(r.Context(), request)
+		if err != nil {
+			s.writePersonMergeError(w, err)
+			return
+		}
+		if !recorded {
+			writeAPIHTTPError(w, refused)
+			return
+		}
+	}
+	result, err := profiles.MergePersonsContext(r.Context(), request)
 	if err != nil {
 		s.writePersonMergeError(w, err)
 		return
@@ -162,6 +177,17 @@ func (s *Server) handleMergePersons(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(etagHeaderName, personETag(result.Person))
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, result)
+}
+
+// recordedPersonMerge reports whether the archive already did this exact merge.
+func (s *Server) recordedPersonMerge(ctx context.Context, request store.PersonMergeRequest) (bool, error) {
+	reader, ok := s.store.(interface {
+		PersonMergeRecordedContext(ctx context.Context, request store.PersonMergeRequest) (bool, error)
+	})
+	if !ok {
+		return false, nil
+	}
+	return reader.PersonMergeRecordedContext(ctx, request)
 }
 
 func (s *Server) handleSplitPersonMerge(w http.ResponseWriter, r *http.Request) {
@@ -294,6 +320,9 @@ func (s *Server) handleDecidePersonMergeCandidate(w http.ResponseWriter, r *http
 		writeError(w, http.StatusBadRequest, "person_merge_invalid", "person_id must be positive")
 		return
 	}
+	if !s.requireVisibleRecords(w, r, store.ScopedPerson, body.PersonID) {
+		return
+	}
 	revision, ok := personIfMatch(w, r, body.PersonID)
 	if !ok {
 		return
@@ -375,7 +404,8 @@ func (s *Server) writePersonMergeRequired(
 	personIDs := append([]int64(nil), conflict.PersonIDs...)
 	slices.Sort(personIDs)
 	personIDs = slices.Compact(personIDs)
-	if len(personIDs) != 2 {
+	// The fallback answer reports the conflict without the profiles.
+	if len(personIDs) != 2 || s.recordAccessError(r.Context(), store.ScopedPerson, personIDs...) != nil {
 		return false
 	}
 	profiles, ok := s.store.(PersonProfileStore)

@@ -222,6 +222,7 @@
   let consumedCategoryRequestKey: number | undefined;
   let focusedNavigationSettingKey: string | undefined;
 
+  const isAdministrator = $derived((principal?.role ?? 'admin') === 'admin');
   const categories: SettingsCategory[] = $derived([
     ...RAIL.map(({ id, label }) => ({ id, label })),
     ...(principal?.role === 'admin' ? [{ id: 'users', label: 'Users' }] : []),
@@ -811,6 +812,8 @@
             <UsersWorkspace {client} />
           {:else if activeId === 'overview'}
             {@render featureStatus(features)}
+          {:else if activeId === 'carddav' && !isAdministrator}
+            <EmptyState title="Only an administrator can see contact accounts" />
           {:else if activeId === 'carddav'}
             <CardDAVSettingsWorkspace
               {onStatusChange}

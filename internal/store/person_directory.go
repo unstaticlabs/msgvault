@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,6 +21,7 @@ import (
 
 	"go.kenn.io/msgvault/internal/contactcadence"
 	"go.kenn.io/msgvault/internal/namematch"
+	"go.kenn.io/msgvault/internal/sourcescope"
 )
 
 const (
@@ -303,14 +306,20 @@ func (s *Store) directoryPeoplePageContext(
 // each chunk that leaves the page short. Hydration stays separate so
 // current categories and employments are never read outside that window.
 func (s *Store) selectDirectoryPeopleTx(ctx context.Context, tx *loggedTx, query normalizedDirectoryPeopleQuery, after *directoryPeopleCursor) ([]directoryPersonCandidate, error) {
-	querySQL, args := s.directoryCandidateProjectionSQL(query)
+	querySQL, args := s.directoryCandidateProjectionSQL(ctx, query)
 	var rawAfter *directoryRawCandidateCursor
 	if after != nil {
 		rawAfter = &directoryRawCandidateCursor{quality: after.Quality, sortKey: after.SortKey, orderName: after.OrderKey, personID: after.PersonID}
 	}
 	target, chunkSize := query.limit+1, directoryRawCandidateChunkSize(query.limit)
 	verified := make([]directoryPersonCandidate, 0, target)
-	for query.all || len(verified) < target {
+	// The index ranks a match with the saved words of every organization. A
+	// limited request can rank it lower, so it reads and sorts every match.
+	reorder := sourcescope.Restricted(ctx) && len(query.terms) > 0
+	if reorder {
+		rawAfter = nil
+	}
+	for reorder || query.all || len(verified) < target {
 		raw, err := s.selectDirectoryRawCandidateChunkTx(ctx, tx, querySQL, args, rawAfter, chunkSize, query.sort)
 		if err != nil {
 			return nil, err
@@ -328,11 +337,26 @@ func (s *Store) selectDirectoryPeopleTx(ctx context.Context, tx *loggedTx, query
 			return nil, err
 		}
 		verified = append(verified, raw...)
-		if (!query.all && len(verified) >= target) || rawCount < chunkSize {
+		if (!reorder && !query.all && len(verified) >= target) || rawCount < chunkSize {
 			break
 		}
 		rawAfter = &directoryRawCandidateCursor{quality: lastRaw.quality, sortKey: lastRaw.sortKey, orderName: lastRaw.orderName, personID: lastRaw.summary.ID}
 		chunkSize *= 2
+	}
+	if reorder {
+		slices.SortFunc(verified, func(left, right directoryPersonCandidate) int {
+			if directoryRawCandidateFollows(left, right.rawCursor(), query.sort) {
+				return 1
+			}
+			return -1
+		})
+		if after != nil {
+			verified = slices.DeleteFunc(verified, func(candidate directoryPersonCandidate) bool {
+				return !directoryRawCandidateFollows(candidate, directoryRawCandidateCursor{
+					quality: after.Quality, sortKey: after.SortKey, orderName: after.OrderKey, personID: after.PersonID,
+				}, query.sort)
+			})
+		}
 	}
 	if !query.all && len(verified) > target {
 		verified = verified[:target]
@@ -340,15 +364,20 @@ func (s *Store) selectDirectoryPeopleTx(ctx context.Context, tx *loggedTx, query
 	return verified, nil
 }
 
-func (s *Store) currentOrganizationMembershipSQL() string {
+// currentOrganizationMembershipSQL matches the current employments at one
+// organization, given by the first argument. It matches none at an organization
+// the request may not see.
+func (s *Store) currentOrganizationMembershipSQL(ctx context.Context, organizationID int64) (string, []any) {
+	scope, args := organizationScopeClause(ctx, "organization.id")
 	return `FROM employments employment
 		JOIN organizations organization ON organization.id = employment.organization_id
 		WHERE employment.organization_id = ?
 		AND ` + s.dialect.BoolTrueExpr("employment.is_current") + `
-		AND organization.retired_at IS NULL AND organization.merged_into_id IS NULL`
+		AND organization.retired_at IS NULL AND organization.merged_into_id IS NULL` + scope,
+		append([]any{organizationID}, args...)
 }
 
-func (s *Store) directoryCandidateProjectionSQL(query normalizedDirectoryPeopleQuery) (string, []any) {
+func (s *Store) directoryCandidateProjectionSQL(ctx context.Context, query normalizedDirectoryPeopleQuery) (string, []any) {
 	where, filterArgs := []string{}, []any{}
 	if query.contactState != "" {
 		where, filterArgs = append(where, "dp.contact_state = ?"), append(filterArgs, query.contactState)
@@ -369,13 +398,16 @@ func (s *Store) directoryCandidateProjectionSQL(query normalizedDirectoryPeopleQ
 		where, filterArgs = append(where, `EXISTS (SELECT 1 FROM directory_person_filters filter WHERE filter.person_id = dp.person_id AND filter.filter_kind = 'organization' AND filter.value_key = ?)`), append(filterArgs, directoryKey(query.organization))
 	}
 	if query.organizationID > 0 {
-		where = append(where, `EXISTS (SELECT 1 `+s.currentOrganizationMembershipSQL()+` AND employment.person_id = dp.person_id)`)
-		filterArgs = append(filterArgs, query.organizationID)
+		membership, membershipArgs := s.currentOrganizationMembershipSQL(ctx, query.organizationID)
+		where = append(where, `EXISTS (SELECT 1 `+membership+` AND employment.person_id = dp.person_id)`)
+		filterArgs = append(filterArgs, membershipArgs...)
 	}
 	filterSQL := "1 = 1"
 	if len(where) > 0 {
 		filterSQL = strings.Join(where, " AND ")
 	}
+	scope, scopeArgs := personScopeClause(ctx, "dp.person_id")
+	filterSQL, filterArgs = filterSQL+scope, append(filterArgs, scopeArgs...)
 	var args []any
 	var querySQL string
 	sortExpression := "dp.order_key"
@@ -402,7 +434,7 @@ func (s *Store) directoryCursorAnchorTx(
 	query normalizedDirectoryPeopleQuery,
 	personID int64,
 ) (directoryPersonCandidate, error) {
-	querySQL, args := s.directoryCandidateProjectionSQL(query)
+	querySQL, args := s.directoryCandidateProjectionSQL(ctx, query)
 	querySQL = `SELECT person_id, match_quality, sort_key, order_key FROM (` + querySQL + `) candidate WHERE person_id = ?`
 	args = append(args, personID)
 	candidates, err := s.selectDirectoryRawCandidateChunkTx(ctx, tx, querySQL, args, nil, 1, query.sort)
@@ -453,6 +485,12 @@ func (s *Store) selectDirectoryRawCandidateChunkTx(ctx context.Context, tx *logg
 	return candidates, nil
 }
 
+func (candidate directoryPersonCandidate) rawCursor() directoryRawCandidateCursor {
+	return directoryRawCandidateCursor{
+		quality: candidate.quality, sortKey: candidate.sortKey, orderName: candidate.orderName, personID: candidate.summary.ID,
+	}
+}
+
 func directoryRawCandidateFollows(candidate directoryPersonCandidate, after directoryRawCandidateCursor, order string) bool {
 	if candidate.quality != after.quality {
 		return candidate.quality > after.quality
@@ -476,6 +514,18 @@ func (s *Store) verifyDirectoryCandidatesTx(ctx context.Context, tx *loggedTx, c
 		if err != nil {
 			return nil, err
 		}
+	}
+	// The organization filter reads names saved for every request. A request
+	// limited to some sources matches the organizations it may see only.
+	if query.organization != "" && len(candidates) > 0 && sourcescope.Restricted(ctx) {
+		if err := s.hydrateDirectoryOrganizationsTx(ctx, tx, candidates); err != nil {
+			return nil, err
+		}
+		candidates = slices.DeleteFunc(candidates, func(candidate directoryPersonCandidate) bool {
+			return !slices.ContainsFunc(candidate.summary.Organizations, func(name string) bool {
+				return normalizeDirectoryText(name) == query.organization
+			})
+		})
 	}
 	if query.address == "" || len(candidates) == 0 {
 		return candidates, nil
@@ -553,6 +603,17 @@ func (s *Store) verifyDirectoryCandidateTokensTx(ctx context.Context, tx *logged
 	for _, candidate := range candidates {
 		ids = append(ids, candidate.summary.ID)
 	}
+	if sourcescope.Restricted(ctx) {
+		// The saved tokens include organizations that the request may not see.
+		searchable, err := s.directorySearchTokensTx(ctx, tx, ids)
+		if err != nil {
+			return nil, err
+		}
+		for id, words := range searchable {
+			tokens[id] = slices.Collect(maps.Keys(words))
+		}
+		return matchDirectoryCandidates(candidates, tokens, terms), nil
+	}
 	membership, args, err := s.meetingIDsMembership("person_id", ids)
 	if err != nil {
 		return nil, err
@@ -577,6 +638,10 @@ func (s *Store) verifyDirectoryCandidateTokensTx(ctx context.Context, tx *logged
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate directory candidate tokens: %w", err)
 	}
+	return matchDirectoryCandidates(candidates, tokens, terms), nil
+}
+
+func matchDirectoryCandidates(candidates []directoryPersonCandidate, tokens map[int64][]string, terms []string) []directoryPersonCandidate {
 	verified := make([]directoryPersonCandidate, 0, len(candidates))
 	for _, candidate := range candidates {
 		quality, matches := directoryCandidateQuality(tokens[candidate.summary.ID], terms)
@@ -585,7 +650,7 @@ func (s *Store) verifyDirectoryCandidateTokensTx(ctx context.Context, tx *logged
 			verified = append(verified, candidate)
 		}
 	}
-	return verified, nil
+	return verified
 }
 
 func directoryCandidateQuality(tokens, terms []string) (int, bool) {
@@ -720,11 +785,24 @@ func (s *Store) hydrateDirectoryPeopleTx(ctx context.Context, tx *loggedTx, cand
 		AND person_id IN (`+placeholders+`)`, ids, byID, candidates, true); err != nil {
 		return err
 	}
+	return s.hydrateDirectoryOrganizationsTx(ctx, tx, candidates)
+}
+
+// hydrateDirectoryOrganizationsTx adds the current organizations that the
+// request may see.
+func (s *Store) hydrateDirectoryOrganizationsTx(ctx context.Context, tx *loggedTx, candidates []directoryPersonCandidate) error {
+	args := make([]any, 0, len(candidates))
+	byID := make(map[int64]int, len(candidates))
+	for index := range candidates {
+		args = append(args, candidates[index].summary.ID)
+		byID[candidates[index].summary.ID] = index
+	}
+	scope, scopeArgs := organizationScopeClause(ctx, "organization.id")
 	return hydrateDirectoryValuesTx(ctx, tx, `SELECT employment.person_id, organization.name
 		FROM employments employment JOIN organizations organization ON organization.id = employment.organization_id
 		WHERE `+s.dialect.BoolTrueExpr("employment.is_current")+`
 		  AND organization.merged_into_id IS NULL AND organization.retired_at IS NULL
-		  AND employment.person_id IN (`+placeholders+`)`, ids, byID, candidates, false)
+		  AND employment.person_id IN (`+directoryPlaceholders(len(candidates))+`)`+scope, append(args, scopeArgs...), byID, candidates, false)
 }
 
 func hydrateDirectoryValuesTx(ctx context.Context, tx *loggedTx, query string, args []any, byID map[int64]int, candidates []directoryPersonCandidate, categories bool) error {

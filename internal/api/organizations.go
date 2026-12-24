@@ -542,6 +542,9 @@ func (s *Server) handleMergeOrganization(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "invalid_organization", "losing_organization_id must be a positive integer")
 		return
 	}
+	if !s.requireVisibleRecords(w, r, store.ScopedOrganization, body.LosingOrganizationID) {
+		return
+	}
 	organization, err := organizations.MergeOrganizationsContext(r.Context(), id, revision, body.LosingOrganizationID, body.LosingRevision)
 	if err != nil {
 		s.writeOrganizationError(w, err)
@@ -620,6 +623,11 @@ func (s *Server) handleListOrganizationAttributes(w http.ResponseWriter, r *http
 		s.writeOrganizationError(w, err)
 		return
 	}
+	values, err = keepVisibleAttributes(r.Context(), s, values, func(value store.OrganizationAttributeValue) store.AttributeValue { return value.Value })
+	if err != nil {
+		s.writeVisibilityError(w, err)
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, OrganizationAttributesResponse{Values: values})
 }
@@ -635,6 +643,9 @@ func (s *Server) handleSetOrganizationAttribute(w http.ResponseWriter, r *http.R
 	}
 	var body SetOrganizationAttributeBody
 	if !decodeEntityRequest(w, r, &body, "organization") {
+		return
+	}
+	if !s.requireVisibleAttributeTarget(w, r, body.Value) {
 		return
 	}
 	result, err := organizations.SetOrganizationAttributeValueContext(r.Context(), store.OrganizationAttributeValueInput{OrganizationID: id, DefinitionSlug: body.DefinitionSlug, Ordinal: body.Ordinal, Value: body.Value, ActiveFrom: body.ActiveFrom, ActiveUntil: body.ActiveUntil, Source: store.Provenance(body.Source), SourceRef: body.SourceRef, Confidence: body.Confidence, Actor: body.Actor, ExpectedValueID: body.ExpectedValueID, DryRun: body.DryRun})

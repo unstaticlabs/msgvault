@@ -16,6 +16,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"go.kenn.io/msgvault/internal/contactcadence"
+	"go.kenn.io/msgvault/internal/sourcescope"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/vector"
 	"go.kenn.io/msgvault/internal/vector/personsearch"
@@ -219,6 +220,13 @@ func (s *Server) handleSemanticPersonSearch(w http.ResponseWriter, r *http.Reque
 		s.writePersonSearchError(r.Context(), w, err)
 		return
 	}
+	results, err = keepVisible(r.Context(), s, store.ScopedPerson, results, func(result personsearch.Result) []int64 {
+		return []int64{result.Person.ID}
+	})
+	if err != nil {
+		s.writeVisibilityError(w, err)
+		return
+	}
 	response := PersonSearchResponse{Results: make([]PersonSearchResult, len(results))}
 	for i, result := range results {
 		response.Results[i] = PersonSearchResult{Person: result.Person, Score: result.Score}
@@ -249,7 +257,8 @@ func (s *Server) writePersonSearchError(ctx context.Context, w http.ResponseWrit
 		s.writeIndexStale(ctx, w, err)
 	case errors.Is(err, personsearch.ErrPersonCoverageIncomplete):
 		var coverageErr *personsearch.CoverageIncompleteError
-		if errors.As(err, &coverageErr) && coverageErr.Rejected > 0 {
+		limited := sourcescope.Restricted(ctx) || principalFromContext(ctx).Scoped()
+		if errors.As(err, &coverageErr) && coverageErr.Rejected > 0 && !limited {
 			writeError(w, http.StatusServiceUnavailable, "index_building", fmt.Sprintf(
 				"The semantic person index has %d terminally rejected curated person profile record(s); run `msgvault embeddings resume --backstop` first to reconcile current profiles; if terminal rejections remain, correct or edit the affected current profiles so their source revisions change, then rerun the command",
 				coverageErr.Rejected))
@@ -281,9 +290,16 @@ func (s *Server) handleCreatePerson(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_participant_id", "participant_id must be a positive integer")
 		return
 	}
+	if !s.requireVisibleRecords(w, r, store.ScopedParticipant, request.ParticipantID) {
+		return
+	}
 	person, created, err := profiles.CreatePersonFromParticipantWithDisplayNameContext(
-		r.Context(), request.ParticipantID, request.DisplayName,
+		scopedStoreReadContext(r.Context()), request.ParticipantID, request.DisplayName,
 	)
+	if errors.Is(err, store.ErrParticipantNotFound) && principalFromContext(r.Context()).Scoped() {
+		writeAPIHTTPError(w, missingRecordError(store.ScopedParticipant))
+		return
+	}
 	if err != nil {
 		s.writePersonError(w, err)
 		return
@@ -348,6 +364,9 @@ func (s *Server) handleGetPersonByUID(w http.ResponseWriter, r *http.Request) {
 		s.writePersonError(w, err)
 		return
 	}
+	if !s.requireVisibleRecords(w, r, store.ScopedPerson, person.ID) {
+		return
+	}
 	s.fillPersonSenderCeiling(r.Context(), person)
 	writePerson(w, http.StatusOK, person)
 }
@@ -360,6 +379,13 @@ func (s *Server) handleListPeople(w http.ResponseWriter, r *http.Request) {
 	persons, err := profiles.ListPersonsContext(r.Context())
 	if err != nil {
 		s.writePersonError(w, err)
+		return
+	}
+	persons, err = keepVisible(r.Context(), s, store.ScopedPerson, persons, func(person store.Person) []int64 {
+		return []int64{person.ID}
+	})
+	if err != nil {
+		s.writeVisibilityError(w, err)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")

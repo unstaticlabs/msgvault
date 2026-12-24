@@ -1,6 +1,7 @@
 package store_test
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"testing"
@@ -9,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/msgvault/internal/persontiers"
+	"go.kenn.io/msgvault/internal/sourcescope"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/testutil/storetest"
 )
@@ -151,6 +153,81 @@ func TestPreviewPersonTiersReadsMoreSavedPeopleThanOnePage(t *testing.T) {
 	require.NoError(err)
 	require.Len(preview.People, 1)
 	assert.Equal(late.ID, preview.People[0].PersonID)
+}
+
+func TestPreviewPersonTiersListsOnlyPeopleOfTheRequestSources(t *testing.T) {
+	require := require.New(t)
+	p := newTierPeople(t)
+	other, err := p.f.Store.GetOrCreateSource("gmail", "other@example.test")
+	require.NoError(err)
+	conversation, err := p.f.Store.EnsureConversation(t.Context(), other.ID, "other", "Synthetic")
+	require.NoError(err)
+	regular, err := p.f.Store.GetPersonContext(t.Context(), p.regular)
+	require.NoError(err)
+	_, err = p.f.Store.UpsertMessageContext(t.Context(), &store.Message{
+		SourceID: other.ID, ConversationID: conversation, SourceMessageID: "other-1", MessageType: "email",
+		SenderID: sql.NullInt64{Int64: regular.ParticipantIDs[0], Valid: true},
+	})
+	require.NoError(err)
+	projectTierSignals(t, p.f, "UTC", 25)
+
+	for name, scope := range map[string]struct{ sources, want []int64 }{
+		"unrestricted":      {nil, []int64{p.latest, p.frequent, p.regular}},
+		"first source":      {[]int64{p.f.Source.ID}, []int64{p.latest, p.frequent}},
+		"both sources":      {[]int64{p.f.Source.ID, other.ID}, []int64{p.latest, p.frequent, p.regular}},
+		"no visible source": {[]int64{}, []int64{}},
+	} {
+		ctx := t.Context()
+		if scope.sources != nil {
+			ctx = sourcescope.WithSourceIDs(ctx, scope.sources)
+		}
+		preview, err := p.f.Store.PreviewPersonTiersContext(ctx, tierOptions())
+		require.NoError(err, name)
+		people := make([]int64, 0, len(preview.People))
+		for _, person := range preview.People {
+			people = append(people, person.PersonID)
+		}
+		assert.Equal(t, scope.want, people, name)
+	}
+}
+
+func TestResolvePersonSemanticCandidatesKeepsOnlyPeopleOfTheRequestSources(t *testing.T) {
+	require := require.New(t)
+	p := newTierPeople(t)
+	other, err := p.f.Store.GetOrCreateSource("gmail", "other@example.test")
+	require.NoError(err)
+	conversation, err := p.f.Store.EnsureConversation(t.Context(), other.ID, "other", "Synthetic")
+	require.NoError(err)
+	shared, err := p.f.Store.GetPersonContext(t.Context(), p.frequent)
+	require.NoError(err)
+	_, err = p.f.Store.UpsertMessageContext(t.Context(), &store.Message{
+		SourceID: other.ID, ConversationID: conversation, SourceMessageID: "other-1", MessageType: "email",
+		SenderID: sql.NullInt64{Int64: shared.ParticipantIDs[0], Valid: true},
+	})
+	require.NoError(err)
+	candidates := make([]store.PersonSemanticCandidate, 0, 2)
+	for _, id := range []int64{p.frequent, p.latest} {
+		document, err := p.f.Store.LoadPersonSemanticDocumentContext(t.Context(), id)
+		require.NoError(err)
+		candidates = append(candidates, store.PersonSemanticCandidate{PersonID: id, Revision: document.Revision})
+	}
+	for name, scope := range map[string]struct {
+		ctx  context.Context
+		want []int64
+	}{
+		"unrestricted": {t.Context(), []int64{p.frequent, p.latest}},
+		"first source": {sourcescope.WithSourceIDs(t.Context(), []int64{p.f.Source.ID}), []int64{p.latest}},
+		"both sources": {sourcescope.WithSourceIDs(t.Context(), []int64{p.f.Source.ID, other.ID}), []int64{p.frequent, p.latest}},
+		"other source": {sourcescope.WithSourceIDs(t.Context(), []int64{other.ID}), []int64{}},
+	} {
+		people, err := p.f.Store.ResolvePersonSemanticCandidatesContext(scope.ctx, candidates, 0)
+		require.NoError(err, name)
+		ids := make([]int64, 0, len(people))
+		for _, person := range people {
+			ids = append(ids, person.ID)
+		}
+		assert.Equal(t, scope.want, ids, name)
+	}
 }
 
 func TestExplainPersonTierShowsCountsAgainstThresholds(t *testing.T) {

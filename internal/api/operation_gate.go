@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"go.kenn.io/msgvault/internal/cligrammar"
+	"go.kenn.io/msgvault/internal/sourcescope"
 )
 
 const cliRunGateInspectionMaxBytes = 1 << 20
@@ -296,8 +297,8 @@ func releaseOperationGate(ctx context.Context) {
 // that fail it pass straight through — without registering as request
 // waiters, triggering scheduler yields, or observing operation state — and
 // are rejected by the API auth layer below. A nil authorized gates every
-// request. The cached request security identifies delegated callers so their
-// busy responses omit the holder label.
+// request. The cached request security identifies the callers whose busy
+// responses omit the holder label.
 func operationGateMiddleware(gate OperationGate, authorized func(*http.Request) bool) func(http.Handler) http.Handler {
 	return operationGateMiddlewareWithUpgradeFailed(gate, authorized, nil)
 }
@@ -366,6 +367,15 @@ func (s *Server) beginMutation(label string) func(context.Context) (func(), erro
 	}
 }
 
+// readsOperationDetails reports whether the caller may read which operation the
+// daemon runs. An operation label can name an account, so delegated callers,
+// remote clients, and callers with limited sources read only that the daemon is
+// busy.
+func readsOperationDetails(ctx context.Context, auth requestAuthentication) bool {
+	return auth.Mode != AuthModeDelegated && auth.Mode != AuthModeRemoteClient &&
+		!auth.Principal.Scoped() && !sourcescope.Restricted(ctx)
+}
+
 func writeOperationGateBusy(w http.ResponseWriter, r *http.Request, gate OperationGate) {
 	writeOperationGateBusyWithUpgradeFailed(w, r, gate, nil)
 }
@@ -382,7 +392,7 @@ func writeOperationGateBusyWithUpgradeFailed(w http.ResponseWriter, r *http.Requ
 	}
 	message := "another operation is running"
 	security, _ := securityFromRequest(r)
-	if security.auth.Mode != AuthModeDelegated && security.auth.Mode != AuthModeRemoteClient {
+	if readsOperationDetails(r.Context(), security.auth) {
 		if label, since, held := lg.Holder(); held && label != "" {
 			if label == "archive upgrade" && upgradeFailed != nil && upgradeFailed() {
 				message = "archive upgrade failed and is retrying every minute; writes stay paused until it succeeds. Check the daemon log."

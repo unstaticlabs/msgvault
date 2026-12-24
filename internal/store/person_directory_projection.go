@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"unicode"
 
+	"go.kenn.io/msgvault/internal/sourcescope"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 )
@@ -387,48 +389,24 @@ func (s *Store) refreshDirectoryProjectionIDsTx(ctx context.Context, tx *loggedT
 func (s *Store) refreshDirectoryPersonTx(ctx context.Context, tx *loggedTx, personID int64) error {
 	var displayName sql.NullString
 	err := tx.QueryRowContext(ctx, `SELECT display_name FROM persons WHERE id = ?`, personID).Scan(&displayName)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return s.deleteDirectoryProjectionPersonTx(ctx, tx, personID)
 	}
 	if err != nil {
 		return fmt.Errorf("load directory person %d: %w", personID, err)
 	}
-	values := make([]string, 0, 8)
-	if displayName.Valid {
-		values = append(values, displayName.String)
+	// The saved tokens serve every request, whatever sources it may read.
+	searchable, err := s.directorySearchTokensTx(sourcescope.WithoutSourceIDs(ctx), tx, []int64{personID})
+	if err != nil {
+		return err
 	}
-	for _, query := range []string{
-		`SELECT COALESCE(formatted, '') || ' ' || COALESCE(family_name, '') || ' ' || COALESCE(given_name, '') || ' ' || COALESCE(additional_names, '') || ' ' || original_value
-			FROM person_names WHERE person_id = ? AND active_until IS NULL AND superseded_at IS NULL`,
-		`SELECT normalized_value FROM person_contact_points
-			WHERE person_id = ? AND active_until IS NULL AND superseded_at IS NULL`,
-		`SELECT organization.name FROM employments
-			JOIN organizations organization ON organization.id = employments.organization_id
-			WHERE employments.person_id = ? AND ` + s.dialect.BoolTrueExpr("employments.is_current") + `
-			  AND organization.merged_into_id IS NULL AND organization.retired_at IS NULL`,
-	} {
-		rows, err := tx.QueryContext(ctx, query, personID)
-		if err != nil {
-			return fmt.Errorf("load directory search values: %w", err)
-		}
-		for rows.Next() {
-			var value string
-			if err := rows.Scan(&value); err != nil {
-				_ = rows.Close()
-				return fmt.Errorf("scan directory search value: %w", err)
-			}
-			values = append(values, value)
-		}
-		if err := rows.Close(); err != nil {
-			return fmt.Errorf("close directory search values: %w", err)
-		}
-	}
+	tokens := searchable[personID]
 	contactState, primaryChannel, lastContactKey := "inactive", "", ""
 	var channel sql.NullString
 	var lastContact, dirty sql.NullTime
 	err = tx.QueryRowContext(ctx, `SELECT last_contact_channel, last_contact_at, dirty_at
 		FROM person_contact_state WHERE person_id = ?`, personID).Scan(&channel, &lastContact, &dirty)
-	if err != nil && err != sql.ErrNoRows {
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("load directory contact state: %w", err)
 	}
 	if err == nil && dirty.Valid {
@@ -442,7 +420,7 @@ func (s *Store) refreshDirectoryPersonTx(ctx context.Context, tx *loggedTx, pers
 			JOIN messages m ON m.id = ae.message_id
 			WHERE aep.person_id = ? AND aep.evidence = 'direct' AND `+FullMessageWhere("m")+`
 			ORDER BY ae.occurred_at DESC, ae.message_id DESC LIMIT 1`, personID).Scan(&channel, &lastContact)
-		if err != nil && err != sql.ErrNoRows {
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("load directory eligible contact: %w", err)
 		}
 		err = nil
@@ -466,12 +444,6 @@ func (s *Store) refreshDirectoryPersonTx(ctx context.Context, tx *loggedTx, pers
 	if _, err := tx.ExecContext(ctx, `INSERT INTO directory_people (person_id, order_key, contact_state, primary_channel, last_contact_key)
 		VALUES (?, ?, ?, ?, ?)`, personID, orderKey, contactState, primaryChannel, lastContactKey); err != nil {
 		return fmt.Errorf("insert directory person: %w", err)
-	}
-	tokens := make(map[string]struct{})
-	for _, value := range values {
-		for _, token := range directoryTokens(value) {
-			tokens[token] = struct{}{}
-		}
 	}
 	for token := range tokens {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO directory_person_tokens (person_id, token_key) VALUES (?, ?)`, personID, directoryKey(token)); err != nil {
@@ -497,6 +469,56 @@ func (s *Store) refreshDirectoryPersonTx(ctx context.Context, tx *loggedTx, pers
 		JOIN organizations organization ON organization.id = employments.organization_id
 		WHERE employments.person_id = ? AND `+s.dialect.BoolTrueExpr("employments.is_current")+`
 		  AND organization.merged_into_id IS NULL AND organization.retired_at IS NULL`)
+}
+
+// directorySearchTokensTx returns the words that find each person: the names,
+// the contact points, and the current organizations that the request may see.
+func (s *Store) directorySearchTokensTx(ctx context.Context, tx *loggedTx, ids []int64) (map[int64]map[string]struct{}, error) {
+	membership, idArgs, err := s.meetingIDsMembership("person_id", ids)
+	if err != nil {
+		return nil, err
+	}
+	organizations, organizationArgs := organizationScopeClause(ctx, "organization.id")
+	persons, _, err := s.meetingIDsMembership("id", ids)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, COALESCE(display_name, '') FROM persons WHERE `+persons+`
+		UNION ALL
+		SELECT person_id, COALESCE(formatted, '') || ' ' || COALESCE(family_name, '') || ' ' || COALESCE(given_name, '') || ' ' || COALESCE(additional_names, '') || ' ' || original_value
+			FROM person_names WHERE `+membership+` AND active_until IS NULL AND superseded_at IS NULL
+		UNION ALL
+		SELECT person_id, normalized_value FROM person_contact_points
+			WHERE `+membership+` AND active_until IS NULL AND superseded_at IS NULL
+		UNION ALL
+		SELECT employments.person_id, organization.name FROM employments
+			JOIN organizations organization ON organization.id = employments.organization_id
+			WHERE `+membership+` AND `+s.dialect.BoolTrueExpr("employments.is_current")+`
+			  AND organization.merged_into_id IS NULL AND organization.retired_at IS NULL`+organizations,
+		slices.Concat(idArgs, idArgs, idArgs, idArgs, organizationArgs)...)
+	if err != nil {
+		return nil, fmt.Errorf("load directory search values: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	tokens := make(map[int64]map[string]struct{}, len(ids))
+	for rows.Next() {
+		var id int64
+		var value sql.NullString
+		if err := rows.Scan(&id, &value); err != nil {
+			return nil, fmt.Errorf("scan directory search value: %w", err)
+		}
+		if tokens[id] == nil {
+			tokens[id] = make(map[string]struct{})
+		}
+		for _, token := range directoryTokens(value.String) {
+			tokens[id][token] = struct{}{}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate directory search values: %w", err)
+	}
+	return tokens, nil
 }
 
 func (s *Store) insertDirectoryFilterValuesTx(ctx context.Context, tx *loggedTx, personID int64, kind, query string) error {

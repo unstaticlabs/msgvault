@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"go.kenn.io/msgvault/internal/sourcescope"
 )
 
 const (
@@ -115,6 +117,9 @@ func (s *Store) splitPersonMergeOnce(
 
 		inferenceBefore, err := s.captureInferenceExportPeopleTx(ctx, tx, request.SourcePersonID)
 		if err != nil {
+			return err
+		}
+		if err := requirePersonSplitMergeTx(ctx, tx, request); err != nil {
 			return err
 		}
 		merge, snapshot, err := s.loadPersonSplitMergeTx(ctx, tx, request.MergeID)
@@ -531,6 +536,31 @@ func personSplitRequestHash(request PersonSplitRequest) (string, error) {
 	}
 	digest := sha256.Sum256(canonical)
 	return hex.EncodeToString(digest[:]), nil
+}
+
+// requirePersonSplitMergeTx gives a request with limited sources the answer
+// for a missing merge unless the merge belongs, or belonged until its split, to
+// the source person, whom the caller sees. Other requests read the state of
+// any merge.
+func requirePersonSplitMergeTx(ctx context.Context, tx *loggedTx, request PersonSplitRequest) error {
+	if !sourcescope.Restricted(ctx) {
+		return nil
+	}
+	var owned bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM person_merges merge_row WHERE merge_row.id = ? AND (
+			merge_row.current_person_id = ? OR (merge_row.current_person_id IS NULL AND EXISTS (
+				SELECT 1 FROM person_splits split_row
+				WHERE split_row.merge_id = merge_row.id AND split_row.source_person_id = ?
+			))
+		)
+	)`, request.MergeID, request.SourcePersonID, request.SourcePersonID).Scan(&owned); err != nil {
+		return fmt.Errorf("check person split merge: %w", err)
+	}
+	if !owned {
+		return ErrPersonMergeNotFound
+	}
+	return nil
 }
 
 func (s *Store) loadPersonSplitMergeTx(

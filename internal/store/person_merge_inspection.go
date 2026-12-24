@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"go.kenn.io/msgvault/internal/sourcescope"
 )
 
 func (s *Store) ListPersonMergesContext(
@@ -417,6 +419,9 @@ func (s *Store) decidePersonMergeCandidateOnce(
 			wantedState = "rejected"
 		}
 		if candidate.PersonID != request.PersonID {
+			if sourcescope.Restricted(ctx) {
+				return ErrPersonMergeCandidateNotFound
+			}
 			return ErrPersonMergeCandidateState
 		}
 		if candidate.State == wantedState {

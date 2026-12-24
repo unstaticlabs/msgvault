@@ -175,7 +175,11 @@ func (s *Server) resolvePrincipal(ctx context.Context, principal authz.Principal
 		return principal, nil
 	}
 	resolved, err := s.lookupVisibility(ctx, principal)
-	s.visibility.put(key, visibilityEntry{principal: resolved, err: err})
+	// A refusal lasts as long as its binding. Any other failure belongs to this
+	// request alone, such as a caller that went away, and must not answer the next.
+	if err == nil || errors.Is(err, errUserDisabled) {
+		s.visibility.put(key, visibilityEntry{principal: resolved, err: err})
+	}
 	if err != nil {
 		return authz.Principal{}, err
 	}
@@ -301,11 +305,18 @@ func (s *Server) requestPrincipal(r *http.Request) authz.Principal {
 }
 
 // scopeEngine confines an engine to the principal's sources.
-func scopeEngine(engine query.Engine, principal authz.Principal) query.Engine {
+// The archive store decides whose curated names the engine shows.
+func (s *Server) scopeEngine(engine query.Engine, principal authz.Principal) query.Engine {
 	if engine == nil || !principal.Scoped() {
 		return engine
 	}
-	return query.NewScopedEngine(engine, principal.VisibleSourceIDs)
+	var people query.PeopleVisibility
+	if reader, ok := s.store.(RecordVisibilityStore); ok {
+		people = func(ctx context.Context, ids []int64) (map[int64]bool, error) {
+			return reader.VisibleRecordsContext(ctx, store.ScopedPerson, ids)
+		}
+	}
+	return query.NewScopedEngineWithPeople(engine, principal.VisibleSourceIDs, people)
 }
 
 // writeScopeError maps the scoped engine's refusals to client errors.

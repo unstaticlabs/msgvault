@@ -67,6 +67,7 @@
   import GroupTable from '../explore/GroupTable.svelte';
   import SavedViewsWorkspace from '../saved-views/SavedViewsWorkspace.svelte';
   import SaveViewDialog from '../saved-views/SaveViewDialog.svelte';
+  import { provideAdministrator } from '../../api/administrator';
   import SourcesWorkspace from '../sources/SourcesWorkspace.svelte';
   import FirstRun from '../sources/FirstRun.svelte';
   import DeletionReview from '../deletions/DeletionReview.svelte';
@@ -384,6 +385,7 @@
     leaveRunHistory({ workspace: 'settings', ...target });
   }
 
+  provideAdministrator(() => principal);
   setContext('msgvault:open-carddav-operations', () => openOperations('carddav_sync'));
   setContext('msgvault:hold-settings-leave', (hold: ExploreState['holdLeave'], cancel: ExploreState['cancelHeldLeave']) => {
     exploreState.holdLeave = hold;
