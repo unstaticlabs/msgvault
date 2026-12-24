@@ -693,21 +693,26 @@ imported provenance as provider credentials.
 
 A message has at most one managed reply draft in each destination account.
 While one exists, another `draft-reply` to the same message writes nothing and
-returns `draft_exists` with that draft's ID and revision, without its content.
+returns `draft_exists` with that draft's ID and revision, without its content,
+and a `next_step` that names the command that frees the message.
 Read it with `draft-get`, or change it with `draft-edit` at that revision. An
 assistant whose token may not read that draft receives only the code. Two
 requests sent at the same moment cannot both write: the second returns
 `sync_active`, and once the first has created its draft, a retry returns
-`draft_exists`. A Gmail draft counts until msgvault deletes it; once you send
-or delete it in Gmail, `draft-delete` clears it. An IMAP draft stops counting
-once sync sees it leave the mailbox, because msgvault can then neither edit
-nor delete it.
+`draft_exists`. A draft that you sent or deleted in another mail app may still
+count. Run `draft-delete` to clear it: when the server confirms that the draft
+is gone, the command returns `already_absent` and frees the message. An IMAP
+draft also stops counting when a sync records that it left the mailbox. A sync
+does not record this if `imap_skip_folders` skips the Drafts folder, or if the
+sync ends with errors.
 
 `--idempotency-key` makes a retry after a lost response safe. Use up to 128
 bytes of printable text. Repeating the key for the same message and destination
 returns the draft it created with the status `replayed`, as `draft-get` shows
-it without its content, and writes nothing. If that draft has been deleted, the
-key returns `draft_discarded`; use a new key to draft another reply.
+it without its content, and writes nothing. The replay reads the archive and
+does not contact the mail server. If that draft was deleted with `draft-delete`,
+or a sync recorded that it left its IMAP mailbox, the key returns
+`draft_discarded`; use a new key to draft another reply.
 
 The daemon appends the composed message to the configured literal mailbox with
 the `\Draft` flag, then saves the local message and its `(mailbox, uidvalidity,

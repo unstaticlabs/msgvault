@@ -91,6 +91,9 @@ func TestDraftReplyExistingDraftStaysWithinTheGrant(t *testing.T) {
 				}
 				require.Error(t, err)
 				assert.Equal("draft_exists", err.Error())
+				if tc.visible {
+					assert.Contains(events[0].Data, "msgvault draft-delete "+created.DraftID)
+				}
 			})
 		}
 	}

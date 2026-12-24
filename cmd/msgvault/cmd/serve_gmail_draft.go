@@ -29,7 +29,7 @@ const (
 	gmailDraftStatusPending     = "pending"
 	gmailDraftStatusLocalFailed = "remote_accepted_local_failed"
 	gmailDraftDeleteOutcome     = "deleted"
-	gmailDraftAbsentOutcome     = "already_absent"
+	gmailDraftAbsentOutcome     = draftStatusAlreadyAbsent
 )
 
 // authorizeGmailDraft applies the daemon-start policy snapshot. Reads from
@@ -582,6 +582,7 @@ type gmailDraftLifecycleOutput struct {
 	PendingReplacementGmailMessageID string                          `json:"pending_replacement_gmail_message_id,omitempty"`
 	ProviderObservation              *gmailDraftLifecycleObservation `json:"provider_observation,omitempty"`
 	Observation                      *gmailDraftLifecycleObservation `json:"observation,omitempty"`
+	NextStep                         string                          `json:"next_step,omitempty"`
 }
 
 func (a *storeAPIAdapter) gmailDraftLifecycleOutput(
@@ -745,6 +746,9 @@ func emitGmailDraftLifecycleOutput(
 	}
 	if output.Status == gmailDraftStatusPending || output.Status == "accepted_local_failed" {
 		fmt.Fprintf(&data, "retry draft-%s with --revision %d to reconcile with Gmail\n", output.PendingOperation, output.Revision)
+	}
+	if output.NextStep != "" {
+		fmt.Fprintf(&data, "next step: %s\n", textutil.SanitizeTerminal(output.NextStep))
 	}
 	return emit(api.CLIRunEvent{Type: stream, Data: data.String() + draftLintText(intent.lint)})
 }

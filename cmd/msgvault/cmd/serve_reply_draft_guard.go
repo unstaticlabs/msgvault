@@ -18,6 +18,9 @@ const (
 	// maxDraftIdempotencyKeyBytes matches msgvault's other idempotency keys.
 	maxDraftIdempotencyKeyBytes = 128
 	draftReplyStatusReplayed    = "replayed"
+	draftReplyStatusExists      = "draft_exists"
+	// draftStatusAlreadyAbsent reports a delete that found the provider draft gone.
+	draftStatusAlreadyAbsent = "already_absent"
 )
 
 func validDraftIdempotencyKey(key string) bool {
@@ -48,17 +51,17 @@ func (a *storeAPIAdapter) reserveReplyDraft(
 	var draftID string
 	if target.idempotencyKey != "" {
 		draftID = store.ReplyDraftIDForKey(target.source.ID, target.parent.ID, target.idempotencyKey)
-		show, discarded, err := a.loadReplyDraft(ctx, target.source, draftID, target.grant)
+		show, gone, err := a.loadReplyDraft(ctx, target.source, draftID, target.grant)
 		switch {
 		case errors.Is(err, store.ErrReplyDraftNotFound):
 			// No earlier request used this key.
 		case err != nil:
 			return "", false, draftReplyError("draft_read_failed", err)
-		case discarded:
+		case gone:
 			if show != nil {
 				_ = show(emit, cliStreamStderr, "draft_discarded", asJSON)
 			}
-			return "", false, draftReplyError("draft_discarded", errors.New("the draft created under this idempotency key was deleted"))
+			return "", false, draftReplyError("draft_discarded", errors.New("the draft created under this idempotency key was deleted or left its mailbox"))
 		case show == nil:
 			return "", false, errReplyDraftExists()
 		default:
@@ -76,25 +79,37 @@ func (a *storeAPIAdapter) reserveReplyDraft(
 		return "", false, draftReplyError("draft_read_failed", err)
 	}
 	if show, _, err := a.loadReplyDraft(ctx, target.source, existingID, target.grant); err == nil && show != nil {
-		_ = show(emit, cliStreamStderr, "draft_exists", asJSON)
+		_ = show(emit, cliStreamStderr, draftReplyStatusExists, asJSON)
 	}
 	return "", false, errReplyDraftExists()
 }
 
 func errReplyDraftExists() error {
-	return draftReplyError("draft_exists", errors.New("the parent already has a managed reply draft on this source"))
+	return draftReplyError(draftReplyStatusExists, errors.New("the parent already has a managed reply draft on this source"))
+}
+
+// replyDraftNextStep names the command that frees the message for another
+// reply. A pending IMAP operation refuses draft-delete until draft-recover
+// settles it; a Gmail draft-delete settles its own pending operation.
+func replyDraftNextStep(draftID string, revision int64, recoverFirst bool) string {
+	if recoverFirst {
+		return fmt.Sprintf("an edit or delete is unfinished; settle it with 'msgvault draft-recover %s --revision %d'", draftID, revision)
+	}
+	return fmt.Sprintf("read or edit this draft; to free the message for a new reply, run 'msgvault draft-delete %s --revision %d', "+
+		"which deletes the draft or, if it was already sent or deleted, clears its record", draftID, revision)
 }
 
 // loadReplyDraft reads the managed draft draftID on source, returning
 // store.ErrReplyDraftNotFound when the source holds no such draft. show emits
 // the draft as draft-get does, without its content. It is nil when grant may
-// not read the draft, for example one from a sender outside the grant.
+// not read the draft, for example one from a sender outside the grant. gone
+// reports a draft that msgvault discarded or that sync saw leave its mailbox.
 func (a *storeAPIAdapter) loadReplyDraft(
 	ctx context.Context,
 	source *store.Source,
 	draftID string,
 	grant *agentgrant.Grant,
-) (show func(emit func(api.CLIRunEvent) error, stream, status string, asJSON bool) error, discarded bool, err error) {
+) (show func(emit func(api.CLIRunEvent) error, stream, status string, asJSON bool) error, gone bool, err error) {
 	if source.SourceType == "gmail" {
 		draft, err := a.store.GetGmailDraftContext(ctx, draftID)
 		if errors.Is(err, store.ErrGmailDraftNotFound) {
@@ -111,6 +126,9 @@ func (a *storeAPIAdapter) loadReplyDraft(
 		}
 		show = func(emit func(api.CLIRunEvent) error, stream, status string, asJSON bool) error {
 			output := gmailDraftLifecycleOutputWithoutMessage(draft, status, nil, nil)
+			if status == draftReplyStatusExists {
+				output.NextStep = replyDraftNextStep(draft.DraftID, draft.Revision, false)
+			}
 			return emitGmailDraftLifecycleOutput(emit, stream, draftLifecycleIntent{JSON: asJSON, MetadataOnly: true}, output)
 		}
 		return show, draft.DiscardedAt != nil, nil
@@ -125,14 +143,25 @@ func (a *storeAPIAdapter) loadReplyDraft(
 	if draft.SourceID != source.ID {
 		return nil, false, fmt.Errorf("draft %q belongs to source %d", draftID, draft.SourceID)
 	}
+	present, err := a.store.IMAPDraftInMailboxContext(ctx, draftID)
+	if err != nil {
+		return nil, false, err
+	}
+	gone = draft.DiscardedAt != nil || !present
 	if !a.replyDraftReadable(ctx, grant, draft.SourceID, draft.CurrentMessageID) {
-		return nil, draft.DiscardedAt != nil, nil
+		return nil, gone, nil
 	}
 	show = func(emit func(api.CLIRunEvent) error, stream, status string, asJSON bool) error {
 		output := draftLifecycleMetadata(draft, status, nil, nil)
+		if draft.DiscardedAt == nil && !present {
+			output.Lifecycle = draftLifecycleAbsent
+		}
+		if status == draftReplyStatusExists {
+			output.NextStep = replyDraftNextStep(draft.DraftID, draft.Revision, draft.Pending != nil)
+		}
 		return emitDraftLifecycleOutput(emit, stream, draftLifecycleIntent{JSON: asJSON, MetadataOnly: true}, output)
 	}
-	return show, draft.DiscardedAt != nil, nil
+	return show, gone, nil
 }
 
 // replyDraftReadable reports whether draft-get would show the draft to the

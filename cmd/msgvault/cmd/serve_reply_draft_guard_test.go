@@ -69,6 +69,7 @@ func TestGmailReplyDraftRetryReturnsTheExistingDraft(t *testing.T) {
 	assert.Equal(created.DraftID, existing.DraftID)
 	assert.Equal(created.Revision, existing.Revision)
 	assert.Equal(created.MessageID, existing.MessageID)
+	assert.Contains(existing.NextStep, "msgvault draft-delete "+created.DraftID+" --revision 1")
 	assert.Empty(existing.Content)
 	assert.NotContains(events[0].Data, "first reply")
 	assert.Equal(1, f.client.createCalls)
